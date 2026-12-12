@@ -7,6 +7,17 @@
 
 ## 安裝與執行
 
+用 [Scoop](https://scoop.sh)：
+
+```powershell
+scoop bucket add linzeyan https://github.com/linzeyan/homebrew-tools
+scoop install linzeyan/litebrowser
+```
+
+LiteBrowser 會自己更新，這會繞過 Scoop。用 Scoop 安裝的話，在 `config.toml` 設 `auto_update = false`，改用 `scoop update litebrowser` 升級。
+
+或手動下載：
+
 1. 下載 `LiteBrowser-windows-x64.zip`
    - 正式版：GitHub 的 **Releases** 頁面
    - 測試版：GitHub **Actions** → 最新一次 Build → 頁面最下方的 Artifacts
