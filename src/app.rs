@@ -212,7 +212,7 @@ pub enum UiEvent {
     MakeDefaultBrowser,
     /// The update notice's Restart Now after an update was downloaded.
     RestartToUpdate,
-    /// The settings page's Restart: reopens on the newest build of main.
+    /// The settings page's Restart (the ⋮ menu calls it directly): reopens on the newest build.
     RestartApp,
     /// The settings page's Check Now.
     CheckUpdate,
@@ -3783,9 +3783,9 @@ impl App {
         });
     }
 
-    /// The settings page's Restart: Tachyon reopens on the newest build of main. A build already
-    /// downloaded is installed as it starts; otherwise it looks for one first, and restarts
-    /// whatever the check finds, so a failed check still restarts the build that runs.
+    /// Restart, in settings and the ⋮ menu: Tachyon reopens on the newest build of main. A build
+    /// already downloaded is installed as it starts; otherwise it looks for one first, and
+    /// restarts whatever the check finds, so a failed check still restarts the build that runs.
     fn restart_app(&mut self) {
         if !self.ui.get_update_downloaded().is_empty() {
             self.restart_now("restarting to install the downloaded update");
@@ -5248,6 +5248,12 @@ impl App {
             MenuItem::entry(11, "Import from Another Browser..."),
             MenuItem::entry(12, "Settings"),
             MenuItem::Separator,
+            // Reopens on the newest build of main, as the settings page's Restart does.
+            if self.restart_when_checked {
+                MenuItem::disabled("Restarting")
+            } else {
+                MenuItem::entry(16, "Restart")
+            },
             MenuItem::entry(13, "Exit"),
         ];
         let scale = self.ui.window().scale_factor();
@@ -5276,6 +5282,7 @@ impl App {
             13 => self.quit("Exit in the menu"),
             14 => self.show_page(Page::Passwords),
             15 => self.reload_theme(),
+            16 => self.restart_app(),
             _ => {}
         }
     }
