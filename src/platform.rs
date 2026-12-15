@@ -53,6 +53,8 @@ pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemMemory {
     pub free_bytes: u64,
+    /// Physical memory Windows can use (a little under what is installed).
+    pub total_bytes: u64,
 }
 
 pub fn system_memory() -> SystemMemory {
@@ -64,6 +66,7 @@ pub fn system_memory() -> SystemMemory {
         if GlobalMemoryStatusEx(&mut status).is_ok() {
             SystemMemory {
                 free_bytes: status.ullAvailPhys,
+                total_bytes: status.ullTotalPhys,
             }
         } else {
             SystemMemory::default()

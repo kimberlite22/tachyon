@@ -1,4 +1,4 @@
-//! Measures how much memory the whole browser uses: this process plus every process it
+//! Measures how much memory and CPU the whole browser uses: this process plus every process it
 //! started (the WebView2 browser, renderer, GPU and utility processes).
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -9,23 +9,75 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     PROCESS_MEMORY_COUNTERS_EX2,
 };
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    GetActiveProcessorCount, GetProcessTimes, OpenProcess, ALL_PROCESSOR_GROUPS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Usage {
+    /// Private working set (what Task Manager shows as "Memory") summed over the process tree.
     pub bytes: u64,
     pub processes: usize,
+    /// When the sample was taken, in FILETIME ticks (100 ns since 1601), as process start times.
+    pub at: u64,
+    /// CPU time each process of the tree has used so far.
+    pub cpu: Vec<CpuTime>,
 }
 
-/// Private working set (what Task Manager shows as "Memory") summed over the process tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTime {
+    pub pid: u32,
+    /// Start time in FILETIME ticks: tells a reused PID from the process that had it before.
+    pub started: u64,
+    /// Kernel plus user time in 100 ns ticks, summed over all cores.
+    pub used: u64,
+}
+
 pub fn browser_usage() -> Usage {
+    let at = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
     let pids = process_tree(std::process::id());
     Usage {
         bytes: pids.iter().map(|&pid| private_memory(pid)).sum(),
         processes: pids.len(),
+        at,
+        cpu: pids.iter().filter_map(|&pid| cpu_time(pid)).collect(),
     }
+}
+
+/// Logical processors in all processor groups.
+pub fn cpu_count() -> u32 {
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1)
+}
+
+/// The share of the whole machine (all cores together, 0 to 100, as Task Manager counts it) the
+/// browser's processes used between two samples; `None` without an earlier sample. A process
+/// started in between counts from its start. One that exited in between is left out: its CPU
+/// time can't be read any more.
+pub fn cpu_percent(prev: &Usage, now: &Usage, cpus: u32) -> Option<f64> {
+    if prev.at == 0 {
+        return None;
+    }
+    let wall = now.at.checked_sub(prev.at).filter(|&w| w > 0)?;
+    let used: u64 = now
+        .cpu
+        .iter()
+        .map(|p| {
+            match prev
+                .cpu
+                .iter()
+                .find(|q| q.pid == p.pid && q.started == p.started)
+            {
+                Some(q) => p.used.saturating_sub(q.used),
+                None if p.started >= prev.at => p.used,
+                // Already running at the last sample but not seen then: its time so far would
+                // all land in this one interval.
+                None => 0,
+            }
+        })
+        .sum();
+    Some((used as f64 * 100.0 / (wall as f64 * f64::from(cpus.max(1)))).min(100.0))
 }
 
 fn process_tree(root: u32) -> Vec<u32> {
@@ -77,12 +129,56 @@ fn descendants(root: u32, pairs: &[(u32, u32)], started: impl Fn(u32) -> Option<
 
 /// Process creation time as a FILETIME tick count, or `None` if the process can't be opened.
 fn started(pid: u32) -> Option<u64> {
+    cpu_time(pid).map(|t| t.started)
+}
+
+fn cpu_time(pid: u32) -> Option<CpuTime> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
         let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
         let _ = CloseHandle(handle);
-        ok.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+        ok.then(|| CpuTime {
+            pid,
+            started: filetime_ticks(created),
+            used: filetime_ticks(kernel) + filetime_ticks(user),
+        })
+    }
+}
+
+fn filetime_ticks(t: FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+}
+
+/// The status bar's usage text, e.g. "CPU 2.4%, RAM 912 MB of 16 GB (5.6%)". `system_bytes` is
+/// the machine's physical memory, 0 when unknown.
+pub fn status_text(cpu: Option<f64>, browser_bytes: u64, system_bytes: u64) -> String {
+    const GB: f64 = (1u64 << 30) as f64;
+    let mut text = String::new();
+    if let Some(cpu) = cpu {
+        text.push_str(&format!("CPU {}, ", percent(cpu)));
+    }
+    if browser_bytes < 1 << 30 {
+        text.push_str(&format!("RAM {} MB", browser_bytes >> 20));
+    } else {
+        text.push_str(&format!("RAM {:.1} GB", browser_bytes as f64 / GB));
+    }
+    if system_bytes > 0 {
+        text.push_str(&format!(
+            " of {:.0} GB ({})",
+            system_bytes as f64 / GB,
+            percent(browser_bytes as f64 * 100.0 / system_bytes as f64)
+        ));
+    }
+    text
+}
+
+/// One decimal below 10%, where small changes still mean something, as Task Manager does.
+fn percent(p: f64) -> String {
+    if p < 9.95 {
+        format!("{p:.1}%")
+    } else {
+        format!("{p:.0}%")
     }
 }
 
@@ -231,6 +327,48 @@ mod tests {
             by_kind(&processes, &tab_frames),
             "browser 1×60 MB, renderer 1×300 MB, renderer without a tab 1×40 MB, gpu 1×90 MB"
         );
+    }
+
+    #[test]
+    fn cpu_share_counts_new_processes_from_their_start_and_skips_late_finds() {
+        let cpu = |pid, started, used| CpuTime { pid, started, used };
+        let prev = Usage {
+            at: 1_000,
+            cpu: vec![cpu(10, 100, 500), cpu(20, 200, 300)],
+            ..Default::default()
+        };
+        // 1000 ticks later on 4 cores, so 4000 ticks of CPU would be 100%. 10 used 200 more;
+        // 20 exited and its PID went to a new process (started at 1500) that used 100; 30 started
+        // in between and used 100; 40 was already running but missed last time, so it is skipped.
+        let now = Usage {
+            at: 2_000,
+            cpu: vec![
+                cpu(10, 100, 700),
+                cpu(20, 1_500, 100),
+                cpu(30, 1_200, 100),
+                cpu(40, 900, 5_000),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(cpu_percent(&prev, &now, 4), Some(10.0));
+        assert_eq!(cpu_percent(&Usage::default(), &now, 4), None);
+        assert_eq!(cpu_percent(&now, &prev, 4), None);
+    }
+
+    #[test]
+    fn status_text_shows_cpu_and_the_share_of_system_memory() {
+        const MB: u64 = 1 << 20;
+        // 15.9 GB is what Windows reports on a 16 GB machine.
+        let system = 16_280 * MB;
+        assert_eq!(
+            status_text(Some(2.43), 912 * MB, system),
+            "CPU 2.4%, RAM 912 MB of 16 GB (5.6%)"
+        );
+        assert_eq!(
+            status_text(Some(37.6), 2_560 * MB, system),
+            "CPU 38%, RAM 2.5 GB of 16 GB (16%)"
+        );
+        assert_eq!(status_text(None, 300 * MB, 0), "RAM 300 MB");
     }
 
     #[test]
