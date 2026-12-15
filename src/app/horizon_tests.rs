@@ -177,12 +177,18 @@ fn plays_once_replays_and_stops_when_hidden() {
     assert_eq!(&screen.pixels[PAGE_TOP * WIDTH..], landed);
     assert!(screen.is_at_rest());
 
-    screen.ui.global::<Theme>().set_dark(false);
+    // The chrome is always black, so a light page only comes from a theme.toml palette.
+    {
+        let theme = screen.ui.global::<Theme>();
+        theme.set_custom_page(slint::Color::from_rgb_u8(0xf3, 0xf6, 0xfb));
+        theme.set_custom_text(slint::Color::from_rgb_u8(0x1f, 0x1f, 0x1f));
+        theme.set_use_custom(true);
+    }
     screen.ui.set_active_tab(1);
     assert!(screen.run(opening, Some(("light", 12))) > 65);
     assert!(screen.is_at_rest());
 
-    screen.ui.global::<Theme>().set_dark(true);
+    screen.ui.global::<Theme>().set_use_custom(false);
     screen.ui.set_settings(SettingsData {
         home_animation: true,
         dark_mode: true,

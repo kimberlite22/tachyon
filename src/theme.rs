@@ -1,6 +1,6 @@
 //! User-customizable UI theme (`theme.toml`) and global website CSS (`user.css`).
 //!
-//! Editing `theme.toml` and pressing Reload Theme in Settings (or Ctrl+Alt+R) applies every color
+//! Editing `theme.toml` and pressing Reload in Settings (or Ctrl+Alt+R) applies every color
 //! and bar height immediately with zero restart. `user.css` is injected into every web page loaded
 //! in WebView2.
 
@@ -49,14 +49,38 @@ pub struct ThemeConfig {
 }
 
 impl Default for ThemeConfig {
+    /// Tachyon's black look: a dark grey tab strip over black, greys and white, with color only
+    /// for agent tabs and danger.
     fn default() -> Self {
-        Self::dark_default()
+        Self {
+            frame: "#1a1a1a".into(),
+            surface: "#000000".into(),
+            page: "#000000".into(),
+            field: "#141414".into(),
+            field_hover: "#1c1c1c".into(),
+            text: "#ededed".into(),
+            icon: "#8a8a8a".into(),
+            dim: "#666666".into(),
+            border: "#1c1c1c".into(),
+            tab_hover: "#262626".into(),
+            accent: "#ffffff".into(),
+            danger: "#e34234".into(),
+            agent_bg: "#140d1f".into(),
+            agent_accent: "#a855f7".into(),
+            agent_badge_bg: "#7c3aed".into(),
+            agent_badge_fg: "#f5f3ff".into(),
+            tab_height: 36,
+            toolbar_height: 42,
+        }
     }
 }
 
 impl ThemeConfig {
-    pub fn dark_default() -> Self {
-        Self {
+    /// The defaults earlier versions wrote to `theme.toml`, dark and light. A file still equal to
+    /// one of them was never edited, so it moves to the current default instead of keeping the
+    /// old look forever.
+    fn legacy_defaults() -> [Self; 2] {
+        let dark = Self {
             frame: "#111317".into(),
             surface: "#1a1d24".into(),
             page: "#111317".into(),
@@ -75,11 +99,8 @@ impl ThemeConfig {
             agent_badge_fg: "#f5f3ff".into(),
             tab_height: 36,
             toolbar_height: 42,
-        }
-    }
-
-    pub fn light_default() -> Self {
-        Self {
+        };
+        let light = Self {
             frame: "#dde3e9".into(),
             surface: "#ffffff".into(),
             page: "#f3f6fb".into(),
@@ -98,25 +119,41 @@ impl ThemeConfig {
             agent_badge_fg: "#ffffff".into(),
             tab_height: 36,
             toolbar_height: 42,
-        }
+        };
+        [dark, light]
     }
 
-    /// Loads `theme.toml`, creating a clean documented default when missing.
+    /// Reads `theme.toml` text. One that still holds an old default comes back as the current
+    /// default, with `true` so the caller writes it back.
+    fn parse(text: &str) -> Result<(Self, bool), String> {
+        let theme = toml::from_str::<Self>(text)
+            .map_err(|e| format!("theme.toml parse error, using defaults: {e}"))?;
+        if Self::legacy_defaults().contains(&theme) {
+            return Ok((Self::default(), true));
+        }
+        Ok((theme, false))
+    }
+
+    /// Loads `theme.toml`, creating a clean documented default when missing, and moving one that
+    /// still holds an old default to the current one.
     pub fn load(path: &Path) -> Result<Self, String> {
         let Ok(text) = std::fs::read_to_string(path) else {
             let def = Self::default();
             let _ = def.save(path);
             return Ok(def);
         };
-        toml::from_str::<Self>(&text)
-            .map_err(|e| format!("theme.toml parse error, using defaults: {e}"))
+        let (theme, migrated) = Self::parse(&text)?;
+        if migrated {
+            let _ = theme.save(path);
+        }
+        Ok(theme)
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let body = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         let header = "# Tachyon custom UI theme\n\
                       # Edit any hex color (#RRGGBB or #RRGGBBAA) or bar height, then press Ctrl+Alt+R\n\
-                      # (or click 'Reload Theme' in Settings) to apply immediately.\n\n";
+                      # (or click Reload in Settings, Appearance) to apply immediately.\n\n";
         crate::paths::write_atomic(path, format!("{header}{body}").as_bytes())
     }
 }
@@ -186,4 +223,37 @@ pub fn load_user_css_script(path: &Path) -> Option<String> {
             else document.addEventListener('DOMContentLoaded', apply, {{ once: true }});\
         }})();"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untouched_old_defaults_move_to_the_black_default() {
+        for old in ThemeConfig::legacy_defaults() {
+            let text = toml::to_string_pretty(&old).unwrap();
+            let (theme, migrated) = ThemeConfig::parse(&text).unwrap();
+            assert!(migrated);
+            assert_eq!(theme, ThemeConfig::default());
+        }
+    }
+
+    #[test]
+    fn edited_themes_are_kept() {
+        let [mut edited, _] = ThemeConfig::legacy_defaults();
+        edited.accent = "#ff8800".into();
+        let text = toml::to_string_pretty(&edited).unwrap();
+        let (theme, migrated) = ThemeConfig::parse(&text).unwrap();
+        assert!(!migrated);
+        assert_eq!(theme, edited);
+    }
+
+    #[test]
+    fn missing_keys_take_the_black_default() {
+        let (theme, migrated) = ThemeConfig::parse("accent = \"#ff8800\"\n").unwrap();
+        assert!(!migrated);
+        assert_eq!(theme.surface, "#000000");
+        assert_eq!(theme.accent, "#ff8800");
+    }
 }

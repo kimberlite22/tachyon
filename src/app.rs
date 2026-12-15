@@ -878,11 +878,7 @@ impl App {
             Ok(t) => t,
             Err(e) => {
                 log!("{e}");
-                if cfg.dark_mode {
-                    ThemeConfig::dark_default()
-                } else {
-                    ThemeConfig::light_default()
-                }
+                ThemeConfig::default()
             }
         };
         let user_css_script = theme::load_user_css_script(&paths.user_css());
@@ -995,72 +991,30 @@ impl App {
 
     fn apply_theme(&self) {
         let g = self.ui.global::<Theme>();
-        let parse = |hex: &str, fallback: Color| -> Color {
+        // A color theme.toml gets wrong falls back to the default's.
+        let default = ThemeConfig::default();
+        let parse = |hex: &str, fallback: &str| -> Color {
             theme::parse_hex_color(hex)
+                .or_else(|| theme::parse_hex_color(fallback))
                 .map(|(a, r, g, b)| Color::from_argb_u8(a, r, g, b))
-                .unwrap_or(fallback)
+                .unwrap_or_default()
         };
-        g.set_custom_frame(parse(
-            &self.theme.frame,
-            Color::from_rgb_u8(0x11, 0x13, 0x17),
-        ));
-        g.set_custom_surface(parse(
-            &self.theme.surface,
-            Color::from_rgb_u8(0x1a, 0x1d, 0x24),
-        ));
-        g.set_custom_page(parse(
-            &self.theme.page,
-            Color::from_rgb_u8(0x11, 0x13, 0x17),
-        ));
-        g.set_custom_field(parse(
-            &self.theme.field,
-            Color::from_rgb_u8(0x13, 0x16, 0x1c),
-        ));
-        g.set_custom_field_hover(parse(
-            &self.theme.field_hover,
-            Color::from_rgb_u8(0x20, 0x24, 0x2e),
-        ));
-        g.set_custom_text(parse(
-            &self.theme.text,
-            Color::from_rgb_u8(0xe6, 0xeb, 0xf2),
-        ));
-        g.set_custom_icon(parse(
-            &self.theme.icon,
-            Color::from_rgb_u8(0xa4, 0xae, 0xc0),
-        ));
-        g.set_custom_dim(parse(&self.theme.dim, Color::from_rgb_u8(0x7a, 0x84, 0x99)));
-        g.set_custom_border(parse(
-            &self.theme.border,
-            Color::from_rgb_u8(0x27, 0x2c, 0x37),
-        ));
-        g.set_custom_tab_hover(parse(
-            &self.theme.tab_hover,
-            Color::from_rgb_u8(0x17, 0x1a, 0x21),
-        ));
-        g.set_custom_accent(parse(
-            &self.theme.accent,
-            Color::from_rgb_u8(0x7c, 0x9c, 0xff),
-        ));
-        g.set_custom_danger(parse(
-            &self.theme.danger,
-            Color::from_rgb_u8(0xf8, 0x71, 0x71),
-        ));
-        g.set_agent_bg(parse(
-            &self.theme.agent_bg,
-            Color::from_rgb_u8(0x25, 0x1a, 0x38),
-        ));
-        g.set_agent_accent(parse(
-            &self.theme.agent_accent,
-            Color::from_rgb_u8(0xa8, 0x55, 0xf7),
-        ));
-        g.set_agent_badge_bg(parse(
-            &self.theme.agent_badge_bg,
-            Color::from_rgb_u8(0x7c, 0x3a, 0xed),
-        ));
-        g.set_agent_badge_fg(parse(
-            &self.theme.agent_badge_fg,
-            Color::from_rgb_u8(0xf5, 0xf3, 0xff),
-        ));
+        g.set_custom_frame(parse(&self.theme.frame, &default.frame));
+        g.set_custom_surface(parse(&self.theme.surface, &default.surface));
+        g.set_custom_page(parse(&self.theme.page, &default.page));
+        g.set_custom_field(parse(&self.theme.field, &default.field));
+        g.set_custom_field_hover(parse(&self.theme.field_hover, &default.field_hover));
+        g.set_custom_text(parse(&self.theme.text, &default.text));
+        g.set_custom_icon(parse(&self.theme.icon, &default.icon));
+        g.set_custom_dim(parse(&self.theme.dim, &default.dim));
+        g.set_custom_border(parse(&self.theme.border, &default.border));
+        g.set_custom_tab_hover(parse(&self.theme.tab_hover, &default.tab_hover));
+        g.set_custom_accent(parse(&self.theme.accent, &default.accent));
+        g.set_custom_danger(parse(&self.theme.danger, &default.danger));
+        g.set_agent_bg(parse(&self.theme.agent_bg, &default.agent_bg));
+        g.set_agent_accent(parse(&self.theme.agent_accent, &default.agent_accent));
+        g.set_agent_badge_bg(parse(&self.theme.agent_badge_bg, &default.agent_badge_bg));
+        g.set_agent_badge_fg(parse(&self.theme.agent_badge_fg, &default.agent_badge_fg));
         g.set_tab_height(self.theme.tab_height.clamp(28, 52) as f32);
         g.set_toolbar_height(self.theme.toolbar_height.clamp(34, 56) as f32);
         g.set_use_custom(true);
@@ -2743,22 +2697,12 @@ impl App {
             }
         }
         self.layout_views();
+        // The browser's own chrome is always black; the setting only asks websites for their
+        // dark color scheme.
         if old.dark_mode != self.cfg.dark_mode {
             for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
                 view.set_dark(self.cfg.dark_mode);
             }
-            if self.cfg.dark_mode && self.theme == ThemeConfig::light_default() {
-                self.theme = ThemeConfig::dark_default();
-                let _ = self.theme.save(&self.paths.theme());
-                self.apply_theme();
-            } else if !self.cfg.dark_mode && self.theme == ThemeConfig::dark_default() {
-                self.theme = ThemeConfig::light_default();
-                let _ = self.theme.save(&self.paths.theme());
-                self.apply_theme();
-            } else {
-                self.ui.global::<Theme>().set_use_custom(false);
-            }
-            platform::set_dark_menus(self.dark_ui());
         }
         let needs_restart = old.disable_gpu != self.cfg.disable_gpu
             || old.adblock != self.cfg.adblock
@@ -3181,13 +3125,9 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Pushing state to the UI
 
-    /// The same rule as the UI's dark look (app.slint): the setting, or a private tab in front.
-    fn dark_ui(&self) -> bool {
-        self.cfg.dark_mode || self.tabs.get(self.active).is_some_and(|t| t.private)
-    }
-
     fn refresh_all(&mut self) {
-        platform::set_dark_menus(self.dark_ui());
+        // Native menus match the black chrome. (A no-op after the first call.)
+        platform::set_dark_menus(true);
         self.ui.set_suggestions_open(self.suggestions_open);
         self.refresh_tabs();
         self.refresh_toolbar();
@@ -3647,7 +3587,6 @@ impl App {
         let Some(editor) = &self.bookmark_editor else {
             return;
         };
-        editor.set_dark(self.dark_ui());
         // A bookmark without a real name shows an empty field, as on the bookmarks page.
         editor.set_name_text(if title == url {
             SharedString::new()
