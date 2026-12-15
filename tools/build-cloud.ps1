@@ -20,6 +20,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'native.ps1')
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $workflow = 'build.yml'
 
@@ -30,7 +31,7 @@ foreach ($tool in @('git', 'gh')) {
     }
 }
 
-$url = (& git -C $repoRoot remote get-url origin 2>$null).Trim()
+$url = "$(Invoke-Native git @('-C', $repoRoot, 'remote', 'get-url', 'origin'))".Trim()
 if ($url -notmatch 'github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$') {
     throw "Could not parse GitHub owner/repo from origin URL: $url"
 }
@@ -93,7 +94,7 @@ $foundId = ''
 $foundUrl = ''
 for ($attempt = 0; $attempt -lt 20; $attempt++) {
     Start-Sleep -Seconds 3
-    $listJson = & gh run list --repo $repo --workflow $workflow --limit 10 --json databaseId,displayTitle,url 2>$null
+    $listJson = Invoke-Native gh @('run', 'list', '--repo', $repo, '--workflow', $workflow, '--limit', '10', '--json', 'databaseId,displayTitle,url')
     if ($LASTEXITCODE -eq 0 -and $listJson) {
         $runs = $listJson | ConvertFrom-Json
         $match = $runs | Where-Object { $_.displayTitle -eq $runKey } | Select-Object -First 1
