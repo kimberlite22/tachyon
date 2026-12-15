@@ -1687,8 +1687,8 @@ export component AppWindow inherits Window {
     in property <string> search-hint: "Search or type a URL";
     in property <SettingsData> settings;
     in property <bool> reduced-motion;
-    pure callback home-frame(int, bool) -> image;
-    pure callback home-halo(color, bool) -> image;
+    in property <bool> home-paused;
+    pure callback home-frame(int, color) -> image;
     in property <string> data-dir;
     in property <string> app-version;
     // Windows opens http/https links from other apps in Tachyon.
@@ -2704,14 +2704,16 @@ export component AppWindow inherits Window {
                         width: ntp.width;
                         height: ntp.space;
                         y: ntp.top;
-                        size: ntp.minimal ? min(308px, self.height * 0.58, self.width * 0.48) : self.height * 0.85;
+                        size: ntp.minimal ? min(448px, self.height * 0.66, self.width * 0.48)
+                            : min(self.height * 0.96, self.width * 0.48);
                         lettering: ntp.minimal;
                         ink: Theme.text;
-                        halo: root.home-halo(Theme.page, ntp.light);
+                        sky: Theme.page;
+                        paused: root.home-paused;
                         light: ntp.light;
                         reduced-motion: root.reduced-motion;
                         tab: root.active-tab;
-                        render-frame(ms, light) => { root.home-frame(ms, light) }
+                        render-frame(ms, sky) => { root.home-frame(ms, sky) }
                     }
 
                     if !ntp.minimal: Rectangle {

@@ -139,6 +139,7 @@ pub enum Event {
     Update(UpdateStep),
     /// Windows asked to paint a part of a window that something had covered.
     RepaintAll(HWND),
+    HomePaused(HWND, bool),
     Tick,
 }
 
@@ -530,8 +531,7 @@ fn bookmark_menu_items(
 
 fn wire_callbacks(ui: &AppWindow, win: WinId) {
     let horizon = crate::horizon::Horizon::default();
-    ui.on_home_frame(move |ms, light| horizon.frame(ms, light));
-    ui.on_home_halo(crate::horizon::halo);
+    ui.on_home_frame(move |ms, sky| horizon.frame(ms, sky));
 
     let ui_post = move |event: UiEvent| post(Event::Ui(win, event));
     ui.on_command(move |name| {
@@ -1268,9 +1268,10 @@ impl App {
             Event::InitNative => Some(FIRST_WINDOW),
             Event::WindowNative(win) | Event::DevtoolsViewCreated(win, _) => Some(*win),
             Event::ExtensionHostCreated(_) => Some(self.extension_host_window),
-            Event::RepaintAll(hwnd) | Event::WindowActivated(hwnd) | Event::MoveEnded(hwnd) => {
-                Some(self.window_of_hwnd(*hwnd).unwrap_or(ANY_WINDOW))
-            }
+            Event::RepaintAll(hwnd)
+            | Event::HomePaused(hwnd, _)
+            | Event::WindowActivated(hwnd)
+            | Event::MoveEnded(hwnd) => Some(self.window_of_hwnd(*hwnd).unwrap_or(ANY_WINDOW)),
             _ => None,
         };
         let focused = self.focused;
@@ -1319,6 +1320,7 @@ impl App {
             Event::Download { id, state, path } => self.on_download(id, state, path),
             Event::Update(step) => self.on_update(step),
             Event::RepaintAll(_) => self.ui.set_repaint(!self.ui.get_repaint()),
+            Event::HomePaused(_, paused) => self.ui.set_home_paused(paused),
             Event::Tick => self.tick(),
         }
     }

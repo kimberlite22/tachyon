@@ -1,29 +1,30 @@
-//! One-shot new-tab effect. All positions are in the icon's pixel space, tilted
-//! with the disk. Only this small patch changes, even on a maximized window.
+//! Horizon's fixed-size sky. Coordinates use the original 256-unit icon, with
+//! two samples per unit. The bright trails follow its tilted equatorial plane.
 
-use slint::{Color, Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
-use std::cell::OnceCell;
+use slint::{Color, Image, Rgb8Pixel, SharedPixelBuffer};
+use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
 
-const WIDTH: usize = 640;
-const HEIGHT: usize = 320;
-const SIZE: usize = 256;
-const CX: f32 = 320.0;
-const CY: f32 = 155.0;
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 512;
+const SIZE: usize = 512;
+const CX: f32 = 511.5;
+const CY: f32 = 245.5;
 const COS: f32 = 0.95233;
 const SIN: f32 = 0.30506;
 
-type Pixels = SharedPixelBuffer<Rgba8Pixel>;
+type Pixels = SharedPixelBuffer<Rgb8Pixel>;
 
 #[derive(Default)]
 pub struct Horizon {
-    mark: OnceCell<Mark>,
-    settled: OnceCell<Image>,
+    scene: RefCell<Option<Scene>>,
 }
 
-struct Mark {
-    pixels: Pixels,
-    // Time in milliseconds at which each part of the mark lights up.
+struct Scene {
+    page: Color,
+    light: bool,
+    backdrop: Pixels,
+    mark: Vec<Rgb8Pixel>,
     ignition: Vec<u16>,
 }
 
@@ -31,38 +32,87 @@ fn ramp(t: f32, from: f32, to: f32) -> f32 {
     ((t - from) / (to - from)).clamp(0., 1.)
 }
 
-/// Slint's software renderer recomputes radial gradients for every pixel of
-/// every repaint. A small, opaque texture is enough for the soft blue halo.
-pub fn halo(page: Color, light: bool) -> Image {
-    let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(128, 128);
-    for (i, p) in pixels.make_mut_slice().iter_mut().enumerate() {
-        let dx = ((i % 128) as f32 - 63.5) / 64.;
-        let dy = ((i / 128) as f32 - 63.5) / 64.;
-        let weight = (1. - dx * dx - dy * dy).max(0.).powi(3) * if light { 0.09 } else { 0.21 };
-        let mix = |base: u8, blue: f32| (base as f32 * (1. - weight) + blue * weight).round() as u8;
-        *p = Rgb8Pixel::new(
-            mix(page.red(), 53.),
-            mix(page.green(), 71.),
-            mix(page.blue(), 207.),
-        );
-    }
-    Image::from_rgb8(pixels)
+#[test]
+fn orbit_wraps_without_restarting_the_opening() {
+    let scene = Scene::new(Color::from_rgb_u8(0, 0, 0));
+    let start = scene.draw(2000).to_rgb8().unwrap();
+    let wrapped = scene.draw(26000).to_rgb8().unwrap();
+    assert!(start.as_slice() == wrapped.as_slice());
 }
 
-impl Mark {
-    fn new() -> Self {
-        let pixels = crate::favicon::decode_png(include_bytes!("../assets/icon.png"))
+impl Scene {
+    // Precompose the background, dust and mark once per theme. Keeping the
+    // image opaque avoids blending a large translucent layer on every repaint.
+    fn new(page: Color) -> Self {
+        let light =
+            30 * u16::from(page.red()) + 59 * u16::from(page.green()) + 11 * u16::from(page.blue())
+                > 14000;
+        let mut backdrop = Pixels::new(WIDTH as u32, HEIGHT as u32);
+        for (i, p) in backdrop.make_mut_slice().iter_mut().enumerate() {
+            let dx = ((i % WIDTH) as f32 - CX) * 0.5;
+            let dy = ((i / WIDTH) as f32 - CY) * 0.5;
+            let y = dx * SIN + dy * COS;
+            let edge = ramp(dx.abs(), 254., 190.) * ramp(dy.abs(), 120., 95.);
+            let haze = (1. - (dx * dx + dy * dy) / 17000.).max(0.).powi(2);
+            let band = (1. - y.abs() / 42.).max(0.).powi(3);
+            let weight = (0.25 * haze + 0.095 * band) * edge * if light { 0.42 } else { 1. };
+            let mix =
+                |base: u8, blue: f32| (base as f32 * (1. - weight) + blue * weight).round() as u8;
+            *p = Rgb8Pixel::new(
+                mix(page.red(), 32.),
+                mix(page.green(), 73.),
+                mix(page.blue(), 213.),
+            );
+        }
+        let mut sky = Sky {
+            out: backdrop.make_mut_slice(),
+            light,
+        };
+        // Fine pinpricks at varying depths, including a denser belt of dust.
+        let mut seed = 41_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as f32 / u32::MAX as f32
+        };
+        for i in 0..910 {
+            let x = 520. * (random() - 0.5);
+            let y = if i < 130 {
+                394. * (random() - 0.5)
+            } else {
+                68. * (random() - random()) * random()
+            };
+            let depth = random().powi(3);
+            let power = if i < 130 {
+                0.24 + depth * 0.7
+            } else {
+                0.07 + depth * 0.43
+            };
+            sky.spark(x, y, 0.52 + depth * 0.54, power);
+        }
+        let pixels = crate::favicon::decode_png(include_bytes!("../assets/icon-512.png"))
             .and_then(|image| image.to_rgba8_premultiplied())
             .expect("bundled Horizon PNG");
         assert_eq!(
             (pixels.width(), pixels.height()),
             (SIZE as u32, SIZE as u32)
         );
+        let mark = pixels
+            .as_slice()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let bg = backdrop.as_slice()[i / SIZE * WIDTH + (WIDTH - SIZE) / 2 + i % SIZE];
+                let over = |v: u8, b: u8| {
+                    v.saturating_add(((255 - u16::from(p.a)) * u16::from(b) / 255) as u8)
+                };
+                Rgb8Pixel::new(over(p.r, bg.r), over(p.g, bg.g), over(p.b, bg.b))
+            })
+            .collect();
         let ignition = (0..SIZE * SIZE)
             .map(|i| {
                 // Inverse of the disk transform used by the moving lights.
-                let dx = (i % SIZE) as f32 - 127.5;
-                let dy = (i / SIZE) as f32 - 122.5;
+                let dx = ((i % SIZE) as f32 - 255.5) * 0.5;
+                let dy = ((i / SIZE) as f32 - CY) * 0.5;
                 let x = dx * COS - dy * SIN;
                 let y = dx * SIN + dy * COS;
                 let r = (x * x + y * y).sqrt();
@@ -79,81 +129,149 @@ impl Mark {
                 (start + (jet - start) * along) as u16
             })
             .collect();
-        Self { pixels, ignition }
+        Self {
+            page,
+            light,
+            backdrop,
+            mark,
+            ignition,
+        }
     }
 
-    fn reveal(&self, out: &mut [Rgba8Pixel], ms: i32) {
-        let rows = self.pixels.as_slice().as_chunks::<SIZE>().0;
-        // The hole is opaque beneath the incoming light, even on a white page.
+    fn draw(&self, ms: i32) -> Image {
+        let mut pixels = self.backdrop.clone();
+        let out = pixels.make_mut_slice();
         let shadow = ramp(ms as f32, 90., 320.);
         let radius = 48. * (1. - (1. - shadow).powi(3));
-        for (y, row) in rows.iter().enumerate() {
-            let offset = (y + (HEIGHT - SIZE) / 2) * WIDTH + (WIDTH - SIZE) / 2;
+        for (y, row) in self.mark.as_chunks::<SIZE>().0.iter().enumerate() {
+            let offset = y * WIDTH + (WIDTH - SIZE) / 2;
             let dest = &mut out[offset..offset + SIZE];
+            if ms >= 1200 {
+                dest.copy_from_slice(row);
+                continue;
+            }
             for (x, (p, src)) in dest.iter_mut().zip(row).enumerate() {
-                if src.a == 0 {
-                    continue;
-                }
                 let age = ms - i32::from(self.ignition[y * SIZE + x]);
                 if age >= 128 {
                     *p = *src;
                 } else {
-                    let dx = x as f32 - 127.5;
-                    let dy = y as f32 - 122.5;
-                    let d2 = dx * dx + dy * dy;
-                    let core = shadow * ramp(radius * radius - d2, 0., 215.);
+                    let dx = (x as f32 - 255.5) * 0.5;
+                    let dy = (y as f32 - CY) * 0.5;
+                    let core = shadow * ramp(radius * radius - dx * dx - dy * dy, 0., 215.);
                     let f = age.max(0) as f32 / 128.;
-                    let fade = |v: u8, base: f32| (v as f32 * f + base * core * (1. - f)) as u8;
-                    *p = Rgba8Pixel::new(
-                        fade(src.r, 2.),
-                        fade(src.g, 4.),
-                        fade(src.b, 12.),
-                        fade(src.a, 255.),
+                    let fade = |bg: u8, base: f32, v: u8| {
+                        ((bg as f32 * (1. - core) + base * core) * (1. - f) + v as f32 * f) as u8
+                    };
+                    *p = Rgb8Pixel::new(
+                        fade(p.r, 2., src.r),
+                        fade(p.g, 4., src.g),
+                        fade(p.b, 12., src.b),
                     );
                 }
             }
         }
+        let mut sky = Sky {
+            out,
+            light: self.light,
+        };
+        let t = ms as f32;
+        if ms < 1200 {
+            sky.infall(t);
+            sky.orbits(t);
+            sky.strike(t);
+        }
+        if ms > 520 {
+            sky.current(t);
+        }
+        Image::from_rgb8(pixels)
     }
 }
 
 impl Horizon {
-    pub fn frame(&self, ms: i32, light: bool) -> Image {
-        if ms >= 1200 {
-            // Resolve to the full-detail icon once, including at high display scales.
-            return self
-                .settled
-                .get_or_init(|| {
-                    crate::favicon::decode_png(include_bytes!("../assets/icon-512.png"))
-                        .expect("bundled high-resolution Horizon PNG")
-                })
-                .clone();
+    pub fn frame(&self, ms: i32, page: Color) -> Image {
+        let mut scene = self.scene.borrow_mut();
+        if scene.as_ref().is_some_and(|s| s.page != page) {
+            *scene = None;
         }
-        let mark = self.mark.get_or_init(Mark::new);
-        let mut pixels = Pixels::new(WIDTH as u32, HEIGHT as u32);
-        let out = pixels.make_mut_slice();
-        mark.reveal(out, ms);
-        let mut sky = Sky { out, light };
-        let t = ms as f32;
-        sky.infall(t);
-        sky.orbits(t);
-        sky.strike(t);
-        Image::from_rgba8_premultiplied(pixels)
+        scene.get_or_insert_with(|| Scene::new(page)).draw(ms)
     }
 }
 
 struct Sky<'a> {
-    out: &'a mut [Rgba8Pixel],
+    out: &'a mut [Rgb8Pixel],
     light: bool,
 }
 
 impl Sky<'_> {
-    // Accumulate small, feathered points directly in premultiplied RGBA.
-    // No offscreen layers, per-frame PNG decode or screen-sized blur.
+    // Each orbit closes after an integer number of turns in 24 s. The clock
+    // wraps without a cut, and a replay still starts at the same instant.
+    fn current(&mut self, t: f32) {
+        let phase = (t % 24000.) / 24000.;
+        let rise = ramp(t, 520., 1350.);
+        // Fast inner light, slower outer lanes. Hide the far side behind
+        // the black hole and let the near side skim the rim of the disk.
+        for i in 0..96 {
+            let lane = (i * 73 % 97) as f32 / 97.;
+            let a = TAU * (phase * (6. - (lane * 4.).floor()) + i as f32 * 0.618034);
+            let r = 83. + lane * 164.;
+            let h = r * (0.052 + 0.071 * lane);
+            let power = rise * (0.22 + 0.115 * (i % 6) as f32);
+            let steps = if i % 8 == 0 { 112 } else { 14 };
+            for j in 0..steps {
+                let (sin, cos) = (a - j as f32 * 0.0036).sin_cos();
+                let x = cos * r;
+                let y = 4. + h * sin;
+                let edge = ramp(x.abs(), if sin < 0. { 65. } else { 43. }, 90.)
+                    * ramp(x.abs(), 248., 185.);
+                let energy = power * edge * (1. - j as f32 / steps as f32);
+                self.spark(x, y, 0.82, energy);
+                if j == 0 && i % 8 == 0 {
+                    self.spark(x, y, 7., energy * 0.42);
+                    self.spark(x, y, 1.55, energy * 2.9);
+                }
+            }
+        }
+        // Hot knots trace the lensed upper arc and the inner photon ring.
+        for (r, speed, offset) in [(47.8, 8., 0.), (61., 5., 0.4), (69., 4., 0.8)] {
+            let head = TAU * (phase * speed + offset);
+            for j in 0..180 {
+                let (sin, cos) = (head - j as f32 * 0.009).sin_cos();
+                let visibility = if r > 50. { ramp(sin, 0.1, -0.5) } else { 1. };
+                let power = visibility * rise * (1. - j as f32 / 180.).powi(2);
+                self.spark(r * cos, r * sin, 0.9, power * 1.65);
+                if j % 4 == 0 {
+                    self.spark(r * cos, r * sin, 5., power * 0.16);
+                }
+                if j == 0 {
+                    self.spark(r * cos, r * sin, 12., power * 0.32);
+                    self.spark(r * cos, r * sin, 2.4, power * 2.6);
+                }
+            }
+        }
+        // A comet travels along the crossbar, then a pulse runs down the jet.
+        let sweep = (phase * 4.).fract();
+        for j in 0..112 {
+            // Take the entire tail past the fade before wrapping the head.
+            let x = 610. * (sweep - 0.5) - j as f32 * 0.54;
+            let power = rise * ramp(x.abs(), 242., 120.) * (1. - j as f32 / 112.).powi(2);
+            self.spark(x, 4., 1.05, power * 1.85);
+            if j == 0 {
+                self.flare(x, 4., power * 0.58);
+            }
+            let y = (sweep - 0.5) * 368. - j as f32 * 0.42;
+            let jet = rise * ramp(y, 0., 20.) * ramp(y, 108., 52.) * (1. - j as f32 / 112.);
+            self.spark(0., y, 1.18, jet);
+        }
+    }
+
+    // Additive blue on black. Blend toward indigo on a bright page so
+    // overlapping particles don't burn dark holes through the white disk.
     fn spark(&mut self, x: f32, y: f32, radius: f32, power: f32) {
         if power <= 0.002 {
             return;
         }
-        let (x, y) = (CX + x * COS + y * SIN, CY - x * SIN + y * COS);
+        let (x, y) = (CX + 2. * (x * COS + y * SIN), CY + 2. * (y * COS - x * SIN));
+        let radius = radius * 2.;
         let left = ((x - radius) as usize).min(WIDTH);
         let right = ((x + radius + 1.) as usize).min(WIDTH);
         let top = (y - radius) as usize;
@@ -170,15 +288,15 @@ impl Sky<'_> {
                     continue;
                 }
                 let v = power * f * f;
-                let (r, g) = if self.light && p.a < 180 {
-                    (0.18, 0.35)
+                if self.light {
+                    let blend =
+                        |base: u8, target: f32| ((base as f32 + target * v) / (1. + v)) as u8;
+                    *p = Rgb8Pixel::new(blend(p.r, 73.), blend(p.g, 121.), blend(p.b, 255.));
                 } else {
-                    (0.36, 0.72)
-                };
-                p.r = p.r.saturating_add((v * r * 255.) as u8);
-                p.g = p.g.saturating_add((v * g * 255.) as u8);
-                p.b = p.b.saturating_add((v * 255.) as u8);
-                p.a = p.a.saturating_add((v * 255.) as u8);
+                    p.r = p.r.saturating_add((v * 92.) as u8);
+                    p.g = p.g.saturating_add((v * 184.) as u8);
+                    p.b = p.b.saturating_add((v * 255.) as u8);
+                }
             }
         }
     }
@@ -206,14 +324,14 @@ impl Sky<'_> {
             let r = 48. + distance * (1. - u * u);
             let power = ramp(u, 0., 0.24) * ramp(u, 1., 0.86) * (0.2 + 0.12 * (i % 6) as f32);
             let squash = 0.36 + 0.64 * u;
-            for j in 0..22 {
-                let tail = j as f32 / 22.;
+            for j in 0..72 {
+                let tail = j as f32 / 72.;
                 let dr = tail * distance * 0.18 * u;
                 let arc = r * tail * 0.16 * u;
                 let x = (r + dr) * cos + arc * sin;
                 let y = ((r + dr) * sin - arc * cos) * squash;
-                let edge = ramp((y * COS - x * SIN).abs(), 152., 116.) * ramp(x.abs(), 276., 222.);
-                self.spark(x, y, 1.45, power * edge * (1. - tail));
+                let edge = ramp((y * COS - x * SIN).abs(), 120., 96.) * ramp(x.abs(), 246., 206.);
+                self.spark(x, y, 0.88, 0.58 * power * edge * (1. - tail));
             }
         }
     }
@@ -245,16 +363,16 @@ impl Sky<'_> {
     fn strike(&mut self, t: f32) {
         let flash = ramp(t, 445., 600.) * ramp(t, 1030., 600.);
         if flash > 0. {
-            let head = -255. + 510. * ramp(t, 400., 800.);
+            let head = -232. + 464. * ramp(t, 400., 800.);
             for step in -268..=268 {
                 let x = step as f32;
-                let strength = flash * ramp(x.abs(), 268., 45.) * ramp(x, head + 14., head);
+                let strength = flash * ramp(x.abs(), 237., 45.) * ramp(x, head + 14., head);
                 self.spark(x, 4., 1.55, strength * 2.);
                 if step % 4 == 0 {
                     self.spark(x, 4., 11., strength * 0.18);
                 }
             }
-            self.flare(head, 4., flash);
+            self.flare(head, 4., flash * ramp(head.abs(), 232., 190.));
         }
         let jet = ramp(t, 600., 692.) * ramp(t, 1040., 738.);
         if jet > 0. {
@@ -266,7 +384,7 @@ impl Sky<'_> {
         }
         let wave = ramp(t, 609., 1200.);
         if wave > 0. {
-            let r = 12. + 146. * (1. - (1. - wave).powi(3));
+            let r = 12. + 109. * (1. - (1. - wave).powi(3));
             for i in 0..640 {
                 let (sin, cos) = (i as f32 * TAU / 640.).sin_cos();
                 self.spark(r * cos, r * sin, 1.8, 0.55 * (1. - wave).powi(3));
