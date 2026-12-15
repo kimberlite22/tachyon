@@ -3,6 +3,10 @@
 //! Everything runs on the UI thread. UI callbacks and WebView2 event handlers only `post()` an
 //! [`Event`]; the queue is drained from a zero-delay Slint timer, so `App::handle` is never
 //! re-entered while it is already running.
+//!
+//! There can be several browser windows (a tab dragged out of the strip becomes one). `App`'s
+//! per-window fields describe one window at a time; the others wait in `App::parked`, and each
+//! event first brings in the window it concerns (`App::enter`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -27,8 +31,8 @@ use crate::paths::Paths;
 use crate::platform::{self, MenuItem};
 use crate::shortcuts::{self, Shortcut};
 use crate::storage::{
-    self, Bookmarks, FolderEntry, History, Session, SessionTab, SuggestionKind, WindowState,
-    ZoomLevels, OTHER_FOLDER,
+    self, Bookmarks, FolderEntry, History, Session, SessionTab, SessionWindow, SuggestionKind,
+    WindowState, ZoomLevels, OTHER_FOLDER,
 };
 use crate::tabs::{self, Action, MemoryState, Policy, Residency, TabId, TabSnapshot};
 use crate::theme::{self, ThemeConfig};
@@ -89,10 +93,22 @@ const NO_EXTENSION_PROFILE: &str = "Extensions are not ready yet: WebView2 is st
 // ---------------------------------------------------------------------------------------------
 // Event queue
 
+/// A browser window, numbered from `FIRST_WINDOW` in the order they open.
+pub type WinId = u32;
+/// For events that belong to no window in particular: they go to the one the user is in.
+pub const ANY_WINDOW: WinId = 0;
+const FIRST_WINDOW: WinId = 1;
+
 pub enum Event {
-    Ui(UiEvent),
+    Ui(WinId, UiEvent),
     Engine(TabId, EngineEvent),
     InitNative,
+    /// A window shown for the first time may have its native window now.
+    WindowNative(WinId),
+    /// Windows made this window the active one.
+    WindowActivated(HWND),
+    /// The user let go of a window they were moving or sizing.
+    MoveEnded(HWND),
     EnvironmentReady(Result<ICoreWebView2Environment, String>),
     ViewCreated {
         tab: TabId,
@@ -107,8 +123,8 @@ pub enum Event {
     /// A store download finished; the payload is the unpacked folder name.
     ExtensionDownloaded(Result<String, String>),
     ExtensionChanged(Result<(), String>),
-    /// The docked DevTools controller finished being created.
-    DevtoolsViewCreated(Result<ICoreWebView2Controller, String>),
+    /// The docked DevTools controller of a window finished being created.
+    DevtoolsViewCreated(WinId, Result<ICoreWebView2Controller, String>),
     /// The hidden WebView that gives the extensions page a profile finished being created.
     ExtensionHostCreated(Result<ICoreWebView2Controller, String>),
     /// Every WebView2 process, with the pages each renderer runs frames of.
@@ -121,8 +137,8 @@ pub enum Event {
     },
     /// The background update check moved on.
     Update(UpdateStep),
-    /// Windows asked to paint a part of the window that something had covered.
-    RepaintAll,
+    /// Windows asked to paint a part of a window that something had covered.
+    RepaintAll(HWND),
     Tick,
 }
 
@@ -142,6 +158,9 @@ pub enum UiEvent {
     SelectTab(usize),
     /// A tab was dragged from one slot to another.
     MoveTab(usize, usize),
+    /// A tab was dragged out of the strip: where the pointer holds it, logical pixels from the
+    /// tab's top-left corner.
+    TearOffTab(usize, f32, f32),
     CloseTab(usize),
     Navigate(String),
     OpenUrl(String),
@@ -209,6 +228,8 @@ pub enum UiEvent {
     MinimizeWindow,
     ToggleMaximizeWindow,
     CloseWindow,
+    /// Alt+F4, or "close window" from the taskbar or Task Manager.
+    SystemCloseWindow,
     RefreshImport,
     ImportRun {
         bookmarks: bool,
@@ -323,7 +344,10 @@ pub fn run() {
     apply_pending_password_imports(&paths);
 
     platform::create_singleton_window(|url| {
-        post(Event::Ui(UiEvent::OpenUrlFromOtherInstance(url)))
+        post(Event::Ui(
+            ANY_WINDOW,
+            UiEvent::OpenUrlFromOtherInstance(url),
+        ))
     });
 
     if let Err(e) = win::select_backend() {
@@ -337,14 +361,8 @@ pub fn run() {
             return;
         }
     };
-    wire_callbacks(&ui);
+    wire_callbacks(&ui, FIRST_WINDOW);
     ui.set_reduced_motion(win::reduced_motion());
-    // Alt+F4, or "close window" from the taskbar or Task Manager. Our own ways out (the close
-    // button, Exit, the last tab) log themselves in `App::quit`.
-    ui.window().on_close_requested(|| {
-        log!("quitting: the window was closed by the system (Alt+F4, taskbar or Task Manager)");
-        slint::CloseRequestResponse::HideWindow
-    });
 
     let app = App::new(ui.clone_strong(), paths, launch_url);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -418,7 +436,7 @@ fn start_mcp_server() {
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.mcp_url = url.clone();
-                    app.ui.set_mcp_url(url.into());
+                    app.each_ui(|ui| ui.set_mcp_url(url.clone().into()));
                 }
             });
         }
@@ -510,40 +528,41 @@ fn bookmark_menu_items(
         .collect()
 }
 
-fn wire_callbacks(ui: &AppWindow) {
+fn wire_callbacks(ui: &AppWindow, win: WinId) {
     let horizon = crate::horizon::Horizon::default();
     ui.on_home_frame(move |ms, light| horizon.frame(ms, light));
     ui.on_home_halo(crate::horizon::halo);
 
-    fn ui_post(event: UiEvent) {
-        post(Event::Ui(event));
-    }
-    ui.on_command(|name| {
+    let ui_post = move |event: UiEvent| post(Event::Ui(win, event));
+    ui.on_command(move |name| {
         if let Some(s) = shortcuts::from_name(&name) {
             ui_post(UiEvent::Command(s));
         }
     });
-    ui.on_select_tab(|i| ui_post(UiEvent::SelectTab(i.max(0) as usize)));
-    ui.on_move_tab(|from, to| ui_post(UiEvent::MoveTab(from.max(0) as usize, to.max(0) as usize)));
-    ui.on_close_tab(|i| ui_post(UiEvent::CloseTab(i.max(0) as usize)));
-    ui.on_tab_context_menu(|i| ui_post(UiEvent::TabContextMenu(i.max(0) as usize)));
-    ui.on_toggle_tab_mute(|i| ui_post(UiEvent::ToggleMute(i.max(0) as usize)));
-    ui.on_main_menu(|x, y| ui_post(UiEvent::MainMenu(x, y)));
-    ui.on_address_menu(|| ui_post(UiEvent::AddressMenu));
-    ui.on_navigate(|text| ui_post(UiEvent::Navigate(text.into())));
-    ui.on_open_url(|url| ui_post(UiEvent::OpenUrl(url.into())));
-    ui.on_open_url_new_tab(|url| ui_post(UiEvent::OpenUrlNewTab(url.into())));
-    ui.on_switch_to_tab(|id| ui_post(UiEvent::SwitchToTab(id.max(0) as TabId)));
-    ui.on_go_back(|| ui_post(UiEvent::Back));
-    ui.on_go_forward(|| ui_post(UiEvent::Forward));
-    ui.on_reload(|| ui_post(UiEvent::Reload));
-    ui.on_stop(|| ui_post(UiEvent::Stop));
-    ui.on_address_edited(|text| ui_post(UiEvent::AddressEdited(text.into())));
-    ui.on_address_focus_changed(|focused| ui_post(UiEvent::AddressFocus(focused)));
-    ui.on_close_suggestions(|| ui_post(UiEvent::CloseSuggestions));
-    ui.on_show_page(|page| ui_post(UiEvent::ShowPage(page)));
-    ui.on_remove_bookmark(|i| ui_post(UiEvent::RemoveBookmark(i.max(0) as usize)));
-    ui.on_save_bookmark(|i, title, url, folder| {
+    ui.on_select_tab(move |i| ui_post(UiEvent::SelectTab(i.max(0) as usize)));
+    ui.on_move_tab(move |from, to| {
+        ui_post(UiEvent::MoveTab(from.max(0) as usize, to.max(0) as usize))
+    });
+    ui.on_tear_off_tab(move |i, x, y| ui_post(UiEvent::TearOffTab(i.max(0) as usize, x, y)));
+    ui.on_close_tab(move |i| ui_post(UiEvent::CloseTab(i.max(0) as usize)));
+    ui.on_tab_context_menu(move |i| ui_post(UiEvent::TabContextMenu(i.max(0) as usize)));
+    ui.on_toggle_tab_mute(move |i| ui_post(UiEvent::ToggleMute(i.max(0) as usize)));
+    ui.on_main_menu(move |x, y| ui_post(UiEvent::MainMenu(x, y)));
+    ui.on_address_menu(move || ui_post(UiEvent::AddressMenu));
+    ui.on_navigate(move |text| ui_post(UiEvent::Navigate(text.into())));
+    ui.on_open_url(move |url| ui_post(UiEvent::OpenUrl(url.into())));
+    ui.on_open_url_new_tab(move |url| ui_post(UiEvent::OpenUrlNewTab(url.into())));
+    ui.on_switch_to_tab(move |id| ui_post(UiEvent::SwitchToTab(id.max(0) as TabId)));
+    ui.on_go_back(move || ui_post(UiEvent::Back));
+    ui.on_go_forward(move || ui_post(UiEvent::Forward));
+    ui.on_reload(move || ui_post(UiEvent::Reload));
+    ui.on_stop(move || ui_post(UiEvent::Stop));
+    ui.on_address_edited(move |text| ui_post(UiEvent::AddressEdited(text.into())));
+    ui.on_address_focus_changed(move |focused| ui_post(UiEvent::AddressFocus(focused)));
+    ui.on_close_suggestions(move || ui_post(UiEvent::CloseSuggestions));
+    ui.on_show_page(move |page| ui_post(UiEvent::ShowPage(page)));
+    ui.on_remove_bookmark(move |i| ui_post(UiEvent::RemoveBookmark(i.max(0) as usize)));
+    ui.on_save_bookmark(move |i, title, url, folder| {
         ui_post(UiEvent::SaveBookmark {
             index: i.max(0) as usize,
             title: title.into(),
@@ -551,53 +570,61 @@ fn wire_callbacks(ui: &AppWindow) {
             folder: folder.into(),
         })
     });
-    ui.on_bookmark_menu(|i| ui_post(UiEvent::BookmarkMenu(i.max(0) as usize)));
-    ui.on_bookmark_folder_menu(|path, x, y| {
+    ui.on_bookmark_menu(move |i| ui_post(UiEvent::BookmarkMenu(i.max(0) as usize)));
+    ui.on_bookmark_folder_menu(move |path, x, y| {
         ui_post(UiEvent::BookmarkFolderMenu(path.into(), x, y))
     });
-    ui.on_bookmark_overflow_menu(|first, x, y| {
+    ui.on_bookmark_overflow_menu(move |first, x, y| {
         ui_post(UiEvent::BookmarkOverflowMenu(first.max(0) as usize, x, y))
     });
-    ui.on_bookmark_folder_context_menu(|path| {
+    ui.on_bookmark_folder_context_menu(move |path| {
         ui_post(UiEvent::BookmarkFolderContextMenu(path.into()))
     });
-    ui.on_move_bar_item(|from, to| {
+    ui.on_move_bar_item(move |from, to| {
         ui_post(UiEvent::MoveBarItem(
             from.max(0) as usize,
             to.max(0) as usize,
         ))
     });
-    ui.on_history_search(|q| ui_post(UiEvent::HistorySearch(q.into())));
-    ui.on_remove_history(|url| ui_post(UiEvent::RemoveHistory(url.into())));
-    ui.on_clear_history(|| ui_post(UiEvent::ClearHistory));
-    ui.on_install_extension(|url| ui_post(UiEvent::InstallExtension(url.into())));
-    ui.on_toggle_extension(|id, enabled| ui_post(UiEvent::ToggleExtension(id.into(), enabled)));
-    ui.on_remove_extension(|id| ui_post(UiEvent::RemoveExtension(id.into())));
-    ui.on_open_extensions_folder(|| ui_post(UiEvent::OpenExtensionsFolder));
-    ui.on_reload_extensions(|| ui_post(UiEvent::ReloadExtensions));
-    ui.on_open_data_folder(|| ui_post(UiEvent::OpenDataFolder));
-    ui.on_open_log_file(|| ui_post(UiEvent::OpenLogFile));
-    ui.on_edit_blocklist(|| ui_post(UiEvent::EditBlocklist));
-    ui.on_edit_theme(|| ui_post(UiEvent::EditTheme));
-    ui.on_edit_user_css(|| ui_post(UiEvent::EditUserCss));
-    ui.on_reload_theme(|| ui_post(UiEvent::ReloadTheme));
-    ui.on_make_default_browser(|| ui_post(UiEvent::MakeDefaultBrowser));
-    ui.on_restart_to_update(|| ui_post(UiEvent::RestartToUpdate));
-    ui.on_check_update(|| ui_post(UiEvent::CheckUpdate));
-    ui.on_save_settings(|s| ui_post(UiEvent::SaveSettings(s)));
-    ui.on_dismiss_notice(|| ui_post(UiEvent::DismissNotice));
-    ui.on_content_geometry_changed(|| ui_post(UiEvent::GeometryChanged));
-    ui.on_toggle_devtools(|| ui_post(UiEvent::ToggleDevtools));
-    ui.on_devtools_dock_to(|side| ui_post(UiEvent::DockDevtools(side)));
-    ui.on_minimize_window(|| ui_post(UiEvent::MinimizeWindow));
-    ui.on_toggle_maximize_window(|| ui_post(UiEvent::ToggleMaximizeWindow));
-    ui.on_close_window(|| ui_post(UiEvent::CloseWindow));
-    ui.on_refresh_import(|| ui_post(UiEvent::RefreshImport));
-    ui.on_import_run(|bookmarks, history| ui_post(UiEvent::ImportRun { bookmarks, history }));
-    ui.on_import_passwords_csv(|| ui_post(UiEvent::ImportPasswordsCsv));
-    ui.on_password_search(|q| ui_post(UiEvent::PasswordSearch(q.into())));
-    ui.on_toggle_password(|id| ui_post(UiEvent::TogglePassword(id.max(0) as usize)));
-    ui.on_copy_password(|id| ui_post(UiEvent::CopyPassword(id.max(0) as usize)));
+    ui.on_history_search(move |q| ui_post(UiEvent::HistorySearch(q.into())));
+    ui.on_remove_history(move |url| ui_post(UiEvent::RemoveHistory(url.into())));
+    ui.on_clear_history(move || ui_post(UiEvent::ClearHistory));
+    ui.on_install_extension(move |url| ui_post(UiEvent::InstallExtension(url.into())));
+    ui.on_toggle_extension(move |id, enabled| {
+        ui_post(UiEvent::ToggleExtension(id.into(), enabled))
+    });
+    ui.on_remove_extension(move |id| ui_post(UiEvent::RemoveExtension(id.into())));
+    ui.on_open_extensions_folder(move || ui_post(UiEvent::OpenExtensionsFolder));
+    ui.on_reload_extensions(move || ui_post(UiEvent::ReloadExtensions));
+    ui.on_open_data_folder(move || ui_post(UiEvent::OpenDataFolder));
+    ui.on_open_log_file(move || ui_post(UiEvent::OpenLogFile));
+    ui.on_edit_blocklist(move || ui_post(UiEvent::EditBlocklist));
+    ui.on_edit_theme(move || ui_post(UiEvent::EditTheme));
+    ui.on_edit_user_css(move || ui_post(UiEvent::EditUserCss));
+    ui.on_reload_theme(move || ui_post(UiEvent::ReloadTheme));
+    ui.on_make_default_browser(move || ui_post(UiEvent::MakeDefaultBrowser));
+    ui.on_restart_to_update(move || ui_post(UiEvent::RestartToUpdate));
+    ui.on_check_update(move || ui_post(UiEvent::CheckUpdate));
+    ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
+    ui.on_dismiss_notice(move || ui_post(UiEvent::DismissNotice));
+    ui.on_content_geometry_changed(move || ui_post(UiEvent::GeometryChanged));
+    ui.on_toggle_devtools(move || ui_post(UiEvent::ToggleDevtools));
+    ui.on_devtools_dock_to(move |side| ui_post(UiEvent::DockDevtools(side)));
+    ui.on_minimize_window(move || ui_post(UiEvent::MinimizeWindow));
+    ui.on_toggle_maximize_window(move || ui_post(UiEvent::ToggleMaximizeWindow));
+    ui.on_close_window(move || ui_post(UiEvent::CloseWindow));
+    ui.on_refresh_import(move || ui_post(UiEvent::RefreshImport));
+    ui.on_import_run(move |bookmarks, history| ui_post(UiEvent::ImportRun { bookmarks, history }));
+    ui.on_import_passwords_csv(move || ui_post(UiEvent::ImportPasswordsCsv));
+    ui.on_password_search(move |q| ui_post(UiEvent::PasswordSearch(q.into())));
+    ui.on_toggle_password(move |id| ui_post(UiEvent::TogglePassword(id.max(0) as usize)));
+    ui.on_copy_password(move |id| ui_post(UiEvent::CopyPassword(id.max(0) as usize)));
+    // Alt+F4, or "close window" from the taskbar or Task Manager: App closes the window (and
+    // quits after the last one), so the window stays up until then.
+    ui.window().on_close_requested(move || {
+        post(Event::Ui(win, UiEvent::SystemCloseWindow));
+        slint::CloseRequestResponse::KeepWindowShown
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -614,6 +641,9 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
             Ok(mut app) => match app.as_mut() {
                 Some(app) => {
+                    // Calls that name no tab act on the window the user is in.
+                    let focused = app.focused;
+                    app.enter(focused);
                     app.run_mcp_call(call, tx.clone());
                     true
                 }
@@ -741,6 +771,7 @@ impl Tab {
     }
 }
 
+/// The UI's lists. `tabs` and `suggestions` are each window's own; every window shows the rest.
 struct Models {
     tabs: Rc<VecModel<TabData>>,
     suggestions: Rc<VecModel<SuggestionData>>,
@@ -753,38 +784,137 @@ struct Models {
     passwords: Rc<VecModel<PasswordData>>,
 }
 
+/// A browser window's own state while another window's is in `App` (see `App::enter`). The fields
+/// match App's per-window ones, marked "Per window", which `App::swap_window` trades for these.
+struct WindowSlot {
+    id: WinId,
+    ui: AppWindow,
+    hwnd: Option<HWND>,
+    tabs_model: Rc<VecModel<TabData>>,
+    suggestions_model: Rc<VecModel<SuggestionData>>,
+    tabs: Vec<Tab>,
+    active: usize,
+    suggestions_open: bool,
+    address_focused: bool,
+    address_edited: bool,
+    minimized: bool,
+    page_fullscreen: bool,
+    user_fullscreen: bool,
+    window_state: Option<WindowState>,
+    logged_window_state: String,
+    init_attempts: u32,
+    devtools_view: Option<WebView>,
+    devtools_creating: bool,
+    pending_devtools_url: Option<String>,
+    devtools_tab: TabId,
+    tear_grab: Option<(i32, i32)>,
+}
+
+impl WindowSlot {
+    fn new(id: WinId, ui: AppWindow) -> Self {
+        let tabs_model = Rc::new(VecModel::default());
+        let suggestions_model = Rc::new(VecModel::default());
+        ui.set_tabs(ModelRc::from(tabs_model.clone()));
+        ui.set_suggestions(ModelRc::from(suggestions_model.clone()));
+        Self {
+            id,
+            ui,
+            hwnd: None,
+            tabs_model,
+            suggestions_model,
+            tabs: Vec::new(),
+            active: 0,
+            suggestions_open: false,
+            address_focused: false,
+            address_edited: false,
+            minimized: false,
+            page_fullscreen: false,
+            user_fullscreen: false,
+            window_state: None,
+            logged_window_state: String::new(),
+            init_attempts: 0,
+            devtools_view: None,
+            devtools_creating: false,
+            pending_devtools_url: None,
+            devtools_tab: 0,
+            tear_grab: None,
+        }
+    }
+}
+
+/// Where the strip draws its first tab, from the window's top-left corner (app.slint: the strip's
+/// `start` plus the tab's 3px inset, and 4px down), logical pixels.
+const FIRST_TAB_ORIGIN: (f32, f32) = (8.0, 4.0);
+
+/// A setter for what every window shows alike (a page's message, the update state, a notice): App
+/// sets it on all windows, so the page reads the same in each.
+macro_rules! shared_property {
+    ($name:ident: SharedString) => {
+        fn $name(&self, value: SharedString) {
+            self.each_ui(|ui| ui.$name(value.clone()));
+        }
+    };
+    ($name:ident: bool) => {
+        fn $name(&self, value: bool) {
+            self.each_ui(|ui| ui.$name(value));
+        }
+    };
+}
+
 struct App {
+    /// Per window: which window the per-window fields describe now.
+    win: WinId,
+    /// Every other browser window, holding its own per-window fields.
+    parked: Vec<WindowSlot>,
+    /// The window the user is in: events that name no window go there.
+    focused: WinId,
+    next_win: WinId,
+    /// The window a tab drag is carrying along, until the user lets go of it.
+    carried: Option<WinId>,
+    /// Per window: a window just torn off a strip, while the pointer still holds it: from its
+    /// top-left corner to the pointer, physical pixels. Its native window follows the pointer as
+    /// soon as it exists.
+    tear_grab: Option<(i32, i32)>,
+    /// Per window.
     ui: AppWindow,
     paths: Paths,
     cfg: Config,
     theme: ThemeConfig,
     user_css_script: Option<String>,
     cdp_port_written: bool,
+    /// Per window: `tabs` and `suggestions`.
     models: Models,
+    /// Per window.
     hwnd: Option<HWND>,
+    /// Per window.
     init_attempts: u32,
     env: Option<ICoreWebView2Environment>,
     blocklist: Rc<Blocklist>,
+    /// Per window.
     tabs: Vec<Tab>,
+    /// Per window.
     active: usize,
     next_id: TabId,
     closed: Vec<SessionTab>,
     bookmarks: Bookmarks,
     history: History,
     zoom: ZoomLevels,
+    /// Per window.
     suggestions_open: bool,
+    /// Per window.
     address_focused: bool,
-    /// The user typed into the address bar since it last showed the tab's URL.
+    /// Per window: the user typed into the address bar since it last showed the tab's URL.
     address_edited: bool,
     history_query: String,
     usage: memory::Usage,
     started: Instant,
     last_save_ms: u64,
     session_dirty: bool,
+    /// Per window.
     minimized: bool,
-    /// The active page asked for full screen (a video player).
+    /// Per window: the active page asked for full screen (a video player).
     page_fullscreen: bool,
-    /// The user pressed F11.
+    /// Per window: the user pressed F11.
     user_fullscreen: bool,
     /// Set when the browser is quitting because its last tab was closed: the next start is blank.
     forget_session: bool,
@@ -795,6 +925,9 @@ struct App {
     extension_installing: bool,
     status_message: String,
     status_message_ms: u64,
+    /// The window the status message is about.
+    status_window: WinId,
+    /// Per window.
     window_state: Option<WindowState>,
     favicons: FaviconCache,
     system_memory_free: u64,
@@ -804,28 +937,36 @@ struct App {
     saved_logins: Vec<import::login_db::SavedLogin>,
     password_key: Option<import::crypto::Key>,
     password_query: String,
-    /// The docked DevTools WebView, once attached.
+    /// Per window: the docked DevTools WebView, once attached.
     devtools_view: Option<WebView>,
+    /// Per window.
     devtools_creating: bool,
+    /// Per window.
     pending_devtools_url: Option<String>,
-    /// The tab the docked DevTools inspect.
+    /// Per window: the tab the docked DevTools inspect.
     devtools_tab: TabId,
     /// Tabs whose DevTools the user left open. Like Chrome they come back with the tab, but only
     /// the tab in front has a DevTools WebView: one per tab would cost a renderer each.
     devtools_tabs: HashSet<TabId>,
     /// The bookmark editor window, made on first use and kept, hidden, for the next one.
     bookmark_editor: Option<BookmarkEditor>,
+    /// The browser window the editor was made over, which owns it.
+    editor_owner: Option<HWND>,
+    /// The window the editor is open for.
+    editor_window: WinId,
     /// The bookmark the editor shows: its index and URL as it opened, in case the list changed.
     editing_bookmark: Option<(usize, String)>,
     /// A hidden WebView for the extensions page while no tab has one: extensions live in the
     /// WebView2 profile, and only a WebView leads to it.
     extension_host: Option<WebView>,
     extension_host_creating: bool,
+    /// The window the hidden extensions WebView was made in.
+    extension_host_window: WinId,
     launch_url: Option<String>,
     /// The MCP endpoint URL, when the server is running.
     mcp_url: String,
     last_tick_ms: u64,
-    /// The main window's state as last logged; a new line goes out only when it changes.
+    /// Per window: its native state as last logged; a new line goes out only when it changes.
     logged_window_state: String,
     /// Start again once the event loop ends, so a downloaded update gets installed.
     restart: bool,
@@ -888,6 +1029,12 @@ impl App {
             history: History::load(&paths.history()),
             zoom: ZoomLevels::load(&paths.zoom()),
             favicons,
+            win: FIRST_WINDOW,
+            parked: Vec::new(),
+            focused: FIRST_WINDOW,
+            next_win: FIRST_WINDOW + 1,
+            carried: None,
+            tear_grab: None,
             ui,
             paths,
             cfg,
@@ -919,6 +1066,7 @@ impl App {
             extension_installing: false,
             status_message: String::new(),
             status_message_ms: 0,
+            status_window: FIRST_WINDOW,
             window_state: None,
             system_memory_free: 0,
             import_profiles: Vec::new(),
@@ -931,9 +1079,12 @@ impl App {
             devtools_tab: 0,
             devtools_tabs: HashSet::new(),
             bookmark_editor: None,
+            editor_owner: None,
+            editor_window: FIRST_WINDOW,
             editing_bookmark: None,
             extension_host: None,
             extension_host_creating: false,
+            extension_host_window: FIRST_WINDOW,
             launch_url,
             mcp_url: String::new(),
             last_tick_ms: 0,
@@ -958,6 +1109,7 @@ impl App {
         app.restore_window();
         if !app.cfg.restore_session {
             session.tabs.clear();
+            session.windows.clear();
         }
         for t in &session.tabs {
             let idx = app.push_tab(t.url.clone(), t.title.clone());
@@ -983,6 +1135,20 @@ impl App {
         app.ui.set_window_maximized(app.ui.window().is_maximized());
         app.refresh_bookmarks();
         app.activate(active);
+        // The other windows come back too, each with its tabs and size.
+        for saved in session.windows.into_iter().filter(|w| !w.tabs.is_empty()) {
+            if app.new_window(saved.window, None).is_none() {
+                continue;
+            }
+            for t in &saved.tabs {
+                let idx = app.push_tab(t.url.clone(), t.title.clone());
+                app.tabs[idx].pinned = t.pinned;
+            }
+            app.reorder_pinned_first();
+            let active = saved.active.min(app.tabs.len() - 1);
+            app.activate(active);
+        }
+        app.enter(FIRST_WINDOW);
         if app.cfg.auto_update {
             app.check_for_update();
         }
@@ -990,7 +1156,11 @@ impl App {
     }
 
     fn apply_theme(&self) {
-        let g = self.ui.global::<Theme>();
+        self.each_ui(|ui| self.apply_theme_to(ui));
+    }
+
+    fn apply_theme_to(&self, ui: &AppWindow) {
+        let g = ui.global::<Theme>();
         // A color theme.toml gets wrong falls back to the default's.
         let default = ThemeConfig::default();
         let parse = |hex: &str, fallback: &str| -> Color {
@@ -1054,11 +1224,11 @@ impl App {
             None
         };
         if let Some(script) = live_script {
-            for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+            for view in self.all_tabs().filter_map(|t| t.view.as_ref()) {
                 view.execute_script(&script, |_| {});
             }
         }
-        self.layout_views();
+        self.for_each_window(Self::layout_views);
         self.set_status("Theme and user.css reloaded");
     }
 
@@ -1089,10 +1259,41 @@ impl App {
     }
 
     fn handle(&mut self, event: Event) {
+        // Each event acts on one window: the one it came from or whose tab it concerns, else the
+        // one the user is in.
+        let target = match &event {
+            Event::Ui(_, UiEvent::BookmarkEditor(_)) => Some(self.editor_window),
+            Event::Ui(win, _) if *win != ANY_WINDOW => Some(*win),
+            Event::Engine(tab, _) | Event::ViewCreated { tab, .. } => self.window_of_tab(*tab),
+            Event::InitNative => Some(FIRST_WINDOW),
+            Event::WindowNative(win) | Event::DevtoolsViewCreated(win, _) => Some(*win),
+            Event::ExtensionHostCreated(_) => Some(self.extension_host_window),
+            Event::RepaintAll(hwnd) | Event::WindowActivated(hwnd) | Event::MoveEnded(hwnd) => {
+                Some(self.window_of_hwnd(*hwnd).unwrap_or(ANY_WINDOW))
+            }
+            _ => None,
+        };
+        let focused = self.focused;
+        if !self.enter(target.unwrap_or(focused)) && target.is_some() {
+            // The window closed while this was on its way.
+            if matches!(event, Event::ExtensionHostCreated(_)) {
+                self.extension_host_creating = false;
+            }
+            if let Event::DevtoolsViewCreated(_, Ok(controller))
+            | Event::ExtensionHostCreated(Ok(controller)) = event
+            {
+                unsafe {
+                    let _ = controller.Close();
+                }
+            }
+            return;
+        }
         match event {
-            Event::Ui(e) => self.handle_ui(e),
+            Event::Ui(_, e) => self.handle_ui(e),
             Event::Engine(tab, e) => self.handle_engine(tab, e),
-            Event::InitNative => self.init_native(),
+            Event::InitNative | Event::WindowNative(_) => self.on_window_native(),
+            Event::WindowActivated(_) => self.focused = self.win,
+            Event::MoveEnded(_) => self.on_move_ended(),
             Event::EnvironmentReady(result) => self.on_environment(result),
             Event::ViewCreated {
                 tab,
@@ -1106,40 +1307,508 @@ impl App {
             Event::ExtensionDownloaded(result) => self.on_extension_downloaded(result),
             Event::ExtensionChanged(result) => {
                 if let Err(e) = result {
-                    self.ui
-                        .set_extensions_message(format!("Operation failed: {e}").into());
+                    self.each_ui(|ui| {
+                        ui.set_extensions_message(format!("Operation failed: {e}").into())
+                    });
                 }
                 self.request_extension_list();
             }
-            Event::DevtoolsViewCreated(result) => self.on_devtools_view_created(result),
+            Event::DevtoolsViewCreated(_, result) => self.on_devtools_view_created(result),
             Event::ExtensionHostCreated(result) => self.on_extension_host_created(result),
             Event::EngineProcesses(processes) => self.on_engine_processes(processes),
             Event::Download { id, state, path } => self.on_download(id, state, path),
             Event::Update(step) => self.on_update(step),
-            Event::RepaintAll => self.ui.set_repaint(!self.ui.get_repaint()),
+            Event::RepaintAll(_) => self.ui.set_repaint(!self.ui.get_repaint()),
             Event::Tick => self.tick(),
         }
     }
 
     // -----------------------------------------------------------------------------------------
+    // Windows
+
+    shared_property!(set_notice: SharedString);
+    shared_property!(set_update_ready: bool);
+    shared_property!(set_update_checking: bool);
+    shared_property!(set_update_status: SharedString);
+    shared_property!(set_update_downloaded: SharedString);
+    shared_property!(set_extensions_message: SharedString);
+    shared_property!(set_extension_installing: bool);
+    shared_property!(set_import_message: SharedString);
+    shared_property!(set_passwords_message: SharedString);
+    shared_property!(set_other_folder: SharedString);
+
+    /// Makes window `id` the one App's per-window fields describe. False when it is gone.
+    fn enter(&mut self, id: WinId) -> bool {
+        if self.win == id {
+            return true;
+        }
+        let Some(i) = self.parked.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        let mut slot = self.parked.swap_remove(i);
+        self.swap_window(&mut slot);
+        self.parked.push(slot);
+        // Native menus hang from the window they are about.
+        if let Some(hwnd) = self.hwnd {
+            platform::set_menu_owner(hwnd);
+        }
+        true
+    }
+
+    /// Trades App's per-window fields for the slot's: every field marked "Per window".
+    fn swap_window(&mut self, slot: &mut WindowSlot) {
+        use std::mem::swap;
+        swap(&mut self.win, &mut slot.id);
+        swap(&mut self.ui, &mut slot.ui);
+        swap(&mut self.hwnd, &mut slot.hwnd);
+        swap(&mut self.models.tabs, &mut slot.tabs_model);
+        swap(&mut self.models.suggestions, &mut slot.suggestions_model);
+        swap(&mut self.tabs, &mut slot.tabs);
+        swap(&mut self.active, &mut slot.active);
+        swap(&mut self.suggestions_open, &mut slot.suggestions_open);
+        swap(&mut self.address_focused, &mut slot.address_focused);
+        swap(&mut self.address_edited, &mut slot.address_edited);
+        swap(&mut self.minimized, &mut slot.minimized);
+        swap(&mut self.page_fullscreen, &mut slot.page_fullscreen);
+        swap(&mut self.user_fullscreen, &mut slot.user_fullscreen);
+        swap(&mut self.window_state, &mut slot.window_state);
+        swap(&mut self.logged_window_state, &mut slot.logged_window_state);
+        swap(&mut self.init_attempts, &mut slot.init_attempts);
+        swap(&mut self.devtools_view, &mut slot.devtools_view);
+        swap(&mut self.devtools_creating, &mut slot.devtools_creating);
+        swap(
+            &mut self.pending_devtools_url,
+            &mut slot.pending_devtools_url,
+        );
+        swap(&mut self.devtools_tab, &mut slot.devtools_tab);
+        swap(&mut self.tear_grab, &mut slot.tear_grab);
+    }
+
+    /// Every window's id, oldest first.
+    fn window_ids(&self) -> Vec<WinId> {
+        let mut ids: Vec<WinId> = std::iter::once(self.win)
+            .chain(self.parked.iter().map(|s| s.id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Runs `f` with each window in hand in turn, oldest first, then comes back to this one.
+    fn for_each_window(&mut self, mut f: impl FnMut(&mut Self)) {
+        let home = self.win;
+        for id in self.window_ids() {
+            if self.enter(id) {
+                f(self);
+            }
+        }
+        self.enter(home);
+    }
+
+    /// Sets something on every window's UI.
+    fn each_ui(&self, f: impl Fn(&AppWindow)) {
+        f(&self.ui);
+        for slot in &self.parked {
+            f(&slot.ui);
+        }
+    }
+
+    /// Every window's tabs: this window's first, then the others'.
+    fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs
+            .iter()
+            .chain(self.parked.iter().flat_map(|s| s.tabs.iter()))
+    }
+
+    /// `all_tabs`, in the same order, to change.
+    fn all_tabs_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
+        self.tabs
+            .iter_mut()
+            .chain(self.parked.iter_mut().flat_map(|s| s.tabs.iter_mut()))
+    }
+
+    fn window_of_tab(&self, id: TabId) -> Option<WinId> {
+        if self.index_of(id).is_some() {
+            return Some(self.win);
+        }
+        self.parked
+            .iter()
+            .find(|s| s.tabs.iter().any(|t| t.id == id))
+            .map(|s| s.id)
+    }
+
+    fn window_of_hwnd(&self, hwnd: HWND) -> Option<WinId> {
+        if self.hwnd == Some(hwnd) {
+            return Some(self.win);
+        }
+        self.parked
+            .iter()
+            .find(|s| s.hwnd == Some(hwnd))
+            .map(|s| s.id)
+    }
+
+    /// Gives a new window's UI the lists and the state every window shows alike, as this
+    /// window's UI has them.
+    fn init_window_ui(&self, ui: &AppWindow) {
+        let m = &self.models;
+        ui.set_bookmark_items(ModelRc::from(m.bookmarks.clone()));
+        ui.set_bar_items(ModelRc::from(m.bar.clone()));
+        ui.set_history_items(ModelRc::from(m.history.clone()));
+        ui.set_top_sites(ModelRc::from(m.top_sites.clone()));
+        ui.set_extensions(ModelRc::from(m.extensions.clone()));
+        ui.set_import_profiles(ModelRc::from(m.import_profiles.clone()));
+        ui.set_password_items(ModelRc::from(m.passwords.clone()));
+        let from = &self.ui;
+        ui.set_data_dir(from.get_data_dir());
+        ui.set_app_version(from.get_app_version());
+        ui.set_search_hint(from.get_search_hint());
+        ui.set_settings(from.get_settings());
+        ui.set_mcp_url(from.get_mcp_url());
+        ui.set_notice(from.get_notice());
+        ui.set_update_ready(from.get_update_ready());
+        ui.set_update_status(from.get_update_status());
+        ui.set_update_checking(from.get_update_checking());
+        ui.set_update_downloaded(from.get_update_downloaded());
+        ui.set_extensions_message(from.get_extensions_message());
+        ui.set_extension_installing(from.get_extension_installing());
+        ui.set_import_message(from.get_import_message());
+        ui.set_passwords_message(from.get_passwords_message());
+        ui.set_other_folder(from.get_other_folder());
+        ui.set_downloads_visible(from.get_downloads_visible());
+        ui.set_downloading(from.get_downloading());
+        ui.set_download_done(from.get_download_done());
+        ui.set_memory_text(from.get_memory_text());
+        ui.set_memory_over(from.get_memory_over());
+        ui.set_default_browser(from.get_default_browser());
+        ui.set_reduced_motion(from.get_reduced_motion());
+        self.apply_theme_to(ui);
+    }
+
+    /// Opens another browser window, empty, and leaves it in hand: `state` sizes it, `at` puts
+    /// its top-left corner there (screen pixels), else Windows places it. Its native window
+    /// comes a moment later (`on_window_native`); until then its pages stay hidden.
+    fn new_window(&mut self, state: Option<WindowState>, at: Option<(i32, i32)>) -> Option<WinId> {
+        let ui = match AppWindow::new() {
+            Ok(ui) => ui,
+            Err(e) => {
+                log!("cannot create another window: {e}");
+                return None;
+            }
+        };
+        let id = self.next_win;
+        self.next_win += 1;
+        wire_callbacks(&ui, id);
+        self.init_window_ui(&ui);
+        let from = self.win;
+        self.parked.push(WindowSlot::new(id, ui));
+        self.enter(id);
+        self.window_state = state;
+        // Size and place it before it is shown: Slint makes the native window so.
+        self.restore_window();
+        if let Some((x, y)) = at {
+            self.ui
+                .window()
+                .set_position(slint::PhysicalPosition::new(x, y));
+        }
+        if let Err(e) = self.ui.show() {
+            log!("cannot show another window: {e}");
+            self.enter(from);
+            self.parked.retain(|s| s.id != id);
+            return None;
+        }
+        win::leave_next_window_unowned();
+        self.ui
+            .set_window_maximized(self.ui.window().is_maximized());
+        slint::Timer::single_shot(Duration::ZERO, move || post(Event::WindowNative(id)));
+        self.session_dirty = true;
+        log!("window {id}: opened ({} windows)", self.parked.len() + 1);
+        Some(id)
+    }
+
+    /// A tab pulled out of the strip comes off into a window of its own, under the pointer and
+    /// following it, its page live, as in Chrome. The window's only tab carries the window instead.
+    /// (`grab_x`, `grab_y`): where the pointer holds the tab, logical pixels from its corner.
+    fn tear_off_tab(&mut self, idx: usize, grab_x: f32, grab_y: f32) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.carried = Some(self.win);
+            self.start_window_drag();
+            return;
+        }
+        // The strip still holds the press; from here on the new window has the pointer.
+        self.release_pointer();
+        let scale = self.ui.window().scale_factor();
+        let grab = (
+            ((FIRST_TAB_ORIGIN.0 + grab_x) * scale).round() as i32,
+            ((FIRST_TAB_ORIGIN.1 + grab_y) * scale).round() as i32,
+        );
+        self.move_to_new_window(idx, Some(grab));
+    }
+
+    /// Moves a tab into a new window of its own, the size of this one when not maximized. With
+    /// `grab` the tab is being dragged, held that far (physical pixels) from the new window's
+    /// corner: the window opens under the pointer and follows it.
+    fn move_to_new_window(&mut self, idx: usize, grab: Option<(i32, i32)>) {
+        let (width, height) = self.restored_size();
+        let at = grab.map(|(gx, gy)| {
+            let (x, y) = win::cursor_pos();
+            (x - gx, y - gy)
+        });
+        let from = self.win;
+        let state = WindowState {
+            width,
+            height,
+            maximized: false,
+        };
+        let Some(id) = self.new_window(Some(state), at) else {
+            return;
+        };
+        self.enter(from);
+        let tab = self.detach_tab(idx);
+        log!("tab {}: moved to window {id}", tab.id);
+        self.enter(id);
+        let idx = self.adopt_tab(0, tab);
+        self.tear_grab = grab;
+        self.focused = id;
+        self.activate(idx);
+    }
+
+    /// Takes a tab out of this window, page and all, for another window to take in.
+    fn detach_tab(&mut self, idx: usize) -> Tab {
+        let tab = self.tabs.remove(idx);
+        if let Some(view) = &tab.view {
+            view.set_visible(false);
+        }
+        self.session_dirty = true;
+        if !self.tabs.is_empty() {
+            if idx < self.active {
+                self.active -= 1;
+            } else if idx == self.active {
+                self.active = idx.min(self.tabs.len() - 1);
+            }
+            let active = self.active;
+            self.activate(active);
+        }
+        tab
+    }
+
+    /// Takes in a tab from another window at `at`; its page moves into this window.
+    fn adopt_tab(&mut self, at: usize, tab: Tab) -> usize {
+        let at = at.min(self.tabs.len());
+        if let (Some(hwnd), Some(view)) = (self.hwnd, &tab.view) {
+            view.set_parent(hwnd);
+        }
+        self.tabs.insert(at, tab);
+        if at <= self.active && self.tabs.len() > 1 {
+            self.active += 1;
+        }
+        self.session_dirty = true;
+        at
+    }
+
+    /// Hands the window to Windows to move with the pointer while the button stays down, as a
+    /// drag on its title bar would.
+    fn start_window_drag(&self) {
+        use slint::winit_030::WinitWindowAccessor;
+        self.ui.window().with_winit_window(|w| {
+            let _ = w.drag_window();
+        });
+    }
+
+    /// Puts a torn-off window under the pointer, held as the tab was, and lets it follow while
+    /// the button stays down. `on_move_ended` hears where it is let go.
+    fn follow_pointer(&mut self, grab: (i32, i32)) {
+        let (x, y) = win::cursor_pos();
+        self.ui
+            .window()
+            .set_position(slint::PhysicalPosition::new(x - grab.0, y - grab.1));
+        if win::primary_button_down() {
+            self.carried = Some(self.win);
+            self.start_window_drag();
+        }
+    }
+
+    /// Ends the press the strip holds, as if the button came up: the pointer has left for
+    /// another window, which hears the real release.
+    fn release_pointer(&self) {
+        let Some(hwnd) = self.hwnd else { return };
+        let scale = self.ui.window().scale_factor();
+        let ((ox, oy), _) = win::client_origin_and_width(hwnd);
+        let (x, y) = win::cursor_pos();
+        self.ui
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position: slint::LogicalPosition::new(
+                    (x - ox) as f32 / scale,
+                    (y - oy) as f32 / scale,
+                ),
+                button: slint::platform::PointerEventButton::Left,
+            });
+    }
+
+    /// A window a tab drag carried was let go of. Over another window's tab strip, its tab joins
+    /// that window there and this window closes, as in Chrome.
+    fn on_move_ended(&mut self) {
+        if self.carried != Some(self.win) {
+            return;
+        }
+        self.carried = None;
+        let (Some(hwnd), 1) = (self.hwnd, self.tabs.len()) else {
+            return;
+        };
+        let ours: Vec<HWND> = self.parked.iter().filter_map(|s| s.hwnd).collect();
+        let pointer = win::cursor_pos();
+        let Some(target) =
+            win::our_window_at(pointer, hwnd, &ours).and_then(|h| self.window_of_hwnd(h))
+        else {
+            return;
+        };
+        let from = self.win;
+        self.enter(target);
+        let Some(target_hwnd) = self.hwnd else {
+            self.enter(from);
+            return;
+        };
+        let scale = self.ui.window().scale_factor();
+        let ((ox, oy), _) = win::client_origin_and_width(target_hwnd);
+        let (x, y) = (
+            (pointer.0 - ox) as f32 / scale,
+            (pointer.1 - oy) as f32 / scale,
+        );
+        // Full screen hides the strip.
+        let strip = if self.ui.get_fullscreen() {
+            0.0
+        } else {
+            self.ui.global::<Theme>().get_tab_height()
+        };
+        if !(0.0..strip).contains(&y) {
+            self.enter(from);
+            return;
+        }
+        self.enter(from);
+        let tab = self.tabs.remove(0);
+        if let Some(view) = &tab.view {
+            view.set_visible(false);
+        }
+        log!("tab {}: dropped into window {target}", tab.id);
+        self.drop_window();
+        self.enter(target);
+        let at = self.ui.invoke_tab_drop_index(x, tab.pinned).max(0) as usize;
+        let idx = self.adopt_tab(at, tab);
+        self.focused = target;
+        win::bring_to_front(target_hwnd);
+        self.activate(idx);
+    }
+
+    /// The window's close button, or Alt+F4: closes this window and its tabs, which Ctrl+Shift+T
+    /// brings back one by one. The last window quits the browser, keeping the session.
+    fn close_window(&mut self, reason: &str) {
+        if self.parked.is_empty() {
+            self.quit(reason);
+            return;
+        }
+        log!(
+            "window {}: closed with {} tabs ({reason})",
+            self.win,
+            self.tabs.len()
+        );
+        for tab in &self.tabs {
+            Self::remember_closed(&mut self.closed, tab);
+        }
+        self.drop_window();
+    }
+
+    /// Takes the window in hand away, with whatever it still holds, while another window stays,
+    /// and leaves that one in hand.
+    fn drop_window(&mut self) {
+        let Some(next) = self
+            .parked
+            .iter()
+            .map(|s| s.id)
+            .find(|&id| id == self.focused)
+            .or_else(|| self.parked.first().map(|s| s.id))
+        else {
+            return;
+        };
+        let closing = self.win;
+        if let Some(hwnd) = self.hwnd {
+            // Windows destroys a window's owned windows with it: let Slint close the editor first.
+            if self.editor_owner == Some(hwnd) {
+                self.bookmark_editor = None;
+                self.editor_owner = None;
+                self.editing_bookmark = None;
+            }
+            win::forget_window(hwnd);
+        }
+        if self.extension_host_window == closing {
+            self.extension_host = None;
+        }
+        if self.carried == Some(closing) {
+            self.carried = None;
+        }
+        // Dropping the WebViews closes them.
+        self.devtools_view = None;
+        self.tabs.clear();
+        let _ = self.ui.hide();
+        self.enter(next);
+        self.parked.retain(|s| s.id != closing);
+        self.focused = next;
+        if win::dialog_owner().is_none() {
+            if let Some(hwnd) = self.hwnd {
+                win::own_later_windows(hwnd);
+            }
+        }
+        self.session_dirty = true;
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Startup / shutdown
 
-    fn init_native(&mut self) {
+    /// Takes up the native window of the window in hand once Windows has made it: the window's
+    /// WebViews can only live in it from then on.
+    fn on_window_native(&mut self) {
+        if self.hwnd.is_some() {
+            return;
+        }
         let Some(hwnd) = win::hwnd_of(self.ui.window()) else {
             // The native window appears after the first event loop iterations.
             self.init_attempts += 1;
-            if self.init_attempts < 200 {
-                slint::Timer::single_shot(Duration::from_millis(50), || post(Event::InitNative));
+            if self.init_attempts < 400 {
+                let id = self.win;
+                // A torn-off window is under the user's pointer: look again soon.
+                let delay = if self.tear_grab.is_some() { 5 } else { 50 };
+                slint::Timer::single_shot(Duration::from_millis(delay), move || {
+                    post(Event::WindowNative(id))
+                });
             } else {
-                log!("no native window handle");
+                log!("window {}: no native window handle", self.win);
             }
             return;
         };
         self.hwnd = Some(hwnd);
         win::prepare_main_window(hwnd);
-        win::own_later_windows(hwnd);
         platform::set_menu_owner(hwnd);
-        self.create_environment();
+        if self.env.is_none() {
+            if self.win == FIRST_WINDOW {
+                // The bookmark editor belongs to the first window until another window opens it.
+                win::own_later_windows(hwnd);
+                self.create_environment();
+            }
+            return;
+        }
+        // The pages that came along with a torn-off tab go on in this window, as they were.
+        for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+            view.set_parent(hwnd);
+        }
+        if let Some(view) = &self.devtools_view {
+            view.set_parent(hwnd);
+        }
+        let active = self.active;
+        self.activate(active);
+        if let Some(grab) = self.tear_grab.take() {
+            self.follow_pointer(grab);
+        }
     }
 
     fn create_environment(&mut self) {
@@ -1175,17 +1844,29 @@ impl App {
                 );
                 self.env = Some(env);
                 self.record_cdp_port();
-                let active = self.active;
-                self.activate(active);
+                // Every window with a native window gets its page; the one the user is in last,
+                // so it keeps the focus.
+                let mut ids = self.window_ids();
+                ids.sort_by_key(|&id| id == self.focused);
+                let home = self.win;
+                for id in ids {
+                    if self.enter(id) && self.hwnd.is_some() {
+                        let active = self.active;
+                        self.activate(active);
+                    }
+                }
+                self.enter(home);
             }
             Err(e) => {
                 log!("WebView2 environment failed: {e}");
-                self.ui.set_notice(
-                    format!(
-                        "Could not start Microsoft Edge WebView2: {e}\nPlease install the WebView2 Runtime ({WEBVIEW2_DOWNLOAD}) and reopen Tachyon."
+                self.each_ui(|ui| {
+                    ui.set_notice(
+                        format!(
+                            "Could not start Microsoft Edge WebView2: {e}\nPlease install the WebView2 Runtime ({WEBVIEW2_DOWNLOAD}) and reopen Tachyon."
+                        )
+                        .into(),
                     )
-                    .into(),
-                );
+                });
             }
         }
     }
@@ -1193,9 +1874,13 @@ impl App {
     fn shutdown(&mut self) {
         self.save_all();
         // Dropping the WebViews closes their controllers.
-        self.devtools_view = None;
-        self.tabs.clear();
-        win::set_active_controller(None);
+        self.for_each_window(|app| {
+            app.devtools_view = None;
+            app.tabs.clear();
+            if let Some(hwnd) = app.hwnd {
+                win::forget_window(hwnd);
+            }
+        });
     }
 
     fn save_all(&mut self) {
@@ -1206,7 +1891,8 @@ impl App {
         self.last_save_ms = self.now_ms();
     }
 
-    /// First start: maximized (VDI screens are small). Later: as the user left it.
+    /// First start: maximized (VDI screens are small). Later: as the user left it. Before the
+    /// window is shown, for Slint to make it so.
     fn restore_window(&self) {
         let window = self.ui.window();
         let (size, maximized) = match &self.window_state {
@@ -1226,14 +1912,7 @@ impl App {
             return;
         }
         let maximized = window.is_maximized();
-        let (width, height) = match (&self.window_state, maximized) {
-            (Some(old), true) => (old.width, old.height),
-            (None, true) => (1280.0, 820.0),
-            (_, false) => {
-                let size = window.size().to_logical(window.scale_factor());
-                (size.width, size.height)
-            }
-        };
+        let (width, height) = self.restored_size();
         self.window_state = Some(WindowState {
             width,
             height,
@@ -1241,34 +1920,67 @@ impl App {
         });
     }
 
-    fn save_session(&mut self) {
-        self.capture_window_state();
-        // New tab pages come back too, like Chrome's; private and temporary agent tabs never do.
-        let tabs: Vec<SessionTab> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.private && !t.agent)
-            .map(|t| SessionTab {
-                url: t.url.clone(),
-                title: t.title.clone(),
-                pinned: t.pinned,
-            })
-            .collect();
-        let active = self
-            .tabs
-            .iter()
-            .take(self.active)
-            .filter(|t| !t.private && !t.agent)
-            .count();
-        let (tabs, active) = if self.forget_session {
-            (Vec::new(), 0)
+    /// The size the window has when it is not maximized, logical pixels.
+    fn restored_size(&self) -> (f32, f32) {
+        let window = self.ui.window();
+        if window.is_maximized() || window.is_fullscreen() || window.is_minimized() {
+            match &self.window_state {
+                Some(s) if s.width >= 400.0 && s.height >= 300.0 => (s.width, s.height),
+                _ => (1280.0, 820.0),
+            }
         } else {
-            (tabs, active)
+            let size = window.size().to_logical(window.scale_factor());
+            (size.width, size.height)
+        }
+    }
+
+    /// The window in hand as the session keeps it. New tab pages come back too, like Chrome's;
+    /// private and temporary agent tabs never do.
+    fn session_window(&self) -> SessionWindow {
+        let kept = |t: &&Tab| !t.private && !t.agent;
+        SessionWindow {
+            tabs: self
+                .tabs
+                .iter()
+                .filter(kept)
+                .map(|t| SessionTab {
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    pinned: t.pinned,
+                })
+                .collect(),
+            active: self.tabs.iter().take(self.active).filter(kept).count(),
+            window: self.window_state.clone(),
+        }
+    }
+
+    fn save_session(&mut self) {
+        let mut windows = Vec::new();
+        self.for_each_window(|app| {
+            app.capture_window_state();
+            windows.push(app.session_window());
+        });
+        // The oldest window keeps the first window's place; one left with nothing to restore is
+        // not kept.
+        let first_window = windows.first().and_then(|w| w.window.clone());
+        let mut kept: Vec<SessionWindow> =
+            windows.into_iter().filter(|w| !w.tabs.is_empty()).collect();
+        if self.forget_session {
+            kept.clear();
+        }
+        let first = if kept.is_empty() {
+            SessionWindow {
+                window: first_window,
+                ..SessionWindow::default()
+            }
+        } else {
+            kept.remove(0)
         };
         Session {
-            tabs,
-            active,
-            window: self.window_state.clone(),
+            tabs: first.tabs,
+            active: first.active,
+            window: first.window,
+            windows: kept,
         }
         .save(&self.paths.session());
         self.session_dirty = false;
@@ -1316,6 +2028,7 @@ impl App {
                 // The strip kept the dragged look until the rows were in their new order.
                 self.ui.invoke_end_tab_drag();
             }
+            UiEvent::TearOffTab(idx, x, y) => self.tear_off_tab(idx, x, y),
             UiEvent::CloseTab(i) => self.close_tab(i),
             UiEvent::TabContextMenu(i) => self.tab_context_menu(i),
             UiEvent::ToggleMute(i) => self.toggle_mute(i),
@@ -1336,6 +2049,20 @@ impl App {
                 self.refresh_status();
             }
             UiEvent::SwitchToTab(id) => {
+                if self.index_of(id).is_none() {
+                    // The tab is in another window: this one's address bar shows its page again,
+                    // and that window comes up.
+                    self.address_edited = false;
+                    self.set_suggestions_open(false);
+                    self.sync_address();
+                    if let Some(win) = self.window_of_tab(id) {
+                        self.enter(win);
+                        self.focused = win;
+                        if let Some(hwnd) = self.hwnd {
+                            win::bring_to_front(hwnd);
+                        }
+                    }
+                }
                 if let Some(idx) = self.index_of(id) {
                     self.activate(idx);
                 }
@@ -1440,10 +2167,10 @@ impl App {
                 self.quit("restarting to install the downloaded update");
             }
             UiEvent::CheckUpdate => self.check_for_update(),
-            UiEvent::DismissNotice => {
-                self.ui.set_notice(SharedString::new());
-                self.ui.set_update_ready(false);
-            }
+            UiEvent::DismissNotice => self.each_ui(|ui| {
+                ui.set_notice(SharedString::new());
+                ui.set_update_ready(false);
+            }),
             UiEvent::GeometryChanged => self.layout_views(),
             UiEvent::ToggleDevtools => self.toggle_devtools(),
             UiEvent::DockDevtools(side) => self.set_devtools_side(devtools_dock(side)),
@@ -1453,7 +2180,10 @@ impl App {
                 self.ui.window().set_maximized(maximized);
                 self.ui.set_window_maximized(maximized);
             }
-            UiEvent::CloseWindow => self.quit("the window's close button"),
+            UiEvent::CloseWindow => self.close_window("the window's close button"),
+            UiEvent::SystemCloseWindow => self.close_window(
+                "the window was closed by the system (Alt+F4, taskbar or Task Manager)",
+            ),
             UiEvent::RefreshImport => self.refresh_import(),
             UiEvent::ImportRun { bookmarks, history } => self.run_import(bookmarks, history),
             UiEvent::ImportPasswordsCsv => self.import_passwords_csv(),
@@ -1538,7 +2268,7 @@ impl App {
             Shortcut::ShowBookmarks => self.show_page(Page::Bookmarks),
             Shortcut::ShowHistory => self.show_page(Page::History),
             Shortcut::ShowDownloads => {
-                self.ui.set_download_done(false);
+                self.each_ui(|ui| ui.set_download_done(false));
                 let opened = self.tabs[self.active]
                     .view
                     .as_ref()
@@ -1617,6 +2347,7 @@ impl App {
     fn set_status(&mut self, message: &str) {
         self.status_message = message.to_string();
         self.status_message_ms = self.now_ms();
+        self.status_window = self.win;
         self.refresh_status();
     }
 
@@ -1702,7 +2433,7 @@ impl App {
         }
         if page == Page::Extensions {
             self.ensure_extension_host();
-        } else {
+        } else if self.extension_host_window == self.win {
             self.extension_host = None;
         }
         // An internal page loads its data as it comes on screen, when its fields start out empty.
@@ -1718,11 +2449,12 @@ impl App {
                     self.refresh_history();
                 }
                 Page::Extensions => {
-                    self.ui.set_extensions_message(SharedString::new());
+                    self.each_ui(|ui| ui.set_extensions_message(SharedString::new()));
                     self.request_extension_list();
                 }
                 Page::Settings => {
-                    self.ui.set_settings(self.settings_data());
+                    let settings = self.settings_data();
+                    self.each_ui(|ui| ui.set_settings(settings.clone()));
                     self.ui.set_default_browser(platform::is_default_browser());
                 }
                 Page::Import => {
@@ -1741,6 +2473,8 @@ impl App {
                 self.refresh_top_sites();
                 self.focus_address();
             }
+            // A window still waiting for its native window has no page to focus yet.
+            Page::Web if self.hwnd.is_none() => {}
             Page::Web => self.with_active_view(WebView::focus),
             // Keys belong to the page on screen, not to a WebView hidden behind it.
             _ => {
@@ -1762,22 +2496,19 @@ impl App {
         }
         // Closing the last tab closes the browser (like Chrome). Quitting this way means the user
         // finished with those tabs, so the next start is blank; closing the window with X restores.
-        if self.tabs.len() == 1 {
+        if self.tabs.len() == 1 && self.parked.is_empty() {
             self.forget_session = true;
             self.quit("the last tab was closed");
             return;
         }
         let tab = self.tabs.remove(idx);
         log!("tab {}: closed ({})", tab.id, tab.site());
-        if !tab.url.is_empty() && !tab.private {
-            self.closed.push(SessionTab {
-                url: tab.url.clone(),
-                title: tab.title.clone(),
-                pinned: tab.pinned,
-            });
-            if self.closed.len() > 25 {
-                self.closed.remove(0);
-            }
+        Self::remember_closed(&mut self.closed, &tab);
+        if self.tabs.is_empty() {
+            // Its window goes with it; the other windows stay.
+            drop(tab);
+            self.drop_window();
+            return;
         }
         let opener = tab.opener;
         drop(tab); // closes its WebView
@@ -1793,6 +2524,20 @@ impl App {
         }
         let active = self.active;
         self.activate(active);
+    }
+
+    /// Keeps a closed tab for Ctrl+Shift+T.
+    fn remember_closed(closed: &mut Vec<SessionTab>, tab: &Tab) {
+        if !tab.url.is_empty() && !tab.private {
+            closed.push(SessionTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+            });
+            if closed.len() > 25 {
+                closed.remove(0);
+            }
+        }
     }
 
     fn navigate_active(&mut self, url: String) {
@@ -1915,6 +2660,10 @@ impl App {
         match attached {
             Ok(view) => {
                 log!("tab {id}: page view created ({})", self.tabs[idx].site());
+                // The tab may have moved to another window while its page was being made.
+                if let Some(hwnd) = self.hwnd {
+                    view.set_parent(hwnd);
+                }
                 self.record_cdp_port();
                 if !self.tabs[idx].private {
                     view.watch_page_errors(id);
@@ -1967,7 +2716,7 @@ impl App {
     }
 
     fn web_shown(&self) -> bool {
-        self.page() == Page::Web && !self.suggestions_open && !self.minimized
+        self.page() == Page::Web && !self.suggestions_open && !self.minimized && self.hwnd.is_some()
     }
 
     /// Shows the active tab's WebView over the page area (or hides it when a Slint page or the
@@ -1991,7 +2740,9 @@ impl App {
                 view.set_visible(false);
             }
         }
-        win::set_active_controller(active_controller);
+        if let Some(hwnd) = self.hwnd {
+            win::set_active_controller(hwnd, active_controller);
+        }
 
         if let Some(view) = &self.devtools_view {
             view.set_bounds(self.devtools_bounds());
@@ -2060,8 +2811,7 @@ impl App {
         // Enough to tell which rule fired: idle time, the tab cap, the budget or low free memory.
         let idle_s = self.now_ms().saturating_sub(tab.last_active_ms) / 1000;
         let resident = self
-            .tabs
-            .iter()
+            .all_tabs()
             .filter(|t| t.residency() != Residency::Discarded)
             .count();
         let tab = &mut self.tabs[idx];
@@ -2117,11 +2867,18 @@ impl App {
             return;
         };
         self.zoom.set(&host, factor);
-        for i in 0..self.tabs.len() {
-            if i != idx && url_input::host_of(&self.tabs[i].url).as_deref() == Some(host.as_str()) {
-                self.apply_zoom(i);
+        let home = self.win;
+        for win in self.window_ids() {
+            self.enter(win);
+            for i in 0..self.tabs.len() {
+                if (win != home || i != idx)
+                    && url_input::host_of(&self.tabs[i].url).as_deref() == Some(host.as_str())
+                {
+                    self.apply_zoom(i);
+                }
             }
         }
+        self.enter(home);
     }
 
     fn on_engine_processes(&mut self, processes: Vec<webview::EngineProcess>) {
@@ -2129,9 +2886,9 @@ impl App {
             .iter()
             .map(|p| (p.pid, memory::private_memory(p.pid)))
             .collect();
+        // Renderers can be shared by tabs in different windows: measure them all together.
         let frames: Vec<Option<u32>> = self
-            .tabs
-            .iter()
+            .all_tabs()
             .map(|t| t.view.as_ref().and_then(WebView::frame_id))
             .collect();
         let renderers: Vec<(u32, Vec<u32>)> = processes
@@ -2141,8 +2898,7 @@ impl App {
             .collect();
         let size = |pid: u32| bytes.get(&pid).copied().unwrap_or(0);
         for (tab, bytes) in self
-            .tabs
-            .iter_mut()
+            .all_tabs_mut()
             .zip(memory::per_tab(&frames, &renderers, size))
         {
             tab.bytes = bytes;
@@ -2163,21 +2919,23 @@ impl App {
     }
 
     fn apply_policy(&mut self, memory: Option<MemoryState>) {
-        let snapshots: Vec<TabSnapshot> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| TabSnapshot {
-                id: t.id,
-                residency: t.residency(),
-                active: i == self.active,
-                pinned: t.pinned,
-                agent: t.agent,
-                unsaved: t.unsaved,
-                // Muting is how the user says the sound may go.
-                audible: t.audible && !t.muted,
-                last_active_ms: t.last_active_ms,
-                bytes: t.bytes,
+        // One budget for every window; each window's tab on screen counts as active.
+        let windows = std::iter::once((&self.tabs, self.active))
+            .chain(self.parked.iter().map(|s| (&s.tabs, s.active)));
+        let snapshots: Vec<TabSnapshot> = windows
+            .flat_map(|(list, active)| {
+                list.iter().enumerate().map(move |(i, t)| TabSnapshot {
+                    id: t.id,
+                    residency: t.residency(),
+                    active: i == active,
+                    pinned: t.pinned,
+                    agent: t.agent,
+                    unsaved: t.unsaved,
+                    // Muting is how the user says the sound may go.
+                    audible: t.audible && !t.muted,
+                    last_active_ms: t.last_active_ms,
+                    bytes: t.bytes,
+                })
             })
             .collect();
         let actions = tabs::plan(
@@ -2189,14 +2947,21 @@ impl App {
         if actions.is_empty() {
             return;
         }
+        let home = self.win;
         for action in actions {
+            let (Action::Suspend(id) | Action::Discard(id)) = action;
+            let Some(win) = self.window_of_tab(id) else {
+                continue;
+            };
+            self.enter(win);
             match action {
                 Action::Suspend(id) => self.suspend(id),
                 Action::Discard(id) => self.discard(id),
             }
+            self.refresh_tabs();
+            self.refresh_status();
         }
-        self.refresh_tabs();
-        self.refresh_status();
+        self.enter(home);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2416,14 +3181,14 @@ impl App {
                     return;
                 }
                 if let Some(image) = self.favicons.store(&url, &bytes) {
-                    // Apply to every tab on the same host.
+                    // Apply to every tab on the same host, in every window.
                     let host = url_input::host_of(&url);
-                    for tab in &mut self.tabs {
+                    for tab in self.all_tabs_mut() {
                         if url_input::host_of(&tab.url) == host {
                             tab.favicon = image.clone();
                         }
                     }
-                    self.refresh_tabs();
+                    self.for_each_window(|app| app.refresh_tabs());
                     // The bookmarks bar is always on screen, so it cannot wait for a page switch.
                     if self
                         .bookmarks
@@ -2489,13 +3254,16 @@ impl App {
             DownloadState::Completed => {
                 self.set_status(&format!("Downloaded {name}"));
                 self.last_download = Some(path);
-                self.ui.set_download_done(true);
+                self.each_ui(|ui| ui.set_download_done(true));
             }
             DownloadState::Interrupted => self.set_status(&format!("Download failed: {name}")),
             DownloadState::InProgress | DownloadState::Canceled => {}
         }
-        self.ui.set_downloads_visible(true);
-        self.ui.set_downloading(!self.downloads_running.is_empty());
+        let downloading = !self.downloads_running.is_empty();
+        self.each_ui(|ui| {
+            ui.set_downloads_visible(true);
+            ui.set_downloading(downloading);
+        });
     }
 
     fn on_browser_gone(&mut self) {
@@ -2503,16 +3271,20 @@ impl App {
             return; // already restarting
         }
         log!("WebView2 browser process exited; restarting");
-        for tab in &mut self.tabs {
+        for tab in self.all_tabs_mut() {
             tab.drop_view();
             tab.creating = false;
         }
-        win::set_active_controller(None);
+        self.for_each_window(|app| {
+            if let Some(hwnd) = app.hwnd {
+                win::set_active_controller(hwnd, None);
+            }
+        });
         self.env = None;
         self.cdp_port_written = false;
         // The browser process took its downloads with it.
         self.downloads_running.clear();
-        self.ui.set_downloading(false);
+        self.each_ui(|ui| ui.set_downloading(false));
         self.extensions_synced = false;
         self.extension_host = None;
         self.extension_host_creating = false;
@@ -2529,13 +3301,13 @@ impl App {
             self.set_suggestions_open(false);
             return;
         }
-        // Private tabs stay out, as in Chrome, where they live in a window of their own.
+        // Private tabs stay out, as in Chrome, where they live in a window of their own. Tabs in
+        // the other windows are offered too.
+        let current = self.tabs.get(self.active).map(|t| t.id);
         let open: Vec<(TabId, &str, &str)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| *i != self.active && !t.private && !t.url.is_empty())
-            .map(|(_, t)| (t.id, t.title.as_str(), t.url.as_str()))
+            .all_tabs()
+            .filter(|t| Some(t.id) != current && !t.private && !t.url.is_empty())
+            .map(|t| (t.id, t.title.as_str(), t.url.as_str()))
             .collect();
         let items: Vec<SuggestionData> = storage::suggestions(
             &text,
@@ -2677,9 +3449,12 @@ impl App {
         }
         .sanitized();
         let saved = self.cfg.save(&self.paths.config());
-        self.ui.set_settings(self.settings_data());
-        self.ui
-            .set_search_hint(url_input::search_hint(&self.cfg.search_url).into());
+        let settings = self.settings_data();
+        let hint = url_input::search_hint(&self.cfg.search_url);
+        self.each_ui(|ui| {
+            ui.set_settings(settings.clone());
+            ui.set_search_hint(hint.clone().into());
+        });
         if old.log_level != self.cfg.log_level {
             let was_debug = logging::enabled(Level::Debug);
             logging::set_level(Level::from_name(&self.cfg.log_level));
@@ -2687,8 +3462,7 @@ impl App {
             let debug = logging::enabled(Level::Debug);
             if debug != was_debug {
                 for view in self
-                    .tabs
-                    .iter()
+                    .all_tabs()
                     .filter(|t| !t.private)
                     .filter_map(|t| t.view.as_ref())
                 {
@@ -2696,11 +3470,11 @@ impl App {
                 }
             }
         }
-        self.layout_views();
+        self.for_each_window(Self::layout_views);
         // The browser's own chrome is always black; the setting only asks websites for their
         // dark color scheme.
         if old.dark_mode != self.cfg.dark_mode {
-            for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+            for view in self.all_tabs().filter_map(|t| t.view.as_ref()) {
                 view.set_dark(self.cfg.dark_mode);
             }
         }
@@ -2726,8 +3500,7 @@ impl App {
     fn any_profile(
         &self,
     ) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7> {
-        self.tabs
-            .iter()
+        self.all_tabs()
             .filter_map(|t| t.view.as_ref())
             .chain(self.extension_host.as_ref())
             .find_map(WebView::profile)
@@ -2748,7 +3521,10 @@ impl App {
         match webview::create_controller(&env, hwnd, false, |result| {
             post(Event::ExtensionHostCreated(result))
         }) {
-            Ok(()) => self.extension_host_creating = true,
+            Ok(()) => {
+                self.extension_host_creating = true;
+                self.extension_host_window = self.win;
+            }
             Err(e) => log!("extension host WebView failed: {e}"),
         }
     }
@@ -2771,8 +3547,7 @@ impl App {
             }
             Err(e) => {
                 log!("extension host WebView failed: {e}");
-                self.ui
-                    .set_extensions_message(format!("Could not read extensions: {e}").into());
+                self.set_extensions_message(format!("Could not read extensions: {e}").into());
             }
         }
     }
@@ -2780,7 +3555,7 @@ impl App {
     /// Installs extension folders that were not installed yet (or all of them when `force`).
     fn sync_extensions(&mut self, force: bool) {
         let Some(profile) = self.any_profile() else {
-            self.ui.set_extensions_message(NO_EXTENSION_PROFILE.into());
+            self.set_extensions_message(NO_EXTENSION_PROFILE.into());
             return;
         };
         self.extensions_synced = true;
@@ -2812,7 +3587,7 @@ impl App {
             });
         }
         if force {
-            self.ui.set_extensions_message(
+            self.set_extensions_message(
                 if started == 0 {
                     "No unpacked extensions found in the extensions folder (needs a subfolder with manifest.json)."
                 } else {
@@ -2830,15 +3605,14 @@ impl App {
         match result {
             Ok(info) => {
                 log!("extension installed: {} ({})", info.name, info.id);
-                self.ui.set_extensions_message(
+                self.set_extensions_message(
                     format!("Installed '{}'. Reload open pages to apply.", info.name).into(),
                 );
                 self.installed_extensions.insert(folder, info.id);
             }
             Err(e) => {
                 log!("extension {folder} failed: {e}");
-                self.ui
-                    .set_extensions_message(format!("Failed to install '{folder}': {e}").into());
+                self.set_extensions_message(format!("Failed to install '{folder}': {e}").into());
                 // Remember the failure too so it is not retried on every start; Reload retries.
                 self.installed_extensions.insert(folder, String::new());
             }
@@ -2861,7 +3635,7 @@ impl App {
             None if self.extension_host_creating => {}
             None => {
                 self.models.extensions.set_vec(Vec::new());
-                self.ui.set_extensions_message(NO_EXTENSION_PROFILE.into());
+                self.set_extensions_message(NO_EXTENSION_PROFILE.into());
             }
         }
     }
@@ -2870,8 +3644,7 @@ impl App {
         match result {
             Ok(list) => {
                 if list.is_empty() && self.ui.get_extensions_message().is_empty() {
-                    self.ui
-                        .set_extensions_message("No extensions installed.".into());
+                    self.set_extensions_message("No extensions installed.".into());
                 }
                 self.models.extensions.set_vec(
                     list.into_iter()
@@ -2883,9 +3656,7 @@ impl App {
                         .collect::<Vec<_>>(),
                 );
             }
-            Err(e) => self
-                .ui
-                .set_extensions_message(format!("Could not read extensions: {e}").into()),
+            Err(e) => self.set_extensions_message(format!("Could not read extensions: {e}").into()),
         }
     }
 
@@ -2895,20 +3666,19 @@ impl App {
             return;
         }
         let Some((id, stores)) = crx::parse_store_url(input) else {
-            self.ui.set_extensions_message(
+            self.set_extensions_message(
                 "Could not find an extension ID. Paste a Chrome Web Store or Edge Add-ons URL, or a 32-character extension ID."
                     .into(),
             );
             return;
         };
         if self.any_profile().is_none() {
-            self.ui.set_extensions_message(NO_EXTENSION_PROFILE.into());
+            self.set_extensions_message(NO_EXTENSION_PROFILE.into());
             return;
         }
         self.extension_installing = true;
-        self.ui.set_extension_installing(true);
-        self.ui
-            .set_extensions_message(format!("Downloading {id}...").into());
+        self.set_extension_installing(true);
+        self.set_extensions_message(format!("Downloading {id}...").into());
 
         let dir = self.paths.extensions_dir();
         std::thread::spawn(move || {
@@ -2920,13 +3690,12 @@ impl App {
 
     fn on_extension_downloaded(&mut self, result: Result<String, String>) {
         self.extension_installing = false;
-        self.ui.set_extension_installing(false);
+        self.set_extension_installing(false);
         let folder = match result {
             Ok(folder) => folder,
             Err(e) => {
                 log!("store install failed: {e}");
-                self.ui
-                    .set_extensions_message(format!("Download failed: {e}").into());
+                self.set_extensions_message(format!("Download failed: {e}").into());
                 return;
             }
         };
@@ -2937,7 +3706,7 @@ impl App {
         // here or, without a profile yet, at the next sync.
         self.installed_extensions.remove(&folder);
         let Some(profile) = self.any_profile() else {
-            self.ui.set_extensions_message(
+            self.set_extensions_message(
                 format!(
                     "Downloaded '{name}', but WebView2 is not ready yet. Click Reload shortly."
                 )
@@ -2945,8 +3714,7 @@ impl App {
             );
             return;
         };
-        self.ui
-            .set_extensions_message(format!("Downloaded '{name}', installing...").into());
+        self.set_extensions_message(format!("Downloaded '{name}', installing...").into());
         webview::add_extension(&profile, &path, move |result| {
             post(Event::ExtensionInstalled { folder, result });
         });
@@ -2957,7 +3725,7 @@ impl App {
             Some(profile) => webview::change_extension(&profile, id, change, |result| {
                 post(Event::ExtensionChanged(result))
             }),
-            None => self.ui.set_extensions_message(NO_EXTENSION_PROFILE.into()),
+            None => self.set_extensions_message(NO_EXTENSION_PROFILE.into()),
         }
     }
 
@@ -2972,8 +3740,8 @@ impl App {
             return;
         }
         self.update_checking = true;
-        self.ui.set_update_checking(true);
-        self.ui.set_update_status("Checking...".into());
+        self.set_update_checking(true);
+        self.set_update_status("Checking...".into());
         let root = self.paths.root.clone();
         std::thread::spawn(move || {
             let report = |step: UpdateStep| {
@@ -3009,24 +3777,23 @@ impl App {
     fn on_update(&mut self, step: UpdateStep) {
         let status = match step {
             UpdateStep::Downloading(version) => {
-                self.ui
-                    .set_update_status(format!("Downloading {version}...").into());
+                self.set_update_status(format!("Downloading {version}...").into());
                 return;
             }
             UpdateStep::Ready(version) => {
-                self.ui.set_notice(
+                self.set_notice(
                     format!("Downloaded Tachyon {version}. Restart to install.").into(),
                 );
-                self.ui.set_update_ready(true);
-                self.ui.set_update_downloaded(version.clone().into());
+                self.set_update_ready(true);
+                self.set_update_downloaded(version.clone().into());
                 format!("Downloaded {version}, restart to install")
             }
             UpdateStep::UpToDate => "Up to date".to_string(),
             UpdateStep::Failed(e) => e,
         };
-        self.ui.set_update_status(status.into());
+        self.set_update_status(status.into());
         self.update_checking = false;
-        self.ui.set_update_checking(false);
+        self.set_update_checking(false);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -3043,10 +3810,63 @@ impl App {
             );
         }
         self.last_tick_ms = now;
+        self.for_each_window(Self::tick_window);
+
+        self.usage = memory::browser_usage();
+        let sys = platform::system_memory();
+        self.system_memory_free = sys.free_bytes;
+        trace!(
+            "memory: browser {} MB in {} processes, free {} MB; tabs {}",
+            self.usage.bytes >> 20,
+            self.usage.processes,
+            sys.free_bytes >> 20,
+            self.all_tabs()
+                .map(|t| format!("{}:{:?}:{}MB", t.id, t.residency(), t.bytes >> 20))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        self.apply_policy(Some(MemoryState {
+            browser_bytes: self.usage.bytes,
+            system_free_bytes: sys.free_bytes,
+        }));
+        // Per-tab sizes for the next round's policy: the answer comes back asynchronously.
+        if let Some(env) = &self.env {
+            webview::engine_processes(env, |processes| post(Event::EngineProcesses(processes)));
+        }
+        // Every message is a one-off notice ("bookmark added", "private tab: …"); left up, it
+        // goes on describing a tab or an action that is long gone.
+        if !self.status_message.is_empty()
+            && self.now_ms().saturating_sub(self.status_message_ms) > 8_000
+        {
+            self.status_message.clear();
+        }
+        self.for_each_window(|app| {
+            app.refresh_status();
+            // The choice is made in Windows' Settings, so the page catches up when the user comes
+            // back.
+            if app.page() == Page::Settings {
+                app.ui.set_default_browser(platform::is_default_browser());
+            }
+        });
+
+        let now = self.now_ms();
+        if now.saturating_sub(self.last_save_ms) > 30_000 {
+            self.bookmarks.save_if_dirty();
+            self.history.save_if_dirty();
+            self.zoom.save_if_dirty();
+            if self.session_dirty {
+                self.save_session();
+            }
+            self.last_save_ms = now;
+        }
+    }
+
+    /// The window in hand's part of `tick`: what Windows did to it since.
+    fn tick_window(&mut self) {
         if let Some(hwnd) = self.hwnd {
             let state = win::window_state(hwnd);
             if state != self.logged_window_state {
-                log!("window: {state}");
+                log!("window {}: {state}", self.win);
                 self.logged_window_state = state;
             }
         }
@@ -3073,52 +3893,6 @@ impl App {
         let maximized = self.ui.window().is_maximized();
         if maximized != self.ui.get_window_maximized() {
             self.ui.set_window_maximized(maximized);
-        }
-
-        self.usage = memory::browser_usage();
-        let sys = platform::system_memory();
-        self.system_memory_free = sys.free_bytes;
-        trace!(
-            "memory: browser {} MB in {} processes, free {} MB; tabs {}",
-            self.usage.bytes >> 20,
-            self.usage.processes,
-            sys.free_bytes >> 20,
-            self.tabs
-                .iter()
-                .map(|t| format!("{}:{:?}:{}MB", t.id, t.residency(), t.bytes >> 20))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        self.apply_policy(Some(MemoryState {
-            browser_bytes: self.usage.bytes,
-            system_free_bytes: sys.free_bytes,
-        }));
-        // Per-tab sizes for the next round's policy: the answer comes back asynchronously.
-        if let Some(env) = &self.env {
-            webview::engine_processes(env, |processes| post(Event::EngineProcesses(processes)));
-        }
-        // Every message is a one-off notice ("bookmark added", "private tab: …"); left up, it
-        // goes on describing a tab or an action that is long gone.
-        if !self.status_message.is_empty()
-            && self.now_ms().saturating_sub(self.status_message_ms) > 8_000
-        {
-            self.status_message.clear();
-        }
-        self.refresh_status();
-        // The choice is made in Windows' Settings, so the page catches up when the user comes back.
-        if self.page() == Page::Settings {
-            self.ui.set_default_browser(platform::is_default_browser());
-        }
-
-        let now = self.now_ms();
-        if now.saturating_sub(self.last_save_ms) > 30_000 {
-            self.bookmarks.save_if_dirty();
-            self.history.save_if_dirty();
-            self.zoom.save_if_dirty();
-            if self.session_dirty {
-                self.save_session();
-            }
-            self.last_save_ms = now;
         }
     }
 
@@ -3212,7 +3986,7 @@ impl App {
         if blocked > 0 {
             status.push_str(&format!(", {blocked} blocked"));
         }
-        if !self.status_message.is_empty() {
+        if !self.status_message.is_empty() && self.status_window == self.win {
             status.push_str(" - ");
             status.push_str(&self.status_message);
         }
@@ -3278,7 +4052,7 @@ impl App {
             .folder_entries("")
             .iter()
             .any(|e| matches!(e, FolderEntry::Folder(p, _) if p == OTHER_FOLDER));
-        self.ui.set_other_folder(if other {
+        self.set_other_folder(if other {
             OTHER_FOLDER.into()
         } else {
             SharedString::new()
@@ -3388,7 +4162,7 @@ impl App {
             tab.id,
             idx != self.active && tab.view.is_some() && !tab.creating,
         );
-        let agent_count = self.tabs.iter().filter(|t| t.agent).count();
+        let agent_count = self.all_tabs().filter(|t| t.agent).count();
         // The size the measurement put on this tab, so the user can see what releasing it buys.
         let release = match (tab.bytes >> 20, tab.unsaved) {
             (0, false) => "Discard Tab".to_string(),
@@ -3410,6 +4184,11 @@ impl App {
             MenuItem::Separator,
             MenuItem::entry(4, "Move Left"),
             MenuItem::entry(5, "Move Right"),
+            if self.tabs.len() > 1 {
+                MenuItem::entry(14, "Move to New Window")
+            } else {
+                MenuItem::disabled("Move to New Window")
+            },
             MenuItem::Separator,
             MenuItem::entry(6, "Close Tab"),
             if self.tabs.len() > 1 {
@@ -3458,25 +4237,39 @@ impl App {
                 let closed = self.close_agent_tabs();
                 self.set_status(&format!("Closed {closed} agent tab(s)"));
             }
+            14 if self.tabs.len() > 1 => self.move_to_new_window(idx, None),
             _ => {}
         }
     }
 
+    /// Closes the agent tabs of every window; a window left with nothing closes too.
     fn close_agent_tabs(&mut self) -> usize {
-        let ids: Vec<TabId> = self.tabs.iter().filter(|t| t.agent).map(|t| t.id).collect();
-        if ids.is_empty() {
-            return 0;
-        }
-        // Never quit the browser if every open tab is an agent tab; leave a blank tab open instead.
-        if ids.len() >= self.tabs.len() {
-            self.push_tab(String::new(), String::new());
-        }
+        let home = self.win;
         let mut closed = 0;
-        for id in ids {
-            if let Some(i) = self.index_of(id) {
-                self.close_tab(i);
-                closed += 1;
+        for win in self.window_ids() {
+            if !self.enter(win) {
+                continue;
             }
+            let ids: Vec<TabId> = self.tabs.iter().filter(|t| t.agent).map(|t| t.id).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            // Never quit the browser if every open tab is an agent tab; leave a blank tab open
+            // instead.
+            if ids.len() >= self.tabs.len() && self.parked.is_empty() {
+                self.push_tab(String::new(), String::new());
+            }
+            for id in ids {
+                if let Some(i) = self.index_of(id) {
+                    self.close_tab(i);
+                    closed += 1;
+                }
+            }
+        }
+        // That window may have closed with its tabs: then the one the user is in now.
+        if !self.enter(home) {
+            let focused = self.focused;
+            self.enter(focused);
         }
         closed
     }
@@ -3566,7 +4359,20 @@ impl App {
             return;
         };
         let (title, url, folder) = (b.title.clone(), b.url.clone(), b.folder.clone());
+        // The editor belongs to the window it opens over: Windows keeps an owned window above its
+        // own owner only, so one made over another window could open behind this one.
+        if self.editor_owner != Some(hwnd) {
+            // Left open over another window: that edit is dropped, and its window works again.
+            if self.editing_bookmark.take().is_some() {
+                if let Some(owner) = self.editor_owner {
+                    win::set_enabled(owner, true);
+                }
+            }
+            self.bookmark_editor = None;
+        }
         if self.bookmark_editor.is_none() {
+            win::own_later_windows(hwnd);
+            self.editor_owner = Some(hwnd);
             let editor = match BookmarkEditor::new() {
                 Ok(editor) => editor,
                 Err(e) => {
@@ -3574,12 +4380,16 @@ impl App {
                     return;
                 }
             };
-            let action = |a: EditorAction| move || post(Event::Ui(UiEvent::BookmarkEditor(a)));
+            let action =
+                |a: EditorAction| move || post(Event::Ui(ANY_WINDOW, UiEvent::BookmarkEditor(a)));
             editor.on_save(action(EditorAction::Save));
             editor.on_cancel(action(EditorAction::Cancel));
             editor.on_remove(action(EditorAction::Remove));
             editor.window().on_close_requested(|| {
-                post(Event::Ui(UiEvent::BookmarkEditor(EditorAction::Cancel)));
+                post(Event::Ui(
+                    ANY_WINDOW,
+                    UiEvent::BookmarkEditor(EditorAction::Cancel),
+                ));
                 slint::CloseRequestResponse::KeepWindowShown
             });
             self.bookmark_editor = Some(editor);
@@ -3616,6 +4426,7 @@ impl App {
         win::set_enabled(hwnd, false);
         editor.invoke_begin();
         self.editing_bookmark = Some((idx, url));
+        self.editor_window = self.win;
     }
 
     fn on_bookmark_editor(&mut self, action: EditorAction) {
@@ -3816,7 +4627,7 @@ impl App {
             .collect();
         self.models.import_profiles.set_vec(rows);
         if self.import_profiles.is_empty() {
-            self.ui.set_import_message("".into());
+            self.set_import_message("".into());
         }
     }
 
@@ -3830,8 +4641,7 @@ impl App {
             .filter(|&i| i < self.import_profiles.len())
             .collect();
         if selected.is_empty() {
-            self.ui
-                .set_import_message("Select at least one profile first.".into());
+            self.set_import_message("Select at least one profile first.".into());
             return;
         }
         let what = import::Selection {
@@ -3890,7 +4700,7 @@ impl App {
             msg.push('\n');
             msg.push_str(&errors.join("\n"));
         }
-        self.ui.set_import_message(msg.into());
+        self.set_import_message(msg.into());
     }
 
     fn import_passwords_csv(&mut self) {
@@ -3905,7 +4715,7 @@ impl App {
                 let mut pending = import::PendingImport::load(&pending_path);
                 pending.add_csv(path);
                 let _ = pending.save(&pending_path);
-                self.ui.set_import_message(
+                self.set_import_message(
                     format!(
                         "Queued {} passwords. Restart Tachyon to finish importing.",
                         logins.len()
@@ -3913,9 +4723,7 @@ impl App {
                     .into(),
                 );
             }
-            Err(e) => self
-                .ui
-                .set_import_message(format!("Could not read CSV: {e}").into()),
+            Err(e) => self.set_import_message(format!("Could not read CSV: {e}").into()),
         }
     }
 
@@ -3926,7 +4734,7 @@ impl App {
     /// while it runs, but copying it works). Passwords stay encrypted until one is revealed.
     fn load_passwords(&mut self) {
         self.password_query.clear();
-        self.ui.set_passwords_message(SharedString::new());
+        self.set_passwords_message(SharedString::new());
         let login_data = login_data_path(&self.paths);
         self.saved_logins = if login_data.is_file() {
             let scratch = self.paths.root.join("passwords-tmp");
@@ -3938,7 +4746,7 @@ impl App {
                 Ok(logins) => logins,
                 Err(e) => {
                     log!("cannot read saved passwords: {e}");
-                    self.ui.set_passwords_message(
+                    self.set_passwords_message(
                         "Could not read password database. Try again shortly.".into(),
                     );
                     Vec::new()
@@ -4033,12 +4841,17 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // MCP tool calls (run on the UI thread; see `mcp_dispatch`)
 
-    /// Resolves an optional tab id to an index, defaulting to the active tab.
-    fn mcp_tab_index(&self, tab: Option<TabId>) -> Result<usize, String> {
+    /// Resolves an optional tab id to an index, defaulting to the active tab, and takes up the
+    /// tab's window.
+    fn mcp_tab_index(&mut self, tab: Option<TabId>) -> Result<usize, String> {
         match tab {
-            Some(id) => self
-                .index_of(id)
-                .ok_or_else(|| format!("Tab {id} not found")),
+            Some(id) => {
+                if let Some(win) = self.window_of_tab(id) {
+                    self.enter(win);
+                }
+                self.index_of(id)
+                    .ok_or_else(|| format!("Tab {id} not found"))
+            }
             None => (!self.tabs.is_empty())
                 .then_some(self.active)
                 .ok_or_else(|| "No open tabs".to_string()),
@@ -4069,19 +4882,26 @@ impl App {
         };
         match call {
             Call::ListTabs => {
-                let tabs: Vec<serde_json::Value> = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        serde_json::json!({
-                            "tab_id": t.id,
-                            "title": t.title,
-                            "url": t.url,
-                            "active": i == self.active,
-                            "pinned": t.pinned,
-                            "agent": t.agent,
-                            "loaded": t.view.is_some(),
+                // Every window's tabs, oldest window first; "active" is the tab its window shows.
+                let mut windows: Vec<(WinId, &Vec<Tab>, usize)> =
+                    std::iter::once((self.win, &self.tabs, self.active))
+                        .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active)))
+                        .collect();
+                windows.sort_by_key(|w| w.0);
+                let tabs: Vec<serde_json::Value> = windows
+                    .into_iter()
+                    .flat_map(|(win, tabs, active)| {
+                        tabs.iter().enumerate().map(move |(i, t)| {
+                            serde_json::json!({
+                                "tab_id": t.id,
+                                "title": t.title,
+                                "url": t.url,
+                                "active": i == active,
+                                "window": win,
+                                "pinned": t.pinned,
+                                "agent": t.agent,
+                                "loaded": t.view.is_some(),
+                            })
                         })
                     })
                     .collect();
@@ -4108,12 +4928,12 @@ impl App {
                     Ok(serde_json::json!({ "tab_id": id, "agent": true })),
                 );
             }
-            Call::CloseTab { tab } => match self.index_of(tab) {
-                Some(idx) => {
+            Call::CloseTab { tab } => match self.mcp_tab_index(Some(tab)) {
+                Ok(idx) => {
                     self.close_tab(idx);
                     reply(&answer, Ok(serde_json::json!({ "closed": tab })));
                 }
-                None => reply(&answer, Err(format!("Tab {tab} not found"))),
+                Err(e) => reply(&answer, Err(e)),
             },
             Call::CloseAgentTabs => {
                 let closed = self.close_agent_tabs();
@@ -4123,24 +4943,24 @@ impl App {
                 self.record_cdp_port();
                 let port = self.active_cdp_port();
                 let ws = self.active_cdp_ws();
-                let agent_tabs = self.tabs.iter().filter(|t| t.agent).count();
+                let agent_tabs = self.all_tabs().filter(|t| t.agent).count();
                 reply(
                     &answer,
                     Ok(serde_json::json!({
                         "ok": true,
                         "cdp_port": port,
                         "cdp_ws": ws,
-                        "tabs": self.tabs.len(),
+                        "tabs": self.all_tabs().count(),
                         "agent_tabs": agent_tabs,
                     })),
                 );
             }
-            Call::ActivateTab { tab } => match self.index_of(tab) {
-                Some(idx) => {
+            Call::ActivateTab { tab } => match self.mcp_tab_index(Some(tab)) {
+                Ok(idx) => {
                     self.activate(idx);
                     reply(&answer, Ok(serde_json::json!({ "active": tab })));
                 }
-                None => reply(&answer, Err(format!("Tab {tab} not found"))),
+                Err(e) => reply(&answer, Err(e)),
             },
             Call::Navigate { tab, url } => {
                 let Some(url) =
@@ -4192,7 +5012,7 @@ impl App {
             Call::Screenshot { tab } => {
                 // CapturePreview never completes for a hidden WebView, which would leave the
                 // caller hanging until the MCP timeout; say so up front instead.
-                let shown = |idx: usize| {
+                let idx = self.mcp_tab_index(tab).and_then(|idx| {
                     if idx == self.active && self.web_shown() {
                         Ok(idx)
                     } else {
@@ -4201,12 +5021,8 @@ impl App {
                                 .to_string(),
                         )
                     }
-                };
-                match self
-                    .mcp_tab_index(tab)
-                    .and_then(shown)
-                    .and_then(|idx| self.mcp_live_view(idx))
-                {
+                });
+                match idx.and_then(|idx| self.mcp_live_view(idx)) {
                     Ok(view) => view.capture_png(move |result| {
                         let _ = answer.send(result.map(|png| {
                             use base64::Engine;
@@ -4303,8 +5119,9 @@ impl App {
                 return;
             }
         };
-        let started = webview::create_controller(&env, hwnd, false, |result| {
-            post(Event::DevtoolsViewCreated(result))
+        let win = self.win;
+        let started = webview::create_controller(&env, hwnd, false, move |result| {
+            post(Event::DevtoolsViewCreated(win, result))
         });
         if let Err(e) = started {
             log!("devtools controller failed: {e}");
@@ -4467,7 +5284,8 @@ impl App {
         }
         self.cfg.devtools_dock = dock;
         let _ = self.cfg.save(&self.paths.config());
-        self.ui.set_settings(self.settings_data());
+        let settings = self.settings_data();
+        self.each_ui(|ui| ui.set_settings(settings.clone()));
         self.layout_views();
     }
 
