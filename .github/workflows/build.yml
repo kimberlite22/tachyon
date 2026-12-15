@@ -40,7 +40,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/tachyon.exe dist/tachyon.exe
-          Copy-Item README.md dist/README.md
+          if (Test-Path README.md) { Copy-Item README.md dist/README.md }
           Copy-Item LICENSE dist/LICENSE
           $hash = (Get-FileHash -Algorithm SHA256 dist/tachyon.exe).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), "$hash  tachyon.exe`n", [Text.UTF8Encoding]::new($false))
