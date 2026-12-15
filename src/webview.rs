@@ -381,6 +381,7 @@ pub fn create_controller(
     env: &ICoreWebView2Environment,
     parent: HWND,
     private: bool,
+    account: u64,
     done: impl FnOnce(Result<ICoreWebView2Controller, String>) + 'static,
 ) -> Result<(), String> {
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -394,24 +395,91 @@ pub fn create_controller(
         },
     ));
     unsafe {
-        // A private tab gets a controller whose profile is in-memory: no cookies, cache or history
-        // survive it. Needs ICoreWebView2Environment10; older runtimes simply get a normal tab.
-        if private {
+        // Never fall back to the default login if the requested profile is unavailable.
+        if private || account != 0 {
             if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
                 let options = env10
                     .CreateCoreWebView2ControllerOptions()
                     .map_err(|e| hresult_message(&e))?;
-                options
-                    .SetIsInPrivateModeEnabled(true)
-                    .map_err(|e| hresult_message(&e))?;
+                if private {
+                    options.SetIsInPrivateModeEnabled(true)
+                } else {
+                    options.SetProfileName(&HSTRING::from(account_profile_name(account)))
+                }
+                .map_err(|e| hresult_message(&e))?;
                 return env10
                     .CreateCoreWebView2ControllerWithOptions(parent, &options, &handler)
                     .map_err(|e| hresult_message(&e));
             }
-            return Err("This WebView2 Runtime version does not support private mode".into());
+            return Err("This WebView2 Runtime does not support separate profiles".into());
         }
         env.CreateCoreWebView2Controller(parent, &handler)
             .map_err(|e| hresult_message(&e))
+    }
+}
+
+fn account_profile_name(id: u64) -> String {
+    format!("TachyonRoblox{id:016x}")
+}
+
+#[test]
+fn account_controllers_reopen_their_own_persistent_profile() {
+    use std::sync::mpsc::channel;
+    use webview2_com::wait_with_pump;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    // Exercise the runtime with a hidden parent and empty browser data. No network or Roblox login.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            windows::core::w!("STATIC"),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            320,
+            240,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("tachyon-webview-{}", std::process::id()));
+        let (tx, rx) = channel();
+        create_environment(&dir, String::new(), move |env| tx.send(env).unwrap()).unwrap();
+        let env = wait_with_pump(rx).unwrap().unwrap();
+        let open = |id| {
+            let (tx, rx) = channel();
+            create_controller(&env, hwnd, false, id, move |v| tx.send(v).unwrap()).unwrap();
+            let controller = wait_with_pump(rx).unwrap().unwrap();
+            let core = controller.CoreWebView2().unwrap();
+            let view = WebView { controller, core };
+            let profile = view.profile().unwrap();
+            let mut path = PWSTR::null();
+            let mut private = BOOL::default();
+            profile.ProfilePath(&mut path).unwrap();
+            profile.IsInPrivateModeEnabled(&mut private).unwrap();
+            assert!(!private.as_bool());
+            (view, take_pwstr(path))
+        };
+        let (default, ordinary) = open(0);
+        assert!(default.remove_account_profile(7).is_err());
+        let (first, original) = open(7);
+        assert_ne!(original, ordinary);
+        drop(first);
+        let (second, other) = open(8);
+        assert_ne!(other, original);
+        assert_ne!(other, ordinary);
+        let (again, restored) = open(7);
+        assert_eq!(restored, original);
+        assert!(second.remove_account_profile(7).is_err());
+        again.remove_account_profile(7).unwrap();
+        drop((again, second, default, env));
+        DestroyWindow(hwnd).unwrap();
+        CoUninitialize();
     }
 }
 
@@ -971,6 +1039,24 @@ impl WebView {
     pub fn profile(&self) -> Option<ICoreWebView2Profile7> {
         let wv13 = self.core.cast::<ICoreWebView2_13>().ok()?;
         unsafe { wv13.Profile().ok()?.cast::<ICoreWebView2Profile7>().ok() }
+    }
+
+    pub fn remove_account_profile(&self, id: u64) -> Result<(), String> {
+        let profile = self
+            .profile()
+            .ok_or("Profile unavailable")?
+            .cast::<ICoreWebView2Profile8>()
+            .map_err(|e| hresult_message(&e))?;
+        unsafe {
+            let mut name = PWSTR::null();
+            profile
+                .ProfileName(&mut name)
+                .map_err(|e| hresult_message(&e))?;
+            if id == 0 || !take_pwstr(name).eq_ignore_ascii_case(&account_profile_name(id)) {
+                return Err("The active profile does not match this account".into());
+            }
+            profile.Delete().map_err(|e| hresult_message(&e))
+        }
     }
 
     /// Logs what the page reports about itself (see [`devtools::page_error`]) at debug level.

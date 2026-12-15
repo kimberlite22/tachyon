@@ -216,6 +216,67 @@ fn setup() -> (Headless, Option<PathBuf>) {
 }
 
 #[test]
+fn roblox_picker_selects_a_login_in_place() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let url = "https://www.roblox.com/home";
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Home - Roblox".into(),
+        url: url.into(),
+        page: Page::Web,
+        ..Default::default()
+    }])));
+    ui.set_page(Page::Web);
+    ui.set_address(url.into());
+    ui.set_show_accounts(true);
+    ui.set_accounts_open(true);
+    let rows = [
+        "PineGrove",
+        "AmberFox",
+        "Orchard_2",
+        "MapleLeaf",
+        "BlueLantern",
+        "RedPanda",
+        "RockPool",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, name)| RobloxAccount {
+        label: format!("@{name}").into(),
+        key: i.to_string().into(),
+        current: i == 1,
+    })
+    .collect::<Vec<_>>();
+    ui.set_account_rows(ModelRc::new(VecModel::from(rows.clone())));
+    let selected = Rc::new(RefCell::new(SharedString::new()));
+    ui.on_switch_account({
+        let selected = selected.clone();
+        move |key| *selected.borrow_mut() = key
+    });
+    let closed = Rc::new(Cell::new(false));
+    ui.on_close_accounts({
+        let closed = closed.clone();
+        move || closed.set(true)
+    });
+    ui.show().unwrap();
+    ui.invoke_focus_account_search();
+    let render = || draw(&window, 1.0, (960., 620.));
+    render();
+    render().save(dump.as_deref(), "roblox-accounts");
+    // The third row is below the title and search field in the centered card.
+    press(&window, 430., 330.);
+    assert_eq!(selected.borrow().as_str(), "2");
+    ui.set_account_rows(ModelRc::new(VecModel::from(vec![rows[6].clone()])));
+    ui.invoke_focus_account_search();
+    draw(&window, 1.0, (520., 360.)).save(dump.as_deref(), "roblox-small");
+    key(&window, Key::Return);
+    assert_eq!(selected.borrow().as_str(), "6");
+    key(&window, Key::Escape);
+    assert!(closed.get());
+}
+
+#[test]
 fn tab_landing_slot_and_tear_off() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();
