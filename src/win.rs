@@ -17,9 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW,
     SetWindowPos, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
     SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WA_INACTIVE,
-    WM_ACTIVATE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETICON,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_XBUTTONDOWN, WS_CLIPCHILDREN,
+    WM_ACTIVATE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
+    WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_XBUTTONDOWN,
+    WS_CLIPCHILDREN,
 };
 
 use crate::logging::trace;
@@ -44,24 +45,36 @@ pub fn reduced_motion() -> bool {
 }
 
 thread_local! {
-    /// Controller of the visible tab, so window moves can be forwarded without touching app state.
-    static ACTIVE_CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
-    /// The web page window that had keyboard focus when ours was deactivated.
-    static PAGE_FOCUS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Each browser window's visible tab, so window moves can be forwarded without touching app
+    /// state.
+    static ACTIVE_CONTROLLERS: RefCell<Vec<(HWND, ICoreWebView2Controller)>> =
+        const { RefCell::new(Vec::new()) };
+    /// For each browser window, the web page window that had keyboard focus when it was
+    /// deactivated.
+    static PAGE_FOCUS: RefCell<Vec<(HWND, HWND)>> = const { RefCell::new(Vec::new()) };
     /// Whether the last mouse press in a web page asks for a background tab (middle, or left with
     /// Ctrl), and when it happened.
     static PAGE_PRESS: Cell<Option<(bool, Instant)>> = const { Cell::new(None) };
-    /// Owner for every window Slint creates once the main window is up; see `own_later_windows`.
+    /// Owner for the windows Slint creates (dialogs); see `own_later_windows`.
     static DIALOG_OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
+    /// Browser windows shown but not created yet: they get no owner.
+    static UNOWNED_PENDING: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Picks Slint's winit backend with a hook that lets `own_later_windows` hand windows their owner.
 pub fn select_backend() -> Result<(), slint::PlatformError> {
     use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
     slint::BackendSelector::new()
-        .with_winit_window_attributes_hook(|attributes| match DIALOG_OWNER.get() {
-            Some(owner) => attributes.with_owner_window(owner.0 as isize),
-            None => attributes,
+        .with_winit_window_attributes_hook(|attributes| {
+            let unowned = UNOWNED_PENDING.get();
+            if unowned > 0 {
+                UNOWNED_PENDING.set(unowned - 1);
+                return attributes;
+            }
+            match DIALOG_OWNER.get() {
+                Some(owner) => attributes.with_owner_window(owner.0 as isize),
+                None => attributes,
+            }
         })
         .select()
 }
@@ -69,14 +82,62 @@ pub fn select_backend() -> Result<(), slint::PlatformError> {
 /// Makes every window Slint creates from now on owned by `owner`, as a modal dialog is: above it,
 /// no taskbar button of its own, and minimized with it. Winit only does this for a window created
 /// owned; given an owner afterwards, it puts WS_EX_APPWINDOW back each time the window is shown.
-/// It is set once rather than around `show()` because Slint creates the window later, on the
+/// It is set ahead rather than around `show()` because Slint creates the window later, on the
 /// event loop.
 pub fn own_later_windows(owner: HWND) {
     DIALOG_OWNER.set(Some(owner));
 }
 
-pub fn set_active_controller(controller: Option<ICoreWebView2Controller>) {
-    ACTIVE_CONTROLLER.with(|c| *c.borrow_mut() = controller);
+/// The owner `own_later_windows` set, if any.
+pub fn dialog_owner() -> Option<HWND> {
+    DIALOG_OWNER.get()
+}
+
+/// The next window Slint creates is another browser window, which belongs to no other. Call
+/// with its first `show()`: Slint makes the native window on its next turn, when this is used up.
+/// A dialog shown for the first time in that same turn could take its place; the browser never
+/// does both at once (dialogs and new windows come from separate user actions).
+pub fn leave_next_window_unowned() {
+    UNOWNED_PENDING.set(UNOWNED_PENDING.get() + 1);
+}
+
+/// Records the tab `hwnd` shows, whose page must hear when that window moves.
+pub fn set_active_controller(hwnd: HWND, controller: Option<ICoreWebView2Controller>) {
+    ACTIVE_CONTROLLERS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|(h, _)| *h != hwnd);
+        if let Some(controller) = controller {
+            c.push((hwnd, controller));
+        }
+    });
+}
+
+/// Drops what this module remembers about a browser window that is closing.
+pub fn forget_window(hwnd: HWND) {
+    set_active_controller(hwnd, None);
+    PAGE_FOCUS.with(|f| f.borrow_mut().retain(|(h, _)| *h != hwnd));
+    if DIALOG_OWNER.get() == Some(hwnd) {
+        DIALOG_OWNER.set(None);
+    }
+}
+
+fn page_focus(hwnd: HWND) -> HWND {
+    PAGE_FOCUS.with(|f| {
+        f.borrow()
+            .iter()
+            .find(|(h, _)| *h == hwnd)
+            .map_or(HWND::default(), |(_, page)| *page)
+    })
+}
+
+fn set_page_focus(hwnd: HWND, page: HWND) {
+    PAGE_FOCUS.with(|f| {
+        let mut f = f.borrow_mut();
+        f.retain(|(h, _)| *h != hwnd);
+        if !page.is_invalid() {
+            f.push((hwnd, page));
+        }
+    });
 }
 
 pub fn hwnd_of(window: &slint::Window) -> Option<HWND> {
@@ -187,21 +248,24 @@ unsafe extern "system" fn subclass_proc(
         // WebView2 positions its own popups (<select> lists, context menus) relative to the
         // parent window, so it must hear about moves.
         WM_MOVE | WM_MOVING => {
-            ACTIVE_CONTROLLER.with(|c| {
+            ACTIVE_CONTROLLERS.with(|c| {
                 if let Ok(c) = c.try_borrow() {
-                    if let Some(controller) = c.as_ref() {
+                    if let Some((_, controller)) = c.iter().find(|(h, _)| *h == hwnd) {
                         let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
                     }
                 }
             });
         }
+        // A window drag ended: a window that a tab drag was carrying may have been dropped on
+        // another window's tab strip.
+        WM_EXITSIZEMOVE => crate::app::post(crate::app::Event::MoveEnded(hwnd)),
         // Windows wants a part of the window painted that something covered, usually a WebView
         // that just moved away. Slint only redraws what it changed itself, so whatever it drew
         // under that WebView never reached the screen: have it draw everything again. winit's
         // own redraw requests carry no update region, so this doesn't feed on itself.
         WM_PAINT => unsafe {
             if GetUpdateRect(hwnd, None, false).as_bool() {
-                crate::app::post(crate::app::Event::RepaintAll);
+                crate::app::post(crate::app::Event::RepaintAll(hwnd));
             }
         },
         // Restoring or resizing can leave the software-rendered chrome stale next to the native
@@ -218,7 +282,7 @@ unsafe extern "system" fn subclass_proc(
         // a tab (middle) would leave the page unable to type into. Like Chrome, those keep the
         // focus where it is; the address bar's own menu takes it itself.
         WM_LBUTTONDOWN => unsafe {
-            PAGE_FOCUS.set(HWND::default());
+            set_page_focus(hwnd, HWND::default());
             if GetFocus() != hwnd {
                 let _ = SetFocus(Some(hwnd));
             }
@@ -244,12 +308,18 @@ unsafe extern "system" fn subclass_proc(
         WM_ACTIVATE => unsafe {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let focus = GetFocus();
-                PAGE_FOCUS.set(if IsChild(hwnd, focus).as_bool() {
-                    focus
-                } else {
-                    HWND::default()
-                });
+                set_page_focus(
+                    hwnd,
+                    if IsChild(hwnd, focus).as_bool() {
+                        focus
+                    } else {
+                        HWND::default()
+                    },
+                );
             } else {
+                // Which window the user is in: where new tabs, links from other apps and agent
+                // tabs open.
+                crate::app::post(crate::app::Event::WindowActivated(hwnd));
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                 restore_page_focus(hwnd);
                 return result;
@@ -345,7 +415,7 @@ pub fn page_background_click() -> bool {
 
 /// Moves keyboard focus from the web page back to the Slint window.
 pub fn focus_main_window(hwnd: HWND) {
-    PAGE_FOCUS.set(HWND::default());
+    set_page_focus(hwnd, HWND::default());
     unsafe {
         if GetFocus() != hwnd {
             let _ = SetFocus(Some(hwnd));
@@ -359,7 +429,7 @@ pub fn focus_main_window(hwnd: HWND) {
 /// back after activation.
 pub fn restore_page_focus(hwnd: HWND) {
     unsafe {
-        let page = PAGE_FOCUS.get();
+        let page = page_focus(hwnd);
         if GetFocus() == hwnd && IsChild(hwnd, page).as_bool() && IsWindowVisible(page).as_bool() {
             let _ = SetFocus(Some(page));
         }
@@ -399,4 +469,75 @@ pub fn shell_open(path: &std::path::Path) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+/// The mouse pointer, in screen pixels.
+pub fn cursor_pos() -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+/// Whether the primary mouse button is held right now (a drag still going on).
+pub fn primary_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    unsafe {
+        let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        GetAsyncKeyState(key.0 as i32) < 0
+    }
+}
+
+/// The client area's top-left corner on screen and its width, in pixels.
+pub fn client_origin_and_width(hwnd: HWND) -> ((i32, i32), i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let (mut origin, mut rect) = (POINT::default(), RECT::default());
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut origin);
+        let _ = GetClientRect(hwnd, &mut rect);
+    }
+    ((origin.x, origin.y), rect.right - rect.left)
+}
+
+/// The window of `ours` the user sees at `pt`, looking below `above` in the z-order: another
+/// app's window in between hides ours, and a minimized one is not there.
+pub fn our_window_at(pt: (i32, i32), above: HWND, ours: &[HWND]) -> Option<HWND> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowRect, IsIconic, GW_HWNDNEXT,
+    };
+    let mut next = unsafe { GetWindow(above, GW_HWNDNEXT) };
+    while let Ok(hwnd) = next {
+        if hwnd.is_invalid() {
+            break;
+        }
+        unsafe {
+            let mut cloaked = 0u32;
+            let _ =
+                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            let inside =
+                pt.0 >= rect.left && pt.0 < rect.right && pt.1 >= rect.top && pt.1 < rect.bottom;
+            if IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && cloaked == 0
+                && inside
+            {
+                return ours.contains(&hwnd).then_some(hwnd);
+            }
+            next = GetWindow(hwnd, GW_HWNDNEXT);
+        }
+    }
+    None
 }

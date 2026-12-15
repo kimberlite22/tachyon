@@ -347,10 +347,10 @@ component TabItem inherits Rectangle {
     // The divider at the right end of the slot (hidden next to the active or hovered tab).
     in property <bool> separator;
     out property <bool> hovered: touch.has-hover;
-    // The left button went down / moved / came up; x is the pointer's, in window coordinates, so
+    // The left button went down / moved / came up; (x, y) is the pointer, in window coordinates, so
     // it does not shift while the tab itself is being dragged along.
-    callback pressed(length);
-    callback dragged(length);
+    callback pressed(length, length);
+    callback dragged(length, length);
     // The button came up (true), or the press was lost and the drag is off (false).
     callback released(bool);
     callback close;
@@ -420,7 +420,7 @@ component TabItem inherits Rectangle {
     touch := TouchArea {
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                root.pressed(self.absolute-position.x + self.mouse-x);
+                root.pressed(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                 root.released(true);
             } else if (e.kind == PointerEventKind.cancel) {
@@ -433,7 +433,7 @@ component TabItem inherits Rectangle {
         }
         moved => {
             if (self.pressed) {
-                root.dragged(self.absolute-position.x + self.mouse-x);
+                root.dragged(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
 
@@ -1746,6 +1746,9 @@ export component AppWindow inherits Window {
     callback select-tab(int);
     // A tab was dragged from one slot to another; Rust answers with end-tab-drag().
     callback move-tab(int, int);
+    // A tab was dragged out of the strip, to become a window of its own (or, the window's only
+    // tab, to carry its window along): where the pointer holds the tab, from its top-left corner.
+    callback tear-off-tab(int, length, length);
     callback close-tab(int);
     callback tab-context-menu(int);
     callback toggle-tab-mute(int);
@@ -1816,6 +1819,15 @@ export component AppWindow inherits Window {
     public function end-tab-drag() {
         tab-strip.drag-index = -1;
         tab-strip.drag-dx = 0;
+    }
+
+    // Where a tab dropped at x (window coordinates) goes in the strip: the gap nearest to it
+    // within its group, pinned tabs first.
+    public function tab-drop-index(x: length, pinned: bool) -> int {
+        if (pinned) {
+            return clamp(Math.round((x - tab-strip.start) / tab-strip.pin-w), 0, root.pinned-count);
+        }
+        return clamp(root.pinned-count + Math.round((x - tab-strip.tab-x(root.pinned-count)) / tab-strip.normal-w), root.pinned-count, root.tabs.length);
     }
 
     public function focus-address() {
@@ -2060,6 +2072,12 @@ export component AppWindow inherits Window {
                 property <int> drag-index: -1;
                 property <length> drag-start;
                 property <length> drag-dx;
+                // Where the pointer took hold of the dragged tab, from the tab's top-left corner.
+                property <length> grab-x;
+                property <length> grab-y;
+                // Pulled this far above or below the strip, a tab comes off into a window of its
+                // own, as in Chrome. A window's only tab carries the window along right away.
+                property <length> tear-distance: 24px;
                 // A few pixels of slack, so a click that wobbles stays a click.
                 property <bool> dragging: self.drag-index >= 0 && Math.abs(self.drag-dx) > 6px;
                 property <int> group-first: self.drag-index < root.pinned-count ? 0 : root.pinned-count;
@@ -2100,15 +2118,23 @@ export component AppWindow inherits Window {
                             tab-strip.hover-index = -1;
                         }
                     }
-                    pressed(px) => {
+                    pressed(px, py) => {
                         tab-strip.drag-index = i;
                         tab-strip.drag-start = px;
                         tab-strip.drag-dx = 0;
+                        tab-strip.grab-x = px - self.x;
+                        tab-strip.grab-y = py - self.y;
                         root.select-tab(i);
                     }
-                    dragged(px) => {
+                    dragged(px, py) => {
                         if (tab-strip.drag-index == i) {
                             tab-strip.drag-dx = px - tab-strip.drag-start;
+                            if (root.tabs.length == 1
+                                ? Math.abs(px - tab-strip.drag-start) > 6px || Math.abs(py - tab-strip.grab-y - self.y) > 6px
+                                : py < -tab-strip.tear-distance || py > tab-strip.height + tab-strip.tear-distance) {
+                                root.end-tab-drag();
+                                root.tear-off-tab(i, tab-strip.grab-x, tab-strip.grab-y);
+                            }
                         }
                     }
                     released(commit) => {

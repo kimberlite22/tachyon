@@ -812,6 +812,13 @@ impl WebView {
         }
     }
 
+    /// Moves the page into another browser window, live: nothing reloads.
+    pub fn set_parent(&self, hwnd: HWND) {
+        unsafe {
+            let _ = self.controller.SetParentWindow(hwnd);
+        }
+    }
+
     pub fn focus(&self) {
         unsafe {
             let _ = self

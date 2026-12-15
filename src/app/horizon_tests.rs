@@ -50,7 +50,7 @@ impl Screen {
         }))
         .expect("one platform per test thread");
         let ui = AppWindow::new().unwrap();
-        wire_callbacks(&ui);
+        wire_callbacks(&ui, FIRST_WINDOW);
         ui.set_settings(SettingsData {
             minimal_new_tab: true,
             home_animation,

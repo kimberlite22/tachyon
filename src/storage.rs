@@ -538,6 +538,18 @@ pub struct Session {
     pub active: usize,
     #[serde(default)]
     pub window: Option<WindowState>,
+    /// The browser windows besides the first, in the order they were opened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SessionWindow>,
+}
+
+/// One more browser window: its tabs, the one in front, and its size.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionWindow {
+    pub tabs: Vec<SessionTab>,
+    pub active: usize,
+    #[serde(default)]
+    pub window: Option<WindowState>,
 }
 
 impl Session {
@@ -825,10 +837,38 @@ mod tests {
                 height: 600.0,
                 maximized: true,
             }),
+            windows: vec![SessionWindow {
+                tabs: vec![SessionTab {
+                    url: "https://b.com".into(),
+                    title: "B".into(),
+                    pinned: false,
+                }],
+                active: 0,
+                window: None,
+            }],
         };
         s.save(&dir.join("s.json"));
         assert_eq!(Session::load(&dir.join("s.json")), s);
         assert_eq!(Session::load(&dir.join("missing.json")), Session::default());
+    }
+
+    #[test]
+    fn single_window_sessions_still_load() {
+        let dir = temp_dir("session-v1");
+        let path = dir.join("s.json");
+        std::fs::write(
+            &path,
+            r#"{"tabs":[{"url":"https://a.com","title":"A"}],"active":0}"#,
+        )
+        .unwrap();
+        let s = Session::load(&path);
+        assert_eq!(s.tabs.len(), 1);
+        assert!(s.windows.is_empty());
+        s.save(&path);
+        assert!(
+            !std::fs::read_to_string(&path).unwrap().contains("windows"),
+            "one window writes the old shape"
+        );
     }
 
     #[test]
