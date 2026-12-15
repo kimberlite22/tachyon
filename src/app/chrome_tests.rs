@@ -267,7 +267,7 @@ fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
     // A browser window on the new tab page, a second tab and a few bookmarks beside it.
     let ui = AppWindow::new().unwrap();
     let browser = windows.borrow().last().unwrap().clone();
-    wire_callbacks(&ui, FIRST_WINDOW);
+    wire_callbacks(&ui, FIRST_WINDOW, &Horizon::default());
     let opened = Rc::new(Cell::new(None));
     ui.on_main_menu({
         let opened = opened.clone();

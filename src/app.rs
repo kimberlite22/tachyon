@@ -24,6 +24,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use crate::adblock::Blocklist;
 use crate::config::{Config, DevtoolsDock};
 use crate::favicon::{self, FaviconCache};
+use crate::horizon::Horizon;
 use crate::import::{self, Profile};
 use crate::logging::{self, debug, log, trace, Level};
 use crate::memory;
@@ -363,10 +364,17 @@ pub fn run() {
         ))
     });
 
-    if let Err(e) = win::select_backend() {
-        log!("cannot start the UI backend: {e}");
-        return;
-    }
+    let config = Config::load(&paths.config());
+    let horizon = match win::select_backend(config.as_ref().is_ok_and(|cfg| cfg.disable_gpu)) {
+        Ok(Some(slint::wgpu_30::WGPUConfiguration::Manual { device, queue, .. })) => {
+            Horizon::gpu(device, queue)
+        }
+        Ok(_) => Horizon::default(),
+        Err(e) => {
+            log!("cannot start the UI backend: {e}");
+            return;
+        }
+    };
     let ui = match AppWindow::new() {
         Ok(ui) => ui,
         Err(e) => {
@@ -374,10 +382,10 @@ pub fn run() {
             return;
         }
     };
-    wire_callbacks(&ui, FIRST_WINDOW);
+    wire_callbacks(&ui, FIRST_WINDOW, &horizon);
     ui.set_reduced_motion(win::reduced_motion());
 
-    let app = App::new(ui.clone_strong(), paths, launch_url);
+    let app = App::new(ui.clone_strong(), paths, launch_url, config, horizon);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
     start_mcp_server();
@@ -541,9 +549,8 @@ fn bookmark_menu_items(
         .collect()
 }
 
-fn wire_callbacks(ui: &AppWindow, win: WinId) {
-    let horizon = crate::horizon::Horizon::default();
-    ui.on_home_frame(move |ms, sky| horizon.frame(ms, sky));
+fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
+    horizon.connect(ui);
 
     let ui_post = move |event: UiEvent| post(Event::Ui(win, event));
     ui.on_command(move |name| {
@@ -903,6 +910,7 @@ struct App {
     ui: AppWindow,
     paths: Paths,
     cfg: Config,
+    horizon: Horizon,
     theme: ThemeConfig,
     user_css_script: Option<String>,
     cdp_port_written: bool,
@@ -1010,8 +1018,14 @@ struct App {
 }
 
 impl App {
-    fn new(ui: AppWindow, paths: Paths, launch_url: Option<String>) -> Self {
-        let (cfg, cfg_error) = match Config::load(&paths.config()) {
+    fn new(
+        ui: AppWindow,
+        paths: Paths,
+        launch_url: Option<String>,
+        config: Result<Config, String>,
+        horizon: Horizon,
+    ) -> Self {
+        let (cfg, cfg_error) = match config {
             Ok(cfg) => (cfg, None),
             Err(e) => (Config::default(), Some(e)),
         };
@@ -1068,6 +1082,7 @@ impl App {
             ui,
             paths,
             cfg,
+            horizon,
             theme,
             user_css_script,
             cdp_port_written: false,
@@ -1541,7 +1556,7 @@ impl App {
         };
         let id = self.next_win;
         self.next_win += 1;
-        wire_callbacks(&ui, id);
+        wire_callbacks(&ui, id, &self.horizon);
         self.init_window_ui(&ui);
         let from = self.win;
         self.parked.push(WindowSlot::new(id, ui));

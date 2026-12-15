@@ -1,9 +1,12 @@
-//! Horizon's fixed-size sky. Coordinates use the original 256-unit icon, with
-//! two samples per unit. The bright trails follow its tilted equatorial plane.
+//! Horizon uses the original 256-unit icon coordinates. Both renderers share
+//! the static artwork, reveal timing and paths of all the moving lights.
 
-use slint::{Color, Image, Rgb8Pixel, SharedPixelBuffer};
+use slint::{wgpu_30::wgpu, Color, Image, Rgb8Pixel, SharedPixelBuffer};
 use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
+use std::rc::Rc;
+
+mod gpu;
 
 const WIDTH: usize = 1024;
 const HEIGHT: usize = 512;
@@ -15,9 +18,48 @@ const SIN: f32 = 0.30506;
 
 type Pixels = SharedPixelBuffer<Rgb8Pixel>;
 
+/// All windows submit on Slint's queue. Share the pipeline and static textures,
+/// but give each window its own frame so two visible tabs can animate independently.
 #[derive(Default)]
-pub struct Horizon {
-    scene: RefCell<Option<Scene>>,
+pub struct Horizon(Option<Rc<SharedGpu>>);
+
+struct SharedGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: RefCell<Option<gpu::Renderer>>,
+}
+
+impl Horizon {
+    pub fn gpu(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        Self(Some(Rc::new(SharedGpu {
+            device,
+            queue,
+            renderer: RefCell::default(),
+        })))
+    }
+
+    pub fn connect(&self, ui: &crate::app::AppWindow) {
+        if let Some(gpu) = self.0.clone() {
+            let output = RefCell::new(None);
+            ui.on_home_frame(move |ms, page, pixels| {
+                // Leave the shader and artwork unallocated until a new tab actually needs them.
+                let mut renderer = gpu.renderer.borrow_mut();
+                let renderer = renderer.get_or_insert_with(|| {
+                    gpu::Renderer::new(gpu.device.clone(), gpu.queue.clone())
+                });
+                renderer.frame(ms, page, pixels.max(1) as u32, &mut output.borrow_mut())
+            });
+        } else {
+            let software = RefCell::new(None::<Scene>);
+            ui.on_home_frame(move |ms, page, _| {
+                let mut scene = software.borrow_mut();
+                if scene.as_ref().is_some_and(|s| s.page != page) {
+                    *scene = None;
+                }
+                scene.get_or_insert_with(|| Scene::new(page)).draw(ms)
+            });
+        }
+    }
 }
 
 struct Scene {
@@ -41,9 +83,7 @@ fn orbit_wraps_without_restarting_the_opening() {
 }
 
 impl Scene {
-    // Precompose the background, dust and mark once per theme. Keeping the
-    // image opaque avoids blending a large translucent layer on every repaint.
-    fn new(page: Color) -> Self {
+    fn sky(page: Color) -> (Pixels, bool) {
         let light =
             30 * u16::from(page.red()) + 59 * u16::from(page.green()) + 11 * u16::from(page.blue())
                 > 14000;
@@ -89,6 +129,35 @@ impl Scene {
             };
             sky.spark(x, y, 0.52 + depth * 0.54, power);
         }
+        (backdrop, light)
+    }
+
+    fn ignition() -> impl Iterator<Item = u16> {
+        (0..SIZE * SIZE).map(|i| {
+            // Inverse of the disk transform used by the moving lights.
+            let dx = ((i % SIZE) as f32 - 255.5) * 0.5;
+            let dy = ((i / SIZE) as f32 - CY) * 0.5;
+            let x = dx * COS - dy * SIN;
+            let y = dx * SIN + dy * COS;
+            let r = (x * x + y * y).sqrt();
+            // Two wavefronts wrap around the rim, the disk cuts across it,
+            // then the jet fires down its axis.
+            let rim = 235. + (-y).atan2(x).abs() * 100. + (r - 47.).abs() * 2.;
+            let disk = 590. + x * 0.93;
+            let jet = 658. + y * 1.48;
+            // Outside the shadow, let the rim stay continuous under the streaks.
+            let edge = ramp((r - 52.).abs(), 5., 18.);
+            let across = ramp((y - 4.).abs(), 1., 9.).max(1. - edge);
+            let along = ramp(y, 3., 12.) * ramp(x.abs(), 8., 2.) * edge;
+            let start = disk + (rim - disk) * across;
+            (start + (jet - start) * along) as u16
+        })
+    }
+
+    // Precompose the background, dust and mark once per theme. Keeping the
+    // image opaque avoids blending a large translucent layer on every repaint.
+    fn new(page: Color) -> Self {
+        let (backdrop, light) = Self::sky(page);
         let pixels = crate::favicon::decode_png(include_bytes!("../assets/icon-512.png"))
             .and_then(|image| image.to_rgba8_premultiplied())
             .expect("bundled Horizon PNG");
@@ -108,27 +177,7 @@ impl Scene {
                 Rgb8Pixel::new(over(p.r, bg.r), over(p.g, bg.g), over(p.b, bg.b))
             })
             .collect();
-        let ignition = (0..SIZE * SIZE)
-            .map(|i| {
-                // Inverse of the disk transform used by the moving lights.
-                let dx = ((i % SIZE) as f32 - 255.5) * 0.5;
-                let dy = ((i / SIZE) as f32 - CY) * 0.5;
-                let x = dx * COS - dy * SIN;
-                let y = dx * SIN + dy * COS;
-                let r = (x * x + y * y).sqrt();
-                // Two wavefronts wrap around the rim, the disk cuts across it,
-                // then the jet fires down its axis.
-                let rim = 235. + (-y).atan2(x).abs() * 100. + (r - 47.).abs() * 2.;
-                let disk = 590. + x * 0.93;
-                let jet = 658. + y * 1.48;
-                // Outside the shadow, let the rim stay continuous under the streaks.
-                let edge = ramp((r - 52.).abs(), 5., 18.);
-                let across = ramp((y - 4.).abs(), 1., 9.).max(1. - edge);
-                let along = ramp(y, 3., 12.) * ramp(x.abs(), 8., 2.) * edge;
-                let start = disk + (rim - disk) * across;
-                (start + (jet - start) * along) as u16
-            })
-            .collect();
+        let ignition = Self::ignition().collect();
         Self {
             page,
             light,
@@ -174,35 +223,26 @@ impl Scene {
             out,
             light: self.light,
         };
-        let t = ms as f32;
-        if ms < 1200 {
-            sky.infall(t);
-            sky.orbits(t);
-            sky.strike(t);
-        }
-        if ms > 520 {
-            sky.current(t);
-        }
+        sky.animate(ms);
         Image::from_rgb8(pixels)
     }
 }
 
-impl Horizon {
-    pub fn frame(&self, ms: i32, page: Color) -> Image {
-        let mut scene = self.scene.borrow_mut();
-        if scene.as_ref().is_some_and(|s| s.page != page) {
-            *scene = None;
+trait Lights {
+    fn spark(&mut self, x: f32, y: f32, radius: f32, power: f32);
+
+    fn animate(&mut self, ms: i32) {
+        let t = ms as f32;
+        if ms < 1200 {
+            self.infall(t);
+            self.orbits(t);
+            self.strike(t);
         }
-        scene.get_or_insert_with(|| Scene::new(page)).draw(ms)
+        if ms > 520 {
+            self.current(t);
+        }
     }
-}
 
-struct Sky<'a> {
-    out: &'a mut [Rgb8Pixel],
-    light: bool,
-}
-
-impl Sky<'_> {
     // Each orbit closes after an integer number of turns in 24 s. The clock
     // wraps without a cut, and a replay still starts at the same instant.
     fn current(&mut self, t: f32) {
@@ -261,43 +301,6 @@ impl Sky<'_> {
             let y = (sweep - 0.5) * 368. - j as f32 * 0.42;
             let jet = rise * ramp(y, 0., 20.) * ramp(y, 108., 52.) * (1. - j as f32 / 112.);
             self.spark(0., y, 1.18, jet);
-        }
-    }
-
-    // Additive blue on black. Blend toward indigo on a bright page so
-    // overlapping particles don't burn dark holes through the white disk.
-    fn spark(&mut self, x: f32, y: f32, radius: f32, power: f32) {
-        if power <= 0.002 {
-            return;
-        }
-        let (x, y) = (CX + 2. * (x * COS + y * SIN), CY + 2. * (y * COS - x * SIN));
-        let radius = radius * 2.;
-        let left = ((x - radius) as usize).min(WIDTH);
-        let right = ((x + radius + 1.) as usize).min(WIDTH);
-        let top = (y - radius) as usize;
-        let bottom = ((y + radius + 1.) as usize).min(HEIGHT);
-        let inv = 1. / (radius * radius);
-        for row in top..bottom {
-            let dy = row as f32 - y;
-            let start = row * WIDTH;
-            let line = &mut self.out[start + left..start + right];
-            for (i, p) in line.iter_mut().enumerate() {
-                let dx = (left + i) as f32 - x;
-                let f = 1. - (dx * dx + dy * dy) * inv;
-                if f <= 0. {
-                    continue;
-                }
-                let v = power * f * f;
-                if self.light {
-                    let blend =
-                        |base: u8, target: f32| ((base as f32 + target * v) / (1. + v)) as u8;
-                    *p = Rgb8Pixel::new(blend(p.r, 73.), blend(p.g, 121.), blend(p.b, 255.));
-                } else {
-                    p.r = p.r.saturating_add((v * 92.) as u8);
-                    p.g = p.g.saturating_add((v * 184.) as u8);
-                    p.b = p.b.saturating_add((v * 255.) as u8);
-                }
-            }
         }
     }
 
@@ -393,6 +396,50 @@ impl Sky<'_> {
                     let reach = r * (0.65 + (i % 41) as f32 * 0.027);
                     let power = 2. * ramp(wave, 0., 0.16) * (1. - wave).powi(2);
                     self.spark(reach * cos, reach * sin * 0.42, 1.9, power);
+                }
+            }
+        }
+    }
+}
+
+struct Sky<'a> {
+    out: &'a mut [Rgb8Pixel],
+    light: bool,
+}
+
+impl Lights for Sky<'_> {
+    // Additive blue on black. Blend toward indigo on a bright page so
+    // overlapping particles don't burn dark holes through the white disk.
+    fn spark(&mut self, x: f32, y: f32, radius: f32, power: f32) {
+        if power <= 0.002 {
+            return;
+        }
+        let (x, y) = (CX + 2. * (x * COS + y * SIN), CY + 2. * (y * COS - x * SIN));
+        let radius = radius * 2.;
+        let left = ((x - radius) as usize).min(WIDTH);
+        let right = ((x + radius + 1.) as usize).min(WIDTH);
+        let top = (y - radius) as usize;
+        let bottom = ((y + radius + 1.) as usize).min(HEIGHT);
+        let inv = 1. / (radius * radius);
+        for row in top..bottom {
+            let dy = row as f32 - y;
+            let start = row * WIDTH;
+            let line = &mut self.out[start + left..start + right];
+            for (i, p) in line.iter_mut().enumerate() {
+                let dx = (left + i) as f32 - x;
+                let f = 1. - (dx * dx + dy * dy) * inv;
+                if f <= 0. {
+                    continue;
+                }
+                let v = power * f * f;
+                if self.light {
+                    let blend =
+                        |base: u8, target: f32| ((base as f32 + target * v) / (1. + v)) as u8;
+                    *p = Rgb8Pixel::new(blend(p.r, 73.), blend(p.g, 121.), blend(p.b, 255.));
+                } else {
+                    p.r = p.r.saturating_add((v * 92.) as u8);
+                    p.g = p.g.saturating_add((v * 184.) as u8);
+                    p.b = p.b.saturating_add((v * 255.) as u8);
                 }
             }
         }

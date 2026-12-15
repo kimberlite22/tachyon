@@ -34,8 +34,8 @@ pub struct Config {
     pub discard_grace_mins: u64,
     /// Block requests to known ad / tracker domains.
     pub adblock: bool,
-    /// Pass `--disable-gpu` to WebView2. Saves a process, but some sites' bot checks need WebGL,
-    /// so this is off by default. Needs a restart.
+    /// Use software rendering for the browser UI and pass `--disable-gpu` to WebView2.
+    /// Needs a restart.
     pub disable_gpu: bool,
     /// Which side of the page DevTools dock on.
     pub devtools_dock: DevtoolsDock,
