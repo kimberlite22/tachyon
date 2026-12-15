@@ -77,10 +77,9 @@ async function ensureTachyon() {
   if (!fs.existsSync(TACHYON_EXE)) {
     throw new Error(`Tachyon executable not found at ${TACHYON_EXE}`);
   }
-  warn('Tachyon is not running; starting it minimized');
-  spawn('cmd.exe', ['/d', '/s', '/c', `"start "" /min "${TACHYON_EXE}""`], {
+  warn('Tachyon is not running; launching at standard user integrity via explorer.exe');
+  spawn('explorer.exe', [TACHYON_EXE], {
     windowsHide: true,
-    windowsVerbatimArguments: true,
     detached: true,
     stdio: 'ignore',
   }).unref();

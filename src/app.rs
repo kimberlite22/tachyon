@@ -1103,6 +1103,7 @@ impl App {
     fn active_cdp_port(&self) -> Option<u16> {
         devtools::read_active_port(&self.paths.webview_data().join("EBWebView"))
             .or_else(|| devtools::read_active_port(&self.paths.webview_data()))
+            .or_else(|| (self.cfg.cdp_port > 0).then_some(self.cfg.cdp_port))
     }
 
     fn active_cdp_ws(&self) -> Option<String> {
@@ -1180,6 +1181,14 @@ impl App {
     }
 
     fn create_environment(&mut self) {
+        // Clear stale DevToolsActivePort from earlier runs so CDP port detection never reads an old port.
+        let _ = std::fs::remove_file(
+            self.paths
+                .webview_data()
+                .join("EBWebView")
+                .join("DevToolsActivePort"),
+        );
+        let _ = std::fs::remove_file(self.paths.webview_data().join("DevToolsActivePort"));
         // Always enable the remote-debugging server so DevTools and chrome-devtools-mcp can attach (localhost only).
         let args = format!(
             "{} {}",
