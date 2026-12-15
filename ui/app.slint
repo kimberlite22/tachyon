@@ -8,13 +8,19 @@
 // or on (a switch, a page loading, a bookmarked star). Color only where it means something: purple
 // for agent tabs, amber to look at, red for danger. Shapes are soft, as in Chrome: tabs with
 // rounded tops, a pill address bar and buttons, round hovers, and no separator lines. Labels say
-// what a thing is and leave it there: no grey explanations under them. Text is in the system font
-// (Segoe UI).
+// what a thing is and leave it there: no grey explanations under them. Text is in Inter.
 //
 // Minimal chrome, live-customizable via theme.toml (Ctrl+Alt+R).
 
 import { ListView, ScrollView, Palette } from "std-widgets.slint";
 import { Horizon } from "horizon.slint";
+// Inter 4.1 (OFL, assets/fonts/OFL-Inter.txt), cut down with fonttools: optical size fixed at 14,
+// weights 400 to 700 kept variable, Latin, Greek, Cyrillic and Vietnamese, default shaping features
+// only (Slint turns on no optional ones), no hints (the software renderer draws outlines unhinted).
+// Renamed "Tachyon Inter" so an Inter installed on the system can never stand in for it. Slint draws
+// text without the hinting and ClearType Windows gives Segoe UI, and Inter stays sharp without them.
+// Characters it lacks (CJK, Arabic, emoji) still come from the system fonts.
+import "../assets/fonts/TachyonInter.ttf";
 
 export enum Page { web, new-tab, bookmarks, history, extensions, settings, import, passwords }
 
@@ -135,6 +141,8 @@ export global Theme {
     in-out property <color> agent-badge-fg: #f5f3ff;
     in-out property <length> tab-height: 36px;
     in-out property <length> toolbar-height: 42px;
+    // The bundled Inter, imported at the top of this file. Every window sets it as its default.
+    out property <string> font-family: "Tachyon Inter";
 
     // Tab strip: a dark grey, so the black active tab shows its Chrome shape flowing into the
     // black toolbar.
@@ -1895,6 +1903,7 @@ export component AppWindow inherits Window {
     min-width: 520px;
     min-height: 360px;
     background: Theme.surface;
+    default-font-family: Theme.font-family;
     default-font-size: 13px;
     forward-focus: keys;
 
@@ -4041,6 +4050,7 @@ export component BookmarkEditor inherits Window {
     no-frame: true;
     width: 440px;
     background: Theme.surface;
+    default-font-family: Theme.font-family;
     default-font-size: 13px;
     forward-focus: name-edit;
 

@@ -4219,6 +4219,7 @@ dependencies = [
  "slint",
  "slint-build",
  "toml",
+ "ttf-parser",
  "webview2-com",
  "windows",
  "windows-core",
