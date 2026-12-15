@@ -1807,6 +1807,9 @@ export component AppWindow inherits Window {
     in property <[TabData]> tabs;
     in property <int> active-tab;
     in property <int> pinned-count;
+    // A tab held over this window still belongs to the window being dragged.
+    in property <int> incoming-index: -1;
+    in property <TabData> incoming-tab;
     in-out property <string> address;
     // The active tab's URL, and how the omnibox shows it while not being edited (no scheme, no
     // lone trailing slash, as Chrome and Firefox do).
@@ -1982,13 +1985,17 @@ export component AppWindow inherits Window {
         tab-strip.drag-dx = 0;
     }
 
-    // Where a tab dropped at x (window coordinates) goes in the strip: the gap nearest to it
-    // within its group, pinned tabs first.
-    public function tab-drop-index(x: length, pinned: bool) -> int {
-        if (pinned) {
-            return clamp(Math.round((x - tab-strip.start) / tab-strip.pin-w), 0, root.pinned-count);
+    // Hit-test the layout *after* insertion. Putting the preview on screen must not
+    // change the answer under a stationary pointer.
+    public function tab-drop-index(x: length, y: length, pinned: bool) -> int {
+        if (root.fullscreen || y < 0px || y >= tab-strip.height || x < 0px || x >= caption-buttons.x) {
+            return -1;
         }
-        return clamp(root.pinned-count + Math.round((x - tab-strip.tab-x(root.pinned-count)) / tab-strip.normal-w), root.pinned-count, root.tabs.length);
+        if (pinned) {
+            return clamp(Math.floor((x - tab-strip.start) / tab-strip.pin-w), 0, root.pinned-count);
+        }
+        return clamp(root.pinned-count + Math.floor((x - tab-strip.start - root.pinned-count * tab-strip.pin-w)
+            / tab-strip.pitch(root.tabs.length + 1, root.pinned-count)), root.pinned-count, root.tabs.length);
     }
 
     public function focus-address() {
@@ -2212,20 +2219,25 @@ export component AppWindow inherits Window {
                 // compact slot, the rest share the space up to Chrome's 238px pitch.
                 property <length> pin-w: 44px;
                 property <length> start: 5px;
-                // 138px of caption buttons plus room for the "+" button.
-                property <length> normal-w: clamp(
-                    (self.width - self.start - 186px - root.pinned-count * self.pin-w) / max(1, root.tabs.length - root.pinned-count),
-                    48px, 238px);
+                property <bool> incoming: root.incoming-index >= 0;
+                property <int> count: root.tabs.length + (self.incoming ? 1 : 0);
+                property <int> pins: root.pinned-count + (self.incoming && root.incoming-tab.pinned ? 1 : 0);
+                // Caption buttons plus room for the "+" button.
+                function pitch(count: int, pins: int) -> length {
+                    return clamp((self.width - self.start - caption-buttons.width - 48px - pins * self.pin-w)
+                        / max(1, count - pins), 48px, 238px);
+                }
+                property <length> normal-w: self.pitch(self.count, self.pins);
                 property <int> hover-index: -1;
 
                 function tab-x(i: int) -> length {
-                    if (i < root.pinned-count) {
+                    if (i < self.pins) {
                         return self.start + i * self.pin-w;
                     }
-                    return self.start + root.pinned-count * self.pin-w + (i - root.pinned-count) * self.normal-w;
+                    return self.start + self.pins * self.pin-w + (i - self.pins) * self.normal-w;
                 }
                 function tab-w(i: int) -> length {
-                    return i < root.pinned-count ? self.pin-w : self.normal-w;
+                    return i < self.pins ? self.pin-w : self.normal-w;
                 }
 
                 // Dragging a tab: it follows the pointer within its group (pinned or not) and the
@@ -2237,7 +2249,7 @@ export component AppWindow inherits Window {
                 // Where the pointer took hold of the dragged tab, from the tab's top-left corner.
                 property <length> grab-x;
                 property <length> grab-y;
-                // Pulled this far above or below the strip, a tab comes off into a window of its
+                // Pulled this far outside the strip, a tab comes off into a window of its
                 // own, as in Chrome. A window's only tab carries the window along right away.
                 property <length> tear-distance: 24px;
                 // A few pixels of slack, so a click that wobbles stays a click.
@@ -2248,6 +2260,9 @@ export component AppWindow inherits Window {
                 property <int> drop-index: clamp(self.drag-index + Math.round(self.drag-dx / self.tab-w(self.drag-index)), self.group-first, self.group-last);
 
                 function slot-x(i: int) -> length {
+                    if (self.incoming && i >= root.incoming-index) {
+                        return self.tab-x(i + 1);
+                    }
                     if (self.dragging) {
                         if (i == self.drag-index) {
                             return clamp(self.tab-x(i) + self.drag-dx, self.tab-x(self.group-first), self.tab-x(self.group-last));
@@ -2266,7 +2281,7 @@ export component AppWindow inherits Window {
                     x: tab-strip.slot-x(i) + 3px;
                     z: i == tab-strip.drag-index ? 1 : 0;
                     y: 4px;
-                    width: tab-strip.tab-w(i) - 6px;
+                    width: (t.pinned ? tab-strip.pin-w : tab-strip.normal-w) - 6px;
                     height: parent.height - 4px;
                     reach-up: root.window-maximized ? self.y : 0px;
                     tab: t;
@@ -2294,7 +2309,8 @@ export component AppWindow inherits Window {
                             tab-strip.drag-dx = px - tab-strip.drag-start;
                             if (root.tabs.length == 1
                                 ? Math.abs(px - tab-strip.drag-start) > 6px || Math.abs(py - tab-strip.grab-y - self.y) > 6px
-                                : py < -tab-strip.tear-distance || py > tab-strip.height + tab-strip.tear-distance) {
+                                : py < -tab-strip.tear-distance || py > tab-strip.height + tab-strip.tear-distance
+                                    || px < -tab-strip.tear-distance || px > tab-strip.width + tab-strip.tear-distance) {
                                 root.end-tab-drag();
                                 root.tear-off-tab(i, tab-strip.grab-x, tab-strip.grab-y);
                             }
@@ -2318,8 +2334,30 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if tab-strip.incoming: TabItem {
+                    x: tab-strip.tab-x(root.incoming-index) + 3px;
+                    y: 4px;
+                    width: tab-strip.tab-w(root.incoming-index) - 6px;
+                    height: parent.height - 4px;
+                    tab: root.incoming-tab;
+                    active: true;
+                    compact: root.incoming-tab.pinned;
+                }
+
+                // Mark the exact landing slot even while the held tab is between slots.
+                if tab-strip.incoming || tab-strip.dragging: Rectangle {
+                    property <int> slot: tab-strip.incoming ? root.incoming-index : tab-strip.drop-index;
+                    x: tab-strip.tab-x(self.slot) + 9px;
+                    y: 4px;
+                    z: 2;
+                    width: tab-strip.tab-w(self.slot) - 18px;
+                    height: 2px;
+                    border-radius: 1px;
+                    background: Theme.accent;
+                }
+
                 IconButton {
-                    x: min(tab-strip.tab-x(root.tabs.length) + 3px, parent.width - caption-buttons.width - self.width - 8px);
+                    x: min(tab-strip.tab-x(tab-strip.count) + 3px, parent.width - caption-buttons.width - self.width - 8px);
                     y: (parent.height - self.height) / 2;
                     size: 28px;
                     icon-size: 18px;

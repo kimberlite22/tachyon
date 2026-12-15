@@ -17,9 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW,
     SetWindowPos, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
     SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WA_INACTIVE,
-    WM_ACTIVATE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
-    WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_XBUTTONDOWN,
+    WM_ACTIVATE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY,
+    WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_XBUTTONDOWN,
     WS_CLIPCHILDREN,
 };
 
@@ -176,6 +176,7 @@ pub fn set_active_controller(hwnd: HWND, controller: Option<ICoreWebView2Control
 
 /// Drops what this module remembers about a browser window that is closing.
 pub fn forget_window(hwnd: HWND) {
+    crate::app::tab_drag::cancel(hwnd);
     set_active_controller(hwnd, None);
     PAGE_FOCUS.with(|f| f.borrow_mut().retain(|(h, _)| *h != hwnd));
     if DIALOG_OWNER.get() == Some(hwnd) {
@@ -307,9 +308,15 @@ unsafe extern "system" fn subclass_proc(
         unsafe { DefSubclassProc(hwnd, WM_MOUSEMOVE, wparam, lparam) };
     }
     match msg {
+        // The pointer can already be over a strip before the first WM_MOVING. Wait
+        // until Windows has actually started the move before hiding anything.
+        WM_ENTERSIZEMOVE => crate::app::tab_drag::moving(hwnd),
         // WebView2 positions its own popups (<select> lists, context menus) relative to the
         // parent window, so it must hear about moves.
         WM_MOVE | WM_MOVING => {
+            if msg == WM_MOVING {
+                crate::app::tab_drag::moving(hwnd);
+            }
             ACTIVE_CONTROLLERS.with(|c| {
                 if let Ok(c) = c.try_borrow() {
                     if let Some((_, controller)) = c.iter().find(|(h, _)| *h == hwnd) {
@@ -320,7 +327,7 @@ unsafe extern "system" fn subclass_proc(
         }
         // A window drag ended: a window that a tab drag was carrying may have been dropped on
         // another window's tab strip.
-        WM_EXITSIZEMOVE => crate::app::post(crate::app::Event::MoveEnded(hwnd)),
+        WM_EXITSIZEMOVE => crate::app::tab_drag::ended(hwnd),
         // Windows wants a part of the window painted that something covered, usually a WebView
         // that just moved away. Slint only redraws what it changed itself, so whatever it drew
         // under that WebView never reached the screen: have it draw everything again. winit's
@@ -575,9 +582,24 @@ pub fn client_origin_and_width(hwnd: HWND) -> ((i32, i32), i32) {
     ((origin.x, origin.y), rect.right - rect.left)
 }
 
-/// The window of `ours` the user sees at `pt`, looking below `above` in the z-order: another
+/// Keep the native move loop running but let the destination show through while its
+/// strip previews the incoming tab. Hiding the HWND would end the drag.
+pub fn cloak_drag(hwnd: HWND, cloak: bool) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    let value = windows::core::BOOL::from(cloak);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of_val(&value) as u32,
+        )
+    }
+}
+
+/// The window the user sees at `pt`, looking below `above` in the z-order: another
 /// app's window in between hides ours, and a minimized one is not there.
-pub fn our_window_at(pt: (i32, i32), above: HWND, ours: &[HWND]) -> Option<HWND> {
+pub fn window_below(pt: (i32, i32), above: HWND) -> Option<HWND> {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindow, GetWindowRect, IsIconic, GW_HWNDNEXT,
@@ -588,19 +610,21 @@ pub fn our_window_at(pt: (i32, i32), above: HWND, ours: &[HWND]) -> Option<HWND>
             break;
         }
         unsafe {
-            let mut cloaked = 0u32;
-            let _ =
-                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
             let mut rect = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rect);
             let inside =
                 pt.0 >= rect.left && pt.0 < rect.right && pt.1 >= rect.top && pt.1 < rect.bottom;
-            if IsWindowVisible(hwnd).as_bool()
-                && !IsIconic(hwnd).as_bool()
-                && cloaked == 0
-                && inside
-            {
-                return ours.contains(&hwnd).then_some(hwnd);
+            if inside && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast(),
+                    4,
+                );
+                if cloaked == 0 {
+                    return Some(hwnd);
+                }
             }
             next = GetWindow(hwnd, GW_HWNDNEXT);
         }

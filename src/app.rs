@@ -45,10 +45,11 @@ use crate::{crx, devtools, mcp, update, win};
 slint::include_modules!();
 
 #[cfg(test)]
+mod chrome_tests;
+#[cfg(test)]
 mod horizon_tests;
 mod menu;
-#[cfg(test)]
-mod menu_tests;
+pub(crate) mod tab_drag;
 
 use menu::{MainAction, Menu};
 
@@ -112,8 +113,8 @@ pub enum Event {
     WindowNative(WinId),
     /// Windows made this window the active one.
     WindowActivated(HWND),
-    /// The user let go of a window they were moving or sizing.
-    MoveEnded(HWND),
+    /// A one-tab window was released over another window's tab strip.
+    DropTab(HWND, TabId, HWND, usize),
     EnvironmentReady(Result<ICoreWebView2Environment, String>),
     ViewCreated {
         tab: TabId,
@@ -894,8 +895,6 @@ struct App {
     /// The window the user is in: events that name no window go there.
     focused: WinId,
     next_win: WinId,
-    /// The window a tab drag is carrying along, until the user lets go of it.
-    carried: Option<WinId>,
     /// Per window: a window just torn off a strip, while the pointer still holds it: from its
     /// top-left corner to the pointer, physical pixels. Its native window follows the pointer as
     /// soon as it exists.
@@ -1065,7 +1064,6 @@ impl App {
             parked: Vec::new(),
             focused: FIRST_WINDOW,
             next_win: FIRST_WINDOW + 1,
-            carried: None,
             tear_grab: None,
             ui,
             paths,
@@ -1314,7 +1312,7 @@ impl App {
             Event::RepaintAll(hwnd)
             | Event::HomePaused(hwnd, _)
             | Event::WindowActivated(hwnd)
-            | Event::MoveEnded(hwnd) => Some(self.window_of_hwnd(*hwnd).unwrap_or(ANY_WINDOW)),
+            | Event::DropTab(hwnd, ..) => Some(self.window_of_hwnd(*hwnd).unwrap_or(ANY_WINDOW)),
             _ => None,
         };
         let focused = self.focused;
@@ -1337,7 +1335,7 @@ impl App {
             Event::Engine(tab, e) => self.handle_engine(tab, e),
             Event::InitNative | Event::WindowNative(_) => self.on_window_native(),
             Event::WindowActivated(_) => self.focused = self.win,
-            Event::MoveEnded(_) => self.on_move_ended(),
+            Event::DropTab(_, tab, target, at) => self.drop_tab(tab, target, at),
             Event::EnvironmentReady(result) => self.on_environment(result),
             Event::ViewCreated {
                 tab,
@@ -1578,7 +1576,6 @@ impl App {
             return;
         }
         if self.tabs.len() == 1 {
-            self.carried = Some(self.win);
             self.start_window_drag();
             return;
         }
@@ -1639,12 +1636,9 @@ impl App {
         tab
     }
 
-    /// Takes in a tab from another window at `at`; its page moves into this window.
+    /// Inserts a tab after transferring its page (or before the new HWND is ready).
     fn adopt_tab(&mut self, at: usize, tab: Tab) -> usize {
         let at = at.min(self.tabs.len());
-        if let (Some(hwnd), Some(view)) = (self.hwnd, &tab.view) {
-            view.set_parent(hwnd);
-        }
         self.tabs.insert(at, tab);
         if at <= self.active && self.tabs.len() > 1 {
             self.active += 1;
@@ -1653,26 +1647,13 @@ impl App {
         at
     }
 
-    /// Hands the window to Windows to move with the pointer while the button stays down, as a
-    /// drag on its title bar would.
-    fn start_window_drag(&self) {
-        use slint::winit_030::WinitWindowAccessor;
-        self.ui.window().with_winit_window(|w| {
-            let _ = w.drag_window();
-        });
-    }
-
-    /// Puts a torn-off window under the pointer, held as the tab was, and lets it follow while
-    /// the button stays down. `on_move_ended` hears where it is let go.
+    /// The button may already be up by the time the new native window is ready.
     fn follow_pointer(&mut self, grab: (i32, i32)) {
         let (x, y) = win::cursor_pos();
         self.ui
             .window()
             .set_position(slint::PhysicalPosition::new(x - grab.0, y - grab.1));
-        if win::primary_button_down() {
-            self.carried = Some(self.win);
-            self.start_window_drag();
-        }
+        self.start_window_drag();
     }
 
     /// Ends the press the strip holds, as if the button came up: the pointer has left for
@@ -1691,60 +1672,6 @@ impl App {
                 ),
                 button: slint::platform::PointerEventButton::Left,
             });
-    }
-
-    /// A window a tab drag carried was let go of. Over another window's tab strip, its tab joins
-    /// that window there and this window closes, as in Chrome.
-    fn on_move_ended(&mut self) {
-        if self.carried != Some(self.win) {
-            return;
-        }
-        self.carried = None;
-        let (Some(hwnd), 1) = (self.hwnd, self.tabs.len()) else {
-            return;
-        };
-        let ours: Vec<HWND> = self.parked.iter().filter_map(|s| s.hwnd).collect();
-        let pointer = win::cursor_pos();
-        let Some(target) =
-            win::our_window_at(pointer, hwnd, &ours).and_then(|h| self.window_of_hwnd(h))
-        else {
-            return;
-        };
-        let from = self.win;
-        self.enter(target);
-        let Some(target_hwnd) = self.hwnd else {
-            self.enter(from);
-            return;
-        };
-        let scale = self.ui.window().scale_factor();
-        let ((ox, oy), _) = win::client_origin_and_width(target_hwnd);
-        let (x, y) = (
-            (pointer.0 - ox) as f32 / scale,
-            (pointer.1 - oy) as f32 / scale,
-        );
-        // Full screen hides the strip.
-        let strip = if self.ui.get_fullscreen() {
-            0.0
-        } else {
-            self.ui.global::<Theme>().get_tab_height()
-        };
-        if !(0.0..strip).contains(&y) {
-            self.enter(from);
-            return;
-        }
-        self.enter(from);
-        let tab = self.tabs.remove(0);
-        if let Some(view) = &tab.view {
-            view.set_visible(false);
-        }
-        log!("tab {}: dropped into window {target}", tab.id);
-        self.drop_window();
-        self.enter(target);
-        let at = self.ui.invoke_tab_drop_index(x, tab.pinned).max(0) as usize;
-        let idx = self.adopt_tab(at, tab);
-        self.focused = target;
-        win::bring_to_front(target_hwnd);
-        self.activate(idx);
     }
 
     /// The window's close button, or Alt+F4: closes this window and its tabs, which Ctrl+Shift+T
@@ -1790,9 +1717,6 @@ impl App {
         }
         if self.extension_host_window == closing {
             self.extension_host = None;
-        }
-        if self.carried == Some(closing) {
-            self.carried = None;
         }
         // Dropping the WebViews closes them.
         self.devtools_view = None;
@@ -1845,11 +1769,15 @@ impl App {
             return;
         }
         // The pages that came along with a torn-off tab go on in this window, as they were.
-        for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
-            view.set_parent(hwnd);
-        }
-        if let Some(view) = &self.devtools_view {
-            view.set_parent(hwnd);
+        for view in self
+            .tabs
+            .iter()
+            .filter_map(|t| t.view.as_ref())
+            .chain(&self.devtools_view)
+        {
+            if let Err(e) = view.set_parent(hwnd) {
+                log!("cannot move page to new window {}: {e}", self.win);
+            }
         }
         let active = self.active;
         self.activate(active);
@@ -2714,7 +2642,12 @@ impl App {
                 log!("tab {id}: page view created ({})", self.tabs[idx].site());
                 // The tab may have moved to another window while its page was being made.
                 if let Some(hwnd) = self.hwnd {
-                    view.set_parent(hwnd);
+                    if let Err(e) = view.set_parent(hwnd) {
+                        log!(
+                            "tab {id}: cannot attach new page to window {}: {e}",
+                            self.win
+                        );
+                    }
                 }
                 self.record_cdp_port();
                 if !self.tabs[idx].private {
