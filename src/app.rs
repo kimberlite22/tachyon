@@ -46,6 +46,11 @@ slint::include_modules!();
 
 #[cfg(test)]
 mod horizon_tests;
+mod menu;
+#[cfg(test)]
+mod menu_tests;
+
+use menu::{MainAction, Menu};
 
 const WEBVIEW2_DOWNLOAD: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 
@@ -224,6 +229,10 @@ pub enum UiEvent {
     ToggleMute(usize),
     /// The ⋮ button was clicked; its bottom-right corner in logical window coordinates.
     MainMenu(f32, f32),
+    /// A line of the ⋮ menu was picked: its id.
+    MenuPicked(i32),
+    /// The ⋮ menu went away with nothing picked.
+    MenuDismissed(menu::Dismissal),
     AddressMenu,
     ToggleDevtools,
     /// A dock button on the DevTools strip.
@@ -975,6 +984,8 @@ struct App {
     editor_window: WinId,
     /// The bookmark the editor shows: its index and URL as it opened, in case the list changed.
     editing_bookmark: Option<(usize, String)>,
+    /// The ⋮ menu's window.
+    menu: Menu,
     /// A hidden WebView for the extensions page while no tab has one: extensions live in the
     /// WebView2 profile, and only a WebView leads to it.
     extension_host: Option<WebView>,
@@ -1105,6 +1116,7 @@ impl App {
             editor_owner: None,
             editor_window: FIRST_WINDOW,
             editing_bookmark: None,
+            menu: Menu::default(),
             extension_host: None,
             extension_host_creating: false,
             extension_host_window: FIRST_WINDOW,
@@ -1184,7 +1196,11 @@ impl App {
     }
 
     fn apply_theme_to(&self, ui: &AppWindow) {
-        let g = ui.global::<Theme>();
+        self.set_theme(&ui.global::<Theme>());
+    }
+
+    /// Hands theme.toml to one window's Theme: each Slint window has its own.
+    fn set_theme(&self, g: &Theme) {
         // A color theme.toml gets wrong falls back to the default's.
         let default = ThemeConfig::default();
         let parse = |hex: &str, fallback: &str| -> Color {
@@ -1287,6 +1303,9 @@ impl App {
         // one the user is in.
         let target = match &event {
             Event::Ui(_, UiEvent::BookmarkEditor(_)) => Some(self.editor_window),
+            Event::Ui(_, UiEvent::MenuPicked(_) | UiEvent::MenuDismissed(_)) => {
+                Some(self.menu.over)
+            }
             Event::Ui(win, _) if *win != ANY_WINDOW => Some(*win),
             Event::Engine(tab, _) | Event::ViewCreated { tab, .. } => self.window_of_tab(*tab),
             Event::InitNative => Some(FIRST_WINDOW),
@@ -1766,6 +1785,7 @@ impl App {
                 self.editor_owner = None;
                 self.editing_bookmark = None;
             }
+            self.menu.forget_owner(hwnd);
             win::forget_window(hwnd);
         }
         if self.extension_host_window == closing {
@@ -2060,6 +2080,11 @@ impl App {
             UiEvent::TabContextMenu(i) => self.tab_context_menu(i),
             UiEvent::ToggleMute(i) => self.toggle_mute(i),
             UiEvent::MainMenu(x, y) => self.main_menu(x, y),
+            UiEvent::MenuPicked(id) => self.main_menu_picked(id),
+            UiEvent::MenuDismissed(how) => {
+                self.menu.dismissed(how);
+                self.ui.set_menu_open(false);
+            }
             UiEvent::AddressMenu => self.address_menu(),
             UiEvent::Navigate(text) => {
                 if let Some(url) =
@@ -5239,74 +5264,80 @@ impl App {
         }
     }
 
-    /// Chrome's ⋮ menu, hung from the button's bottom-right corner.
+    /// The ⋮ menu, hung from the button's bottom-right corner: a Tachyon window of its own rather
+    /// than a native menu, so it has the browser's look.
     fn main_menu(&mut self, x: f32, y: f32) {
-        let bar = self.cfg.show_bookmarks_bar;
-        let menu = vec![
-            MenuItem::entry(1, "New Tab\tCtrl+T"),
-            MenuItem::entry(2, "New Private Tab\tCtrl+Shift+N"),
-            MenuItem::Separator,
-            MenuItem::entry(3, "History\tCtrl+H"),
-            MenuItem::entry(4, "Downloads\tCtrl+J"),
-            MenuItem::entry(5, "Bookmarks\tCtrl+Shift+O"),
-            MenuItem::Entry {
-                id: 6,
-                label: "Show Bookmarks Bar".into(),
-                checked: bar,
-                enabled: true,
-                icon: None,
-            },
-            if self.closed.is_empty() {
-                MenuItem::disabled("Reopen Closed Tab\tCtrl+Shift+T")
-            } else {
-                MenuItem::entry(7, "Reopen Closed Tab\tCtrl+Shift+T")
-            },
-            MenuItem::Separator,
-            MenuItem::entry(8, "Full Screen\tF11"),
-            MenuItem::entry(9, "DevTools\tF12"),
-            MenuItem::entry(15, "Reload Theme\tCtrl+Alt+R"),
-            MenuItem::Separator,
-            MenuItem::entry(14, "Passwords"),
-            MenuItem::entry(10, "Extensions"),
-            MenuItem::entry(11, "Import from Another Browser..."),
-            MenuItem::entry(12, "Settings"),
-            MenuItem::Separator,
-            // Reopens on the newest build of main, as the settings page's Restart does.
-            if self.restart_when_checked {
-                MenuItem::disabled("Restarting")
-            } else {
-                MenuItem::entry(16, "Restart")
-            },
-            MenuItem::entry(13, "Exit"),
-        ];
+        let Some(hwnd) = self.hwnd else { return };
         let scale = self.ui.window().scale_factor();
-        match platform::popup_menu_below(
-            &menu,
-            (x * scale).round() as i32,
-            (y * scale).round() as i32,
-            true,
-        ) {
-            1 => self.run_shortcut(Shortcut::NewTab),
-            2 => self.run_shortcut(Shortcut::NewPrivateTab),
-            3 => self.run_shortcut(Shortcut::ShowHistory),
-            4 => self.run_shortcut(Shortcut::ShowDownloads),
-            5 => self.run_shortcut(Shortcut::ShowBookmarks),
-            6 => {
-                let mut s = self.settings_data();
-                s.show_bookmarks_bar = !bar;
-                self.save_settings(s);
-            }
-            7 => self.run_shortcut(Shortcut::ReopenClosedTab),
-            8 => self.run_shortcut(Shortcut::ToggleFullScreen),
-            9 => self.run_shortcut(Shortcut::ToggleDevtools),
-            10 => self.show_page(Page::Extensions),
-            11 => self.show_page(Page::Import),
-            12 => self.show_page(Page::Settings),
-            13 => self.quit("Exit in the menu"),
-            14 => self.show_page(Page::Passwords),
-            15 => self.reload_theme(),
-            16 => self.restart_app(),
-            _ => {}
+        let ((ox, oy), _) = win::client_origin_and_width(hwnd);
+        let (right, bottom) = (
+            ox + (x * scale).round() as i32,
+            oy + (y * scale).round() as i32,
+        );
+        let size = (32.0 * scale).round() as i32;
+        let button = RECT {
+            left: right - size,
+            top: bottom - size,
+            right,
+            bottom,
+        };
+        // A click on ⋮ while the menu is open closes it, as in Chrome.
+        if self.menu.is_open() || self.menu.press_closed_it(self.win, button) {
+            self.menu.close();
+            self.ui.set_menu_open(false);
+            return;
+        }
+        let border = menu::rgb(self.ui.global::<Theme>().get_popup_border());
+        if !self.menu.prepare(hwnd, border) {
+            return;
+        }
+        if let Some(window) = self.menu.window() {
+            self.set_theme(&window.global::<Theme>());
+        }
+        let entries = self.main_menu_entries();
+        self.menu.show(self.win, button, scale, entries, border);
+        self.ui.set_menu_open(self.menu.is_open());
+    }
+
+    fn main_menu_entries(&self) -> Vec<MenuEntry> {
+        menu::main_menu_entries(
+            self.cfg.show_bookmarks_bar,
+            !self.closed.is_empty(),
+            self.restart_when_checked,
+        )
+    }
+
+    fn main_menu_picked(&mut self, id: i32) {
+        let Some(action) = MainAction::from_id(id) else {
+            return;
+        };
+        // The switch flips where it is and the menu stays, so the bar is seen to come and go.
+        if action == MainAction::BookmarksBar {
+            let mut s = self.settings_data();
+            s.show_bookmarks_bar = !self.cfg.show_bookmarks_bar;
+            self.save_settings(s);
+            self.menu.set_checked(id, self.cfg.show_bookmarks_bar);
+            return;
+        }
+        self.menu.close();
+        self.ui.set_menu_open(false);
+        match action {
+            MainAction::NewTab => self.run_shortcut(Shortcut::NewTab),
+            MainAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
+            MainAction::History => self.run_shortcut(Shortcut::ShowHistory),
+            MainAction::Downloads => self.run_shortcut(Shortcut::ShowDownloads),
+            MainAction::Bookmarks => self.run_shortcut(Shortcut::ShowBookmarks),
+            MainAction::BookmarksBar => {}
+            MainAction::ReopenClosedTab => self.run_shortcut(Shortcut::ReopenClosedTab),
+            MainAction::FullScreen => self.run_shortcut(Shortcut::ToggleFullScreen),
+            MainAction::DevTools => self.run_shortcut(Shortcut::ToggleDevtools),
+            MainAction::ReloadTheme => self.reload_theme(),
+            MainAction::Passwords => self.show_page(Page::Passwords),
+            MainAction::Extensions => self.show_page(Page::Extensions),
+            MainAction::Import => self.show_page(Page::Import),
+            MainAction::Settings => self.show_page(Page::Settings),
+            MainAction::Restart => self.restart_app(),
+            MainAction::Exit => self.quit("Exit in the menu"),
         }
     }
 

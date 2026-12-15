@@ -193,6 +193,15 @@ pub fn is_default_browser() -> bool {
     reg_value(HKEY_CURRENT_USER, key, "ProgId") == URL_PROGID
 }
 
+/// Windows' build number: 22000 and up is Windows 11.
+pub fn os_build() -> Option<u32> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    reg_value(HKEY_LOCAL_MACHINE, key, "CurrentBuild")
+        .parse()
+        .ok()
+}
+
 /// E.g. "Windows 10 Enterprise 22H2, build 19045.5737".
 pub fn os_version() -> String {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
