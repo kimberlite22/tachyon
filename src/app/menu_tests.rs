@@ -193,8 +193,24 @@ fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
     let menu = MenuWindow::new().unwrap();
     let window = windows.borrow().last().unwrap().clone();
     let entries = main_menu_entries(true, true, false);
-    let model = Rc::new(VecModel::from(entries.clone()));
+    // As Menu does: made with no lines, given them just before it shows, and placed by the size
+    // it reports then and again whenever that size changes.
+    let model = Rc::new(VecModel::<MenuEntry>::default());
     menu.set_entries(ModelRc::from(model.clone()));
+    let natural = {
+        let menu = menu.as_weak();
+        move || {
+            let menu = menu.unwrap();
+            (menu.get_natural_width(), menu.get_natural_height())
+        }
+    };
+    let placed = Rc::new(Cell::new((0.0, 0.0)));
+    menu.on_size_changed({
+        let (placed, natural) = (placed.clone(), natural.clone());
+        move || placed.set(natural())
+    });
+    model.set_vec(entries.clone());
+    placed.set(natural());
     let picked = Rc::new(Cell::new(-1));
     menu.on_picked({
         let picked = picked.clone();
@@ -211,7 +227,13 @@ fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
     });
     menu.show().unwrap();
     menu.invoke_begin();
-    let (w, h) = (menu.get_natural_width(), menu.get_natural_height());
+    let (w, h) = natural();
+    // Placed by a smaller size, the menu would grow to the right past ⋮.
+    assert_eq!(
+        placed.get(),
+        (w, h),
+        "the menu is placed by the size it shows at"
+    );
     let lines = entries.iter().filter(|e| !e.separator).count() as f32;
     let gaps = entries.len() as f32 - lines;
     let expected = 12.0 + lines * 32.0 + gaps * 9.0;
