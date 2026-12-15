@@ -753,6 +753,9 @@ impl Menu {
                 if known.get().is_none() {
                     if let Some(made) = win::window_of(window) {
                         known.set(Some(made));
+                        // Slint may create the X11 window only on first show.
+                        #[cfg(target_os = "linux")]
+                        win::set_menu_owner(made, owner);
                         #[cfg(windows)]
                         if k > 0 {
                             win::never_activate(made);
@@ -791,9 +794,8 @@ impl Menu {
         let scale = self.scale;
         let l = &self.levels[level];
         super::theme_globals(&self.theme, &l.window.global::<Theme>());
-        if let Some(owner) = self.owner {
-            win::prepare_menu(l.window.window(), owner, self.border);
-        }
+        #[cfg(windows)]
+        win::set_menu_border(l.window.window(), self.border);
         l.entries.set_vec(entries);
         l.window.set_icons(icons);
         l.window.set_highlighted(-1);

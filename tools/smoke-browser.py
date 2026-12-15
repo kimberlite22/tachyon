@@ -30,18 +30,22 @@ def detach_linux_tab(index, count, wait_for):
         result = subprocess.run(["xdotool", "getactivewindow"], text=True, capture_output=True, timeout=4)
         return result.stdout.strip()
 
-    def menu_visible():
+    def focused_owned_menu():
         result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Tachyon$"],
                                 text=True, capture_output=True, timeout=4)
-        return active() in result.stdout.splitlines()
+        menu = active()
+        if menu not in result.stdout.splitlines():
+            return False
+        # The window manager can report a visible menu before winit receives
+        # its first event and sets the owner. Require both before continuing.
+        owner = subprocess.check_output(["xprop", "-id", menu, "WM_TRANSIENT_FOR"], text=True)
+        return owner.strip().endswith(hex(int(window)))
 
     for dismiss in (["key", "Escape"], ["mousemove", "--window", window, "170", "390", "click", "1"]):
         subprocess.run(["xdotool", "mousemove", "--window", window, str(width - 24), "57",
                         "click", "1"], check=True, timeout=4)
-        wait_for("the focused menu over Chromium", menu_visible, 8)
+        wait_for("the focused menu owned by the browser", focused_owned_menu, 8)
         menu = active()
-        owner = subprocess.check_output(["xprop", "-id", menu, "WM_TRANSIENT_FOR"], text=True)
-        assert owner.strip().endswith(hex(int(window))), owner
         subprocess.run(["xdotool", *dismiss], check=True, timeout=4)
         wait_for("focus to return to the browser", lambda: active() == window, 8)
         assert "IsUnMapped" in subprocess.check_output(["xwininfo", "-id", menu], text=True)

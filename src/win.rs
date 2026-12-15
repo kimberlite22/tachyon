@@ -320,7 +320,7 @@ mod imp {
     }
 
     /// Sets a menu window's border color again, after a theme change.
-    pub fn prepare_menu(window: &slint::Window, _owner: NativeWindow, (r, g, b): (u8, u8, u8)) {
+    pub fn set_menu_border(window: &slint::Window, (r, g, b): (u8, u8, u8)) {
         use slint::winit_030::winit::platform::windows::{Color, WindowExtWindows};
         use slint::winit_030::WinitWindowAccessor;
         window.with_winit_window(|w| w.set_border_color(Some(Color::from_rgb(r, g, b))));
@@ -935,18 +935,15 @@ mod imp {
         unsafe { tachyon_foreground_window() }
     }
 
-    // Tell the window manager which browser owns this menu before mapping it.
-    // The owner may be a detached window. Slint draws the outline here.
-    pub fn prepare_menu(_window: &slint::Window, _owner: NativeWindow, _border: (u8, u8, u8)) {
-        #[cfg(target_os = "linux")]
-        if let Some(menu) = window_of(_window) {
-            unsafe extern "C" {
-                fn tachyon_menu_owner(menu: NativeWindow, owner: NativeWindow);
-            }
-            // Both native windows belong to the same live winit display.
-            unsafe { tachyon_menu_owner(menu, _owner) }
+    // Use winit's live XIDs. A detached browser can own its own menu.
+    #[cfg(target_os = "linux")]
+    pub fn set_menu_owner(menu: NativeWindow, owner: NativeWindow) {
+        unsafe extern "C" {
+            fn tachyon_menu_owner(menu: NativeWindow, owner: NativeWindow);
         }
+        unsafe { tachyon_menu_owner(menu, owner) }
     }
+
     pub fn draws_menu_frame() -> bool {
         false
     }
@@ -1229,15 +1226,17 @@ mod imp {
 }
 #[cfg(any(windows, target_os = "macos"))]
 pub use imp::destroy_browser_child;
+#[cfg(target_os = "linux")]
+pub use imp::set_menu_owner;
 #[cfg(windows)]
-pub use imp::{cloak_drag, cursor_and_window_rect, never_activate, window_below};
+pub use imp::{cloak_drag, cursor_and_window_rect, never_activate, set_menu_border, window_below};
 #[cfg(unix)]
 pub use imp::{our_window_at, watch_window};
 
 pub use imp::{
     bring_to_front, client_origin_and_width, cursor_pos, dialog_owner, draws_menu_frame,
     focus_main_window, foreground_window, forget_window, make_menu, make_unowned,
-    own_later_windows, position_child_window, prepare_main_window, prepare_menu,
-    primary_button_down, repaint_all, reparent_child, restore_page_focus, select_backend,
-    set_enabled, shell_open, window_of, window_state, work_area_at,
+    own_later_windows, position_child_window, prepare_main_window, primary_button_down,
+    repaint_all, reparent_child, restore_page_focus, select_backend, set_enabled, shell_open,
+    window_of, window_state, work_area_at,
 };
