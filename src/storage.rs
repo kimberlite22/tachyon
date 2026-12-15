@@ -6,11 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
-    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
@@ -32,7 +38,7 @@ pub struct Bookmark {
     pub url: String,
     #[serde(default)]
     pub added: u64,
-    /// Folder path like "工作/專案"; "" = directly on the bookmarks bar. A folder exists while
+    /// Folder path like "Work/Projects"; "" = directly on the bookmarks bar. A folder exists while
     /// it holds a bookmark, so there is nothing else to store for it.
     #[serde(default)]
     pub folder: String,
@@ -49,11 +55,16 @@ pub enum FolderEntry {
 
 /// Where imports file what lived outside the source browser's bar. Like Chrome's "Other
 /// bookmarks", the bookmarks bar keeps it at its right end.
-pub const OTHER_FOLDER: &str = "其他書籤";
+pub const OTHER_FOLDER: &str = "Other Bookmarks";
 
 /// "a / b/" → "a/b".
 fn normalize_folder(folder: &str) -> String {
-    folder.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+    folder
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 pub struct Bookmarks {
@@ -64,7 +75,11 @@ pub struct Bookmarks {
 
 impl Bookmarks {
     pub fn load(path: &Path) -> Self {
-        Self { items: load_json(path), path: path.to_path_buf(), dirty: false }
+        Self {
+            items: load_json(path),
+            path: path.to_path_buf(),
+            dirty: false,
+        }
     }
 
     pub fn items(&self) -> &[Bookmark] {
@@ -90,7 +105,12 @@ impl Bookmarks {
     pub fn add(&mut self, url: &str, title: &str, folder: &str) {
         let title = if title.trim().is_empty() { url } else { title };
         let folder = normalize_folder(folder);
-        self.items.push(Bookmark { title: title.to_string(), url: url.to_string(), added: now_secs(), folder });
+        self.items.push(Bookmark {
+            title: title.to_string(),
+            url: url.to_string(),
+            added: now_secs(),
+            folder,
+        });
         self.dirty = true;
     }
 
@@ -98,7 +118,11 @@ impl Bookmarks {
     /// source browser (earlier versions imported everything flat onto the bar).
     pub fn file_if_loose(&mut self, url: &str, folder: &str) {
         let folder = normalize_folder(folder);
-        if let Some(b) = self.items.iter_mut().find(|b| b.url == url && b.folder.is_empty() && !folder.is_empty()) {
+        if let Some(b) = self
+            .items
+            .iter_mut()
+            .find(|b| b.url == url && b.folder.is_empty() && !folder.is_empty())
+        {
             b.folder = folder;
             self.dirty = true;
         }
@@ -112,7 +136,11 @@ impl Bookmarks {
         }
         if let Some(b) = self.items.get_mut(index) {
             let title = title.trim();
-            b.title = if title.is_empty() { url.to_string() } else { title.to_string() };
+            b.title = if title.is_empty() {
+                url.to_string()
+            } else {
+                title.to_string()
+            };
             b.url = url.to_string();
             b.folder = normalize_folder(folder);
             self.dirty = true;
@@ -126,10 +154,25 @@ impl Bookmarks {
                 out.push(FolderEntry::Bookmark(i));
                 continue;
             }
-            let rest = if folder.is_empty() { Some(b.folder.as_str()) } else { b.folder.strip_prefix(folder).and_then(|r| r.strip_prefix('/')) };
-            let Some(name) = rest.and_then(|r| r.split('/').next()) else { continue };
-            let path = if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
-            if !out.iter().any(|e| matches!(e, FolderEntry::Folder(p, _) if *p == path)) {
+            let rest = if folder.is_empty() {
+                Some(b.folder.as_str())
+            } else {
+                b.folder
+                    .strip_prefix(folder)
+                    .and_then(|r| r.strip_prefix('/'))
+            };
+            let Some(name) = rest.and_then(|r| r.split('/').next()) else {
+                continue;
+            };
+            let path = if folder.is_empty() {
+                name.to_string()
+            } else {
+                format!("{folder}/{name}")
+            };
+            if !out
+                .iter()
+                .any(|e| matches!(e, FolderEntry::Folder(p, _) if *p == path))
+            {
                 out.push(FolderEntry::Folder(path, name.to_string()));
             }
         }
@@ -142,9 +185,15 @@ impl Bookmarks {
     /// exactly those entries is ignored.
     pub fn reorder(&mut self, folder: &str, order: &[FolderEntry]) {
         let within = |b: &Bookmark, path: &str| {
-            path.is_empty() || b.folder == path || b.folder.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
+            path.is_empty()
+                || b.folder == path
+                || b.folder
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('/'))
         };
-        let slots: Vec<usize> = (0..self.items.len()).filter(|&i| within(&self.items[i], folder)).collect();
+        let slots: Vec<usize> = (0..self.items.len())
+            .filter(|&i| within(&self.items[i], folder))
+            .collect();
         let mut sequence = Vec::with_capacity(slots.len());
         for entry in order {
             match entry {
@@ -213,7 +262,12 @@ impl History {
     pub fn load(path: &Path) -> Self {
         let mut items: Vec<HistoryEntry> = load_json(path);
         items.sort_by_key(|e| std::cmp::Reverse(e.last_visit));
-        Self { items, path: path.to_path_buf(), dirty: false, cap: 5000 }
+        Self {
+            items,
+            path: path.to_path_buf(),
+            dirty: false,
+            cap: 5000,
+        }
     }
 
     pub fn items(&self) -> &[HistoryEntry] {
@@ -226,7 +280,12 @@ impl History {
         }
         let mut entry = match self.items.iter().position(|e| e.url == url) {
             Some(pos) => self.items.remove(pos),
-            None => HistoryEntry { url: url.to_string(), title: String::new(), last_visit: 0, visits: 0 },
+            None => HistoryEntry {
+                url: url.to_string(),
+                title: String::new(),
+                last_visit: 0,
+                visits: 0,
+            },
         };
         entry.visits = entry.visits.saturating_add(1);
         entry.last_visit = now;
@@ -261,13 +320,21 @@ impl History {
     /// Entries whose title or URL contains every word of `query` (case-insensitive), most recent first.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&HistoryEntry> {
         let words = query_words(query);
-        self.items.iter().filter(|e| matches_words(&words, &e.title, &e.url)).take(limit).collect()
+        self.items
+            .iter()
+            .filter(|e| matches_words(&words, &e.title, &e.url))
+            .take(limit)
+            .collect()
     }
 
     /// Most visited sites, for the new tab page.
     pub fn top_sites(&self, limit: usize) -> Vec<&HistoryEntry> {
         let mut all: Vec<&HistoryEntry> = self.items.iter().take(500).collect();
-        all.sort_by(|a, b| b.visits.cmp(&a.visits).then(b.last_visit.cmp(&a.last_visit)));
+        all.sort_by(|a, b| {
+            b.visits
+                .cmp(&a.visits)
+                .then(b.last_visit.cmp(&a.last_visit))
+        });
         all.truncate(limit);
         all
     }
@@ -286,7 +353,9 @@ fn query_words(query: &str) -> Vec<String> {
 fn matches_words(words: &[String], title: &str, url: &str) -> bool {
     let title = title.to_lowercase();
     let url = url.to_lowercase();
-    words.iter().all(|w| title.contains(w.as_str()) || url.contains(w.as_str()))
+    words
+        .iter()
+        .all(|w| title.contains(w.as_str()) || url.contains(w.as_str()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -321,10 +390,19 @@ pub fn suggestions(
 ) -> Vec<Suggestion> {
     let mut out = Vec::new();
     if let Some(target) = crate::url_input::to_url(query, search_url) {
-        let is_search = target == search_url.replace("{}", &crate::url_input::encode_query(query.trim()));
+        let is_search =
+            target == search_url.replace("{}", &crate::url_input::encode_query(query.trim()));
         out.push(Suggestion {
-            kind: if is_search { SuggestionKind::Search } else { SuggestionKind::Url },
-            title: if is_search { format!("搜尋「{}」", query.trim()) } else { target.clone() },
+            kind: if is_search {
+                SuggestionKind::Search
+            } else {
+                SuggestionKind::Url
+            },
+            title: if is_search {
+                format!("Search \"{}\"", query.trim())
+            } else {
+                target.clone()
+            },
             url: target,
         });
     } else {
@@ -333,32 +411,62 @@ pub fn suggestions(
     let words = query_words(query);
     // An open tab goes ahead of bookmarks and history, which then skip its URL: a second copy of
     // a page costs a second renderer.
-    for &(id, title, url) in tabs.iter().filter(|(_, title, url)| matches_words(&words, title, url)) {
+    for &(id, title, url) in tabs
+        .iter()
+        .filter(|(_, title, url)| matches_words(&words, title, url))
+    {
         if out.len() > limit / 2 {
             break;
         }
-        if !out.iter().any(|s| matches!(s.kind, SuggestionKind::Tab(_)) && s.url == url) {
+        if !out
+            .iter()
+            .any(|s| matches!(s.kind, SuggestionKind::Tab(_)) && s.url == url)
+        {
             let title = if title.is_empty() { url } else { title };
-            out.push(Suggestion { kind: SuggestionKind::Tab(id), title: title.to_string(), url: url.to_string() });
+            out.push(Suggestion {
+                kind: SuggestionKind::Tab(id),
+                title: title.to_string(),
+                url: url.to_string(),
+            });
         }
     }
-    for b in bookmarks.items().iter().filter(|b| matches_words(&words, &b.title, &b.url)) {
+    for b in bookmarks
+        .items()
+        .iter()
+        .filter(|b| matches_words(&words, &b.title, &b.url))
+    {
         if out.len() > limit / 2 {
             break;
         }
         if !out.iter().any(|s| s.url == b.url) {
-            out.push(Suggestion { kind: SuggestionKind::Bookmark, title: b.title.clone(), url: b.url.clone() });
+            out.push(Suggestion {
+                kind: SuggestionKind::Bookmark,
+                title: b.title.clone(),
+                url: b.url.clone(),
+            });
         }
     }
     let mut hist = history.search(query, limit * 4);
-    hist.sort_by(|a, b| b.visits.cmp(&a.visits).then(b.last_visit.cmp(&a.last_visit)));
+    hist.sort_by(|a, b| {
+        b.visits
+            .cmp(&a.visits)
+            .then(b.last_visit.cmp(&a.last_visit))
+    });
     for h in hist {
         if out.len() >= limit {
             break;
         }
         if !out.iter().any(|s| s.url == h.url) {
-            let title = if h.title.is_empty() { h.url.clone() } else { h.title.clone() };
-            out.push(Suggestion { kind: SuggestionKind::History, title, url: h.url.clone() });
+            let title = if h.title.is_empty() {
+                h.url.clone()
+            } else {
+                h.title.clone()
+            };
+            out.push(Suggestion {
+                kind: SuggestionKind::History,
+                title,
+                url: h.url.clone(),
+            });
         }
     }
     out
@@ -377,7 +485,11 @@ pub struct ZoomLevels {
 
 impl ZoomLevels {
     pub fn load(path: &Path) -> Self {
-        Self { levels: load_json(path), path: path.to_path_buf(), dirty: false }
+        Self {
+            levels: load_json(path),
+            path: path.to_path_buf(),
+            dirty: false,
+        }
     }
 
     pub fn get(&self, host: &str) -> f64 {
@@ -438,14 +550,14 @@ impl Session {
     }
 }
 
-/// "3 分鐘前" style relative time.
+/// "3m ago" style relative time.
 pub fn relative_time(then: u64, now: u64) -> String {
     let d = now.saturating_sub(then);
     match d {
-        0..=59 => "剛剛".into(),
-        60..=3599 => format!("{} 分鐘前", d / 60),
-        3600..=86_399 => format!("{} 小時前", d / 3600),
-        _ => format!("{} 天前", d / 86_400),
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", d / 60),
+        3600..=86_399 => format!("{}h ago", d / 3600),
+        _ => format!("{}d ago", d / 86_400),
     }
 }
 
@@ -454,7 +566,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("litebrowser-test-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tachyon-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -480,14 +592,18 @@ mod tests {
         let path = dir.join("b.json");
         let mut b = Bookmarks::load(&path);
         b.toggle("https://a.com", "A");
-        b.update(0, "  Renamed  ", " https://b.com ", " 工作 / 專案/ ");
+        b.update(0, "  Renamed  ", " https://b.com ", " Work / Projects/ ");
         assert_eq!(b.items()[0].title, "Renamed");
         assert_eq!(b.items()[0].url, "https://b.com");
-        assert_eq!(b.items()[0].folder, "工作/專案");
+        assert_eq!(b.items()[0].folder, "Work/Projects");
         // An empty title falls back to the URL; an empty URL is rejected.
         b.update(0, "", "https://c.com", "");
         assert_eq!(b.items()[0].title, "https://c.com");
-        assert_eq!(b.items()[0].folder, "", "an empty folder puts it back on the bar");
+        assert_eq!(
+            b.items()[0].folder,
+            "",
+            "an empty folder puts it back on the bar"
+        );
         b.update(0, "keep", "   ", "");
         assert_eq!(b.items()[0].url, "https://c.com");
         b.update(9, "x", "https://x.com", ""); // out of range is a no-op
@@ -499,23 +615,35 @@ mod tests {
         let dir = temp_dir("bm-folders");
         let mut b = Bookmarks::load(&dir.join("b.json"));
         b.add("https://a.com", "A", "");
-        b.add("https://w1.com", "W1", "工作");
+        b.add("https://w1.com", "W1", "Work");
         b.add("https://b.com", "B", "");
-        b.add("https://p.com", "P", "工作/專案");
-        b.add("https://w2.com", "W2", "工作");
-        b.add("https://x.com", "X", "工作區"); // a sibling whose name starts like 工作
+        b.add("https://p.com", "P", "Work/Projects");
+        b.add("https://w2.com", "W2", "Work");
+        b.add("https://x.com", "X", "Workspace"); // a sibling whose name starts like Work
         use FolderEntry::*;
         assert_eq!(
             b.folder_entries(""),
-            vec![Bookmark(0), Folder("工作".into(), "工作".into()), Bookmark(2), Folder("工作區".into(), "工作區".into())]
+            vec![
+                Bookmark(0),
+                Folder("Work".into(), "Work".into()),
+                Bookmark(2),
+                Folder("Workspace".into(), "Workspace".into())
+            ]
         );
-        assert_eq!(b.folder_entries("工作"), vec![Bookmark(1), Folder("工作/專案".into(), "專案".into()), Bookmark(4)]);
+        assert_eq!(
+            b.folder_entries("Work"),
+            vec![
+                Bookmark(1),
+                Folder("Work/Projects".into(), "Projects".into()),
+                Bookmark(4)
+            ]
+        );
 
         // Re-importing files a loose bar bookmark into its source folder, and leaves filed ones alone.
-        b.file_if_loose("https://a.com", "其他書籤");
-        b.file_if_loose("https://w1.com", "其他書籤");
-        assert_eq!(b.items()[0].folder, "其他書籤");
-        assert_eq!(b.items()[1].folder, "工作");
+        b.file_if_loose("https://a.com", "Other Bookmarks");
+        b.file_if_loose("https://w1.com", "Other Bookmarks");
+        assert_eq!(b.items()[0].folder, "Other Bookmarks");
+        assert_eq!(b.items()[1].folder, "Work");
     }
 
     fn titles(b: &Bookmarks) -> Vec<&str> {
@@ -527,25 +655,40 @@ mod tests {
         let dir = temp_dir("bm-reorder");
         let mut b = Bookmarks::load(&dir.join("b.json"));
         b.add("https://a.com", "A", "");
-        b.add("https://w1.com", "W1", "工作");
+        b.add("https://w1.com", "W1", "Work");
         b.add("https://b.com", "B", "");
-        b.add("https://p.com", "P", "工作/專案");
-        b.add("https://w2.com", "W2", "工作");
+        b.add("https://p.com", "P", "Work/Projects");
+        b.add("https://w2.com", "W2", "Work");
         use FolderEntry::*;
-        // Drag 工作 to the bar's end: its three bookmarks go after B, in their own order.
-        let work = Folder("工作".into(), "工作".into());
+        // Drag Work to the bar's end: its three bookmarks go after B, in their own order.
+        let work = Folder("Work".into(), "Work".into());
         b.reorder("", &[Bookmark(0), Bookmark(2), work.clone()]);
         assert_eq!(titles(&b), ["A", "B", "W1", "P", "W2"]);
         assert_eq!(b.folder_entries(""), vec![Bookmark(0), Bookmark(1), work]);
 
         // Inside a folder only that folder's places are reused; the bar's bookmarks stay put.
-        b.reorder("工作", &[Folder("工作/專案".into(), "專案".into()), Bookmark(4), Bookmark(2)]);
+        b.reorder(
+            "Work",
+            &[
+                Folder("Work/Projects".into(), "Projects".into()),
+                Bookmark(4),
+                Bookmark(2),
+            ],
+        );
         assert_eq!(titles(&b), ["A", "B", "P", "W2", "W1"]);
 
         // Not a rearrangement of exactly the folder's entries: nothing happens.
         let before = titles(&b).join(",");
         b.reorder("", &[Bookmark(0)]);
-        b.reorder("", &[Bookmark(0), Bookmark(0), Bookmark(1), Folder("工作".into(), "工作".into())]);
+        b.reorder(
+            "",
+            &[
+                Bookmark(0),
+                Bookmark(0),
+                Bookmark(1),
+                Folder("Work".into(), "Work".into()),
+            ],
+        );
         assert_eq!(titles(&b).join(","), before);
     }
 
@@ -554,12 +697,12 @@ mod tests {
         let dir = temp_dir("bm-sort");
         let mut b = Bookmarks::load(&dir.join("b.json"));
         b.add("https://z.com", "zeta", "");
-        b.add("https://o.com", "Other", "其他書籤");
+        b.add("https://o.com", "Other", "Other Bookmarks");
         b.add("https://a.com", "Alpha", "");
-        b.add("https://w.com", "W", "工作");
+        b.add("https://w.com", "W", "Work");
         b.add("https://b.com", "beta", "");
         b.sort_by_name("");
-        // Folders 其他書籤, 工作 (by code point: 其 U+5176 < 工 U+5DE5), then bookmarks, ignoring case.
+        // Folders ("Other Bookmarks", "Work") come first in alphabetical order, then bookmarks, ignoring case.
         assert_eq!(titles(&b), ["Other", "W", "Alpha", "beta", "zeta"]);
         assert!(b.dirty);
     }
@@ -624,10 +767,25 @@ mod tests {
         ];
         let s = suggestions("clickup", &tabs, &bm, &h, "https://s/?q={}", 8);
         let kinds: Vec<_> = s.iter().map(|s| s.kind.clone()).collect();
-        assert_eq!(kinds[..3], [SuggestionKind::Search, SuggestionKind::Tab(7), SuggestionKind::Tab(9)]);
-        assert_eq!(s[2].title, "https://clickup.com/blog", "an untitled tab shows its URL");
+        assert_eq!(
+            kinds[..3],
+            [
+                SuggestionKind::Search,
+                SuggestionKind::Tab(7),
+                SuggestionKind::Tab(9)
+            ]
+        );
+        assert_eq!(
+            s[2].title, "https://clickup.com/blog",
+            "an untitled tab shows its URL"
+        );
         // Its bookmark and history rows would load the page a second time.
-        assert_eq!(s.iter().filter(|s| s.url == "https://app.clickup.com").count(), 1);
+        assert_eq!(
+            s.iter()
+                .filter(|s| s.url == "https://app.clickup.com")
+                .count(),
+            1
+        );
         assert_eq!(s.last().unwrap().url, "https://clickup.com/pricing");
     }
 
@@ -644,16 +802,29 @@ mod tests {
         let z = ZoomLevels::load(&path);
         assert_eq!(z.get("github.com"), 1.25);
         assert_eq!(z.get("example.com"), 1.0);
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("example.com"), "a site back at 100 % is forgotten");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("example.com"),
+            "a site back at 100 % is forgotten"
+        );
     }
 
     #[test]
     fn session_roundtrip() {
         let dir = temp_dir("session");
         let s = Session {
-            tabs: vec![SessionTab { url: "https://a.com".into(), title: "A".into(), pinned: true }],
+            tabs: vec![SessionTab {
+                url: "https://a.com".into(),
+                title: "A".into(),
+                pinned: true,
+            }],
             active: 0,
-            window: Some(WindowState { width: 800.0, height: 600.0, maximized: true }),
+            window: Some(WindowState {
+                width: 800.0,
+                height: 600.0,
+                maximized: true,
+            }),
         };
         s.save(&dir.join("s.json"));
         assert_eq!(Session::load(&dir.join("s.json")), s);
@@ -662,7 +833,7 @@ mod tests {
 
     #[test]
     fn relative_times() {
-        assert_eq!(relative_time(100, 130), "剛剛");
-        assert_eq!(relative_time(0, 7200), "2 小時前");
+        assert_eq!(relative_time(100, 130), "just now");
+        assert_eq!(relative_time(0, 7200), "2h ago");
     }
 }

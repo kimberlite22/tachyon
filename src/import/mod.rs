@@ -3,7 +3,7 @@
 //! Scope, chosen so the code only ever reads non-sensitive data from other browsers:
 //!   * **Bookmarks** and **History** are read directly — they are plaintext/unencrypted.
 //!   * **Passwords** are imported from a CSV the user exports from the source browser (every major
-//!     browser has a built-in, OS-authenticated "Export passwords"). LiteBrowser writes them into
+//!     browser has a built-in, OS-authenticated "Export passwords"). Tachyon writes them into
 //!     its *own* WebView2 store (see `login_db`). It never reads another browser's password store;
 //!     that also avoids Chrome's app-bound encryption, which blocks direct reads anyway.
 //!
@@ -18,7 +18,7 @@ pub mod login_db;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Decrypts a Windows DPAPI blob for the current user (used only for LiteBrowser's own key).
+/// Decrypts a Windows DPAPI blob for the current user (used only for Tachyon's own key).
 pub type Unprotect<'a> = &'a dyn Fn(&[u8]) -> Option<Vec<u8>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,7 @@ pub enum BrowserKind {
     Chrome,
     Edge,
     Brave,
+    Vivaldi,
     Firefox,
 }
 
@@ -35,6 +36,7 @@ impl BrowserKind {
             BrowserKind::Chrome => "Google Chrome",
             BrowserKind::Edge => "Microsoft Edge",
             BrowserKind::Brave => "Brave",
+            BrowserKind::Vivaldi => "Vivaldi",
             BrowserKind::Firefox => "Mozilla Firefox",
         }
     }
@@ -44,7 +46,7 @@ impl BrowserKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub kind: BrowserKind,
-    /// Display name of the profile ("Default", "工作", …).
+    /// Display name of the profile ("Default", "Work", ...).
     pub name: String,
     /// The profile folder (Chromium: `User Data\Default`; Firefox: the profile directory).
     pub dir: PathBuf,
@@ -52,7 +54,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn label(&self) -> String {
-        format!("{}（{}）", self.kind.label(), self.name)
+        format!("{} ({})", self.kind.label(), self.name)
     }
 }
 
@@ -60,7 +62,7 @@ impl Profile {
 pub struct ImportedBookmark {
     pub title: String,
     pub url: String,
-    /// "" = top level; otherwise a path like "書籤列/工作".
+    /// "" = top level; otherwise a path like "Work/Docs".
     pub folder: String,
 }
 
@@ -73,7 +75,7 @@ pub struct ImportedVisit {
     pub last_visit: u64,
 }
 
-/// A login to add to LiteBrowser's own store. Always comes from a user-exported CSV.
+/// A login to add to Tachyon's own store. Always comes from a user-exported CSV.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedLogin {
     /// Page the login is for, e.g. "https://github.com/login".
@@ -85,7 +87,9 @@ pub struct ImportedLogin {
 impl ImportedLogin {
     /// Chromium's grouping key, e.g. "https://github.com/".
     pub fn realm(&self) -> String {
-        origin_of(&self.origin).map(|o| format!("{o}/")).unwrap_or_default()
+        origin_of(&self.origin)
+            .map(|o| format!("{o}/"))
+            .unwrap_or_default()
     }
 }
 
@@ -93,7 +97,8 @@ impl ImportedLogin {
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    (!host.is_empty() && !scheme.is_empty()).then(|| format!("{}://{}", scheme.to_ascii_lowercase(), host))
+    (!host.is_empty() && !scheme.is_empty())
+        .then(|| format!("{}://{}", scheme.to_ascii_lowercase(), host))
 }
 
 /// What was read from one profile.
@@ -109,9 +114,15 @@ pub struct ImportData {
 /// Icons are cosmetic: a missing or unreadable icon database must not turn the import into an
 /// error, so failures just yield no icons.
 fn read_icons(src: &Path, scratch: &Path, name: &str, sql: &str) -> Vec<(String, Vec<u8>)> {
-    let Ok(db) = copy_db(src, scratch, name) else { return Vec::new() };
-    let Ok(conn) = open_db(&db) else { return Vec::new() };
-    let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
+    let Ok(db) = copy_db(src, scratch, name) else {
+        return Vec::new();
+    };
+    let Ok(conn) = open_db(&db) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
     stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
@@ -135,8 +146,9 @@ pub fn read_profile(profile: &Profile, what: Selection, scratch: &Path) -> Impor
 pub fn detect_profiles(local_appdata: &Path, roaming_appdata: &Path) -> Vec<Profile> {
     let mut out = Vec::new();
     for (kind, rel) in [
-        (BrowserKind::Edge, "Microsoft/Edge/User Data"),
         (BrowserKind::Chrome, "Google/Chrome/User Data"),
+        (BrowserKind::Vivaldi, "Vivaldi/User Data"),
+        (BrowserKind::Edge, "Microsoft/Edge/User Data"),
         (BrowserKind::Brave, "BraveSoftware/Brave-Browser/User Data"),
     ] {
         out.extend(chromium::profiles(kind, &local_appdata.join(rel)));
@@ -148,11 +160,16 @@ pub fn detect_profiles(local_appdata: &Path, roaming_appdata: &Path) -> Vec<Prof
 /// Copies a database to a scratch folder so it can be read while the browser holds a lock on it.
 pub(crate) fn copy_db(src: &Path, scratch: &Path, name: &str) -> Result<PathBuf, String> {
     if !src.is_file() {
-        return Err(format!("找不到 {}", src.display()));
+        return Err(format!("Not found: {}", src.display()));
     }
     std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
     let dst = scratch.join(name);
-    std::fs::copy(src, &dst).map_err(|e| format!("無法讀取 {}（請先關閉該瀏覽器）：{e}", src.display()))?;
+    std::fs::copy(src, &dst).map_err(|e| {
+        format!(
+            "Could not read {} (close that browser first): {e}",
+            src.display()
+        )
+    })?;
     for suffix in ["-wal", "-journal"] {
         let side = PathBuf::from(format!("{}{suffix}", src.display()));
         let side_dst = PathBuf::from(format!("{}{suffix}", dst.display()));
@@ -165,7 +182,7 @@ pub(crate) fn copy_db(src: &Path, scratch: &Path, name: &str) -> Result<PathBuf,
 }
 
 pub(crate) fn open_db(path: &Path) -> Result<rusqlite::Connection, String> {
-    rusqlite::Connection::open(path).map_err(|e| format!("無法開啟 {}：{e}", path.display()))
+    rusqlite::Connection::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -179,7 +196,10 @@ pub struct PendingImport {
 
 impl PendingImport {
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -200,7 +220,7 @@ impl PendingImport {
 
 #[cfg(test)]
 pub(crate) fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("litebrowser-import-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tachyon-import-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -212,10 +232,20 @@ mod tests {
 
     #[test]
     fn origins_and_realm() {
-        assert_eq!(origin_of("https://GitHub.com/login?x=1").as_deref(), Some("https://GitHub.com"));
-        assert_eq!(origin_of("http://localhost:3000").as_deref(), Some("http://localhost:3000"));
+        assert_eq!(
+            origin_of("https://GitHub.com/login?x=1").as_deref(),
+            Some("https://GitHub.com")
+        );
+        assert_eq!(
+            origin_of("http://localhost:3000").as_deref(),
+            Some("http://localhost:3000")
+        );
         assert_eq!(origin_of("nope"), None);
-        let login = ImportedLogin { origin: "https://a.com/login".into(), username: "u".into(), password: "p".into() };
+        let login = ImportedLogin {
+            origin: "https://a.com/login".into(),
+            username: "u".into(),
+            password: "p".into(),
+        };
         assert_eq!(login.realm(), "https://a.com/");
     }
 
@@ -245,7 +275,7 @@ mod tests {
         std::fs::write(chrome.join("Profile 2/History"), "").unwrap();
         std::fs::write(
             chrome.join("Local State"),
-            r#"{"profile":{"info_cache":{"Default":{"name":"個人"},"Profile 2":{"name":"工作"}}}}"#,
+            r#"{"profile":{"info_cache":{"Default":{"name":"Personal"},"Profile 2":{"name":"Work"}}}}"#,
         )
         .unwrap();
         let ff = roaming.join("Mozilla/Firefox");
@@ -257,10 +287,17 @@ mod tests {
         )
         .unwrap();
 
-        let labels: Vec<String> = detect_profiles(&local, &roaming).iter().map(Profile::label).collect();
+        let labels: Vec<String> = detect_profiles(&local, &roaming)
+            .iter()
+            .map(Profile::label)
+            .collect();
         assert_eq!(
             labels,
-            vec!["Google Chrome（個人）", "Google Chrome（工作）", "Mozilla Firefox（default-release）"]
+            vec![
+                "Google Chrome (Personal)",
+                "Google Chrome (Work)",
+                "Mozilla Firefox (default-release)"
+            ]
         );
     }
 }

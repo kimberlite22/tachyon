@@ -1,62 +1,67 @@
-name: Build
+name: build
+run-name: ${{ inputs.run_key || github.event.head_commit.message || github.workflow }}
 
-# Every push builds a Windows exe and keeps it as a workflow artifact (for testing before a release).
-# Pushing a tag like v0.1.0 additionally publishes a GitHub Release with the zip attached.
 on:
   push:
-    branches: ["**"]
-    tags: ["v*"]
-  pull_request:
+    branches: [main]
+    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      run_key:
+        description: 'Caller run key for matching this run'
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ inputs.run_key || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test
-
-      - name: Build release
+      - name: Build release binary
         run: cargo build --release
 
-      - name: Package
-        shell: pwsh
+      - name: Package release
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/lite-browser.exe dist/LiteBrowser.exe
+          Copy-Item target/release/tachyon.exe dist/tachyon.exe
           Copy-Item README.md dist/README.md
-          Compress-Archive -Path dist/* -DestinationPath LiteBrowser-windows-x64.zip -Force
-          "exe size: {0:N1} MB" -f ((Get-Item dist/LiteBrowser.exe).Length / 1MB)
+          Copy-Item LICENSE dist/LICENSE
+          $hash = (Get-FileHash -Algorithm SHA256 dist/tachyon.exe).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), "$hash  tachyon.exe`n", [Text.UTF8Encoding]::new($false))
+          Compress-Archive -Path dist/* -DestinationPath tachyon-windows-x64.zip -Force
+          $mb = (Get-Item dist/tachyon.exe).Length / 1MB
+          Write-Host ("Built tachyon.exe ({0:N2} MB) sha256={1}" -f $mb, $hash)
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v4
         with:
-          name: LiteBrowser-windows-x64
-          path: dist/
+          name: tachyon-windows-x64
+          path: |
+            dist/
+            tachyon-windows-x64.zip
+          retention-days: 14
 
-      - name: Publish release
+      - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v2
         with:
-          # The zip is for people; the bare exe is what the in-app updater downloads.
           files: |
-            LiteBrowser-windows-x64.zip
-            dist/LiteBrowser.exe
+            tachyon-windows-x64.zip
+            dist/tachyon.exe
+            dist/SHA256SUMS.txt
           generate_release_notes: true

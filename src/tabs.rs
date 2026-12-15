@@ -44,6 +44,8 @@ pub struct TabSnapshot {
     pub unsaved: bool,
     /// Playing sound that is not muted. Not even frozen: freezing stops the sound.
     pub audible: bool,
+    /// Opened by an AI agent via MCP/CDP; kept loaded while active.
+    pub agent: bool,
     /// Last time (ms) this tab was the active tab.
     pub last_active_ms: u64,
     /// Memory of the renderer processes running this tab; 0 when unknown.
@@ -52,9 +54,9 @@ pub struct TabSnapshot {
 
 impl TabSnapshot {
     /// Discarding would lose something the user can't get back by reloading — a half-written
-    /// comment, the music — so, as in Chrome, these tabs are only ever frozen.
+    /// comment, the music, or a live agent session — so these tabs are not auto-discarded.
     fn keep_loaded(&self) -> bool {
-        self.pinned || self.unsaved || self.audible
+        self.pinned || self.unsaved || self.audible || self.agent
     }
 }
 
@@ -97,13 +99,20 @@ pub enum Action {
     Discard(TabId),
 }
 
-pub fn plan(tabs: &[TabSnapshot], now_ms: u64, memory: Option<MemoryState>, policy: &Policy) -> Vec<Action> {
+pub fn plan(
+    tabs: &[TabSnapshot],
+    now_ms: u64,
+    memory: Option<MemoryState>,
+    policy: &Policy,
+) -> Vec<Action> {
     let mut actions = Vec::new();
     let mut discarded: Vec<TabId> = Vec::new();
 
     // Background tabs that hold a WebView, least recently used first.
-    let mut background: Vec<&TabSnapshot> =
-        tabs.iter().filter(|t| !t.active && t.residency != Residency::Discarded).collect();
+    let mut background: Vec<&TabSnapshot> = tabs
+        .iter()
+        .filter(|t| !t.active && t.residency != Residency::Discarded)
+        .collect();
     background.sort_by_key(|t| t.last_active_ms);
 
     let idle = |t: &TabSnapshot| now_ms.saturating_sub(t.last_active_ms);
@@ -126,13 +135,21 @@ pub fn plan(tabs: &[TabSnapshot], now_ms: u64, memory: Option<MemoryState>, poli
     for t in &background {
         if !t.keep_loaded() && idle(t) >= policy.discard_after_ms {
             discard(t, &mut actions, &mut discarded);
-        } else if t.residency == Residency::Live && !t.audible && idle(t) >= policy.suspend_after_ms {
+        } else if t.residency == Residency::Live
+            && !t.audible
+            && !t.agent
+            && idle(t) >= policy.suspend_after_ms
+        {
             actions.push(Action::Suspend(t.id));
         }
     }
 
     // 2. Cap on tabs holding a WebView. Tabs still inside the grace period are frozen instead.
-    let resident = tabs.iter().filter(|t| t.residency != Residency::Discarded).count() - discarded.len();
+    let resident = tabs
+        .iter()
+        .filter(|t| t.residency != Residency::Discarded)
+        .count()
+        - discarded.len();
     let mut excess = resident.saturating_sub(policy.max_live);
     for t in &background {
         if excess == 0 {
@@ -156,7 +173,11 @@ pub fn plan(tabs: &[TabSnapshot], now_ms: u64, memory: Option<MemoryState>, poli
         let candidate = |respect_grace: bool| {
             background
                 .iter()
-                .filter(|t| !t.keep_loaded() && !discarded.contains(&t.id) && !(respect_grace && in_grace.contains(&t.id)))
+                .filter(|t| {
+                    !t.keep_loaded()
+                        && !discarded.contains(&t.id)
+                        && !(respect_grace && in_grace.contains(&t.id))
+                })
                 .min_by_key(|t| std::cmp::Reverse(t.bytes))
                 .copied()
         };
@@ -196,22 +217,46 @@ mod tests {
     }
 
     fn tab(id: TabId, residency: Residency, active: bool, last_active_ms: u64) -> TabSnapshot {
-        TabSnapshot { id, residency, active, pinned: false, unsaved: false, audible: false, last_active_ms, bytes: 0 }
+        TabSnapshot {
+            id,
+            residency,
+            active,
+            pinned: false,
+            unsaved: false,
+            audible: false,
+            agent: false,
+            last_active_ms,
+            bytes: 0,
+        }
     }
 
     fn browser(bytes: u64) -> Option<MemoryState> {
-        Some(MemoryState { browser_bytes: bytes, system_free_bytes: 2048 * MB })
+        Some(MemoryState {
+            browser_bytes: bytes,
+            system_free_bytes: 2048 * MB,
+        })
     }
 
     fn system_free(bytes: u64) -> Option<MemoryState> {
-        Some(MemoryState { browser_bytes: 0, system_free_bytes: bytes })
+        Some(MemoryState {
+            browser_bytes: 0,
+            system_free_bytes: bytes,
+        })
     }
 
     #[test]
     fn active_tab_is_never_touched() {
         let tabs = [tab(1, Live, true, 0)];
-        assert!(plan(&tabs, 100 * MIN, Some(MemoryState { browser_bytes: u64::MAX, system_free_bytes: 1 }), &policy())
-            .is_empty());
+        assert!(plan(
+            &tabs,
+            100 * MIN,
+            Some(MemoryState {
+                browser_bytes: u64::MAX,
+                system_free_bytes: 1
+            }),
+            &policy()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -223,7 +268,10 @@ mod tests {
         let tabs = [tab(1, Live, true, now), tab(2, Live, false, now - 31 * SEC)];
         assert_eq!(plan(&tabs, now, None, &policy()), vec![Action::Suspend(2)]);
 
-        let tabs = [tab(1, Live, true, now), tab(2, Suspended, false, now - 16 * MIN)];
+        let tabs = [
+            tab(1, Live, true, now),
+            tab(2, Suspended, false, now - 16 * MIN),
+        ];
         assert_eq!(plan(&tabs, now, None, &policy()), vec![Action::Discard(2)]);
     }
 
@@ -241,18 +289,46 @@ mod tests {
         let tabs = [tab(1, Live, true, now), tab(2, Live, false, now - 3 * SEC)];
         assert!(plan(&tabs, now, browser(900 * MB), &policy()).is_empty());
 
-        let tabs = [tab(1, Live, true, now), tab(2, Suspended, false, now - 6 * MIN)];
-        assert_eq!(plan(&tabs, now, browser(900 * MB), &policy()), vec![Action::Discard(2)]);
+        let tabs = [
+            tab(1, Live, true, now),
+            tab(2, Suspended, false, now - 6 * MIN),
+        ];
+        assert_eq!(
+            plan(&tabs, now, browser(900 * MB), &policy()),
+            vec![Action::Discard(2)]
+        );
     }
 
     #[test]
     fn low_system_memory_ignores_grace() {
         let now = 100 * MIN;
-        let tabs = [tab(1, Live, true, now), tab(2, Live, false, now - 3 * SEC), tab(3, Live, false, now - 2 * SEC)];
-        assert_eq!(plan(&tabs, now, system_free(100 * MB), &Policy { max_live: 5, ..policy() }), vec![
-            Action::Discard(2)
-        ]);
-        assert!(plan(&tabs, now, system_free(800 * MB), &Policy { max_live: 5, ..policy() }).is_empty());
+        let tabs = [
+            tab(1, Live, true, now),
+            tab(2, Live, false, now - 3 * SEC),
+            tab(3, Live, false, now - 2 * SEC),
+        ];
+        assert_eq!(
+            plan(
+                &tabs,
+                now,
+                system_free(100 * MB),
+                &Policy {
+                    max_live: 5,
+                    ..policy()
+                }
+            ),
+            vec![Action::Discard(2)]
+        );
+        assert!(plan(
+            &tabs,
+            now,
+            system_free(800 * MB),
+            &Policy {
+                max_live: 5,
+                ..policy()
+            }
+        )
+        .is_empty());
     }
 
     #[test]
@@ -266,7 +342,11 @@ mod tests {
         ];
         assert_eq!(plan(&tabs, now, None, &policy()), vec![Action::Suspend(3)]);
 
-        let tabs = [tab(1, Live, true, now), tab(2, Live, false, now - 3 * SEC), tab(3, Suspended, false, now - 6 * MIN)];
+        let tabs = [
+            tab(1, Live, true, now),
+            tab(2, Live, false, now - 3 * SEC),
+            tab(3, Suspended, false, now - 6 * MIN),
+        ];
         assert_eq!(plan(&tabs, now, None, &policy()), vec![Action::Discard(3)]);
     }
 
@@ -275,7 +355,9 @@ mod tests {
         // Ten sites visited in a row: tabs 1..9 in the background, 9 the most recent. Grace used
         // to keep all ten resident for five minutes (800 MB measured on a VM).
         let now = 100 * MIN;
-        let mut tabs: Vec<_> = (1..=9).map(|i| tab(i, Live, false, now - (10 - i) * SEC)).collect();
+        let mut tabs: Vec<_> = (1..=9)
+            .map(|i| tab(i, Live, false, now - (10 - i) * SEC))
+            .collect();
         tabs.push(tab(10, Live, true, now));
         let mut expected: Vec<_> = (1..=7).map(Action::Discard).collect();
         expected.push(Action::Suspend(8));
@@ -291,19 +373,42 @@ mod tests {
             tab(3, Live, false, now - 4 * SEC),
             tab(4, Live, false, now - 5 * SEC),
         ];
-        let policy = Policy { max_live: 5, ..policy() };
-        assert_eq!(plan(&tabs, now, browser(900 * MB), &policy), vec![Action::Discard(4)]);
+        let policy = Policy {
+            max_live: 5,
+            ..policy()
+        };
+        assert_eq!(
+            plan(&tabs, now, browser(900 * MB), &policy),
+            vec![Action::Discard(4)]
+        );
     }
 
     #[test]
     fn memory_pressure_discards_the_largest_tab_first() {
         // Least recently used would reload the small tab 2 and still be over budget next round.
         let now = 100 * MIN;
-        let sized = |id, idle, mb| TabSnapshot { bytes: mb * MB, ..tab(id, Suspended, false, now - idle) };
-        let tabs = [tab(1, Live, true, now), sized(2, 10 * MIN, 40), sized(3, 8 * MIN, 120), sized(4, 7 * MIN, 60)];
-        let policy = Policy { max_live: 5, ..policy() };
-        assert_eq!(plan(&tabs, now, browser(900 * MB), &policy), vec![Action::Discard(3)]);
-        assert_eq!(plan(&tabs, now, system_free(100 * MB), &policy), vec![Action::Discard(3)]);
+        let sized = |id, idle, mb| TabSnapshot {
+            bytes: mb * MB,
+            ..tab(id, Suspended, false, now - idle)
+        };
+        let tabs = [
+            tab(1, Live, true, now),
+            sized(2, 10 * MIN, 40),
+            sized(3, 8 * MIN, 120),
+            sized(4, 7 * MIN, 60),
+        ];
+        let policy = Policy {
+            max_live: 5,
+            ..policy()
+        };
+        assert_eq!(
+            plan(&tabs, now, browser(900 * MB), &policy),
+            vec![Action::Discard(3)]
+        );
+        assert_eq!(
+            plan(&tabs, now, system_free(100 * MB), &policy),
+            vec![Action::Discard(3)]
+        );
     }
 
     #[test]
@@ -311,8 +416,15 @@ mod tests {
         let now = 100 * MIN;
         let mut pinned = tab(2, Live, false, now - 60 * MIN);
         pinned.pinned = true;
-        let tabs = [tab(1, Live, true, now), pinned, tab(3, Live, false, now - 10 * MIN)];
-        assert_eq!(plan(&tabs, now, system_free(MB), &policy()), vec![Action::Suspend(2), Action::Discard(3)]);
+        let tabs = [
+            tab(1, Live, true, now),
+            pinned,
+            tab(3, Live, false, now - 10 * MIN),
+        ];
+        assert_eq!(
+            plan(&tabs, now, system_free(MB), &policy()),
+            vec![Action::Suspend(2), Action::Discard(3)]
+        );
     }
 
     #[test]
@@ -320,22 +432,75 @@ mod tests {
         // A reload would lose the half-written comment and stop the music. Freezing keeps the
         // comment but would stop the music too, so a playing tab is left running.
         let now = 100 * MIN;
-        let typing = TabSnapshot { unsaved: true, ..tab(2, Live, false, now - 60 * MIN) };
-        let playing = TabSnapshot { audible: true, bytes: 900 * MB, ..tab(3, Live, false, now - 60 * MIN) };
-        let tabs = [tab(1, Live, true, now), typing, playing, tab(4, Live, false, now - 10 * MIN)];
-        assert_eq!(plan(&tabs, now, system_free(MB), &policy()), vec![Action::Suspend(2), Action::Discard(4)]);
-        assert_eq!(plan(&tabs, now, browser(u64::MAX), &Policy { max_live: 1, ..policy() }), vec![
-            Action::Suspend(2),
-            Action::Discard(4)
-        ]);
+        let typing = TabSnapshot {
+            unsaved: true,
+            ..tab(2, Live, false, now - 60 * MIN)
+        };
+        let playing = TabSnapshot {
+            audible: true,
+            bytes: 900 * MB,
+            ..tab(3, Live, false, now - 60 * MIN)
+        };
+        let tabs = [
+            tab(1, Live, true, now),
+            typing,
+            playing,
+            tab(4, Live, false, now - 10 * MIN),
+        ];
+        assert_eq!(
+            plan(&tabs, now, system_free(MB), &policy()),
+            vec![Action::Suspend(2), Action::Discard(4)]
+        );
+        assert_eq!(
+            plan(
+                &tabs,
+                now,
+                browser(u64::MAX),
+                &Policy {
+                    max_live: 1,
+                    ..policy()
+                }
+            ),
+            vec![Action::Suspend(2), Action::Discard(4)]
+        );
+    }
+
+    #[test]
+    fn agent_tabs_stay_live_in_background() {
+        let now = 100 * MIN;
+        let agent = TabSnapshot {
+            agent: true,
+            bytes: 900 * MB,
+            ..tab(2, Live, false, now - 60 * MIN)
+        };
+        let tabs = [
+            tab(1, Live, true, now),
+            agent,
+            tab(3, Live, false, now - 10 * MIN),
+        ];
+        assert_eq!(
+            plan(&tabs, now, browser(u64::MAX), &policy()),
+            vec![Action::Discard(3)]
+        );
     }
 
     #[test]
     fn no_duplicate_discards() {
         let now = 100 * MIN;
-        let tabs =
-            [tab(1, Live, true, now), tab(2, Suspended, false, now - 20 * MIN), tab(3, Live, false, now - 10 * MIN)];
-        let actions = plan(&tabs, now, browser(u64::MAX), &Policy { max_live: 1, ..policy() });
+        let tabs = [
+            tab(1, Live, true, now),
+            tab(2, Suspended, false, now - 20 * MIN),
+            tab(3, Live, false, now - 10 * MIN),
+        ];
+        let actions = plan(
+            &tabs,
+            now,
+            browser(u64::MAX),
+            &Policy {
+                max_live: 1,
+                ..policy()
+            },
+        );
         assert_eq!(actions, vec![Action::Discard(2), Action::Discard(3)]);
     }
 }

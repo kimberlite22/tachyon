@@ -19,6 +19,18 @@ pub fn read_active_port(user_data: &Path) -> Option<u16> {
     text.lines().next()?.trim().parse().ok()
 }
 
+/// Reads the full browser WebSocket URL from `DevToolsActivePort` (`ws://127.0.0.1:<port><path>`).
+pub fn read_active_ws_url(user_data: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(user_data.join("DevToolsActivePort")).ok()?;
+    let mut lines = text.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!("ws://127.0.0.1:{port}{path}"))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub kind: String,
@@ -35,9 +47,11 @@ pub fn fetch_targets(port: u16) -> Result<Vec<Target>, String> {
         match http_get(port, path) {
             Ok(body) => match parse_targets(&body) {
                 Some(targets) => return Ok(targets),
-                None => last_err = format!("{path} 回應不是目標清單：{}", snippet(&body)),
+                None => {
+                    last_err = format!("{path} did not return a target list: {}", snippet(&body))
+                }
             },
-            Err(e) => last_err = format!("{path}：{e}"),
+            Err(e) => last_err = format!("{path}: {e}"),
         }
     }
     Err(last_err)
@@ -49,7 +63,8 @@ fn snippet(body: &str) -> String {
 }
 
 fn http_get(port: u16, path: &str) -> Result<String, String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("連線失敗：{e}"))?;
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connection failed: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
     // Chromium's DevTools HTTP server validates the Host header and rejects anything that is not
@@ -57,7 +72,9 @@ fn http_get(port: u16, path: &str) -> Result<String, String> {
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(request.as_bytes()).map_err(|e| format!("要求失敗：{e}"))?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("request failed: {e}"))?;
 
     // Read until the response is whole or the server closes the connection. A timeout after some
     // data has arrived is not fatal — keep whatever we got and try to parse it.
@@ -73,11 +90,14 @@ fn http_get(port: u16, path: &str) -> Result<String, String> {
                 }
             }
             Err(_) if !raw.is_empty() => break,
-            Err(e) => return Err(format!("讀取回應失敗：{e}")),
+            Err(e) => return Err(format!("read response failed: {e}")),
         }
     }
     let response = String::from_utf8_lossy(&raw).into_owned();
-    let body = response.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&response);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(&response);
     Ok(dechunk(body))
 }
 
@@ -85,7 +105,9 @@ fn http_get(port: u16, path: &str) -> Result<String, String> {
 /// despite "Connection: close", so waiting for it to hang up froze the window for the whole read
 /// timeout on every F12.
 fn response_complete(raw: &[u8]) -> bool {
-    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
     let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
     let body = &raw[end + 4..];
     for line in head.lines() {
@@ -109,7 +131,8 @@ fn dechunk(body: &str) -> String {
     let mut out = String::new();
     let mut rest = trimmed;
     while let Some((len_line, after)) = rest.split_once("\r\n") {
-        let Ok(len) = usize::from_str_radix(len_line.split(';').next().unwrap_or("").trim(), 16) else {
+        let Ok(len) = usize::from_str_radix(len_line.split(';').next().unwrap_or("").trim(), 16)
+        else {
             return body.to_string(); // not chunked after all
         };
         if len == 0 || after.len() < len {
@@ -131,7 +154,12 @@ pub fn parse_targets(body: &str) -> Option<Vec<Target>> {
     Some(
         arr.iter()
             .map(|t| {
-                let field = |name: &str| t.get(name).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let field = |name: &str| {
+                    t.get(name)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                };
                 Target {
                     kind: field("type"),
                     url: field("url"),
@@ -144,8 +172,14 @@ pub fn parse_targets(body: &str) -> Option<Vec<Target>> {
 
 /// Picks the page target to inspect: the first `page` whose URL matches, else the first page.
 pub fn pick_target<'a>(targets: &'a [Target], page_url: &str) -> Option<&'a Target> {
-    let pages = || targets.iter().filter(|t| t.kind == "page" && !t.ws_debugger_url.is_empty());
-    pages().find(|t| t.url == page_url).or_else(|| pages().next())
+    let pages = || {
+        targets
+            .iter()
+            .filter(|t| t.kind == "page" && !t.ws_debugger_url.is_empty())
+    };
+    pages()
+        .find(|t| t.url == page_url)
+        .or_else(|| pages().next())
 }
 
 /// The URL to load in the docked DevTools WebView.
@@ -157,7 +191,9 @@ pub fn pick_target<'a>(targets: &'a [Target], page_url: &str) -> Option<&'a Targ
 pub fn frontend_url(port: u16, target: &Target) -> Option<String> {
     // "ws://127.0.0.1:PORT/devtools/page/ID" -> "127.0.0.1:PORT/devtools/page/ID"
     let ws = target.ws_debugger_url.strip_prefix("ws://")?;
-    Some(format!("http://127.0.0.1:{port}/devtools/devtools_app.html?ws={ws}"))
+    Some(format!(
+        "http://127.0.0.1:{port}/devtools/devtools_app.html?ws={ws}"
+    ))
 }
 
 /// Runs in the DevTools frontend before its own code and seeds the settings it hasn't stored yet.
@@ -180,17 +216,19 @@ pub const FRONTEND_DEFAULTS_SCRIPT: &str = r#"(() => {
   }
 })();"#;
 
-/// The browser switches that enable the remote-debugging server.
-///
-/// The port alone marks the browser as automation-controlled (`navigator.webdriver` is true), and
-/// Cloudflare's challenge then never passes (claude.ai stuck on "請稍候…"; the same page in Edge
-/// on the same machine went straight through). Turning that blink feature off keeps the server.
-pub fn browser_switches() -> &'static str {
-    "--remote-debugging-port=0 --remote-allow-origins=* --disable-blink-features=AutomationControlled"
+/// The browser switches that enable the remote-debugging server without marking `navigator.webdriver`.
+pub fn browser_switches(cdp_port: u16) -> String {
+    format!(
+        "--remote-debugging-port={cdp_port} --remote-allow-origins=* --disable-blink-features=AutomationControlled"
+    )
 }
 
 /// The DevTools protocol events [`page_error`] reads.
-pub const PAGE_ERROR_EVENTS: [&str; 3] = ["Runtime.exceptionThrown", "Runtime.consoleAPICalled", "Log.entryAdded"];
+pub const PAGE_ERROR_EVENTS: [&str; 3] = [
+    "Runtime.exceptionThrown",
+    "Runtime.consoleAPICalled",
+    "Log.entryAdded",
+];
 
 /// One log line for what a page reported about itself over the DevTools protocol: an uncaught
 /// exception, a console.error, or an error the browser logged for it (a failed request, a CSP
@@ -200,20 +238,39 @@ pub fn page_error(event: &str, params: &str) -> Option<String> {
     let (kind, message, at) = match event {
         "Runtime.exceptionThrown" => {
             let d = &v["exceptionDetails"];
-            let message = d["exception"]["description"].as_str().or(d["text"].as_str())?;
-            ("exception".to_string(), message.to_string(), location(d).or_else(|| location(&d["stackTrace"]["callFrames"][0])))
+            let message = d["exception"]["description"]
+                .as_str()
+                .or(d["text"].as_str())?;
+            (
+                "exception".to_string(),
+                message.to_string(),
+                location(d).or_else(|| location(&d["stackTrace"]["callFrames"][0])),
+            )
         }
         "Runtime.consoleAPICalled" if v["type"] == "error" => {
             let args: Vec<String> = v["args"]
                 .as_array()?
                 .iter()
-                .map(|a| a["value"].as_str().or(a["description"].as_str()).map_or_else(|| a["value"].to_string(), String::from))
+                .map(|a| {
+                    a["value"]
+                        .as_str()
+                        .or(a["description"].as_str())
+                        .map_or_else(|| a["value"].to_string(), String::from)
+                })
                 .collect();
-            ("console.error".to_string(), args.join(" "), location(&v["stackTrace"]["callFrames"][0]))
+            (
+                "console.error".to_string(),
+                args.join(" "),
+                location(&v["stackTrace"]["callFrames"][0]),
+            )
         }
         "Log.entryAdded" if v["entry"]["level"] == "error" => {
             let e = &v["entry"];
-            (format!("{} error", e["source"].as_str().unwrap_or("browser")), e["text"].as_str()?.to_string(), location(e))
+            (
+                format!("{} error", e["source"].as_str().unwrap_or("browser")),
+                e["text"].as_str()?.to_string(),
+                location(e),
+            )
         }
         _ => return None,
     };
@@ -231,7 +288,11 @@ fn location(v: &serde_json::Value) -> Option<String> {
     let url = v["url"].as_str().filter(|u| !u.is_empty())?;
     let url = &url[..url.find(['?', '#']).unwrap_or(url.len())];
     Some(match v["lineNumber"].as_u64() {
-        Some(line) => format!("{url}:{}:{}", line + 1, v["columnNumber"].as_u64().unwrap_or(0) + 1),
+        Some(line) => format!(
+            "{url}:{}:{}",
+            line + 1,
+            v["columnNumber"].as_u64().unwrap_or(0) + 1
+        ),
         None => url.to_string(),
     })
 }
@@ -250,7 +311,10 @@ mod tests {
         );
         let console = r#"{"type":"error","args":[{"type":"string","value":"stream failed"},{"type":"number","value":429}],
             "stackTrace":{"callFrames":[{"url":"https://chatgpt.com/c.js","lineNumber":9,"columnNumber":0}]}}"#;
-        assert_eq!(page_error("Runtime.consoleAPICalled", console).unwrap(), "console.error: stream failed 429 @ https://chatgpt.com/c.js:10:1");
+        assert_eq!(
+            page_error("Runtime.consoleAPICalled", console).unwrap(),
+            "console.error: stream failed 429 @ https://chatgpt.com/c.js:10:1"
+        );
         let network = r#"{"entry":{"source":"network","level":"error","text":"Failed to load resource: net::ERR_CONNECTION_RESET",
             "url":"https://chatgpt.com/backend-api/conversation?token=secret"}}"#;
         assert_eq!(
@@ -258,8 +322,17 @@ mod tests {
             "network error: Failed to load resource: net::ERR_CONNECTION_RESET @ https://chatgpt.com/backend-api/conversation"
         );
         // console.log and browser warnings are not errors; they would bury the ones that are.
-        assert_eq!(page_error("Runtime.consoleAPICalled", r#"{"type":"log","args":[]}"#), None);
-        assert_eq!(page_error("Log.entryAdded", r#"{"entry":{"source":"violation","level":"warning","text":"x"}}"#), None);
+        assert_eq!(
+            page_error("Runtime.consoleAPICalled", r#"{"type":"log","args":[]}"#),
+            None
+        );
+        assert_eq!(
+            page_error(
+                "Log.entryAdded",
+                r#"{"entry":{"source":"violation","level":"warning","text":"x"}}"#
+            ),
+            None
+        );
     }
 
     const BODY: &str = r#"[
@@ -273,7 +346,12 @@ mod tests {
     fn parses_and_picks() {
         let targets = parse_targets(BODY).unwrap();
         assert_eq!(targets.len(), 3);
-        assert_eq!(pick_target(&targets, "https://app.clickup.com/").unwrap().url, "https://app.clickup.com/");
+        assert_eq!(
+            pick_target(&targets, "https://app.clickup.com/")
+                .unwrap()
+                .url,
+            "https://app.clickup.com/"
+        );
         // An unknown URL falls back to the first page, never a service worker.
         let t = pick_target(&targets, "https://unknown/").unwrap();
         assert_eq!(t.kind, "page");
@@ -326,14 +404,21 @@ mod tests {
 
     #[test]
     fn non_json_is_reported_not_silently_dropped() {
-        assert!(parse_targets("Host header is specified and is not an IP address or localhost.").is_none());
+        assert!(
+            parse_targets("Host header is specified and is not an IP address or localhost.")
+                .is_none()
+        );
     }
 
     #[test]
     fn port_file() {
         let dir = std::env::temp_dir().join(format!("lb-devtools-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("DevToolsActivePort"), "51899\n/devtools/browser/abc\n").unwrap();
+        std::fs::write(
+            dir.join("DevToolsActivePort"),
+            "51899\n/devtools/browser/abc\n",
+        )
+        .unwrap();
         assert_eq!(read_active_port(&dir), Some(51899));
     }
 }

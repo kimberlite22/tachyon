@@ -1,0 +1,177 @@
+name: tests
+run-name: ${{ inputs.run_key || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: 'Comma-separated suites to run: lint,test'
+        required: false
+        default: 'lint,test'
+      no_cache:
+        description: 'Skip cargo cache (true/false)'
+        required: false
+        default: 'false'
+      run_key:
+        description: 'Caller run key for matching this run'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || inputs.run_key || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint'))
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        if: inputs.no_cache != 'true'
+
+      - name: Run rustfmt and clippy
+        id: run
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          New-Item -ItemType Directory -Force report | Out-Null
+
+          $log = New-Object System.Collections.Generic.List[string]
+          $failed = $false
+
+          Write-Host '== cargo fmt --check =='
+          $fmtOut = & cargo fmt --all -- --check 2>&1
+          $fmtCode = $LASTEXITCODE
+          $fmtOut | ForEach-Object { $s = "$_"; Write-Host $s; $log.Add($s) }
+          if ($fmtCode -ne 0) { $failed = $true }
+
+          Write-Host '== cargo clippy --all-targets -- -D warnings =='
+          $clippyOut = & cargo clippy --all-targets -- -D warnings 2>&1
+          $clippyCode = $LASTEXITCODE
+          $clippyOut | ForEach-Object { $s = "$_"; Write-Host $s; $log.Add($s) }
+          if ($clippyCode -ne 0) { $failed = $true }
+
+          $sw.Stop()
+          $secs = '{0:0.1}s' -f $sw.Elapsed.TotalSeconds
+          $status = if ($failed) { 'FAIL' } else { 'PASS' }
+          $line = "lint $status $secs"
+          [IO.File]::WriteAllText((Join-Path $PWD 'report\lint.summary.txt'), "$line`n", [Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText((Join-Path $PWD 'report\lint.log'), ($log -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          Write-Host $line
+          if ($failed) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-lint
+          path: report/
+          retention-days: 7
+
+  test:
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'test'))
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        if: inputs.no_cache != 'true'
+
+      - name: Run cargo test
+        id: run
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          New-Item -ItemType Directory -Force report | Out-Null
+
+          Write-Host '== cargo test --all-targets =='
+          $out = & cargo test --all-targets 2>&1
+          $code = $LASTEXITCODE
+          $lines = @($out | ForEach-Object { $s = "$_"; Write-Host $s; $s })
+
+          $sw.Stop()
+          $secs = '{0:0.1}s' -f $sw.Elapsed.TotalSeconds
+          $status = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
+          $line = "test $status $secs"
+          [IO.File]::WriteAllText((Join-Path $PWD 'report\test.summary.txt'), "$line`n", [Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText((Join-Path $PWD 'report\test.log'), ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          Write-Host $line
+          if ($code -ne 0) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-test
+          path: report/
+          retention-days: 7
+
+  summary:
+    needs: [lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download suite results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+
+      - name: Build summary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force summary | Out-Null
+          $lines = New-Object System.Collections.Generic.List[string]
+          $failed = 0
+          foreach ($f in (Get-ChildItem -Path results -Filter '*.summary.txt' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            $txt = ([IO.File]::ReadAllText($f.FullName)).Trim()
+            if ($txt) {
+              $lines.Add($txt)
+              if ($txt -match '\bFAIL\b') { $failed++ }
+            }
+          }
+          foreach ($f in (Get-ChildItem -Path results -Filter '*.log' -ErrorAction SilentlyContinue)) {
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path summary $f.Name)
+          }
+          $summaryText = ($lines -join "`n") + "`n"
+          [IO.File]::WriteAllText((Join-Path $PWD 'summary\summary.txt'), $summaryText, [Text.UTF8Encoding]::new($false))
+          Write-Host $summaryText
+          if ($failed -gt 0) { exit $failed }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-report
+          path: summary/
+          retention-days: 7

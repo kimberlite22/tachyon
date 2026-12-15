@@ -22,8 +22,8 @@ pub enum Store {
 impl Store {
     pub fn name(self) -> &'static str {
         match self {
-            Store::Chrome => "Chrome 線上應用程式商店",
-            Store::Edge => "Edge 附加元件網站",
+            Store::Chrome => "Chrome Web Store",
+            Store::Edge => "Edge Add-ons",
         }
     }
 }
@@ -41,7 +41,11 @@ pub fn parse_store_url(input: &str) -> Option<(String, &'static [Store])> {
     // (microsoftedge.microsoft.com/addons/detail/slug/id) all end with the id, possibly followed
     // by a query or fragment; some locales insert a language segment before `detail`.
     let body = text.split(['?', '#']).next()?;
-    let id = body.split('/').rev().map(|part| part.trim()).find(|part| is_extension_id(part))?;
+    let id = body
+        .split('/')
+        .rev()
+        .map(|part| part.trim())
+        .find(|part| is_extension_id(part))?;
     let host = crate::url_input::host_of(body).unwrap_or_default();
     let stores: &'static [Store] = match host.as_str() {
         "microsoftedge.microsoft.com" => &[Store::Edge],
@@ -75,7 +79,8 @@ pub fn secure_edge_location(location: &str) -> Option<String> {
         return Some(location.to_string());
     }
     let (host, path) = location.strip_prefix("http://")?.split_once('/')?;
-    let cdn = host.starts_with("msedgeextensions.") && host.ends_with(".tlu.dl.delivery.mp.microsoft.com");
+    let cdn = host.starts_with("msedgeextensions.")
+        && host.ends_with(".tlu.dl.delivery.mp.microsoft.com");
     cdn.then(|| format!("https://msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com/{path}"))
 }
 
@@ -85,22 +90,27 @@ pub fn secure_edge_location(location: &str) -> Option<String> {
 /// CRX2: `Cr24`, version 2, public-key length, signature length, then both, then the zip.
 pub fn zip_payload(bytes: &[u8]) -> Result<&[u8], String> {
     if bytes.len() < 16 {
-        return Err("下載的檔案太小，不是擴充功能".into());
+        return Err("Downloaded file is too small to be an extension".into());
     }
     if &bytes[..4] == b"PK\x03\x04" {
         // Already a plain zip (some mirrors serve one).
         return Ok(bytes);
     }
     if &bytes[..4] != b"Cr24" {
-        return Err("下載的檔案不是 Chrome 擴充功能（.crx）".into());
+        return Err("Downloaded file is not a Chrome extension (.crx)".into());
     }
-    let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+    let word = |at: usize| {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+    };
     let start = match word(4) {
         3 => 12 + word(8),
         2 => 16 + word(8) + word(12),
-        other => return Err(format!("不支援的 .crx 版本：{other}")),
+        other => return Err(format!("Unsupported .crx version: {other}")),
     };
-    bytes.get(start..).filter(|rest| rest.len() > 4).ok_or_else(|| "擴充功能檔案不完整".into())
+    bytes
+        .get(start..)
+        .filter(|rest| rest.len() > 4)
+        .ok_or_else(|| "Extension archive is incomplete".into())
 }
 
 /// Rejects entry names that would write outside the destination folder, and the `_metadata`
@@ -133,27 +143,36 @@ fn safe_entry_path(name: &str) -> Option<PathBuf> {
 /// Extracts a zip into `dest`, which is emptied first. Returns how many files were written.
 pub fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<usize, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
-        .map_err(|e| format!("無法讀取擴充功能內容：{e}"))?;
+        .map_err(|e| format!("Could not read extension archive: {e}"))?;
 
     let _ = std::fs::remove_dir_all(dest);
-    std::fs::create_dir_all(dest).map_err(|e| format!("無法建立資料夾：{e}"))?;
+    std::fs::create_dir_all(dest).map_err(|e| format!("Could not create folder: {e}"))?;
 
     let mut written = 0;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("無法展開檔案：{e}"))?;
-        let name = entry.name().map_err(|e| format!("無法展開檔案：{e}"))?;
-        let Some(relative) = safe_entry_path(&name) else { continue };
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Could not extract file: {e}"))?;
+        let name = entry
+            .name()
+            .map_err(|e| format!("Could not extract file: {e}"))?;
+        let Some(relative) = safe_entry_path(&name) else {
+            continue;
+        };
         let target = dest.join(&relative);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("無法建立資料夾：{e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
         }
         let mut body = Vec::new();
-        entry.read_to_end(&mut body).map_err(|e| format!("無法讀取 {}：{e}", relative.display()))?;
-        std::fs::write(&target, &body).map_err(|e| format!("無法寫入 {}：{e}", relative.display()))?;
+        entry
+            .read_to_end(&mut body)
+            .map_err(|e| format!("Could not read {}: {e}", relative.display()))?;
+        std::fs::write(&target, &body)
+            .map_err(|e| format!("Could not write {}: {e}", relative.display()))?;
         written += 1;
     }
     if !dest.join("manifest.json").is_file() {
-        return Err("擴充功能內容缺少 manifest.json".into());
+        return Err("Extension archive is missing manifest.json".into());
     }
     Ok(written)
 }
@@ -165,7 +184,11 @@ pub fn manifest_dir(dir: &Path) -> Option<PathBuf> {
     if dir.join("manifest.json").is_file() {
         return Some(dir.to_path_buf());
     }
-    std::fs::read_dir(dir).ok()?.filter_map(Result::ok).map(|e| e.path()).find(|p| p.join("manifest.json").is_file())
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.join("manifest.json").is_file())
 }
 
 /// The display name from an unpacked extension's manifest, resolving `__MSG_name__` against the
@@ -174,15 +197,28 @@ pub fn manifest_name(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
     let name = manifest.get("name").and_then(serde_json::Value::as_str)?;
-    let Some(key) = name.strip_prefix("__MSG_").and_then(|rest| rest.strip_suffix("__")) else {
+    let Some(key) = name
+        .strip_prefix("__MSG_")
+        .and_then(|rest| rest.strip_suffix("__"))
+    else {
         return Some(name.to_string());
     };
-    let default_locale = manifest.get("default_locale").and_then(serde_json::Value::as_str).unwrap_or("en");
+    let default_locale = manifest
+        .get("default_locale")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("en");
     for locale in [default_locale, "en", "en_US"] {
         let path = dir.join("_locales").join(locale).join("messages.json");
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let Ok(messages) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-        let message = messages.get(key).and_then(|m| m.get("message")).and_then(serde_json::Value::as_str);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(messages) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let message = messages
+            .get(key)
+            .and_then(|m| m.get("message"))
+            .and_then(serde_json::Value::as_str);
         if let Some(message) = message {
             return Some(message.to_string());
         }
@@ -216,7 +252,8 @@ fn download(store: Store, id: &str) -> Result<Vec<u8>, String> {
         Store::Chrome => url,
         Store::Edge => {
             let target = crate::net::redirect_target(&url)?;
-            secure_edge_location(&target).ok_or_else(|| format!("商店把下載轉到不安全的網址：{target}"))?
+            secure_edge_location(&target)
+                .ok_or_else(|| format!("Store redirected download to an insecure URL: {target}"))?
         }
     };
     // 64 MB is generous for an extension and still bounded.
@@ -240,9 +277,21 @@ mod tests {
             id_of("https://chromewebstore.google.com/detail/read-frog-translate-learn/modkelfkcfjpgbfmnbnllalkiogfofhb").as_deref(),
             Some(ID)
         );
-        assert_eq!(id_of(&format!("https://chrome.google.com/webstore/detail/read-frog/{ID}?hl=zh-TW")).as_deref(), Some(ID));
+        assert_eq!(
+            id_of(&format!(
+                "https://chrome.google.com/webstore/detail/read-frog/{ID}?hl=zh-TW"
+            ))
+            .as_deref(),
+            Some(ID)
+        );
         assert_eq!(id_of(&format!("  {ID}  ")).as_deref(), Some(ID));
-        assert_eq!(id_of(&format!("https://chromewebstore.google.com/zh-TW/detail/slug/{ID}/reviews")).as_deref(), Some(ID));
+        assert_eq!(
+            id_of(&format!(
+                "https://chromewebstore.google.com/zh-TW/detail/slug/{ID}/reviews"
+            ))
+            .as_deref(),
+            Some(ID)
+        );
         assert_eq!(
             id_of(&format!("https://microsoftedge.microsoft.com/addons/detail/ublock-origin/{EDGE_ID}?hl=zh-TW")).as_deref(),
             Some(EDGE_ID)
@@ -257,34 +306,64 @@ mod tests {
     #[test]
     fn each_store_is_asked_for_its_own_extensions() {
         // An Edge-only extension is not in Chrome's store (404), so its page must go to Edge's.
-        let edge = format!("https://microsoftedge.microsoft.com/addons/detail/ublock-origin/{EDGE_ID}");
+        let edge =
+            format!("https://microsoftedge.microsoft.com/addons/detail/ublock-origin/{EDGE_ID}");
         assert_eq!(parse_store_url(&edge).unwrap().1, [Store::Edge]);
-        assert_eq!(parse_store_url(&format!("https://chromewebstore.google.com/detail/x/{ID}")).unwrap().1, [Store::Chrome]);
+        assert_eq!(
+            parse_store_url(&format!("https://chromewebstore.google.com/detail/x/{ID}"))
+                .unwrap()
+                .1,
+            [Store::Chrome]
+        );
         // A bare id could be from either.
-        assert_eq!(parse_store_url(EDGE_ID).unwrap().1, [Store::Chrome, Store::Edge]);
+        assert_eq!(
+            parse_store_url(EDGE_ID).unwrap().1,
+            [Store::Chrome, Store::Edge]
+        );
     }
 
     #[test]
     fn download_urls_name_the_extension() {
         let url = download_url(Store::Chrome, ID);
-        assert!(url.starts_with("https://clients2.google.com/service/update2/crx?"), "{url}");
+        assert!(
+            url.starts_with("https://clients2.google.com/service/update2/crx?"),
+            "{url}"
+        );
         assert!(url.contains(ID));
         let url = download_url(Store::Edge, EDGE_ID);
-        assert!(url.starts_with("https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&"), "{url}");
+        assert!(
+            url.starts_with(
+                "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&"
+            ),
+            "{url}"
+        );
         assert!(url.contains(&format!("id%3D{EDGE_ID}%26")), "{url}");
     }
 
     #[test]
     fn edge_downloads_stay_on_https() {
-        let path = "filestreamingservice/files/28b153aa-2ed6-4d95-aca0-5df1aa9b8237?P1=1794309544&P2=404";
+        let path =
+            "filestreamingservice/files/28b153aa-2ed6-4d95-aca0-5df1aa9b8237?P1=1794309544&P2=404";
         assert_eq!(
-            secure_edge_location(&format!("http://msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com/{path}")),
-            Some(format!("https://msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com/{path}"))
+            secure_edge_location(&format!(
+                "http://msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com/{path}"
+            )),
+            Some(format!(
+                "https://msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com/{path}"
+            ))
         );
-        assert_eq!(secure_edge_location("https://example.com/x.crx").as_deref(), Some("https://example.com/x.crx"));
+        assert_eq!(
+            secure_edge_location("https://example.com/x.crx").as_deref(),
+            Some("https://example.com/x.crx")
+        );
         // Plain http anywhere else would hand the extension's code to whoever is on the way.
         assert_eq!(secure_edge_location("http://example.com/x.crx"), None);
-        assert_eq!(secure_edge_location("http://msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com.evil.example/x"), None);
+        assert_eq!(
+            secure_edge_location(
+                "http://msedgeextensions.f.tlu.dl.delivery.mp.microsoft.com.evil.example/x"
+            ),
+            None
+        );
     }
 
     fn crx3(payload: &[u8], header: &[u8]) -> Vec<u8> {
@@ -314,14 +393,26 @@ mod tests {
         assert_eq!(zip_payload(payload).unwrap(), payload);
         assert!(zip_payload(b"<!doctype html><html>not an extension</html>").is_err());
         assert!(zip_payload(b"short").is_err());
-        assert!(zip_payload(&crx3(b"", &[0; 4])).is_err(), "no zip after the header");
+        assert!(
+            zip_payload(&crx3(b"", &[0; 4])).is_err(),
+            "no zip after the header"
+        );
     }
 
     #[test]
     fn entry_paths_cannot_escape() {
-        assert_eq!(safe_entry_path("manifest.json"), Some(PathBuf::from("manifest.json")));
-        assert_eq!(safe_entry_path("js/content.js"), Some(PathBuf::from("js").join("content.js")));
-        assert_eq!(safe_entry_path("js\\content.js"), Some(PathBuf::from("js").join("content.js")));
+        assert_eq!(
+            safe_entry_path("manifest.json"),
+            Some(PathBuf::from("manifest.json"))
+        );
+        assert_eq!(
+            safe_entry_path("js/content.js"),
+            Some(PathBuf::from("js").join("content.js"))
+        );
+        assert_eq!(
+            safe_entry_path("js\\content.js"),
+            Some(PathBuf::from("js").join("content.js"))
+        );
         assert_eq!(safe_entry_path("./a.js"), Some(PathBuf::from("a.js")));
 
         assert_eq!(safe_entry_path("../evil.js"), None);
@@ -337,7 +428,9 @@ mod tests {
         use zip::write::SimpleFileOptions;
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (name, body) in files {
-            writer.start_file(*name, SimpleFileOptions::default()).unwrap();
+            writer
+                .start_file(*name, SimpleFileOptions::default())
+                .unwrap();
             std::io::Write::write_all(&mut writer, body.as_bytes()).unwrap();
         }
         writer.finish().unwrap().into_inner()
@@ -358,9 +451,16 @@ mod tests {
             ("_metadata/verified_contents.json", "[]"),
             ("../escape.js", "nope"),
         ]);
-        assert_eq!(unpack(&archive, &dir).unwrap(), 2, "only the two real files");
+        assert_eq!(
+            unpack(&archive, &dir).unwrap(),
+            2,
+            "only the two real files"
+        );
         assert!(dir.join("manifest.json").is_file());
-        assert_eq!(std::fs::read_to_string(dir.join("js/content.js")).unwrap(), "console.log(1)");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("js/content.js")).unwrap(),
+            "console.log(1)"
+        );
         assert!(!dir.join("_metadata").exists());
         assert!(!dir.parent().unwrap().join("escape.js").exists());
         assert_eq!(manifest_name(&dir).as_deref(), Some("Read Frog"));
@@ -382,7 +482,11 @@ mod tests {
         std::fs::write(inner.join("manifest.json"), "{}").unwrap();
         assert_eq!(manifest_dir(&dir), Some(inner.clone()));
         std::fs::write(dir.join("manifest.json"), "{}").unwrap();
-        assert_eq!(manifest_dir(&dir), Some(dir.clone()), "the folder's own manifest wins");
+        assert_eq!(
+            manifest_dir(&dir),
+            Some(dir.clone()),
+            "the folder's own manifest wins"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -398,11 +502,17 @@ mod tests {
     fn resolves_localised_names() {
         let dir = scratch("locale");
         let archive = zip_of(&[
-            ("manifest.json", r#"{"name":"__MSG_extName__","default_locale":"zh_TW"}"#),
-            ("_locales/zh_TW/messages.json", r#"{"extName":{"message":"讀蛙"}}"#),
+            (
+                "manifest.json",
+                r#"{"name":"__MSG_extName__","default_locale":"zh_TW"}"#,
+            ),
+            (
+                "_locales/en/messages.json",
+                r#"{"extName":{"message":"SampleExt"}}"#,
+            ),
         ]);
         unpack(&archive, &dir).unwrap();
-        assert_eq!(manifest_name(&dir).as_deref(), Some("讀蛙"));
+        assert_eq!(manifest_name(&dir).as_deref(), Some("SampleExt"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

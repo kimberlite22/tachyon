@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
-use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Controller, ICoreWebView2Environment};
+use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2Controller, ICoreWebView2Environment,
+};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
@@ -25,11 +27,15 @@ use crate::paths::Paths;
 use crate::platform::{self, MenuItem};
 use crate::shortcuts::{self, Shortcut};
 use crate::storage::{
-    self, Bookmarks, FolderEntry, History, Session, SessionTab, SuggestionKind, WindowState, ZoomLevels, OTHER_FOLDER,
+    self, Bookmarks, FolderEntry, History, Session, SessionTab, SuggestionKind, WindowState,
+    ZoomLevels, OTHER_FOLDER,
 };
 use crate::tabs::{self, Action, MemoryState, Policy, Residency, TabId, TabSnapshot};
+use crate::theme::{self, ThemeConfig};
 use crate::url_input;
-use crate::webview::{self, DownloadState, EngineEvent, ExtensionChange, ExtensionInfo, NewWindowRequest, WebView};
+use crate::webview::{
+    self, DownloadState, EngineEvent, ExtensionChange, ExtensionInfo, NewWindowRequest, WebView,
+};
 use crate::{crx, devtools, mcp, update, win};
 
 slint::include_modules!();
@@ -39,12 +45,12 @@ const WEBVIEW2_DOWNLOAD: &str = "https://go.microsoft.com/fwlink/p/?LinkId=21247
 /// Internal pages are tabs whose URL names the page, so they open, switch and close like any other
 /// tab (Chrome's chrome:// pages): page, URL, tab title.
 const INTERNAL_PAGES: [(Page, &str, &str); 6] = [
-    (Page::Bookmarks, "litebrowser://bookmarks", "書籤"),
-    (Page::History, "litebrowser://history", "歷史紀錄"),
-    (Page::Extensions, "litebrowser://extensions", "擴充功能"),
-    (Page::Settings, "litebrowser://settings", "設定"),
-    (Page::Import, "litebrowser://import", "從其他瀏覽器匯入"),
-    (Page::Passwords, "litebrowser://passwords", "密碼"),
+    (Page::Bookmarks, "tachyon://bookmarks", "Bookmarks"),
+    (Page::History, "tachyon://history", "History"),
+    (Page::Extensions, "tachyon://extensions", "Extensions"),
+    (Page::Settings, "tachyon://settings", "Settings"),
+    (Page::Import, "tachyon://import", "Import"),
+    (Page::Passwords, "tachyon://passwords", "Passwords"),
 ];
 
 /// The config's dock side as the UI names it, and back.
@@ -69,10 +75,13 @@ fn page_of(url: &str) -> Page {
     if url.is_empty() {
         return Page::NewTab;
     }
-    INTERNAL_PAGES.iter().find(|p| p.1 == url).map_or(Page::Web, |p| p.0)
+    INTERNAL_PAGES
+        .iter()
+        .find(|p| p.1 == url)
+        .map_or(Page::Web, |p| p.0)
 }
 
-const NO_EXTENSION_PROFILE: &str = "擴充功能還不能用：WebView2 尚未就緒，或 WebView2 Runtime 版本太舊。請稍候再試。";
+const NO_EXTENSION_PROFILE: &str = "Extensions are not ready yet: WebView2 is still starting or the Runtime is too old. Try again in a moment.";
 
 // ---------------------------------------------------------------------------------------------
 // Event queue
@@ -82,9 +91,16 @@ pub enum Event {
     Engine(TabId, EngineEvent),
     InitNative,
     EnvironmentReady(Result<ICoreWebView2Environment, String>),
-    ViewCreated { tab: TabId, result: Result<ICoreWebView2Controller, String>, new_window: Option<NewWindowRequest> },
+    ViewCreated {
+        tab: TabId,
+        result: Result<ICoreWebView2Controller, String>,
+        new_window: Option<NewWindowRequest>,
+    },
     ExtensionsListed(Result<Vec<ExtensionInfo>, String>),
-    ExtensionInstalled { folder: String, result: Result<ExtensionInfo, String> },
+    ExtensionInstalled {
+        folder: String,
+        result: Result<ExtensionInfo, String>,
+    },
     /// A store download finished; the payload is the unpacked folder name.
     ExtensionDownloaded(Result<String, String>),
     ExtensionChanged(Result<(), String>),
@@ -95,7 +111,11 @@ pub enum Event {
     /// Every WebView2 process, with the pages each renderer runs frames of.
     EngineProcesses(Vec<webview::EngineProcess>),
     /// A download started, finished, or moved between running and interrupted.
-    Download { id: u64, state: DownloadState, path: String },
+    Download {
+        id: u64,
+        state: DownloadState,
+        path: String,
+    },
     /// The background update check moved on.
     Update(UpdateStep),
     /// Windows asked to paint a part of the window that something had covered.
@@ -134,7 +154,12 @@ pub enum UiEvent {
     CloseSuggestions,
     ShowPage(Page),
     RemoveBookmark(usize),
-    SaveBookmark { index: usize, title: String, url: String, folder: String },
+    SaveBookmark {
+        index: usize,
+        title: String,
+        url: String,
+        folder: String,
+    },
     BookmarkMenu(usize),
     /// A bookmarks-bar folder: its path and the chip's bottom-left corner, logical pixels.
     BookmarkFolderMenu(String, f32, f32),
@@ -158,10 +183,13 @@ pub enum UiEvent {
     OpenDataFolder,
     OpenLogFile,
     EditBlocklist,
+    EditTheme,
+    EditUserCss,
+    ReloadTheme,
     MakeDefaultBrowser,
-    /// The notice's or the settings page's 立即重新啟動 after an update was downloaded.
+    /// The notice's or the settings page's Restart Now after an update was downloaded.
     RestartToUpdate,
-    /// The settings page's 檢查更新.
+    /// The settings page's Check Now.
     CheckUpdate,
     SaveSettings(SettingsData),
     DismissNotice,
@@ -179,7 +207,10 @@ pub enum UiEvent {
     ToggleMaximizeWindow,
     CloseWindow,
     RefreshImport,
-    ImportRun { bookmarks: bool, history: bool },
+    ImportRun {
+        bookmarks: bool,
+        history: bool,
+    },
     ImportPasswordsCsv,
     PasswordSearch(String),
     /// A row's eye button on the passwords page, by index into the saved logins.
@@ -239,11 +270,17 @@ fn process_queue() {
 pub fn run() {
     let paths = Paths::detect();
     logging::init(&paths.log());
-    log!("LiteBrowser {} starting; data dir {}", env!("CARGO_PKG_VERSION"), paths.root.display());
+    log!(
+        "Tachyon {} starting; data dir {}",
+        env!("CARGO_PKG_VERSION"),
+        paths.root.display()
+    );
     log!(
         "pid {}, exe {}, {}",
         std::process::id(),
-        std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
         platform::os_version()
     );
 
@@ -282,7 +319,9 @@ pub fn run() {
     // Apply queued password imports before WebView2 locks its Login Data.
     apply_pending_password_imports(&paths);
 
-    platform::create_singleton_window(|url| post(Event::Ui(UiEvent::OpenUrlFromOtherInstance(url))));
+    platform::create_singleton_window(|url| {
+        post(Event::Ui(UiEvent::OpenUrlFromOtherInstance(url)))
+    });
 
     if let Err(e) = win::select_backend() {
         log!("cannot start the UI backend: {e}");
@@ -297,7 +336,7 @@ pub fn run() {
     };
     wire_callbacks(&ui);
     // Alt+F4, or "close window" from the taskbar or Task Manager. Our own ways out (the close
-    // button, 結束, the last tab) log themselves in `App::quit`.
+    // button, Exit, the last tab) log themselves in `App::quit`.
     ui.window().on_close_requested(|| {
         log!("quitting: the window was closed by the system (Alt+F4, taskbar or Task Manager)");
         slint::CloseRequestResponse::HideWindow
@@ -309,7 +348,9 @@ pub fn run() {
     start_mcp_server();
 
     let tick = slint::Timer::default();
-    tick.start(slint::TimerMode::Repeated, Duration::from_secs(2), || post(Event::Tick));
+    tick.start(slint::TimerMode::Repeated, Duration::from_secs(2), || {
+        post(Event::Tick)
+    });
     slint::Timer::single_shot(Duration::from_millis(20), || post(Event::InitNative));
 
     if let Err(e) = ui.run() {
@@ -323,11 +364,13 @@ pub fn run() {
         restart = app.restart;
     }
     platform::destroy_singleton_window();
-    log!("LiteBrowser exited");
+    log!("Tachyon exited");
     if restart {
         // The new process installs the staged update. It must find the mutex free, as above.
         drop(instance);
-        if let Err(e) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
+        if let Err(e) =
+            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
+        {
             log!("cannot restart: {e}");
         }
     }
@@ -338,7 +381,12 @@ fn start_mcp_server() {
     let (enabled, host, port, paths) = APP.with(|cell| {
         let app = cell.borrow();
         let app = app.as_ref().expect("app exists before the event loop runs");
-        (app.cfg.mcp_enabled, app.cfg.mcp_host.clone(), app.cfg.mcp_port, app.paths.clone())
+        (
+            app.cfg.mcp_enabled,
+            app.cfg.mcp_host.clone(),
+            app.cfg.mcp_port,
+            app.paths.clone(),
+        )
     });
     if !enabled {
         return;
@@ -346,7 +394,11 @@ fn start_mcp_server() {
     // Config::sanitized only lets IP addresses through.
     let host: std::net::IpAddr = host.parse().unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
     let token = mcp::generate_token();
-    match mcp::serve((host, port).into(), token.clone(), std::sync::Arc::new(mcp_dispatch)) {
+    match mcp::serve(
+        (host, port).into(),
+        token.clone(),
+        std::sync::Arc::new(mcp_dispatch),
+    ) {
         Ok(mut bound) => {
             // 0.0.0.0 cannot be dialed; a client on this machine reaches it through loopback.
             if bound.ip().is_unspecified() {
@@ -392,7 +444,11 @@ fn apply_pending_password_imports(paths: &Paths) {
     }
     match import::login_db::apply(&login_data, &key, &logins) {
         Ok(applied) => {
-            log!("imported {} passwords ({} already present)", applied.added, applied.skipped_existing);
+            log!(
+                "imported {} passwords ({} already present)",
+                applied.added,
+                applied.skipped_existing
+            );
             let _ = import::PendingImport::default().save(&pending_path);
         }
         Err(e) => log!("password import deferred: {e}"),
@@ -424,14 +480,22 @@ struct MenuIcons<'a> {
 
 /// Menu items for bookmark-folder entries, subfolders as submenus, each with its icon like on the
 /// bookmarks bar. Item ids are bookmark index + 1.
-fn bookmark_menu_items(bookmarks: &Bookmarks, icons: &mut MenuIcons, entries: Vec<FolderEntry>) -> Vec<MenuItem> {
+fn bookmark_menu_items(
+    bookmarks: &Bookmarks,
+    icons: &mut MenuIcons,
+    entries: Vec<FolderEntry>,
+) -> Vec<MenuItem> {
     entries
         .into_iter()
         .map(|entry| match entry {
             FolderEntry::Bookmark(i) => {
                 let b = &bookmarks.items()[i];
-                let icon = icons.favicons.get(&b.url).and_then(|img| favicon::menu_icon(&img, icons.px));
-                MenuItem::entry(i as u32 + 1, b.title.replace('&', "&&")).with_icon(icon.or_else(|| icons.globe.clone()))
+                let icon = icons
+                    .favicons
+                    .get(&b.url)
+                    .and_then(|img| favicon::menu_icon(&img, icons.px));
+                MenuItem::entry(i as u32 + 1, b.title.replace('&', "&&"))
+                    .with_icon(icon.or_else(|| icons.globe.clone()))
             }
             FolderEntry::Folder(sub, name) => MenuItem::Submenu {
                 label: name.replace('&', "&&"),
@@ -472,13 +536,29 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_show_page(|page| ui_post(UiEvent::ShowPage(page)));
     ui.on_remove_bookmark(|i| ui_post(UiEvent::RemoveBookmark(i.max(0) as usize)));
     ui.on_save_bookmark(|i, title, url, folder| {
-        ui_post(UiEvent::SaveBookmark { index: i.max(0) as usize, title: title.into(), url: url.into(), folder: folder.into() })
+        ui_post(UiEvent::SaveBookmark {
+            index: i.max(0) as usize,
+            title: title.into(),
+            url: url.into(),
+            folder: folder.into(),
+        })
     });
     ui.on_bookmark_menu(|i| ui_post(UiEvent::BookmarkMenu(i.max(0) as usize)));
-    ui.on_bookmark_folder_menu(|path, x, y| ui_post(UiEvent::BookmarkFolderMenu(path.into(), x, y)));
-    ui.on_bookmark_overflow_menu(|first, x, y| ui_post(UiEvent::BookmarkOverflowMenu(first.max(0) as usize, x, y)));
-    ui.on_bookmark_folder_context_menu(|path| ui_post(UiEvent::BookmarkFolderContextMenu(path.into())));
-    ui.on_move_bar_item(|from, to| ui_post(UiEvent::MoveBarItem(from.max(0) as usize, to.max(0) as usize)));
+    ui.on_bookmark_folder_menu(|path, x, y| {
+        ui_post(UiEvent::BookmarkFolderMenu(path.into(), x, y))
+    });
+    ui.on_bookmark_overflow_menu(|first, x, y| {
+        ui_post(UiEvent::BookmarkOverflowMenu(first.max(0) as usize, x, y))
+    });
+    ui.on_bookmark_folder_context_menu(|path| {
+        ui_post(UiEvent::BookmarkFolderContextMenu(path.into()))
+    });
+    ui.on_move_bar_item(|from, to| {
+        ui_post(UiEvent::MoveBarItem(
+            from.max(0) as usize,
+            to.max(0) as usize,
+        ))
+    });
     ui.on_history_search(|q| ui_post(UiEvent::HistorySearch(q.into())));
     ui.on_remove_history(|url| ui_post(UiEvent::RemoveHistory(url.into())));
     ui.on_clear_history(|| ui_post(UiEvent::ClearHistory));
@@ -490,6 +570,9 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_open_data_folder(|| ui_post(UiEvent::OpenDataFolder));
     ui.on_open_log_file(|| ui_post(UiEvent::OpenLogFile));
     ui.on_edit_blocklist(|| ui_post(UiEvent::EditBlocklist));
+    ui.on_edit_theme(|| ui_post(UiEvent::EditTheme));
+    ui.on_edit_user_css(|| ui_post(UiEvent::EditUserCss));
+    ui.on_reload_theme(|| ui_post(UiEvent::ReloadTheme));
     ui.on_make_default_browser(|| ui_post(UiEvent::MakeDefaultBrowser));
     ui.on_restart_to_update(|| ui_post(UiEvent::RestartToUpdate));
     ui.on_check_update(|| ui_post(UiEvent::CheckUpdate));
@@ -531,12 +614,13 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
             Err(_) => false,
         });
         if !answered {
-            let _ = tx.send(Err("瀏覽器尚未就緒".into()));
+            let _ = tx.send(Err("Browser is not ready yet".into()));
         }
     })
-    .map_err(|e| format!("無法送到瀏覽器：{e}"))?;
+    .map_err(|e| format!("Could not dispatch to browser UI thread: {e}"))?;
     // Long enough for a page to load and a script to run, short enough not to hang the model.
-    rx.recv_timeout(Duration::from_secs(30)).map_err(|_| "瀏覽器沒有在時間內回應".to_string())?
+    rx.recv_timeout(Duration::from_secs(30))
+        .map_err(|_| "Browser did not respond in time".to_string())?
 }
 
 /// An event as the log shows it: in full, or only its name when its fields are typed text or
@@ -575,6 +659,8 @@ struct Tab {
     favicon: Image,
     /// A private tab: in-memory profile, and nothing is written to history or the session.
     private: bool,
+    /// Opened by an AI agent (MCP / CDP): labeled AGENT in the tab bar and kept out of session save.
+    agent: bool,
     /// Memory of the renderers running this tab, from the last measurement; 0 when unknown.
     bytes: u64,
     /// The page last reported, when it went to the background, that it holds text the user
@@ -604,6 +690,7 @@ impl Tab {
             recorded_url: String::new(),
             favicon: Image::default(),
             private: false,
+            agent: false,
             bytes: 0,
             unsaved: false,
             audible: false,
@@ -630,7 +717,8 @@ impl Tab {
         } else if page_of(&self.url) != Page::Web {
             self.url.clone()
         } else {
-            url_input::host_of(&self.url).unwrap_or_else(|| self.url.split(':').next().unwrap_or("").to_string())
+            url_input::host_of(&self.url)
+                .unwrap_or_else(|| self.url.split(':').next().unwrap_or("").to_string())
         }
     }
 
@@ -661,6 +749,9 @@ struct App {
     ui: AppWindow,
     paths: Paths,
     cfg: Config,
+    theme: ThemeConfig,
+    user_css_script: Option<String>,
+    cdp_port_written: bool,
     models: Models,
     hwnd: Option<HWND>,
     init_attempts: u32,
@@ -775,6 +866,18 @@ impl App {
             .unwrap_or_default();
 
         let favicons = FaviconCache::new(paths.root.join("favicons"));
+        let theme = match ThemeConfig::load(&paths.theme()) {
+            Ok(t) => t,
+            Err(e) => {
+                log!("{e}");
+                if cfg.dark_mode {
+                    ThemeConfig::dark_default()
+                } else {
+                    ThemeConfig::light_default()
+                }
+            }
+        };
+        let user_css_script = theme::load_user_css_script(&paths.user_css());
         let mut app = Self {
             blocklist: Rc::new(Blocklist::load(&paths.blocklist())),
             bookmarks: Bookmarks::load(&paths.bookmarks()),
@@ -784,6 +887,9 @@ impl App {
             ui,
             paths,
             cfg,
+            theme,
+            user_css_script,
+            cdp_port_written: false,
             models,
             hwnd: None,
             init_attempts: 0,
@@ -837,7 +943,11 @@ impl App {
             log!("{e}");
             app.ui.set_notice(e.into());
         }
-        log!("{:?}; default browser: {}", app.cfg, platform::is_default_browser());
+        log!(
+            "{:?}; default browser: {}",
+            app.cfg,
+            platform::is_default_browser()
+        );
 
         let mut session = Session::load(&app.paths.session());
         app.window_state = session.window.take();
@@ -850,7 +960,11 @@ impl App {
             app.tabs[idx].pinned = t.pinned;
         }
         // A URL from the command line opens in a fresh foreground tab.
-        if let Some(url) = app.launch_url.take().and_then(|u| url_input::to_url(&u, &app.cfg.search_url)) {
+        if let Some(url) = app
+            .launch_url
+            .take()
+            .and_then(|u| url_input::to_url(&u, &app.cfg.search_url))
+        {
             let at = app.tabs.len();
             app.insert_tab(at, url, String::new(), None);
             session.active = at;
@@ -861,6 +975,7 @@ impl App {
         app.reorder_pinned_first();
         let active = session.active.min(app.tabs.len() - 1);
         app.ui.set_settings(app.settings_data());
+        app.apply_theme();
         app.ui.set_window_maximized(app.ui.window().is_maximized());
         app.refresh_bookmarks();
         app.activate(active);
@@ -868,6 +983,142 @@ impl App {
             app.check_for_update();
         }
         app
+    }
+
+    fn apply_theme(&self) {
+        let g = self.ui.global::<Theme>();
+        let parse = |hex: &str, fallback: Color| -> Color {
+            theme::parse_hex_color(hex)
+                .map(|(a, r, g, b)| Color::from_argb_u8(a, r, g, b))
+                .unwrap_or(fallback)
+        };
+        g.set_custom_frame(parse(
+            &self.theme.frame,
+            Color::from_rgb_u8(0x11, 0x13, 0x17),
+        ));
+        g.set_custom_surface(parse(
+            &self.theme.surface,
+            Color::from_rgb_u8(0x1a, 0x1d, 0x24),
+        ));
+        g.set_custom_page(parse(
+            &self.theme.page,
+            Color::from_rgb_u8(0x11, 0x13, 0x17),
+        ));
+        g.set_custom_field(parse(
+            &self.theme.field,
+            Color::from_rgb_u8(0x13, 0x16, 0x1c),
+        ));
+        g.set_custom_field_hover(parse(
+            &self.theme.field_hover,
+            Color::from_rgb_u8(0x20, 0x24, 0x2e),
+        ));
+        g.set_custom_text(parse(
+            &self.theme.text,
+            Color::from_rgb_u8(0xe6, 0xeb, 0xf2),
+        ));
+        g.set_custom_icon(parse(
+            &self.theme.icon,
+            Color::from_rgb_u8(0xa4, 0xae, 0xc0),
+        ));
+        g.set_custom_dim(parse(&self.theme.dim, Color::from_rgb_u8(0x7a, 0x84, 0x99)));
+        g.set_custom_border(parse(
+            &self.theme.border,
+            Color::from_rgb_u8(0x27, 0x2c, 0x37),
+        ));
+        g.set_custom_tab_hover(parse(
+            &self.theme.tab_hover,
+            Color::from_rgb_u8(0x17, 0x1a, 0x21),
+        ));
+        g.set_custom_accent(parse(
+            &self.theme.accent,
+            Color::from_rgb_u8(0x7c, 0x9c, 0xff),
+        ));
+        g.set_custom_danger(parse(
+            &self.theme.danger,
+            Color::from_rgb_u8(0xf8, 0x71, 0x71),
+        ));
+        g.set_agent_bg(parse(
+            &self.theme.agent_bg,
+            Color::from_rgb_u8(0x25, 0x1a, 0x38),
+        ));
+        g.set_agent_accent(parse(
+            &self.theme.agent_accent,
+            Color::from_rgb_u8(0xa8, 0x55, 0xf7),
+        ));
+        g.set_agent_badge_bg(parse(
+            &self.theme.agent_badge_bg,
+            Color::from_rgb_u8(0x7c, 0x3a, 0xed),
+        ));
+        g.set_agent_badge_fg(parse(
+            &self.theme.agent_badge_fg,
+            Color::from_rgb_u8(0xf5, 0xf3, 0xff),
+        ));
+        g.set_tab_height(self.theme.tab_height.clamp(28, 52) as f32);
+        g.set_toolbar_height(self.theme.toolbar_height.clamp(34, 56) as f32);
+        g.set_use_custom(true);
+    }
+
+    fn reload_theme(&mut self) {
+        match ThemeConfig::load(&self.paths.theme()) {
+            Ok(t) => {
+                self.theme = t;
+                self.apply_theme();
+            }
+            Err(e) => {
+                log!("{e}");
+                self.set_status(&e);
+                return;
+            }
+        }
+        self.user_css_script = theme::load_user_css_script(&self.paths.user_css());
+        // Live-update injected user.css in already loaded tabs too.
+        let live_script = if let Ok(css) = std::fs::read_to_string(self.paths.user_css()) {
+            if let Ok(json_css) = serde_json::to_string(&css) {
+                Some(format!(
+                    "(() => {{\
+                        let s = document.getElementById('tachyon-user-css');\
+                        if (!s) {{\
+                            s = document.createElement('style');\
+                            s.id = 'tachyon-user-css';\
+                            (document.head || document.documentElement).appendChild(s);\
+                        }}\
+                        s.textContent = {json_css};\
+                    }})();"
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(script) = live_script {
+            for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                view.execute_script(&script, |_| {});
+            }
+        }
+        self.layout_views();
+        self.set_status("Theme and user.css reloaded");
+    }
+
+    fn active_cdp_port(&self) -> Option<u16> {
+        devtools::read_active_port(&self.paths.webview_data().join("EBWebView"))
+            .or_else(|| devtools::read_active_port(&self.paths.webview_data()))
+    }
+
+    fn active_cdp_ws(&self) -> Option<String> {
+        devtools::read_active_ws_url(&self.paths.webview_data().join("EBWebView"))
+            .or_else(|| devtools::read_active_ws_url(&self.paths.webview_data()))
+    }
+
+    fn record_cdp_port(&mut self) {
+        if self.cdp_port_written {
+            return;
+        }
+        if let Some(port) = self.active_cdp_port() {
+            let _ = crate::paths::write_atomic(&self.paths.cdp_port(), port.to_string().as_bytes());
+            log!("CDP remote debugging active on http://127.0.0.1:{port}");
+            self.cdp_port_written = true;
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -880,13 +1131,20 @@ impl App {
             Event::Engine(tab, e) => self.handle_engine(tab, e),
             Event::InitNative => self.init_native(),
             Event::EnvironmentReady(result) => self.on_environment(result),
-            Event::ViewCreated { tab, result, new_window } => self.on_view_created(tab, result, new_window),
+            Event::ViewCreated {
+                tab,
+                result,
+                new_window,
+            } => self.on_view_created(tab, result, new_window),
             Event::ExtensionsListed(result) => self.on_extensions_listed(result),
-            Event::ExtensionInstalled { folder, result } => self.on_extension_installed(folder, result),
+            Event::ExtensionInstalled { folder, result } => {
+                self.on_extension_installed(folder, result)
+            }
             Event::ExtensionDownloaded(result) => self.on_extension_downloaded(result),
             Event::ExtensionChanged(result) => {
                 if let Err(e) = result {
-                    self.ui.set_extensions_message(format!("操作失敗：{e}").into());
+                    self.ui
+                        .set_extensions_message(format!("Operation failed: {e}").into());
                 }
                 self.request_extension_list();
             }
@@ -922,8 +1180,12 @@ impl App {
     }
 
     fn create_environment(&mut self) {
-        // Always enable the remote-debugging server so DevTools can attach on demand (localhost only).
-        let args = format!("{} {}", self.cfg.browser_args(), devtools::browser_switches());
+        // Always enable the remote-debugging server so DevTools and chrome-devtools-mcp can attach (localhost only).
+        let args = format!(
+            "{} {}",
+            self.cfg.browser_args(),
+            devtools::browser_switches(self.cfg.cdp_port)
+        );
         log!("creating WebView2 environment with args: {args}");
         let result = webview::create_environment(&self.paths.webview_data(), args, |result| {
             post(Event::EnvironmentReady(result));
@@ -936,8 +1198,12 @@ impl App {
     fn on_environment(&mut self, result: Result<ICoreWebView2Environment, String>) {
         match result {
             Ok(env) => {
-                log!("WebView2 environment ready, runtime {}", webview::browser_version(&env));
+                log!(
+                    "WebView2 environment ready, runtime {}",
+                    webview::browser_version(&env)
+                );
                 self.env = Some(env);
+                self.record_cdp_port();
                 let active = self.active;
                 self.activate(active);
             }
@@ -945,7 +1211,7 @@ impl App {
                 log!("WebView2 environment failed: {e}");
                 self.ui.set_notice(
                     format!(
-                        "無法啟動 Microsoft Edge WebView2：{e}\n請確認已安裝 WebView2 Runtime（{WEBVIEW2_DOWNLOAD}），然後重新開啟 LiteBrowser。"
+                        "Could not start Microsoft Edge WebView2: {e}\nPlease install the WebView2 Runtime ({WEBVIEW2_DOWNLOAD}) and reopen Tachyon."
                     )
                     .into(),
                 );
@@ -997,21 +1263,43 @@ impl App {
                 (size.width, size.height)
             }
         };
-        self.window_state = Some(WindowState { width, height, maximized });
+        self.window_state = Some(WindowState {
+            width,
+            height,
+            maximized,
+        });
     }
 
     fn save_session(&mut self) {
         self.capture_window_state();
-        // New tab pages come back too, like Chrome's; private tabs never do.
+        // New tab pages come back too, like Chrome's; private and temporary agent tabs never do.
         let tabs: Vec<SessionTab> = self
             .tabs
             .iter()
-            .filter(|t| !t.private)
-            .map(|t| SessionTab { url: t.url.clone(), title: t.title.clone(), pinned: t.pinned })
+            .filter(|t| !t.private && !t.agent)
+            .map(|t| SessionTab {
+                url: t.url.clone(),
+                title: t.title.clone(),
+                pinned: t.pinned,
+            })
             .collect();
-        let active = self.tabs.iter().take(self.active).filter(|t| !t.private).count();
-        let (tabs, active) = if self.forget_session { (Vec::new(), 0) } else { (tabs, active) };
-        Session { tabs, active, window: self.window_state.clone() }.save(&self.paths.session());
+        let active = self
+            .tabs
+            .iter()
+            .take(self.active)
+            .filter(|t| !t.private && !t.agent)
+            .count();
+        let (tabs, active) = if self.forget_session {
+            (Vec::new(), 0)
+        } else {
+            (tabs, active)
+        };
+        Session {
+            tabs,
+            active,
+            window: self.window_state.clone(),
+        }
+        .save(&self.paths.session());
         self.session_dirty = false;
     }
 
@@ -1036,7 +1324,10 @@ impl App {
                 | UiEvent::OpenUrlFromOtherInstance(_)
         );
         let private = self.tabs.get(self.active).is_some_and(|t| t.private);
-        let text = describe(event, !personal || (logging::enabled(Level::Trace) && !private));
+        let text = describe(
+            event,
+            !personal || (logging::enabled(Level::Trace) && !private),
+        );
         match event {
             // One per keystroke, one per resize step.
             UiEvent::AddressEdited(_) | UiEvent::GeometryChanged => trace!("ui {text}"),
@@ -1060,7 +1351,9 @@ impl App {
             UiEvent::MainMenu(x, y) => self.main_menu(x, y),
             UiEvent::AddressMenu => self.address_menu(),
             UiEvent::Navigate(text) => {
-                if let Some(url) = url_input::to_url(&text, &self.cfg.search_url) {
+                if let Some(url) =
+                    url_input::to_url_with_bangs(&text, &self.cfg.search_url, &self.cfg.bangs)
+                {
                     self.navigate_active(url);
                 }
             }
@@ -1105,7 +1398,12 @@ impl App {
                 self.refresh_bookmarks();
                 self.refresh_toolbar();
             }
-            UiEvent::SaveBookmark { index, title, url, folder } => {
+            UiEvent::SaveBookmark {
+                index,
+                title,
+                url,
+                folder,
+            } => {
                 self.bookmarks.update(index, &title, &url, &folder);
                 self.bookmarks.save_if_dirty();
                 self.refresh_bookmarks();
@@ -1133,13 +1431,26 @@ impl App {
                 self.refresh_top_sites();
             }
             UiEvent::InstallExtension(url) => self.install_from_store(&url),
-            UiEvent::ToggleExtension(id, enabled) => self.change_extension(id, ExtensionChange::Enable(enabled)),
+            UiEvent::ToggleExtension(id, enabled) => {
+                self.change_extension(id, ExtensionChange::Enable(enabled))
+            }
             UiEvent::RemoveExtension(id) => self.change_extension(id, ExtensionChange::Remove),
             UiEvent::OpenExtensionsFolder => win::shell_open(&self.paths.extensions_dir()),
             UiEvent::ReloadExtensions => self.sync_extensions(true),
             UiEvent::OpenDataFolder => win::shell_open(&self.paths.root),
             UiEvent::OpenLogFile => self.open_in_notepad(&self.paths.log()),
             UiEvent::EditBlocklist => self.open_in_notepad(&self.paths.blocklist()),
+            UiEvent::EditTheme => {
+                if !self.paths.theme().exists() {
+                    let _ = self.theme.save(&self.paths.theme());
+                }
+                self.open_in_notepad(&self.paths.theme());
+            }
+            UiEvent::EditUserCss => {
+                let _ = theme::load_user_css_script(&self.paths.user_css());
+                self.open_in_notepad(&self.paths.user_css());
+            }
+            UiEvent::ReloadTheme => self.reload_theme(),
             UiEvent::MakeDefaultBrowser => {
                 let result = std::env::current_exe()
                     .map_err(|e| e.to_string())
@@ -1148,7 +1459,7 @@ impl App {
                     Ok(()) => log!("registered as a browser; opened Windows' Default apps"),
                     Err(e) => {
                         log!("cannot register as a browser: {e}");
-                        self.set_status("無法向 Windows 登記為瀏覽器");
+                        self.set_status("Could not register Tachyon as a default browser");
                     }
                 }
             }
@@ -1184,14 +1495,18 @@ impl App {
             UiEvent::OpenUrlFromOtherInstance(url) => {
                 // A link clicked in another app: the window comes up front, like Chrome's.
                 if let Some(hwnd) = self.hwnd {
-                    // Users start LiteBrowser again when they cannot find its window, so this is
+                    // Users start Tachyon again when they cannot find its window, so this is
                     // where a "vanished" window shows what state it was really in.
                     let before = win::window_state(hwnd);
                     let foreground = win::bring_to_front(hwnd);
                     win::focus_main_window(hwnd);
                     log!(
                         "another launch{}: window was {before}; foreground {}; now {}",
-                        if url.is_empty() { String::new() } else { " opened a URL".into() },
+                        if url.is_empty() {
+                            String::new()
+                        } else {
+                            " opened a URL".into()
+                        },
                         if foreground { "granted" } else { "refused" },
                         win::window_state(hwnd)
                     );
@@ -1216,7 +1531,7 @@ impl App {
                 let idx = self.insert_tab(count, String::new(), String::new(), None);
                 self.tabs[idx].private = true;
                 self.activate(idx);
-                self.set_status("無痕分頁：不會留下 Cookie、歷史紀錄或快取");
+                self.set_status("Private tab: cookies, history, and cache are not saved");
             }
             Shortcut::CloseTab => self.close_tab(self.active),
             Shortcut::ReopenClosedTab => {
@@ -1240,7 +1555,11 @@ impl App {
                 if storage::is_recordable(&tab.url) {
                     let added = self.bookmarks.toggle(&tab.url.clone(), &tab.title.clone());
                     self.bookmarks.save_if_dirty();
-                    self.set_status(if added { "已加入書籤" } else { "已移除書籤" });
+                    self.set_status(if added {
+                        "Bookmark added"
+                    } else {
+                        "Bookmark removed"
+                    });
                     self.refresh_bookmarks();
                     self.refresh_toolbar();
                 }
@@ -1249,15 +1568,18 @@ impl App {
             Shortcut::ShowHistory => self.show_page(Page::History),
             Shortcut::ShowDownloads => {
                 self.ui.set_download_done(false);
-                let opened = self.tabs[self.active].view.as_ref().is_some_and(WebView::open_downloads);
+                let opened = self.tabs[self.active]
+                    .view
+                    .as_ref()
+                    .is_some_and(WebView::open_downloads);
                 if !opened {
                     // WebView2's list lives inside a page; without one, the folder is the next best.
                     match self.last_download.as_deref().and_then(Path::parent) {
                         Some(dir) => {
                             win::shell_open(dir);
-                            self.set_status("這個分頁不能顯示下載清單，已開啟下載資料夾");
+                            self.set_status("Opened downloads folder");
                         }
-                        None => self.set_status("下載清單要在網頁分頁中開啟"),
+                        None => self.set_status("Open a web tab to view WebView2 downloads"),
                     }
                 }
             }
@@ -1274,6 +1596,7 @@ impl App {
             }
             Shortcut::ToggleDevtools => self.toggle_devtools(),
             Shortcut::ResetZoom => self.set_site_zoom(self.active, 1.0),
+            Shortcut::ReloadTheme => self.reload_theme(),
         }
     }
 
@@ -1304,7 +1627,11 @@ impl App {
         // Windows 11 has no app for .log (it asks with "Open With"), and .txt may belong to an
         // app that cannot save; Notepad reads and writes both. Where Notepad was removed, the
         // folder still lets the user pick the file up.
-        if std::process::Command::new("notepad.exe").arg(path).spawn().is_err() {
+        if std::process::Command::new("notepad.exe")
+            .arg(path)
+            .spawn()
+            .is_err()
+        {
             win::shell_open(&self.paths.root);
         }
     }
@@ -1330,7 +1657,13 @@ impl App {
         self.insert_tab(at, url, title, None)
     }
 
-    fn insert_tab(&mut self, at: usize, url: String, title: String, opener: Option<TabId>) -> usize {
+    fn insert_tab(
+        &mut self,
+        at: usize,
+        url: String,
+        title: String,
+        opener: Option<TabId>,
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let mut tab = Tab::new(id, url, title);
@@ -1352,7 +1685,9 @@ impl App {
 
     /// What the active tab shows.
     fn page(&self) -> Page {
-        self.tabs.get(self.active).map_or(Page::NewTab, |t| page_of(&t.url))
+        self.tabs
+            .get(self.active)
+            .map_or(Page::NewTab, |t| page_of(&t.url))
     }
 
     fn activate(&mut self, idx: usize) {
@@ -1365,7 +1700,12 @@ impl App {
                 old.last_active_ms = now;
             }
             self.active = idx;
-            log!("tab {}: switched to ({}, {} tabs)", self.tabs[idx].id, self.tabs[idx].site(), self.tabs.len());
+            log!(
+                "tab {}: switched to ({}, {} tabs)",
+                self.tabs[idx].id,
+                self.tabs[idx].site(),
+                self.tabs.len()
+            );
             // A video that was playing full screen is no longer the tab on screen.
             if self.page_fullscreen {
                 self.page_fullscreen = false;
@@ -1459,7 +1799,11 @@ impl App {
         let tab = self.tabs.remove(idx);
         log!("tab {}: closed ({})", tab.id, tab.site());
         if !tab.url.is_empty() && !tab.private {
-            self.closed.push(SessionTab { url: tab.url.clone(), title: tab.title.clone(), pinned: tab.pinned });
+            self.closed.push(SessionTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+            });
             if self.closed.len() > 25 {
                 self.closed.remove(0);
             }
@@ -1472,7 +1816,9 @@ impl App {
             self.active -= 1;
         } else if idx == self.active {
             // Back to the page that opened it (e.g. after a login popup), else the neighbour.
-            self.active = opener.and_then(|id| self.index_of(id)).unwrap_or(idx.min(self.tabs.len() - 1));
+            self.active = opener
+                .and_then(|id| self.index_of(id))
+                .unwrap_or(idx.min(self.tabs.len() - 1));
         }
         let active = self.active;
         self.activate(active);
@@ -1501,7 +1847,11 @@ impl App {
         tab.url = url;
         self.session_dirty = true;
         if page != Page::Web {
-            tab.title = INTERNAL_PAGES.iter().find(|p| p.0 == page).map_or("", |p| p.2).to_string();
+            tab.title = INTERNAL_PAGES
+                .iter()
+                .find(|p| p.0 == page)
+                .map_or("", |p| p.2)
+                .to_string();
             tab.favicon = Image::default();
             tab.drop_view();
             // A WebView still on its way is closed when it arrives (on_view_created).
@@ -1517,7 +1867,9 @@ impl App {
 
     /// Creates the WebView for a tab that shows a web page but has none yet.
     fn ensure_view(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get(idx) else { return };
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
         if tab.view.is_some() || tab.creating || page_of(&tab.url) != Page::Web {
             return;
         }
@@ -1526,7 +1878,8 @@ impl App {
     }
 
     fn start_create_view(&mut self, id: TabId, new_window: Option<NewWindowRequest>) {
-        let (Some(env), Some(hwnd), Some(idx)) = (self.env.clone(), self.hwnd, self.index_of(id)) else {
+        let (Some(env), Some(hwnd), Some(idx)) = (self.env.clone(), self.hwnd, self.index_of(id))
+        else {
             if let Some(req) = new_window {
                 req.complete_handled();
             }
@@ -1539,7 +1892,11 @@ impl App {
         let private = self.tabs[idx].private;
         let started = webview::create_controller(&env, hwnd, private, move |result| {
             let new_window = pending_cb.borrow_mut().take();
-            post(Event::ViewCreated { tab: id, result, new_window });
+            post(Event::ViewCreated {
+                tab: id,
+                result,
+                new_window,
+            });
         });
         if let Err(e) = started {
             log!("CreateCoreWebView2Controller failed: {e}");
@@ -1548,7 +1905,7 @@ impl App {
             if let Some(req) = pending.borrow_mut().take() {
                 req.complete_handled();
             }
-            self.set_status(&format!("無法建立網頁：{e}"));
+            self.set_status(&format!("Could not create page: {e}"));
         }
     }
 
@@ -1558,7 +1915,10 @@ impl App {
         result: Result<ICoreWebView2Controller, String>,
         new_window: Option<NewWindowRequest>,
     ) {
-        let Some(idx) = self.index_of(id).filter(|&i| page_of(&self.tabs[i].url) == Page::Web) else {
+        let Some(idx) = self
+            .index_of(id)
+            .filter(|&i| page_of(&self.tabs[i].url) == Page::Web)
+        else {
             // Tab closed, or turned into an internal page, while its WebView was being created.
             if let Ok(controller) = result {
                 unsafe {
@@ -1575,14 +1935,16 @@ impl App {
         let attached = match (result, env) {
             (Ok(controller), Some(env)) => {
                 let blocklist = self.cfg.adblock.then(|| self.blocklist.clone());
-                WebView::attach(controller, &env, id, blocklist).map_err(|e| e.message().to_string())
+                WebView::attach(controller, &env, id, blocklist)
+                    .map_err(|e| e.message().to_string())
             }
             (Err(e), _) => Err(e),
-            (Ok(_), None) => Err("WebView2 環境已關閉".into()),
+            (Ok(_), None) => Err("WebView2 environment is closed".into()),
         };
         match attached {
             Ok(view) => {
                 log!("tab {id}: page view created ({})", self.tabs[idx].site());
+                self.record_cdp_port();
                 if !self.tabs[idx].private {
                     view.watch_page_errors(id);
                     if logging::enabled(Level::Debug) {
@@ -1593,6 +1955,9 @@ impl App {
                     view.set_muted(true);
                 }
                 view.set_dark(self.cfg.dark_mode);
+                if let Some(script) = &self.user_css_script {
+                    view.add_startup_script(script);
+                }
                 match new_window {
                     // The page's window.open() gets this WebView, so window.opener keeps working.
                     Some(req) => unsafe {
@@ -1623,7 +1988,7 @@ impl App {
                 if let Some(req) = new_window {
                     req.complete_handled();
                 }
-                self.set_status(&format!("無法建立網頁：{e}"));
+                self.set_status(&format!("Could not create page: {e}"));
             }
         }
         self.refresh_all();
@@ -1643,7 +2008,11 @@ impl App {
         for (i, tab) in self.tabs.iter().enumerate() {
             let Some(view) = &tab.view else { continue };
             if i == self.active {
-                trace!("layout: tab {} at {:?}, shown={show}", tab.id, (bounds.left, bounds.top, bounds.right, bounds.bottom));
+                trace!(
+                    "layout: tab {} at {:?}, shown={show}",
+                    tab.id,
+                    (bounds.left, bounds.top, bounds.right, bounds.bottom)
+                );
                 view.set_bounds(bounds);
                 view.set_visible(show);
                 active_controller = Some(view.controller.clone());
@@ -1685,7 +2054,12 @@ impl App {
     fn rect_from(&self, x: f32, y: f32, w: f32, h: f32) -> RECT {
         let scale = self.ui.window().scale_factor();
         let (x, y, w, h) = (x * scale, y * scale, w * scale, h * scale);
-        RECT { left: x.round() as i32, top: y.round() as i32, right: (x + w).round() as i32, bottom: (y + h).round() as i32 }
+        RECT {
+            left: x.round() as i32,
+            top: y.round() as i32,
+            right: (x + w).round() as i32,
+            bottom: (y + h).round() as i32,
+        }
     }
 
     fn web_view_bounds(&self) -> RECT {
@@ -1714,7 +2088,11 @@ impl App {
         }
         // Enough to tell which rule fired: idle time, the tab cap, the budget or low free memory.
         let idle_s = self.now_ms().saturating_sub(tab.last_active_ms) / 1000;
-        let resident = self.tabs.iter().filter(|t| t.residency() != Residency::Discarded).count();
+        let resident = self
+            .tabs
+            .iter()
+            .filter(|t| t.residency() != Residency::Discarded)
+            .count();
         let tab = &mut self.tabs[idx];
         log!(
             "tab {id}: discarded ({}, {} MB, idle {idle_s}s; {resident} tabs hold pages, browser {} MB, {} MB free)",
@@ -1742,8 +2120,11 @@ impl App {
 
     /// Puts the tab's page at the zoom its site was last left at.
     fn apply_zoom(&self, idx: usize) {
-        let Some(view) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) else { return };
-        let target = url_input::host_of(&self.tabs[idx].url).map_or(1.0, |host| self.zoom.get(&host));
+        let Some(view) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) else {
+            return;
+        };
+        let target =
+            url_input::host_of(&self.tabs[idx].url).map_or(1.0, |host| self.zoom.get(&host));
         if (view.zoom() - target).abs() > 0.001 {
             view.set_zoom(target);
         }
@@ -1761,7 +2142,9 @@ impl App {
             view.set_zoom(factor);
         }
         // A private tab follows the sites' zoom but leaves no record of its visits.
-        let Some(host) = url_input::host_of(&tab.url).filter(|_| !tab.private) else { return };
+        let Some(host) = url_input::host_of(&tab.url).filter(|_| !tab.private) else {
+            return;
+        };
         self.zoom.set(&host, factor);
         for i in 0..self.tabs.len() {
             if i != idx && url_input::host_of(&self.tabs[i].url).as_deref() == Some(host.as_str()) {
@@ -1771,18 +2154,35 @@ impl App {
     }
 
     fn on_engine_processes(&mut self, processes: Vec<webview::EngineProcess>) {
-        let bytes: HashMap<u32, u64> = processes.iter().map(|p| (p.pid, memory::private_memory(p.pid))).collect();
-        let frames: Vec<Option<u32>> = self.tabs.iter().map(|t| t.view.as_ref().and_then(WebView::frame_id)).collect();
-        let renderers: Vec<(u32, Vec<u32>)> =
-            processes.iter().filter(|p| p.kind == "renderer").map(|p| (p.pid, p.pages.clone())).collect();
+        let bytes: HashMap<u32, u64> = processes
+            .iter()
+            .map(|p| (p.pid, memory::private_memory(p.pid)))
+            .collect();
+        let frames: Vec<Option<u32>> = self
+            .tabs
+            .iter()
+            .map(|t| t.view.as_ref().and_then(WebView::frame_id))
+            .collect();
+        let renderers: Vec<(u32, Vec<u32>)> = processes
+            .iter()
+            .filter(|p| p.kind == "renderer")
+            .map(|p| (p.pid, p.pages.clone()))
+            .collect();
         let size = |pid: u32| bytes.get(&pid).copied().unwrap_or(0);
-        for (tab, bytes) in self.tabs.iter_mut().zip(memory::per_tab(&frames, &renderers, size)) {
+        for (tab, bytes) in self
+            .tabs
+            .iter_mut()
+            .zip(memory::per_tab(&frames, &renderers, size))
+        {
             tab.bytes = bytes;
         }
         // What the browser holds besides its tabs, so a log can tell a leak (a renderer no tab
         // owns) from the shared processes every page needs.
         if logging::enabled(Level::Trace) {
-            let rows: Vec<_> = processes.iter().map(|p| (p.kind, p.pages.as_slice(), size(p.pid))).collect();
+            let rows: Vec<_> = processes
+                .iter()
+                .map(|p| (p.kind, p.pages.as_slice(), size(p.pid)))
+                .collect();
             trace!(
                 "memory by process: app {} MB, {}",
                 memory::private_memory(std::process::id()) >> 20,
@@ -1801,6 +2201,7 @@ impl App {
                 residency: t.residency(),
                 active: i == self.active,
                 pinned: t.pinned,
+                agent: t.agent,
                 unsaved: t.unsaved,
                 // Muting is how the user says the sound may go.
                 audible: t.audible && !t.muted,
@@ -1808,7 +2209,12 @@ impl App {
                 bytes: t.bytes,
             })
             .collect();
-        let actions = tabs::plan(&snapshots, self.now_ms(), memory, &Policy::from_config(&self.cfg));
+        let actions = tabs::plan(
+            &snapshots,
+            self.now_ms(),
+            memory,
+            &Policy::from_config(&self.cfg),
+        );
         if actions.is_empty() {
             return;
         }
@@ -1832,7 +2238,9 @@ impl App {
                 // The docked DevTools view is not a tab (id 0), but its keys still drive the
                 // browser — F12 there must close it.
                 EngineEvent::Shortcut(s) => self.run_shortcut(s),
-                EngineEvent::ProcessFailed { detail, .. } => log!("view {id} (not a tab): WebView2 {detail}"),
+                EngineEvent::ProcessFailed { detail, .. } => {
+                    log!("view {id} (not a tab): WebView2 {detail}")
+                }
                 _ => {}
             }
             return;
@@ -1869,7 +2277,8 @@ impl App {
                 let tab = &mut self.tabs[idx];
                 if tab.recorded_url != tab.url && !tab.private {
                     tab.recorded_url = tab.url.clone();
-                    self.history.record(&tab.url, &tab.title, storage::now_secs());
+                    self.history
+                        .record(&tab.url, &tab.title, storage::now_secs());
                 }
                 self.refresh_tabs();
                 if is_active {
@@ -1889,7 +2298,10 @@ impl App {
             }
             EngineEvent::NavigationCompleted(error) => {
                 match error {
-                    Some(error) => log!("tab {id}: page failed to load ({}): {error}", self.tabs[idx].site()),
+                    Some(error) => log!(
+                        "tab {id}: page failed to load ({}): {error}",
+                        self.tabs[idx].site()
+                    ),
                     None => debug!("tab {id}: page loaded ({})", self.tabs[idx].site()),
                 }
                 self.tabs[idx].loading = false;
@@ -1899,7 +2311,10 @@ impl App {
                     self.reopen_devtools();
                 }
             }
-            EngineEvent::HistoryChanged { can_back, can_forward } => {
+            EngineEvent::HistoryChanged {
+                can_back,
+                can_forward,
+            } => {
                 trace!("tab {id}: history back={can_back} forward={can_forward}");
                 self.tabs[idx].can_back = can_back;
                 self.tabs[idx].can_forward = can_forward;
@@ -1908,14 +2323,24 @@ impl App {
                 }
             }
             EngineEvent::NewWindow(req) => {
-                debug!("tab {id}: the page opens a window{}", if req.background { " (background tab)" } else { "" });
+                debug!(
+                    "tab {id}: the page opens a window{}",
+                    if req.background {
+                        " (background tab)"
+                    } else {
+                        ""
+                    }
+                );
                 self.on_new_window(idx, req)
             }
             EngineEvent::CloseRequested => {
                 log!("tab {id}: the page closed itself (window.close)");
                 self.close_tab(idx);
             }
-            EngineEvent::ProcessFailed { detail, mut frame_hosts } => {
+            EngineEvent::ProcessFailed {
+                detail,
+                mut frame_hosts,
+            } => {
                 let tab = &self.tabs[idx];
                 let frames = if tab.private || frame_hosts.is_empty() {
                     String::new()
@@ -1924,17 +2349,26 @@ impl App {
                     frame_hosts.sort();
                     let hosts: Vec<String> = frame_hosts
                         .chunk_by(|a, b| a == b)
-                        .map(|same| if same.len() > 1 { format!("{} ×{}", same[0], same.len()) } else { same[0].clone() })
+                        .map(|same| {
+                            if same.len() > 1 {
+                                format!("{} ×{}", same[0], same.len())
+                            } else {
+                                same[0].clone()
+                            }
+                        })
                         .collect();
                     format!("; frames: {}", hosts.join(", "))
                 };
                 log!("tab {id} ({}): WebView2 {detail}{frames}", tab.site());
             }
             EngineEvent::RendererGone => {
-                log!("tab {id}: page renderer gone; {}", if is_active { "reloading" } else { "discarded" });
+                log!(
+                    "tab {id}: page renderer gone; {}",
+                    if is_active { "reloading" } else { "discarded" }
+                );
                 self.tabs[idx].drop_view();
                 if is_active {
-                    self.set_status("分頁的網頁程序結束了，已重新載入");
+                    self.set_status("Page process crashed and was reloaded");
                     self.ensure_view(idx);
                 }
                 self.refresh_all();
@@ -1945,7 +2379,14 @@ impl App {
                 self.run_shortcut(s)
             }
             EngineEvent::SuspendFinished(ok) => {
-                debug!("tab {id}: {}", if ok { "frozen" } else { "refused to freeze; asked to trim memory" });
+                debug!(
+                    "tab {id}: {}",
+                    if ok {
+                        "frozen"
+                    } else {
+                        "refused to freeze; asked to trim memory"
+                    }
+                );
                 if !ok {
                     // Could not freeze (e.g. audio playing); at least ask it to trim memory.
                     if let Some(view) = &self.tabs[idx].view {
@@ -1957,7 +2398,14 @@ impl App {
             EngineEvent::UnsavedInput(unsaved) => {
                 // Explains in the log why a tab stays loaded past its discard time.
                 if self.tabs[idx].unsaved != unsaved {
-                    log!("tab {id}: {}", if unsaved { "holds unsent input" } else { "unsent input gone" });
+                    log!(
+                        "tab {id}: {}",
+                        if unsaved {
+                            "holds unsent input"
+                        } else {
+                            "unsent input gone"
+                        }
+                    );
                 }
                 self.tabs[idx].unsaved = unsaved;
             }
@@ -2006,7 +2454,12 @@ impl App {
                     }
                     self.refresh_tabs();
                     // The bookmarks bar is always on screen, so it cannot wait for a page switch.
-                    if self.bookmarks.items().iter().any(|b| url_input::host_of(&b.url) == host) {
+                    if self
+                        .bookmarks
+                        .items()
+                        .iter()
+                        .any(|b| url_input::host_of(&b.url) == host)
+                    {
                         self.refresh_bookmarks();
                     }
                     if matches!(self.page(), Page::History | Page::NewTab) {
@@ -2029,7 +2482,11 @@ impl App {
             return;
         }
         // window.open() without a URL: the opener fills the page in; show it as a web page anyway.
-        let url = if req.uri.is_empty() { "about:blank".to_string() } else { req.uri.clone() };
+        let url = if req.uri.is_empty() {
+            "about:blank".to_string()
+        } else {
+            req.uri.clone()
+        };
         let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(opener));
         let id = self.tabs[idx].id;
         self.start_create_view(id, Some(req));
@@ -2053,14 +2510,17 @@ impl App {
         debug!("download {id}: {state:?} {path}");
         // The button's colour and dot are easy to miss; say it in words, with the file's name.
         let path = PathBuf::from(path);
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         match state {
             DownloadState::Completed => {
-                self.set_status(&format!("已下載 {name}"));
+                self.set_status(&format!("Downloaded {name}"));
                 self.last_download = Some(path);
                 self.ui.set_download_done(true);
             }
-            DownloadState::Interrupted => self.set_status(&format!("下載失敗：{name}")),
+            DownloadState::Interrupted => self.set_status(&format!("Download failed: {name}")),
             DownloadState::InProgress | DownloadState::Canceled => {}
         }
         self.ui.set_downloads_visible(true);
@@ -2078,13 +2538,14 @@ impl App {
         }
         win::set_active_controller(None);
         self.env = None;
+        self.cdp_port_written = false;
         // The browser process took its downloads with it.
         self.downloads_running.clear();
         self.ui.set_downloading(false);
         self.extensions_synced = false;
         self.extension_host = None;
         self.extension_host_creating = false;
-        self.set_status("WebView2 已重新啟動");
+        self.set_status("WebView2 restarted");
         self.create_environment();
     }
 
@@ -2105,23 +2566,33 @@ impl App {
             .filter(|(i, t)| *i != self.active && !t.private && !t.url.is_empty())
             .map(|(_, t)| (t.id, t.title.as_str(), t.url.as_str()))
             .collect();
-        let items: Vec<SuggestionData> =
-            storage::suggestions(&text, &open, &self.bookmarks, &self.history, &self.cfg.search_url, 8)
-                .into_iter()
-                .map(|s| SuggestionData {
-                    title: s.title.into(),
-                    url: s.url.into(),
-                    kind: match s.kind {
-                        SuggestionKind::Search => "search",
-                        SuggestionKind::Url => "url",
-                        SuggestionKind::Bookmark => "bookmark",
-                        SuggestionKind::History => "history",
-                        SuggestionKind::Tab(_) => "tab",
-                    }
-                    .into(),
-                    tab_id: if let SuggestionKind::Tab(id) = s.kind { id as i32 } else { -1 },
-                })
-                .collect();
+        let items: Vec<SuggestionData> = storage::suggestions(
+            &text,
+            &open,
+            &self.bookmarks,
+            &self.history,
+            &self.cfg.search_url,
+            8,
+        )
+        .into_iter()
+        .map(|s| SuggestionData {
+            title: s.title.into(),
+            url: s.url.into(),
+            kind: match s.kind {
+                SuggestionKind::Search => "search",
+                SuggestionKind::Url => "url",
+                SuggestionKind::Bookmark => "bookmark",
+                SuggestionKind::History => "history",
+                SuggestionKind::Tab(_) => "tab",
+            }
+            .into(),
+            tab_id: if let SuggestionKind::Tab(id) = s.kind {
+                id as i32
+            } else {
+                -1
+            },
+        })
+        .collect();
         self.models.suggestions.set_vec(items);
         self.ui.set_selected_suggestion(-1);
         self.set_suggestions_open(true);
@@ -2140,7 +2611,11 @@ impl App {
             return; // don't overwrite what the user is typing
         }
         self.address_edited = false;
-        let url = self.tabs.get(self.active).map(|t| t.url.clone()).unwrap_or_default();
+        let url = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
         let kind = if url.starts_with("https://") {
             "secure"
         } else if url.starts_with("http://") {
@@ -2157,7 +2632,9 @@ impl App {
     /// Switches to the internal page's tab, opening one if there is none. A blank new tab is left
     /// as it is: the user opened it for something else.
     fn show_page(&mut self, page: Page) {
-        let Some(&(_, url, _)) = INTERNAL_PAGES.iter().find(|p| p.0 == page) else { return };
+        let Some(&(_, url, _)) = INTERNAL_PAGES.iter().find(|p| p.0 == page) else {
+            return;
+        };
         let idx = match self.tabs.iter().position(|t| t.url == url) {
             Some(idx) => idx,
             None => {
@@ -2179,12 +2656,15 @@ impl App {
             disable_gpu: self.cfg.disable_gpu,
             restore_session: self.cfg.restore_session,
             show_bookmarks_bar: self.cfg.show_bookmarks_bar,
+            show_status_bar: self.cfg.show_status_bar,
+            minimal_new_tab: self.cfg.minimal_new_tab,
             search_url: self.cfg.search_url.clone().into(),
             devtools_dock: dock_side(self.cfg.devtools_dock),
             auto_update: self.cfg.auto_update,
             mcp_enabled: self.cfg.mcp_enabled,
             mcp_host: self.cfg.mcp_host.clone().into(),
             mcp_port: self.cfg.mcp_port as i32,
+            cdp_port: self.cfg.cdp_port as i32,
             dark_mode: self.cfg.dark_mode,
             log_level: Level::from_name(&self.cfg.log_level) as i32,
         }
@@ -2201,12 +2681,15 @@ impl App {
             disable_gpu: s.disable_gpu,
             restore_session: s.restore_session,
             show_bookmarks_bar: s.show_bookmarks_bar,
+            show_status_bar: s.show_status_bar,
+            minimal_new_tab: s.minimal_new_tab,
             search_url: s.search_url.to_string(),
             devtools_dock: devtools_dock(s.devtools_dock),
             auto_update: s.auto_update,
             mcp_enabled: s.mcp_enabled,
             mcp_host: s.mcp_host.to_string(),
             mcp_port: s.mcp_port.clamp(0, u16::MAX as i32) as u16,
+            cdp_port: s.cdp_port.clamp(0, u16::MAX as i32) as u16,
             dark_mode: s.dark_mode,
             log_level: match s.log_level {
                 1 => Level::Debug,
@@ -2220,14 +2703,20 @@ impl App {
         .sanitized();
         let saved = self.cfg.save(&self.paths.config());
         self.ui.set_settings(self.settings_data());
-        self.ui.set_search_hint(url_input::search_hint(&self.cfg.search_url).into());
+        self.ui
+            .set_search_hint(url_input::search_hint(&self.cfg.search_url).into());
         if old.log_level != self.cfg.log_level {
             let was_debug = logging::enabled(Level::Debug);
             logging::set_level(Level::from_name(&self.cfg.log_level));
             log!("log level is now {}", self.cfg.log_level);
             let debug = logging::enabled(Level::Debug);
             if debug != was_debug {
-                for view in self.tabs.iter().filter(|t| !t.private).filter_map(|t| t.view.as_ref()) {
+                for view in self
+                    .tabs
+                    .iter()
+                    .filter(|t| !t.private)
+                    .filter_map(|t| t.view.as_ref())
+                {
                     view.set_page_log(debug);
                 }
             }
@@ -2237,17 +2726,31 @@ impl App {
             for view in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
                 view.set_dark(self.cfg.dark_mode);
             }
+            if self.cfg.dark_mode && self.theme == ThemeConfig::light_default() {
+                self.theme = ThemeConfig::dark_default();
+                let _ = self.theme.save(&self.paths.theme());
+                self.apply_theme();
+            } else if !self.cfg.dark_mode && self.theme == ThemeConfig::dark_default() {
+                self.theme = ThemeConfig::light_default();
+                let _ = self.theme.save(&self.paths.theme());
+                self.apply_theme();
+            } else {
+                self.ui.global::<Theme>().set_use_custom(false);
+            }
             platform::set_dark_menus(self.dark_ui());
         }
         let needs_restart = old.disable_gpu != self.cfg.disable_gpu
             || old.adblock != self.cfg.adblock
             || old.mcp_enabled != self.cfg.mcp_enabled
             || old.mcp_host != self.cfg.mcp_host
-            || old.mcp_port != self.cfg.mcp_port;
+            || old.mcp_port != self.cfg.mcp_port
+            || old.cdp_port != self.cfg.cdp_port;
         self.set_status(match (saved.is_ok(), needs_restart) {
-            (false, _) => "設定無法寫入檔案",
-            (true, true) => "設定已儲存；GPU／廣告封鎖／MCP 的變更在重新啟動後生效",
-            (true, false) => "設定已儲存",
+            (false, _) => "Could not write config.toml",
+            (true, true) => {
+                "Settings saved (restart Tachyon for GPU, adblock, MCP, or CDP changes)"
+            }
+            (true, false) => "Settings saved",
         });
         self.apply_policy(None);
     }
@@ -2255,18 +2758,31 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Extensions
 
-    fn any_profile(&self) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7> {
-        self.tabs.iter().filter_map(|t| t.view.as_ref()).chain(self.extension_host.as_ref()).find_map(WebView::profile)
+    fn any_profile(
+        &self,
+    ) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7> {
+        self.tabs
+            .iter()
+            .filter_map(|t| t.view.as_ref())
+            .chain(self.extension_host.as_ref())
+            .find_map(WebView::profile)
     }
 
     /// Gives the extensions page a hidden WebView of its own when no tab has one (a fresh start,
     /// only the new tab page open), so extensions can be listed and installed right away.
     fn ensure_extension_host(&mut self) {
-        if self.extension_host.is_some() || self.extension_host_creating || self.any_profile().is_some() {
+        if self.extension_host.is_some()
+            || self.extension_host_creating
+            || self.any_profile().is_some()
+        {
             return;
         }
-        let (Some(env), Some(hwnd)) = (self.env.clone(), self.hwnd) else { return };
-        match webview::create_controller(&env, hwnd, false, |result| post(Event::ExtensionHostCreated(result))) {
+        let (Some(env), Some(hwnd)) = (self.env.clone(), self.hwnd) else {
+            return;
+        };
+        match webview::create_controller(&env, hwnd, false, |result| {
+            post(Event::ExtensionHostCreated(result))
+        }) {
             Ok(()) => self.extension_host_creating = true,
             Err(e) => log!("extension host WebView failed: {e}"),
         }
@@ -2276,7 +2792,9 @@ impl App {
         self.extension_host_creating = false;
         let Some(env) = self.env.clone() else { return };
         // Tab id 0, like DevTools: no tab, so its events go nowhere. It stays hidden and blank.
-        match result.and_then(|c| WebView::attach(c, &env, 0, None).map_err(|e| e.message().to_string())) {
+        match result
+            .and_then(|c| WebView::attach(c, &env, 0, None).map_err(|e| e.message().to_string()))
+        {
             // Left the page meanwhile: dropping the view closes it.
             Ok(_) if self.page() != Page::Extensions => {}
             Ok(host) => {
@@ -2288,7 +2806,8 @@ impl App {
             }
             Err(e) => {
                 log!("extension host WebView failed: {e}");
-                self.ui.set_extensions_message(format!("無法讀取擴充功能：{e}").into());
+                self.ui
+                    .set_extensions_message(format!("Could not read extensions: {e}").into());
             }
         }
     }
@@ -2300,11 +2819,18 @@ impl App {
             return;
         };
         self.extensions_synced = true;
-        let Ok(entries) = std::fs::read_dir(self.paths.extensions_dir()) else { return };
+        let Ok(entries) = std::fs::read_dir(self.paths.extensions_dir()) else {
+            return;
+        };
         let mut folders: Vec<(String, PathBuf)> = entries
             .filter_map(Result::ok)
             .map(|e| e.path())
-            .filter_map(|p| Some((p.file_name()?.to_string_lossy().into_owned(), crx::manifest_dir(&p)?)))
+            .filter_map(|p| {
+                Some((
+                    p.file_name()?.to_string_lossy().into_owned(),
+                    crx::manifest_dir(&p)?,
+                ))
+            })
             .collect();
         folders.sort();
         let mut started = 0;
@@ -2314,12 +2840,20 @@ impl App {
             }
             started += 1;
             webview::add_extension(&profile, &path, move |result| {
-                post(Event::ExtensionInstalled { folder: name, result });
+                post(Event::ExtensionInstalled {
+                    folder: name,
+                    result,
+                });
             });
         }
         if force {
             self.ui.set_extensions_message(
-                if started == 0 { "擴充功能資料夾裡沒有可安裝的擴充功能（需要含 manifest.json 的資料夾）。" } else { "安裝中…" }.into(),
+                if started == 0 {
+                    "No unpacked extensions found in the extensions folder (needs a subfolder with manifest.json)."
+                } else {
+                    "Installing..."
+                }
+                .into(),
             );
             if started == 0 {
                 self.request_extension_list();
@@ -2331,13 +2865,16 @@ impl App {
         match result {
             Ok(info) => {
                 log!("extension installed: {} ({})", info.name, info.id);
-                self.ui.set_extensions_message(format!("已安裝「{}」，重新整理網頁後生效。", info.name).into());
+                self.ui.set_extensions_message(
+                    format!("Installed '{}'. Reload open pages to apply.", info.name).into(),
+                );
                 self.installed_extensions.insert(folder, info.id);
             }
             Err(e) => {
                 log!("extension {folder} failed: {e}");
-                self.ui.set_extensions_message(format!("「{folder}」安裝失敗：{e}").into());
-                // Remember the failure too so it is not retried on every start; "重新載入" retries.
+                self.ui
+                    .set_extensions_message(format!("Failed to install '{folder}': {e}").into());
+                // Remember the failure too so it is not retried on every start; Reload retries.
                 self.installed_extensions.insert(folder, String::new());
             }
         }
@@ -2352,7 +2889,9 @@ impl App {
             return;
         }
         match self.any_profile() {
-            Some(profile) => webview::list_extensions(&profile, |result| post(Event::ExtensionsListed(result))),
+            Some(profile) => {
+                webview::list_extensions(&profile, |result| post(Event::ExtensionsListed(result)))
+            }
             // The extension host lists them once it is up.
             None if self.extension_host_creating => {}
             None => {
@@ -2366,15 +2905,22 @@ impl App {
         match result {
             Ok(list) => {
                 if list.is_empty() && self.ui.get_extensions_message().is_empty() {
-                    self.ui.set_extensions_message("目前沒有安裝擴充功能。".into());
+                    self.ui
+                        .set_extensions_message("No extensions installed.".into());
                 }
                 self.models.extensions.set_vec(
                     list.into_iter()
-                        .map(|e| ExtensionData { id: e.id.into(), name: e.name.into(), enabled: e.enabled })
+                        .map(|e| ExtensionData {
+                            id: e.id.into(),
+                            name: e.name.into(),
+                            enabled: e.enabled,
+                        })
                         .collect::<Vec<_>>(),
                 );
             }
-            Err(e) => self.ui.set_extensions_message(format!("無法讀取擴充功能：{e}").into()),
+            Err(e) => self
+                .ui
+                .set_extensions_message(format!("Could not read extensions: {e}").into()),
         }
     }
 
@@ -2385,8 +2931,7 @@ impl App {
         }
         let Some((id, stores)) = crx::parse_store_url(input) else {
             self.ui.set_extensions_message(
-                "看不出擴充功能 ID。請貼上商店頁面的網址，例如 https://chromewebstore.google.com/detail/名稱/擴充功能ID \
-                 或 https://microsoftedge.microsoft.com/addons/detail/名稱/擴充功能ID。"
+                "Could not find an extension ID. Paste a Chrome Web Store or Edge Add-ons URL, or a 32-character extension ID."
                     .into(),
             );
             return;
@@ -2397,7 +2942,8 @@ impl App {
         }
         self.extension_installing = true;
         self.ui.set_extension_installing(true);
-        self.ui.set_extensions_message(format!("正在下載 {id}…").into());
+        self.ui
+            .set_extensions_message(format!("Downloading {id}...").into());
 
         let dir = self.paths.extensions_dir();
         std::thread::spawn(move || {
@@ -2414,7 +2960,8 @@ impl App {
             Ok(folder) => folder,
             Err(e) => {
                 log!("store install failed: {e}");
-                self.ui.set_extensions_message(format!("下載失敗：{e}").into());
+                self.ui
+                    .set_extensions_message(format!("Download failed: {e}").into());
                 return;
             }
         };
@@ -2425,10 +2972,16 @@ impl App {
         // here or, without a profile yet, at the next sync.
         self.installed_extensions.remove(&folder);
         let Some(profile) = self.any_profile() else {
-            self.ui.set_extensions_message(format!("已下載「{name}」，但 WebView2 尚未就緒，請稍候按「重新載入」。").into());
+            self.ui.set_extensions_message(
+                format!(
+                    "Downloaded '{name}', but WebView2 is not ready yet. Click Reload shortly."
+                )
+                .into(),
+            );
             return;
         };
-        self.ui.set_extensions_message(format!("已下載「{name}」，正在安裝…").into());
+        self.ui
+            .set_extensions_message(format!("Downloaded '{name}', installing...").into());
         webview::add_extension(&profile, &path, move |result| {
             post(Event::ExtensionInstalled { folder, result });
         });
@@ -2436,9 +2989,9 @@ impl App {
 
     fn change_extension(&mut self, id: String, change: ExtensionChange) {
         match self.any_profile() {
-            Some(profile) => {
-                webview::change_extension(&profile, id, change, |result| post(Event::ExtensionChanged(result)))
-            }
+            Some(profile) => webview::change_extension(&profile, id, change, |result| {
+                post(Event::ExtensionChanged(result))
+            }),
             None => self.ui.set_extensions_message(NO_EXTENSION_PROFILE.into()),
         }
     }
@@ -2455,7 +3008,7 @@ impl App {
         }
         self.update_checking = true;
         self.ui.set_update_checking(true);
-        self.ui.set_update_status("正在檢查…".into());
+        self.ui.set_update_status("Checking...".into());
         let root = self.paths.root.clone();
         std::thread::spawn(move || {
             let report = |step: UpdateStep| {
@@ -2472,7 +3025,7 @@ impl App {
                         }
                         Err(e) => {
                             log!("update download failed: {e}");
-                            report(UpdateStep::Failed(format!("下載失敗：{e}")));
+                            report(UpdateStep::Failed(format!("Download failed: {e}")));
                         }
                     }
                 }
@@ -2482,7 +3035,7 @@ impl App {
                 }
                 Err(e) => {
                     log!("update check failed: {e}");
-                    report(UpdateStep::Failed(format!("檢查失敗：{e}")));
+                    report(UpdateStep::Failed(format!("Check failed: {e}")));
                 }
             }
         });
@@ -2491,16 +3044,19 @@ impl App {
     fn on_update(&mut self, step: UpdateStep) {
         let status = match step {
             UpdateStep::Downloading(version) => {
-                self.ui.set_update_status(format!("正在下載 {version}…").into());
+                self.ui
+                    .set_update_status(format!("Downloading {version}...").into());
                 return;
             }
             UpdateStep::Ready(version) => {
-                self.ui.set_notice(format!("已下載新版 {version}，重新啟動 LiteBrowser 即可更新。").into());
+                self.ui.set_notice(
+                    format!("Downloaded Tachyon {version}. Restart to install.").into(),
+                );
                 self.ui.set_update_ready(true);
                 self.ui.set_update_downloaded(version.clone().into());
-                format!("已下載 {version}，重新啟動即可更新")
+                format!("Downloaded {version}, restart to install")
             }
-            UpdateStep::UpToDate => "已是最新版本".to_string(),
+            UpdateStep::UpToDate => "Up to date".to_string(),
             UpdateStep::Failed(e) => e,
         };
         self.ui.set_update_status(status.into());
@@ -2516,7 +3072,10 @@ impl App {
         // the PC slept). A stuck window is what Windows grays out or drops from its lists.
         let now = self.now_ms();
         if self.last_tick_ms > 0 && now - self.last_tick_ms > 10_000 {
-            log!("no tick for {} s (UI thread busy, a menu open, or the PC asleep)", (now - self.last_tick_ms) / 1000);
+            log!(
+                "no tick for {} s (UI thread busy, a menu open, or the PC asleep)",
+                (now - self.last_tick_ms) / 1000
+            );
         }
         self.last_tick_ms = now;
         if let Some(hwnd) = self.hwnd {
@@ -2559,16 +3118,25 @@ impl App {
             self.usage.bytes >> 20,
             self.usage.processes,
             sys.free_bytes >> 20,
-            self.tabs.iter().map(|t| format!("{}:{:?}:{}MB", t.id, t.residency(), t.bytes >> 20)).collect::<Vec<_>>().join(" ")
+            self.tabs
+                .iter()
+                .map(|t| format!("{}:{:?}:{}MB", t.id, t.residency(), t.bytes >> 20))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
-        self.apply_policy(Some(MemoryState { browser_bytes: self.usage.bytes, system_free_bytes: sys.free_bytes }));
+        self.apply_policy(Some(MemoryState {
+            browser_bytes: self.usage.bytes,
+            system_free_bytes: sys.free_bytes,
+        }));
         // Per-tab sizes for the next round's policy: the answer comes back asynchronously.
         if let Some(env) = &self.env {
             webview::engine_processes(env, |processes| post(Event::EngineProcesses(processes)));
         }
         // Every message is a one-off notice ("bookmark added", "private tab: …"); left up, it
         // goes on describing a tab or an action that is long gone.
-        if !self.status_message.is_empty() && self.now_ms().saturating_sub(self.status_message_ms) > 8_000 {
+        if !self.status_message.is_empty()
+            && self.now_ms().saturating_sub(self.status_message_ms) > 8_000
+        {
             self.status_message.clear();
         }
         self.refresh_status();
@@ -2620,6 +3188,7 @@ impl App {
                 pinned: t.pinned,
                 favicon: t.favicon.clone(),
                 private: t.private,
+                agent: t.agent,
                 audible: t.audible,
                 muted: t.muted,
                 page: page_of(&t.url),
@@ -2638,44 +3207,67 @@ impl App {
             self.ui.invoke_end_tab_drag();
         }
         self.ui.set_active_tab(self.active as i32);
-        self.ui.set_pinned_count(self.tabs.iter().filter(|t| t.pinned).count() as i32);
+        self.ui
+            .set_pinned_count(self.tabs.iter().filter(|t| t.pinned).count() as i32);
     }
 
     fn refresh_toolbar(&self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
         let web = self.page() == Page::Web;
-        self.ui.set_can_go_back(web && tab.view.is_some() && tab.can_back);
-        self.ui.set_can_go_forward(web && tab.view.is_some() && tab.can_forward);
+        self.ui
+            .set_can_go_back(web && tab.view.is_some() && tab.can_back);
+        self.ui
+            .set_can_go_forward(web && tab.view.is_some() && tab.can_forward);
         self.ui.set_loading(web && tab.loading);
-        self.ui.set_bookmarked(web && self.bookmarks.contains(&tab.url));
+        self.ui
+            .set_bookmarked(web && self.bookmarks.contains(&tab.url));
     }
 
     fn refresh_title(&self) {
-        let title = self.tabs.get(self.active).map(|t| t.title.as_str()).unwrap_or("");
-        // App name first: with only our own process left (no WebView2 children), Win10's Task
-        // Manager names the app after the window title, so it should still read "LiteBrowser".
-        let title = if title.is_empty() { "LiteBrowser".to_string() } else { format!("LiteBrowser - {title}") };
+        let title = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.title.as_str())
+            .unwrap_or("");
+        // App name first so Task Manager shows "Tachyon" even when idle.
+        let title = if title.is_empty() {
+            "Tachyon".to_string()
+        } else {
+            format!("Tachyon - {title}")
+        };
         self.ui.set_window_title(title.into());
     }
 
     fn refresh_status(&self) {
-        let resident = self.tabs.iter().filter(|t| t.residency() != Residency::Discarded).count();
-        let mut status = format!("分頁 {}（保留網頁 {}）", self.tabs.len(), resident);
+        let resident = self
+            .tabs
+            .iter()
+            .filter(|t| t.residency() != Residency::Discarded)
+            .count();
+        let mut status = format!("Tabs {} ({resident} live)", self.tabs.len());
         let blocked = webview::blocked_requests();
         if blocked > 0 {
-            status.push_str(&format!(" · 已封鎖 {blocked} 個請求"));
+            status.push_str(&format!(", {blocked} blocked"));
         }
         if !self.status_message.is_empty() {
-            status.push_str(" · ");
+            status.push_str(" - ");
             status.push_str(&self.status_message);
         }
         self.ui.set_status_text(status.into());
 
         if self.usage.bytes > 0 {
             let mb = self.usage.bytes / (1024 * 1024);
-            let mut text = format!("記憶體 {mb} MB / {} MB（{} 個程序）", self.cfg.memory_budget_mb, self.usage.processes);
+            let mut text = format!(
+                "RAM {mb} MB / {} MB ({} procs)",
+                self.cfg.memory_budget_mb, self.usage.processes
+            );
             if self.system_memory_free > 0 {
-                text.push_str(&format!("　系統剩餘 {} MB", self.system_memory_free / (1024 * 1024)));
+                text.push_str(&format!(
+                    ", {} MB free",
+                    self.system_memory_free / (1024 * 1024)
+                ));
             }
             self.ui.set_memory_text(text.into());
             self.ui.set_memory_over(mb > self.cfg.memory_budget_mb);
@@ -2683,8 +3275,12 @@ impl App {
     }
 
     fn refresh_bookmarks(&mut self) {
-        let entries: Vec<(String, String, String)> =
-            self.bookmarks.items().iter().map(|b| (b.title.clone(), b.url.clone(), b.folder.clone())).collect();
+        let entries: Vec<(String, String, String)> = self
+            .bookmarks
+            .items()
+            .iter()
+            .map(|b| (b.title.clone(), b.url.clone(), b.folder.clone()))
+            .collect();
         let items: Vec<LinkData> = entries
             .into_iter()
             .map(|(title, url, folder)| LinkData {
@@ -2705,19 +3301,31 @@ impl App {
                     index: i as i32,
                     folder: false,
                 },
-                FolderEntry::Folder(path, name) => {
-                    BarItemData { title: name.into(), url: path.into(), favicon: Image::default(), index: -1, folder: true }
-                }
+                FolderEntry::Folder(path, name) => BarItemData {
+                    title: name.into(),
+                    url: path.into(),
+                    favicon: Image::default(),
+                    index: -1,
+                    folder: true,
+                },
             })
             .collect();
         self.models.bookmarks.set_vec(items);
         self.models.bar.set_vec(bar);
-        let other = self.bookmarks.folder_entries("").iter().any(|e| matches!(e, FolderEntry::Folder(p, _) if p == OTHER_FOLDER));
-        self.ui.set_other_folder(if other { OTHER_FOLDER.into() } else { SharedString::new() });
+        let other = self
+            .bookmarks
+            .folder_entries("")
+            .iter()
+            .any(|e| matches!(e, FolderEntry::Folder(p, _) if p == OTHER_FOLDER));
+        self.ui.set_other_folder(if other {
+            OTHER_FOLDER.into()
+        } else {
+            SharedString::new()
+        });
     }
 
-    /// The bookmarks bar's chips in order: the top level, minus 其他書籤, which has its own place
-    /// at the bar's right end.
+    /// The bookmarks bar's chips in order: the top level, minus "Other Bookmarks", which has its
+    /// own place at the bar's right end.
     fn bar_entries(&self) -> Vec<FolderEntry> {
         let mut entries = self.bookmarks.folder_entries("");
         entries.retain(|e| !matches!(e, FolderEntry::Folder(path, _) if path == OTHER_FOLDER));
@@ -2727,14 +3335,27 @@ impl App {
     fn refresh_history(&mut self) {
         let now = storage::now_secs();
         let entries: Vec<(String, String, u64)> = if self.history_query.trim().is_empty() {
-            self.history.items().iter().take(300).map(|h| (h.url.clone(), h.title.clone(), h.last_visit)).collect()
+            self.history
+                .items()
+                .iter()
+                .take(300)
+                .map(|h| (h.url.clone(), h.title.clone(), h.last_visit))
+                .collect()
         } else {
-            self.history.search(&self.history_query, 300).iter().map(|h| (h.url.clone(), h.title.clone(), h.last_visit)).collect()
+            self.history
+                .search(&self.history_query, 300)
+                .iter()
+                .map(|h| (h.url.clone(), h.title.clone(), h.last_visit))
+                .collect()
         };
         let items: Vec<LinkData> = entries
             .into_iter()
             .map(|(url, title, last_visit)| LinkData {
-                title: if title.is_empty() { url.clone().into() } else { title.into() },
+                title: if title.is_empty() {
+                    url.clone().into()
+                } else {
+                    title.into()
+                },
                 detail: storage::relative_time(last_visit, now).into(),
                 favicon: self.favicons.get(&url).unwrap_or_default(),
                 url: url.into(),
@@ -2744,16 +3365,30 @@ impl App {
     }
 
     fn refresh_top_sites(&mut self) {
-        let mut top: Vec<(String, String)> =
-            self.history.top_sites(8).into_iter().map(|h| (h.url.clone(), h.title.clone())).collect();
+        let mut top: Vec<(String, String)> = self
+            .history
+            .top_sites(8)
+            .into_iter()
+            .map(|h| (h.url.clone(), h.title.clone()))
+            .collect();
         // Until there is any history, the new tab page's tiles show the first bookmarks instead.
         if top.is_empty() {
-            top = self.bookmarks.items().iter().take(8).map(|b| (b.url.clone(), b.title.clone())).collect();
+            top = self
+                .bookmarks
+                .items()
+                .iter()
+                .take(8)
+                .map(|b| (b.url.clone(), b.title.clone()))
+                .collect();
         }
         let items: Vec<LinkData> = top
             .into_iter()
             .map(|(url, title)| LinkData {
-                title: if title.is_empty() { url.clone().into() } else { title.into() },
+                title: if title.is_empty() {
+                    url.clone().into()
+                } else {
+                    title.into()
+                },
                 detail: SharedString::new(),
                 favicon: self.favicons.get(&url).unwrap_or_default(),
                 url: url.into(),
@@ -2784,32 +3419,57 @@ impl App {
     }
 
     fn tab_context_menu(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get(idx) else { return };
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
         let pinned = tab.pinned;
-        let (id, releasable) = (tab.id, idx != self.active && tab.view.is_some() && !tab.creating);
+        let (id, releasable) = (
+            tab.id,
+            idx != self.active && tab.view.is_some() && !tab.creating,
+        );
+        let agent_count = self.tabs.iter().filter(|t| t.agent).count();
         // The size the measurement put on this tab, so the user can see what releasing it buys.
         let release = match (tab.bytes >> 20, tab.unsaved) {
-            (0, false) => "釋放分頁".to_string(),
-            (0, true) => "釋放分頁（有未送出的輸入）".to_string(),
-            (mb, false) => format!("釋放分頁（目前 {mb} MB）"),
-            (mb, true) => format!("釋放分頁（目前 {mb} MB，有未送出的輸入）"),
+            (0, false) => "Discard Tab".to_string(),
+            (0, true) => "Discard Tab (unsaved input)".to_string(),
+            (mb, false) => format!("Discard Tab ({mb} MB)"),
+            (mb, true) => format!("Discard Tab ({mb} MB, unsaved input)"),
         };
-        let menu = vec![
-            MenuItem::entry(1, if pinned { "取消釘選" } else { "釘選分頁" }),
-            MenuItem::entry(2, "複製分頁"),
-            MenuItem::entry(10, "開新無痕分頁"),
-            MenuItem::entry(3, "重新載入"),
-            MenuItem::entry(12, if tab.muted { "取消分頁靜音" } else { "將分頁靜音" }),
-            if releasable { MenuItem::entry(11, release) } else { MenuItem::disabled(release) },
+        let mut menu = vec![
+            MenuItem::entry(1, if pinned { "Unpin Tab" } else { "Pin Tab" }),
+            MenuItem::entry(2, "Duplicate Tab"),
+            MenuItem::entry(10, "New Private Tab"),
+            MenuItem::entry(3, "Reload"),
+            MenuItem::entry(12, if tab.muted { "Unmute Tab" } else { "Mute Tab" }),
+            if releasable {
+                MenuItem::entry(11, release)
+            } else {
+                MenuItem::disabled(release)
+            },
             MenuItem::Separator,
-            MenuItem::entry(4, "往左移"),
-            MenuItem::entry(5, "往右移"),
+            MenuItem::entry(4, "Move Left"),
+            MenuItem::entry(5, "Move Right"),
             MenuItem::Separator,
-            MenuItem::entry(6, "關閉分頁"),
-            if self.tabs.len() > 1 { MenuItem::entry(7, "關閉其他分頁") } else { MenuItem::disabled("關閉其他分頁") },
-            MenuItem::entry(8, "關閉右側分頁"),
-            if self.closed.is_empty() { MenuItem::disabled("重新開啟關閉的分頁") } else { MenuItem::entry(9, "重新開啟關閉的分頁") },
+            MenuItem::entry(6, "Close Tab"),
+            if self.tabs.len() > 1 {
+                MenuItem::entry(7, "Close Other Tabs")
+            } else {
+                MenuItem::disabled("Close Other Tabs")
+            },
+            MenuItem::entry(8, "Close Tabs to Right"),
+            if self.closed.is_empty() {
+                MenuItem::disabled("Reopen Closed Tab")
+            } else {
+                MenuItem::entry(9, "Reopen Closed Tab")
+            },
         ];
+        if agent_count > 0 {
+            menu.push(MenuItem::Separator);
+            menu.push(MenuItem::entry(
+                13,
+                format!("Close All Agent Tabs ({agent_count})"),
+            ));
+        }
         match platform::popup_menu(&menu) {
             1 => self.toggle_pin(idx),
             2 => self.duplicate_tab(idx),
@@ -2833,12 +3493,37 @@ impl App {
                 self.refresh_status();
             }
             12 => self.toggle_mute(idx),
+            13 => {
+                let closed = self.close_agent_tabs();
+                self.set_status(&format!("Closed {closed} agent tab(s)"));
+            }
             _ => {}
         }
     }
 
+    fn close_agent_tabs(&mut self) -> usize {
+        let ids: Vec<TabId> = self.tabs.iter().filter(|t| t.agent).map(|t| t.id).collect();
+        if ids.is_empty() {
+            return 0;
+        }
+        // Never quit the browser if every open tab is an agent tab; leave a blank tab open instead.
+        if ids.len() >= self.tabs.len() {
+            self.push_tab(String::new(), String::new());
+        }
+        let mut closed = 0;
+        for id in ids {
+            if let Some(i) = self.index_of(id) {
+                self.close_tab(i);
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     fn toggle_mute(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
         tab.muted = !tab.muted;
         if let Some(view) = &tab.view {
             view.set_muted(tab.muted);
@@ -2847,15 +3532,17 @@ impl App {
     }
 
     fn bookmark_menu(&mut self, idx: usize) {
-        let Some(url) = self.bookmarks.items().get(idx).map(|b| b.url.clone()) else { return };
+        let Some(url) = self.bookmarks.items().get(idx).map(|b| b.url.clone()) else {
+            return;
+        };
         let menu = vec![
-            MenuItem::entry(1, "開啟"),
-            MenuItem::entry(2, "在新分頁中開啟"),
+            MenuItem::entry(1, "Open"),
+            MenuItem::entry(2, "Open in New Tab"),
             MenuItem::Separator,
-            MenuItem::entry(3, "編輯…"),
-            MenuItem::entry(4, "刪除"),
+            MenuItem::entry(3, "Edit..."),
+            MenuItem::entry(4, "Delete"),
             MenuItem::Separator,
-            MenuItem::entry(5, "書籤列依名稱排序"),
+            MenuItem::entry(5, "Sort Bookmarks Bar by Name"),
         ];
         match platform::popup_menu(&menu) {
             1 => self.open_url(url),
@@ -2870,7 +3557,10 @@ impl App {
     /// A bookmarks-bar folder's right-click menu.
     fn bookmark_folder_context_menu(&mut self, path: &str) {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let menu = vec![MenuItem::entry(1, format!("「{name}」依名稱排序")), MenuItem::entry(2, "書籤列依名稱排序")];
+        let menu = vec![
+            MenuItem::entry(1, format!("Sort '{name}' by Name")),
+            MenuItem::entry(2, "Sort Bookmarks Bar by Name"),
+        ];
         match platform::popup_menu(&menu) {
             1 => self.sort_bookmarks(path),
             2 => self.sort_bookmarks(""),
@@ -2884,8 +3574,8 @@ impl App {
         self.refresh_bookmarks();
     }
 
-    /// Moves a bookmarks-bar chip into the gap `to` (0 = before the first chip). 其他書籤 is not
-    /// on the bar's list but keeps its own place among the top-level entries.
+    /// Moves a bookmarks-bar chip into the gap `to` (0 = before the first chip). "Other Bookmarks"
+    /// is not on the bar's list but keeps its own place among the top-level entries.
     fn move_bar_item(&mut self, from: usize, to: usize) {
         let mut bar = self.bar_entries();
         if from >= bar.len() || to > bar.len() || to == from || to == from + 1 {
@@ -2911,7 +3601,9 @@ impl App {
     /// Edits a bookmark in a small window over the page, where the bookmarks bar asked for it,
     /// instead of leaving the page for the bookmarks page.
     fn open_bookmark_editor(&mut self, idx: usize) {
-        let (Some(hwnd), Some(b)) = (self.hwnd, self.bookmarks.items().get(idx)) else { return };
+        let (Some(hwnd), Some(b)) = (self.hwnd, self.bookmarks.items().get(idx)) else {
+            return;
+        };
         let (title, url, folder) = (b.title.clone(), b.url.clone(), b.folder.clone());
         if self.bookmark_editor.is_none() {
             let editor = match BookmarkEditor::new() {
@@ -2931,10 +3623,16 @@ impl App {
             });
             self.bookmark_editor = Some(editor);
         }
-        let Some(editor) = &self.bookmark_editor else { return };
+        let Some(editor) = &self.bookmark_editor else {
+            return;
+        };
         editor.set_dark(self.dark_ui());
         // A bookmark without a real name shows an empty field, as on the bookmarks page.
-        editor.set_name_text(if title == url { SharedString::new() } else { title.into() });
+        editor.set_name_text(if title == url {
+            SharedString::new()
+        } else {
+            title.into()
+        });
         editor.set_url_text(url.clone().into());
         editor.set_folder_text(folder.into());
 
@@ -2942,9 +3640,15 @@ impl App {
         let scale = self.ui.window().scale_factor();
         let ((px, py), frame) = win::cursor_and_window_rect(hwnd);
         let (w, h) = ((440.0 * scale) as i32, (250.0 * scale) as i32);
-        let x = (px - (24.0 * scale) as i32).min(frame.right - w - 8).max(frame.left + 8);
-        let y = (py + (12.0 * scale) as i32).min(frame.bottom - h - 8).max(frame.top + 8);
-        editor.window().set_position(slint::PhysicalPosition::new(x, y));
+        let x = (px - (24.0 * scale) as i32)
+            .min(frame.right - w - 8)
+            .max(frame.left + 8);
+        let y = (py + (12.0 * scale) as i32)
+            .min(frame.bottom - h - 8)
+            .max(frame.top + 8);
+        editor
+            .window()
+            .set_position(slint::PhysicalPosition::new(x, y));
         if let Err(e) = editor.show() {
             log!("cannot show the bookmark editor: {e}");
             return;
@@ -2955,16 +3659,29 @@ impl App {
     }
 
     fn on_bookmark_editor(&mut self, action: EditorAction) {
-        let (Some(editor), Some((idx, url))) = (&self.bookmark_editor, self.editing_bookmark.take()) else { return };
+        let (Some(editor), Some((idx, url))) =
+            (&self.bookmark_editor, self.editing_bookmark.take())
+        else {
+            return;
+        };
         // The list may have changed under the editor (an MCP call, a sync): find the bookmark again.
-        let idx = if self.bookmarks.items().get(idx).is_some_and(|b| b.url == url) {
+        let idx = if self
+            .bookmarks
+            .items()
+            .get(idx)
+            .is_some_and(|b| b.url == url)
+        {
             Some(idx)
         } else {
             self.bookmarks.items().iter().position(|b| b.url == url)
         };
         match (action, idx) {
             (EditorAction::Save, Some(idx)) => {
-                let (title, url, folder) = (editor.get_name_text(), editor.get_url_text(), editor.get_folder_text());
+                let (title, url, folder) = (
+                    editor.get_name_text(),
+                    editor.get_url_text(),
+                    editor.get_folder_text(),
+                );
                 self.bookmarks.update(idx, &title, &url, &folder);
             }
             (EditorAction::Remove, Some(idx)) => self.bookmarks.remove(idx),
@@ -2993,7 +3710,13 @@ impl App {
     }
 
     /// Shows a menu of bookmark entries hanging from (x, y), logical pixels, and opens the pick.
-    fn open_bookmark_menu(&mut self, entries: Vec<FolderEntry>, x: f32, y: f32, right_aligned: bool) {
+    fn open_bookmark_menu(
+        &mut self,
+        entries: Vec<FolderEntry>,
+        x: f32,
+        y: f32,
+        right_aligned: bool,
+    ) {
         let scale = self.ui.window().scale_factor();
         // Menu icons are small icons: 16 px at 100 %.
         let px = (16.0 * scale).round() as u32;
@@ -3004,8 +3727,16 @@ impl App {
             globe: favicon::menu_glyph(GLOBE_GLYPH, px),
         };
         let menu = bookmark_menu_items(&self.bookmarks, &mut icons, entries);
-        let chosen = platform::popup_menu_below(&menu, (x * scale).round() as i32, (y * scale).round() as i32, right_aligned);
-        if let Some(b) = (chosen as usize).checked_sub(1).and_then(|i| self.bookmarks.items().get(i)) {
+        let chosen = platform::popup_menu_below(
+            &menu,
+            (x * scale).round() as i32,
+            (y * scale).round() as i32,
+            right_aligned,
+        );
+        if let Some(b) = (chosen as usize)
+            .checked_sub(1)
+            .and_then(|i| self.bookmarks.items().get(i))
+        {
             let url = b.url.clone();
             if platform::ctrl_down() {
                 self.handle_ui(UiEvent::OpenUrlNewTab(url));
@@ -3016,7 +3747,9 @@ impl App {
     }
 
     fn toggle_pin(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
         tab.pinned = !tab.pinned;
         self.reorder_pinned_first();
         self.session_dirty = true;
@@ -3025,7 +3758,9 @@ impl App {
     }
 
     fn duplicate_tab(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get(idx) else { return };
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
         let (url, title) = (tab.url.clone(), tab.title.clone());
         if url.is_empty() {
             return;
@@ -3067,8 +3802,15 @@ impl App {
     }
 
     fn close_other_tabs(&mut self, keep: usize) {
-        let Some(keep_id) = self.tabs.get(keep).map(|t| t.id) else { return };
-        let ids: Vec<TabId> = self.tabs.iter().filter(|t| t.id != keep_id && !t.pinned).map(|t| t.id).collect();
+        let Some(keep_id) = self.tabs.get(keep).map(|t| t.id) else {
+            return;
+        };
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
         for id in ids {
             if let Some(i) = self.index_of(id) {
                 self.close_tab(i);
@@ -3077,8 +3819,13 @@ impl App {
     }
 
     fn close_tabs_to_right(&mut self, from: usize) {
-        let ids: Vec<TabId> =
-            self.tabs.iter().skip(from + 1).filter(|t| !t.pinned).map(|t| t.id).collect();
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .skip(from + 1)
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
         for id in ids {
             if let Some(i) = self.index_of(id) {
                 self.close_tab(i);
@@ -3090,14 +3837,22 @@ impl App {
     // Import
 
     fn refresh_import(&mut self) {
-        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-        let roaming = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let roaming = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default();
         self.import_profiles = import::detect_profiles(&local, &roaming);
         let rows: Vec<ImportProfileData> = self
             .import_profiles
             .iter()
             .enumerate()
-            .map(|(i, p)| ImportProfileData { id: i as i32, label: p.label().into(), selected: true })
+            .map(|(i, p)| ImportProfileData {
+                id: i as i32,
+                label: p.label().into(),
+                selected: true,
+            })
             .collect();
         self.models.import_profiles.set_vec(rows);
         if self.import_profiles.is_empty() {
@@ -3115,12 +3870,17 @@ impl App {
             .filter(|&i| i < self.import_profiles.len())
             .collect();
         if selected.is_empty() {
-            self.ui.set_import_message("請先勾選至少一個設定檔。".into());
+            self.ui
+                .set_import_message("Select at least one profile first.".into());
             return;
         }
-        let what = import::Selection { bookmarks: want_bookmarks, history: want_history };
+        let what = import::Selection {
+            bookmarks: want_bookmarks,
+            history: want_history,
+        };
         let scratch = self.paths.root.join("import-tmp");
-        let (mut n_bm, mut n_hist, mut errors, mut icons) = (0usize, 0usize, Vec::new(), Vec::new());
+        let (mut n_bm, mut n_hist, mut errors, mut icons) =
+            (0usize, 0usize, Vec::new(), Vec::new());
         let now = storage::now_secs();
         for i in selected {
             let profile = self.import_profiles[i].clone();
@@ -3136,7 +3896,11 @@ impl App {
                 }
             }
             for v in data.history {
-                self.history.record(&v.url, &v.title, if v.last_visit > 0 { v.last_visit } else { now });
+                self.history.record(
+                    &v.url,
+                    &v.title,
+                    if v.last_visit > 0 { v.last_visit } else { now },
+                );
                 n_hist += 1;
             }
         }
@@ -3148,7 +3912,12 @@ impl App {
             .items()
             .iter()
             .map(|b| b.url.as_str())
-            .chain(self.history.top_sites(8).into_iter().map(|h| h.url.as_str()))
+            .chain(
+                self.history
+                    .top_sites(8)
+                    .into_iter()
+                    .map(|h| h.url.as_str()),
+            )
             .filter_map(url_input::host_of)
             .collect();
         self.favicons.import(&icons, &hosts);
@@ -3156,7 +3925,7 @@ impl App {
         self.history.save_if_dirty();
         self.refresh_bookmarks();
         self.refresh_top_sites();
-        let mut msg = format!("已匯入 {n_bm} 個書籤、{n_hist} 筆歷史紀錄。");
+        let mut msg = format!("Imported {n_bm} bookmarks and {n_hist} history entries.");
         if !errors.is_empty() {
             msg.push('\n');
             msg.push_str(&errors.join("\n"));
@@ -3166,7 +3935,9 @@ impl App {
 
     fn import_passwords_csv(&mut self) {
         let Some(hwnd) = self.hwnd else { return };
-        let Some(path) = platform::open_csv_dialog(hwnd) else { return };
+        let Some(path) = platform::open_csv_dialog(hwnd) else {
+            return;
+        };
         // Validate the CSV now so the user gets immediate feedback.
         match import::csv::read_logins_file(&path) {
             Ok(logins) => {
@@ -3175,10 +3946,16 @@ impl App {
                 pending.add_csv(path);
                 let _ = pending.save(&pending_path);
                 self.ui.set_import_message(
-                    format!("已排入 {} 筆密碼，請重新啟動 LiteBrowser 以完成匯入。", logins.len()).into(),
+                    format!(
+                        "Queued {} passwords. Restart Tachyon to finish importing.",
+                        logins.len()
+                    )
+                    .into(),
                 );
             }
-            Err(e) => self.ui.set_import_message(format!("讀取 CSV 失敗：{e}").into()),
+            Err(e) => self
+                .ui
+                .set_import_message(format!("Could not read CSV: {e}").into()),
         }
     }
 
@@ -3193,22 +3970,33 @@ impl App {
         let login_data = login_data_path(&self.paths);
         self.saved_logins = if login_data.is_file() {
             let scratch = self.paths.root.join("passwords-tmp");
-            let read = import::copy_db(&login_data, &scratch, "Login Data").and_then(|db| import::login_db::read(&db));
+            let read = import::copy_db(&login_data, &scratch, "Login Data")
+                .and_then(|db| import::login_db::read(&db));
             // The copy holds every saved password, encrypted; don't leave it lying around.
             let _ = std::fs::remove_dir_all(&scratch);
             match read {
                 Ok(logins) => logins,
                 Err(e) => {
                     log!("cannot read saved passwords: {e}");
-                    self.ui.set_passwords_message("無法讀取密碼資料庫，請稍後再試。".into());
+                    self.ui.set_passwords_message(
+                        "Could not read password database. Try again shortly.".into(),
+                    );
                     Vec::new()
                 }
             }
         } else {
             Vec::new()
         };
-        self.password_key = if self.saved_logins.is_empty() { None } else { webview_password_key(&self.paths) };
-        debug!("passwords page: {} saved logins, key {}", self.saved_logins.len(), self.password_key.is_some());
+        self.password_key = if self.saved_logins.is_empty() {
+            None
+        } else {
+            webview_password_key(&self.paths)
+        };
+        debug!(
+            "passwords page: {} saved logins, key {}",
+            self.saved_logins.len(),
+            self.password_key.is_some()
+        );
         self.refresh_passwords();
     }
 
@@ -3220,7 +4008,9 @@ impl App {
             .enumerate()
             .filter(|(_, l)| {
                 query.is_empty()
-                    || import::login_db::site_of(&l.realm).to_lowercase().contains(&query)
+                    || import::login_db::site_of(&l.realm)
+                        .to_lowercase()
+                        .contains(&query)
                     || l.username.to_lowercase().contains(&query)
             })
             .map(|(i, l)| PasswordData {
@@ -3244,21 +4034,26 @@ impl App {
 
     fn decrypt_password(&self, id: usize) -> Option<String> {
         let login = self.saved_logins.get(id)?;
-        let plain = import::crypto::decrypt_v10(self.password_key.as_ref()?, &login.password_value)?;
+        let plain =
+            import::crypto::decrypt_v10(self.password_key.as_ref()?, &login.password_value)?;
         String::from_utf8(plain).ok()
     }
 
     fn toggle_password(&mut self, id: usize) {
         let model = &self.models.passwords;
-        let Some((row, mut data)) =
-            (0..model.row_count()).filter_map(|r| model.row_data(r).map(|d| (r, d))).find(|(_, d)| d.id as usize == id)
+        let Some((row, mut data)) = (0..model.row_count())
+            .filter_map(|r| model.row_data(r).map(|d| (r, d)))
+            .find(|(_, d)| d.id as usize == id)
         else {
             return;
         };
         if data.revealed {
             data.password = SharedString::new();
         } else {
-            data.password = self.decrypt_password(id).unwrap_or_else(|| "（無法解密）".into()).into();
+            data.password = self
+                .decrypt_password(id)
+                .unwrap_or_else(|| "(could not decrypt)".into())
+                .into();
         }
         data.revealed = !data.revealed;
         self.models.passwords.set_row_data(row, data);
@@ -3267,9 +4062,11 @@ impl App {
     fn copy_password(&mut self, id: usize) {
         let Some(hwnd) = self.hwnd else { return };
         match self.decrypt_password(id) {
-            Some(password) if platform::copy_secret_to_clipboard(hwnd, &password) => self.set_status("已複製密碼"),
-            Some(_) => self.set_status("無法存取剪貼簿，請再試一次"),
-            None => self.set_status("無法解密這個密碼"),
+            Some(password) if platform::copy_secret_to_clipboard(hwnd, &password) => {
+                self.set_status("Password copied")
+            }
+            Some(_) => self.set_status("Could not access clipboard, try again"),
+            None => self.set_status("Could not decrypt this password"),
         }
     }
 
@@ -3279,8 +4076,12 @@ impl App {
     /// Resolves an optional tab id to an index, defaulting to the active tab.
     fn mcp_tab_index(&self, tab: Option<TabId>) -> Result<usize, String> {
         match tab {
-            Some(id) => self.index_of(id).ok_or_else(|| format!("找不到分頁 {id}")),
-            None => (!self.tabs.is_empty()).then_some(self.active).ok_or_else(|| "沒有開啟的分頁".to_string()),
+            Some(id) => self
+                .index_of(id)
+                .ok_or_else(|| format!("Tab {id} not found")),
+            None => (!self.tabs.is_empty())
+                .then_some(self.active)
+                .ok_or_else(|| "No open tabs".to_string()),
         }
     }
 
@@ -3288,12 +4089,15 @@ impl App {
     fn mcp_live_view(&mut self, idx: usize) -> Result<&WebView, String> {
         if self.tabs[idx].view.is_none() {
             if page_of(&self.tabs[idx].url) != Page::Web {
-                return Err("這個分頁沒有網頁".into());
+                return Err("This tab does not contain a web page".into());
             }
             self.ensure_view(idx);
-            return Err("分頁正在重新載入，請稍候再試一次".into());
+            return Err("Tab is loading; try again in a moment".into());
         }
-        self.tabs[idx].view.as_ref().ok_or_else(|| "分頁沒有網頁".to_string())
+        self.tabs[idx]
+            .view
+            .as_ref()
+            .ok_or_else(|| "Tab does not have a live web view".to_string())
     }
 
     fn run_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
@@ -3316,6 +4120,7 @@ impl App {
                             "url": t.url,
                             "active": i == self.active,
                             "pinned": t.pinned,
+                            "agent": t.agent,
                             "loaded": t.view.is_some(),
                         })
                     })
@@ -3324,10 +4129,13 @@ impl App {
             }
             Call::NewTab { url, activate } => {
                 let url = url
-                    .and_then(|u| url_input::to_url(&u, &self.cfg.search_url))
-                    .unwrap_or_default();
+                    .and_then(|u| {
+                        url_input::to_url_with_bangs(&u, &self.cfg.search_url, &self.cfg.bangs)
+                    })
+                    .unwrap_or_else(|| "about:blank".to_string());
                 let at = self.tabs.len();
                 let idx = self.insert_tab(at, url, String::new(), None);
+                self.tabs[idx].agent = true;
                 let id = self.tabs[idx].id;
                 if activate {
                     self.activate(idx);
@@ -3335,25 +4143,50 @@ impl App {
                     self.ensure_view(idx);
                     self.refresh_all();
                 }
-                reply(&answer, Ok(serde_json::json!({ "tab_id": id })));
+                reply(
+                    &answer,
+                    Ok(serde_json::json!({ "tab_id": id, "agent": true })),
+                );
             }
             Call::CloseTab { tab } => match self.index_of(tab) {
                 Some(idx) => {
                     self.close_tab(idx);
                     reply(&answer, Ok(serde_json::json!({ "closed": tab })));
                 }
-                None => reply(&answer, Err(format!("找不到分頁 {tab}"))),
+                None => reply(&answer, Err(format!("Tab {tab} not found"))),
             },
+            Call::CloseAgentTabs => {
+                let closed = self.close_agent_tabs();
+                reply(&answer, Ok(serde_json::json!({ "closed": closed })));
+            }
+            Call::CdpInfo => {
+                self.record_cdp_port();
+                let port = self.active_cdp_port();
+                let ws = self.active_cdp_ws();
+                let agent_tabs = self.tabs.iter().filter(|t| t.agent).count();
+                reply(
+                    &answer,
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "cdp_port": port,
+                        "cdp_ws": ws,
+                        "tabs": self.tabs.len(),
+                        "agent_tabs": agent_tabs,
+                    })),
+                );
+            }
             Call::ActivateTab { tab } => match self.index_of(tab) {
                 Some(idx) => {
                     self.activate(idx);
                     reply(&answer, Ok(serde_json::json!({ "active": tab })));
                 }
-                None => reply(&answer, Err(format!("找不到分頁 {tab}"))),
+                None => reply(&answer, Err(format!("Tab {tab} not found"))),
             },
             Call::Navigate { tab, url } => {
-                let Some(url) = url_input::to_url(&url, &self.cfg.search_url) else {
-                    reply(&answer, Err("網址是空的".into()));
+                let Some(url) =
+                    url_input::to_url_with_bangs(&url, &self.cfg.search_url, &self.cfg.bangs)
+                else {
+                    reply(&answer, Err("URL is empty".into()));
                     return;
                 };
                 match self.mcp_tab_index(tab) {
@@ -3372,7 +4205,10 @@ impl App {
             Call::Back { tab } | Call::Forward { tab } | Call::Reload { tab } => {
                 let is_back = matches!(call, Call::Back { .. });
                 let is_forward = matches!(call, Call::Forward { .. });
-                match self.mcp_tab_index(tab).and_then(|idx| self.mcp_live_view(idx)) {
+                match self
+                    .mcp_tab_index(tab)
+                    .and_then(|idx| self.mcp_live_view(idx))
+                {
                     Ok(view) => {
                         if is_back {
                             view.go_back();
@@ -3386,8 +4222,12 @@ impl App {
                     Err(e) => reply(&answer, Err(e)),
                 }
             }
-            Call::PageText { tab } => self.mcp_script(tab, "document.body ? document.body.innerText : ''", answer),
-            Call::PageHtml { tab } => self.mcp_script(tab, "document.documentElement.outerHTML", answer),
+            Call::PageText { tab } => {
+                self.mcp_script(tab, "document.body ? document.body.innerText : ''", answer)
+            }
+            Call::PageHtml { tab } => {
+                self.mcp_script(tab, "document.documentElement.outerHTML", answer)
+            }
             Call::ExecuteJs { tab, script } => self.mcp_script(tab, &script, answer),
             Call::Screenshot { tab } => {
                 // CapturePreview never completes for a hidden WebView, which would leave the
@@ -3396,10 +4236,17 @@ impl App {
                     if idx == self.active && self.web_shown() {
                         Ok(idx)
                     } else {
-                        Err("只能截取畫面上正在顯示的分頁；請先用 activate_tab 切換過去".to_string())
+                        Err(
+                            "Can only capture the currently visible tab; call activate_tab first"
+                                .to_string(),
+                        )
                     }
                 };
-                match self.mcp_tab_index(tab).and_then(shown).and_then(|idx| self.mcp_live_view(idx)) {
+                match self
+                    .mcp_tab_index(tab)
+                    .and_then(shown)
+                    .and_then(|idx| self.mcp_live_view(idx))
+                {
                     Ok(view) => view.capture_png(move |result| {
                         let _ = answer.send(result.map(|png| {
                             use base64::Engine;
@@ -3417,10 +4264,14 @@ impl App {
     /// Runs a script in a tab and answers with its value. WebView2 hands back JSON, so a string
     /// result is unwrapped to plain text and anything else is passed through as-is.
     fn mcp_script(&mut self, tab: Option<TabId>, script: &str, answer: McpAnswer) {
-        match self.mcp_tab_index(tab).and_then(|idx| self.mcp_live_view(idx)) {
+        match self
+            .mcp_tab_index(tab)
+            .and_then(|idx| self.mcp_live_view(idx))
+        {
             Ok(view) => view.execute_script(script, move |result| {
                 let value = result.map(|json| {
-                    serde_json::from_str::<serde_json::Value>(&json).unwrap_or(serde_json::Value::String(json))
+                    serde_json::from_str::<serde_json::Value>(&json)
+                        .unwrap_or(serde_json::Value::String(json))
                 });
                 let _ = answer.send(value);
             }),
@@ -3434,7 +4285,9 @@ impl App {
     // Docked DevTools
 
     fn toggle_devtools(&mut self) {
-        let Some(id) = self.tabs.get(self.active).map(|t| t.id) else { return };
+        let Some(id) = self.tabs.get(self.active).map(|t| t.id) else {
+            return;
+        };
         if self.devtools_view.is_some() || self.devtools_creating {
             self.devtools_tabs.remove(&id);
             self.close_devtools();
@@ -3454,22 +4307,30 @@ impl App {
                     self.open_devtools();
                 }
             }
-            _ => self.set_status("請先開啟網頁再使用開發人員工具"),
+            _ => self.set_status("Open a web page first to use DevTools"),
         }
     }
 
     /// Brings back the DevTools the active tab had open, once its page is there to attach to (a
     /// released tab gets its page back only after it loads again).
     fn reopen_devtools(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
         let ready = tab.view.is_some() && !tab.loading && page_of(&tab.url) == Page::Web;
-        if ready && self.devtools_tabs.contains(&tab.id) && self.devtools_view.is_none() && !self.devtools_creating {
+        if ready
+            && self.devtools_tabs.contains(&tab.id)
+            && self.devtools_view.is_none()
+            && !self.devtools_creating
+        {
             self.open_devtools();
         }
     }
 
     fn open_devtools(&mut self) {
-        let (Some(env), Some(hwnd)) = (self.env.clone(), self.hwnd) else { return };
+        let (Some(env), Some(hwnd)) = (self.env.clone(), self.hwnd) else {
+            return;
+        };
         let id = self.tabs[self.active].id;
         let page_url = self.tabs[self.active].url.clone();
         let frontend = match self.devtools_frontend_url(&page_url) {
@@ -3482,8 +4343,9 @@ impl App {
                 return;
             }
         };
-        let started =
-            webview::create_controller(&env, hwnd, false, |result| post(Event::DevtoolsViewCreated(result)));
+        let started = webview::create_controller(&env, hwnd, false, |result| {
+            post(Event::DevtoolsViewCreated(result))
+        });
         if let Err(e) = started {
             log!("devtools controller failed: {e}");
             self.devtools_tabs.remove(&id);
@@ -3497,12 +4359,14 @@ impl App {
     }
 
     fn devtools_frontend_url(&self, page_url: &str) -> Result<String, String> {
-        let port = devtools::read_active_port(&self.paths.webview_data().join("EBWebView"))
-            .or_else(|| devtools::read_active_port(&self.paths.webview_data()))
-            .ok_or("找不到 DevTools 連接埠")?;
+        let port = self
+            .active_cdp_port()
+            .ok_or("Could not find active DevTools CDP port")?;
         let targets = devtools::fetch_targets(port)?;
-        let target = devtools::pick_target(&targets, page_url).ok_or("找不到可偵錯的網頁")?;
-        devtools::frontend_url(port, target).ok_or_else(|| "無法組出 DevTools 網址".to_string())
+        let target = devtools::pick_target(&targets, page_url)
+            .ok_or("Could not find inspectable page target")?;
+        devtools::frontend_url(port, target)
+            .ok_or_else(|| "Could not build DevTools frontend URL".to_string())
     }
 
     fn on_devtools_view_created(&mut self, result: Result<ICoreWebView2Controller, String>) {
@@ -3518,7 +4382,9 @@ impl App {
         }
         let Some(env) = self.env.clone() else { return };
         // DevTools gets a dummy tab id (0) — it never participates in the memory policy.
-        match result.and_then(|c| WebView::attach(c, &env, 0, None).map_err(|e| e.message().to_string())) {
+        match result
+            .and_then(|c| WebView::attach(c, &env, 0, None).map_err(|e| e.message().to_string()))
+        {
             Ok(view) => {
                 view.add_startup_script(devtools::FRONTEND_DEFAULTS_SCRIPT);
                 if let Some(url) = self.pending_devtools_url.take() {
@@ -3540,31 +4406,43 @@ impl App {
     fn main_menu(&mut self, x: f32, y: f32) {
         let bar = self.cfg.show_bookmarks_bar;
         let menu = vec![
-            MenuItem::entry(1, "新分頁\tCtrl+T"),
-            MenuItem::entry(2, "新無痕分頁\tCtrl+Shift+N"),
+            MenuItem::entry(1, "New Tab\tCtrl+T"),
+            MenuItem::entry(2, "New Private Tab\tCtrl+Shift+N"),
             MenuItem::Separator,
-            MenuItem::entry(3, "歷史紀錄\tCtrl+H"),
-            MenuItem::entry(4, "下載\tCtrl+J"),
-            MenuItem::entry(5, "書籤\tCtrl+Shift+O"),
-            MenuItem::Entry { id: 6, label: "顯示書籤列".into(), checked: bar, enabled: true, icon: None },
+            MenuItem::entry(3, "History\tCtrl+H"),
+            MenuItem::entry(4, "Downloads\tCtrl+J"),
+            MenuItem::entry(5, "Bookmarks\tCtrl+Shift+O"),
+            MenuItem::Entry {
+                id: 6,
+                label: "Show Bookmarks Bar".into(),
+                checked: bar,
+                enabled: true,
+                icon: None,
+            },
             if self.closed.is_empty() {
-                MenuItem::disabled("重新開啟關閉的分頁\tCtrl+Shift+T")
+                MenuItem::disabled("Reopen Closed Tab\tCtrl+Shift+T")
             } else {
-                MenuItem::entry(7, "重新開啟關閉的分頁\tCtrl+Shift+T")
+                MenuItem::entry(7, "Reopen Closed Tab\tCtrl+Shift+T")
             },
             MenuItem::Separator,
-            MenuItem::entry(8, "全螢幕\tF11"),
-            MenuItem::entry(9, "開發人員工具\tF12"),
+            MenuItem::entry(8, "Full Screen\tF11"),
+            MenuItem::entry(9, "DevTools\tF12"),
+            MenuItem::entry(15, "Reload Theme\tCtrl+Alt+R"),
             MenuItem::Separator,
-            MenuItem::entry(14, "密碼"),
-            MenuItem::entry(10, "擴充功能"),
-            MenuItem::entry(11, "從其他瀏覽器匯入…"),
-            MenuItem::entry(12, "設定"),
+            MenuItem::entry(14, "Passwords"),
+            MenuItem::entry(10, "Extensions"),
+            MenuItem::entry(11, "Import from Another Browser..."),
+            MenuItem::entry(12, "Settings"),
             MenuItem::Separator,
-            MenuItem::entry(13, "結束"),
+            MenuItem::entry(13, "Exit"),
         ];
         let scale = self.ui.window().scale_factor();
-        match platform::popup_menu_below(&menu, (x * scale).round() as i32, (y * scale).round() as i32, true) {
+        match platform::popup_menu_below(
+            &menu,
+            (x * scale).round() as i32,
+            (y * scale).round() as i32,
+            true,
+        ) {
             1 => self.run_shortcut(Shortcut::NewTab),
             2 => self.run_shortcut(Shortcut::NewPrivateTab),
             3 => self.run_shortcut(Shortcut::ShowHistory),
@@ -3581,8 +4459,9 @@ impl App {
             10 => self.show_page(Page::Extensions),
             11 => self.show_page(Page::Import),
             12 => self.show_page(Page::Settings),
-            13 => self.quit("結束 in the menu"),
+            13 => self.quit("Exit in the menu"),
             14 => self.show_page(Page::Passwords),
+            15 => self.reload_theme(),
             _ => {}
         }
     }
@@ -3590,13 +4469,13 @@ impl App {
     /// The omnibox's edit menu, native so it is not hidden under the WebView like a Slint popup.
     fn address_menu(&mut self) {
         let menu = vec![
-            MenuItem::entry(1, "復原"),
+            MenuItem::entry(1, "Undo"),
             MenuItem::Separator,
-            MenuItem::entry(2, "剪下"),
-            MenuItem::entry(3, "複製"),
-            MenuItem::entry(4, "貼上"),
+            MenuItem::entry(2, "Cut"),
+            MenuItem::entry(3, "Copy"),
+            MenuItem::entry(4, "Paste"),
             MenuItem::Separator,
-            MenuItem::entry(5, "全選"),
+            MenuItem::entry(5, "Select All"),
         ];
         // A right click no longer takes the focus from the page (win.rs), and pasting into the
         // bar must leave the keyboard there.

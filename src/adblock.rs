@@ -39,6 +39,32 @@ const BUILTIN: &[&str] = &[
     "ads-twitter.com",
     "ads.linkedin.com",
     "bat.bing.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "pagead2.googlesyndication.com",
+    "analytics.tiktok.com",
+    "pixel.facebook.com",
+    "connect.facebook.net",
+    "sentry.io",
+    "segment.io",
+    "mixpanel.com",
+    "amplitude.com",
+    "fullstory.com",
+    "clarity.ms",
+    "omtrdc.net",
+    "demdex.net",
+    "krxd.net",
+    "bluekai.com",
+    "exelator.com",
+    "adsafeprotected.com",
+    "doubleverify.com",
+    "popads.net",
+    "propellerads.com",
+    "revcontent.com",
+    "mgid.com",
+    "cookielaw.org",
+    "onetrust.com",
+    "trustarc.com",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -62,7 +88,7 @@ impl Blocklist {
         } else {
             let _ = std::fs::write(
                 path,
-                "# 每行一個要封鎖的網域，例如：\n# ads.example.com\n# 也接受 hosts 檔格式：0.0.0.0 ads.example.com\n",
+                "# One domain per line to block, for example:\n# ads.example.com\n# Hosts-file format also works: 0.0.0.0 ads.example.com\n",
             );
         }
         list
@@ -72,7 +98,10 @@ impl Blocklist {
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             let domain = line.split_whitespace().last().unwrap_or("");
-            let domain = domain.trim_start_matches("*.").trim_matches('.').to_ascii_lowercase();
+            let domain = domain
+                .trim_start_matches("*.")
+                .trim_matches('.')
+                .to_ascii_lowercase();
             if !domain.is_empty() && domain != "localhost" && domain.contains('.') {
                 self.domains.insert(domain);
             }

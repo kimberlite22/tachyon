@@ -1,4 +1,4 @@
-//! LiteBrowser's own WebView2 "Login Data" SQLite file: imported logins go in, and the passwords
+//! Tachyon's own WebView2 "Login Data" SQLite file: imported logins go in, and the passwords
 //! page reads the saved ones back out.
 //!
 //! There is no WebView2 API to add or list saved passwords, so the only way to make imported
@@ -11,7 +11,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-
 
 use super::crypto::{self, Key};
 use super::{origin_of, ImportedLogin};
@@ -26,12 +25,12 @@ pub struct Applied {
 /// (WebView2 creates it on its first run); callers defer the import otherwise.
 pub fn apply(login_data: &Path, key: &Key, logins: &[ImportedLogin]) -> Result<Applied, String> {
     if !login_data.is_file() {
-        return Err("WebView2 的密碼資料庫尚未建立，請先正常使用一次瀏覽器再重新啟動以完成匯入。".into());
+        return Err("WebView2 password database is not initialized yet. Open Tachyon once, then restart to finish importing.".into());
     }
     let conn = super::open_db(login_data)?;
     let columns = table_columns(&conn, "logins")?;
     if !columns.contains("password_value") || !columns.contains("signon_realm") {
-        return Err("WebView2 密碼資料庫格式不符，略過密碼匯入。".into());
+        return Err("WebView2 password database schema mismatch; skipped password import.".into());
     }
     let existing = existing_keys(&conn)?;
 
@@ -48,8 +47,17 @@ pub fn apply(login_data: &Path, key: &Key, logins: &[ImportedLogin]) -> Result<A
         let Some(encrypted) = crypto::encrypt_v10(key, login.password.as_bytes()) else {
             continue;
         };
-        let origin = origin_of(&login.origin).map(|o| format!("{o}/")).unwrap_or_else(|| realm.clone());
-        insert_login(&conn, &columns, &origin, &realm, &login.username, &encrypted)?;
+        let origin = origin_of(&login.origin)
+            .map(|o| format!("{o}/"))
+            .unwrap_or_else(|| realm.clone());
+        insert_login(
+            &conn,
+            &columns,
+            &origin,
+            &realm,
+            &login.username,
+            &encrypted,
+        )?;
         applied.added += 1;
     }
     Ok(applied)
@@ -74,7 +82,7 @@ pub fn read(login_data: &Path) -> Result<Vec<SavedLogin>, String> {
             "SELECT signon_realm, username_value, password_value FROM logins
              WHERE blacklisted_by_user = 0",
         )
-        .map_err(|e| format!("讀取密碼失敗：{e}"))?;
+        .map_err(|e| format!("Failed to read passwords: {e}"))?;
     let rows = stmt
         .query_map([], |row| {
             Ok(SavedLogin {
@@ -83,7 +91,7 @@ pub fn read(login_data: &Path) -> Result<Vec<SavedLogin>, String> {
                 password_value: row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
             })
         })
-        .map_err(|e| format!("讀取密碼失敗：{e}"))?;
+        .map_err(|e| format!("Failed to read passwords: {e}"))?;
     let mut logins: Vec<SavedLogin> = rows.filter_map(Result::ok).collect();
     logins.sort_by(|a, b| (site_of(&a.realm), &a.username).cmp(&(site_of(&b.realm), &b.username)));
     Ok(logins)
@@ -97,15 +105,16 @@ pub fn site_of(realm: &str) -> &str {
 }
 
 fn table_columns(conn: &rusqlite::Connection, table: &str) -> Result<BTreeSet<String>, String> {
-    let mut stmt =
-        conn.prepare(&format!("PRAGMA table_info({table})")).map_err(|e| format!("讀取資料庫結構失敗：{e}"))?;
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("Failed to read database schema: {e}"))?;
     let cols = stmt
         .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|e| format!("讀取資料庫結構失敗：{e}"))?
+        .map_err(|e| format!("Failed to read database schema: {e}"))?
         .filter_map(Result::ok)
         .collect::<BTreeSet<_>>();
     if cols.is_empty() {
-        return Err("找不到 logins 資料表".into());
+        return Err("logins table not found".into());
     }
     Ok(cols)
 }
@@ -113,10 +122,15 @@ fn table_columns(conn: &rusqlite::Connection, table: &str) -> Result<BTreeSet<St
 fn existing_keys(conn: &rusqlite::Connection) -> Result<BTreeSet<(String, String)>, String> {
     let mut stmt = conn
         .prepare("SELECT signon_realm, username_value FROM logins")
-        .map_err(|e| format!("讀取現有密碼失敗：{e}"))?;
+        .map_err(|e| format!("Failed to read existing passwords: {e}"))?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())))
-        .map_err(|e| format!("讀取現有密碼失敗：{e}"))?;
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })
+        .map_err(|e| format!("Failed to read existing passwords: {e}"))?;
     Ok(rows.filter_map(Result::ok).collect())
 }
 
@@ -169,8 +183,14 @@ fn insert_login(
     }
     names.push("password_value");
 
-    let placeholders = (1..=names.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
-    let sql = format!("INSERT OR IGNORE INTO logins ({}) VALUES ({placeholders})", names.join(", "));
+    let placeholders = (1..=names.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "INSERT OR IGNORE INTO logins ({}) VALUES ({placeholders})",
+        names.join(", ")
+    );
 
     let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(names.len());
     for v in &text_vals {
@@ -181,7 +201,8 @@ fn insert_login(
     }
     values.push(&password_value);
 
-    conn.execute(&sql, rusqlite::params_from_iter(values)).map_err(|e| format!("寫入密碼失敗：{e}"))?;
+    conn.execute(&sql, rusqlite::params_from_iter(values))
+        .map_err(|e| format!("Failed to write passwords: {e}"))?;
     Ok(())
 }
 
@@ -226,7 +247,11 @@ mod tests {
     use super::*;
 
     fn login(origin: &str, user: &str, pass: &str) -> ImportedLogin {
-        ImportedLogin { origin: origin.into(), username: user.into(), password: pass.into() }
+        ImportedLogin {
+            origin: origin.into(),
+            username: user.into(),
+            password: pass.into(),
+        }
     }
 
     #[test]
@@ -246,7 +271,10 @@ mod tests {
         assert_eq!(applied.added, 2);
 
         // Second run with an overlapping entry adds only the new one.
-        let more = vec![login("https://github.com/login", "alice", "p@ss"), login("https://x.com", "c", "d")];
+        let more = vec![
+            login("https://github.com/login", "alice", "p@ss"),
+            login("https://x.com", "c", "d"),
+        ];
         let applied = apply(&path, &key, &more).unwrap();
         assert_eq!(applied.added, 1);
         assert_eq!(applied.skipped_existing, 1);
@@ -254,11 +282,22 @@ mod tests {
         // The stored password is WebView2-format and decrypts back with the same key.
         let conn = rusqlite::Connection::open(&path).unwrap();
         let blob: Vec<u8> = conn
-            .query_row("SELECT password_value FROM logins WHERE username_value='alice'", [], |r| r.get(0))
+            .query_row(
+                "SELECT password_value FROM logins WHERE username_value='alice'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(crypto::decrypt_v10(&key, &blob).as_deref(), Some(b"p@ss".as_slice()));
+        assert_eq!(
+            crypto::decrypt_v10(&key, &blob).as_deref(),
+            Some(b"p@ss".as_slice())
+        );
         let realm: String = conn
-            .query_row("SELECT signon_realm FROM logins WHERE username_value='alice'", [], |r| r.get(0))
+            .query_row(
+                "SELECT signon_realm FROM logins WHERE username_value='alice'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(realm, "https://github.com/");
     }
@@ -287,10 +326,23 @@ mod tests {
         apply(&path, &key, &logins).unwrap();
 
         let saved = read(&path).unwrap();
-        let listed: Vec<(&str, &str)> = saved.iter().map(|l| (site_of(&l.realm), l.username.as_str())).collect();
+        let listed: Vec<(&str, &str)> = saved
+            .iter()
+            .map(|l| (site_of(&l.realm), l.username.as_str()))
+            .collect();
         // Sorted by site as shown (without "www."), then username; the never-save site is absent.
-        assert_eq!(listed, vec![("github.com", "alice"), ("github.com", "bob"), ("zeta.com", "zed")]);
-        assert_eq!(crypto::decrypt_v10(&key, &saved[0].password_value).as_deref(), Some(b"a-pw".as_slice()));
+        assert_eq!(
+            listed,
+            vec![
+                ("github.com", "alice"),
+                ("github.com", "bob"),
+                ("zeta.com", "zed")
+            ]
+        );
+        assert_eq!(
+            crypto::decrypt_v10(&key, &saved[0].password_value).as_deref(),
+            Some(b"a-pw".as_slice())
+        );
     }
 
     #[test]

@@ -10,18 +10,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler, CapturePreviewCompletedHandler,
-    ContainsFullScreenElementChangedEventHandler,
-    ExecuteScriptCompletedHandler, GetProcessExtendedInfosCompletedHandler,
-    BrowserExtensionRemoveCompletedHandler, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler,
-    GetFaviconCompletedHandler, HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
-    NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler, SourceChangedEventHandler,
-    StateChangedEventHandler,
-    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
+    BrowserExtensionRemoveCompletedHandler, CapturePreviewCompletedHandler,
+    ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
+    GetFaviconCompletedHandler, GetProcessExtendedInfosCompletedHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
+    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
     WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -58,8 +59,14 @@ pub enum EngineEvent {
     /// Why the page did not load; None when it did, or when the navigation was superseded.
     NavigationCompleted(Option<String>),
     /// A WebView2 process this tab used went away: what, why, and the hosts of the frames it ran.
-    ProcessFailed { detail: String, frame_hosts: Vec<String> },
-    HistoryChanged { can_back: bool, can_forward: bool },
+    ProcessFailed {
+        detail: String,
+        frame_hosts: Vec<String>,
+    },
+    HistoryChanged {
+        can_back: bool,
+        can_forward: bool,
+    },
     NewWindow(NewWindowRequest),
     CloseRequested,
     RendererGone,
@@ -141,7 +148,10 @@ pub enum DownloadState {
 static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
 
 /// Posts where download `id` stands.
-fn report_download(id: u64, download: &ICoreWebView2DownloadOperation) -> windows::core::Result<()> {
+fn report_download(
+    id: u64,
+    download: &ICoreWebView2DownloadOperation,
+) -> windows::core::Result<()> {
     let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
     let mut path = PWSTR::null();
     unsafe {
@@ -161,7 +171,11 @@ fn report_download(id: u64, download: &ICoreWebView2DownloadOperation) -> window
             }
         }
     };
-    post(Event::Download { id, state, path: take_pwstr(path) });
+    post(Event::Download {
+        id,
+        state,
+        path: take_pwstr(path),
+    });
     Ok(())
 }
 
@@ -175,7 +189,13 @@ fn read_stream(stream: &IStream) -> Vec<u8> {
     let mut chunk = [0u8; 8192];
     loop {
         let mut read = 0u32;
-        let hr = unsafe { stream.Read(chunk.as_mut_ptr() as *mut _, chunk.len() as u32, Some(&mut read)) };
+        let hr = unsafe {
+            stream.Read(
+                chunk.as_mut_ptr() as *mut _,
+                chunk.len() as u32,
+                Some(&mut read),
+            )
+        };
         if read > 0 {
             out.extend_from_slice(&chunk[..read as usize]);
         }
@@ -192,7 +212,11 @@ fn key_down(vk: u16) -> bool {
 }
 
 fn modifiers() -> Modifiers {
-    Modifiers { ctrl: key_down(VK_CONTROL.0), shift: key_down(VK_SHIFT.0), alt: key_down(VK_MENU.0) }
+    Modifiers {
+        ctrl: key_down(VK_CONTROL.0),
+        shift: key_down(VK_SHIFT.0),
+        alt: key_down(VK_MENU.0),
+    }
 }
 
 fn hresult_message(e: &windows::core::Error) -> String {
@@ -211,14 +235,20 @@ fn navigation_error(args: &ICoreWebView2NavigationCompletedEventArgs) -> Option<
         return None;
     }
     let name = match status {
-        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT => "certificate name mismatch",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT => {
+            "certificate name mismatch"
+        }
         COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED => "certificate expired",
-        COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => "client certificate error",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => {
+            "client certificate error"
+        }
         COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED => "certificate revoked",
         COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => "certificate invalid",
         COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE => "server unreachable",
         COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => "timeout",
-        COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE => "invalid server response",
+        COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE => {
+            "invalid server response"
+        }
         COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED => "connection aborted",
         COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET => "connection reset",
         COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => "disconnected",
@@ -234,16 +264,25 @@ fn navigation_error(args: &ICoreWebView2NavigationCompletedEventArgs) -> Option<
     if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
         let _ = unsafe { args2.HttpStatusCode(&mut http) };
     }
-    Some(if http > 0 { format!("{name} (status {}, HTTP {http})", status.0) } else { format!("{name} (status {})", status.0) })
+    Some(if http > 0 {
+        format!("{name} (status {}, HTTP {http})", status.0)
+    } else {
+        format!("{name} (status {})", status.0)
+    })
 }
 
 /// What failed and why, plus the hosts of the frames the process ran (an iframe's renderer can
 /// die while the page lives on, leaving a blank box), for the log.
-fn process_failure(kind: COREWEBVIEW2_PROCESS_FAILED_KIND, args: &ICoreWebView2ProcessFailedEventArgs) -> (String, Vec<String>) {
+fn process_failure(
+    kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
+    args: &ICoreWebView2ProcessFailedEventArgs,
+) -> (String, Vec<String>) {
     let kind_name = match kind {
         COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => "browser process exited",
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => "page renderer exited",
-        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => "page renderer unresponsive",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+            "page renderer unresponsive"
+        }
         COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => "iframe renderer exited",
         COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED => "GPU process exited",
         COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => "utility process exited",
@@ -252,9 +291,15 @@ fn process_failure(kind: COREWEBVIEW2_PROCESS_FAILED_KIND, args: &ICoreWebView2P
     let mut detail = format!("{kind_name} (kind {})", kind.0);
     let mut hosts = Vec::new();
     // ICoreWebView2ProcessFailedEventArgs2: runtime 95+, so always there on our minimum.
-    let Ok(args2) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() else { return (detail, hosts) };
+    let Ok(args2) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() else {
+        return (detail, hosts);
+    };
     unsafe {
-        let (mut reason, mut exit, mut desc) = (COREWEBVIEW2_PROCESS_FAILED_REASON::default(), 0, PWSTR::null());
+        let (mut reason, mut exit, mut desc) = (
+            COREWEBVIEW2_PROCESS_FAILED_REASON::default(),
+            0,
+            PWSTR::null(),
+        );
         let _ = args2.Reason(&mut reason);
         let _ = args2.ExitCode(&mut exit);
         let _ = args2.ProcessDescription(&mut desc);
@@ -308,14 +353,15 @@ pub fn create_environment(
         options.set_are_browser_extensions_enabled(true);
     }
     let options = ICoreWebView2EnvironmentOptions::from(options);
-    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
-        done(match (result, env) {
-            (Ok(()), Some(env)) => Ok(env),
-            (Err(e), _) => Err(hresult_message(&e)),
-            (Ok(()), None) => Err("WebView2 沒有回傳環境".into()),
-        });
-        Ok(())
-    }));
+    let handler =
+        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
+            done(match (result, env) {
+                (Ok(()), Some(env)) => Ok(env),
+                (Err(e), _) => Err(hresult_message(&e)),
+                (Ok(()), None) => Err("WebView2 did not return an environment".into()),
+            });
+            Ok(())
+        }));
     let folder = HSTRING::from(user_data.as_os_str());
     unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &options, &handler) }
         .map_err(|e| hresult_message(&e))
@@ -337,28 +383,35 @@ pub fn create_controller(
     private: bool,
     done: impl FnOnce(Result<ICoreWebView2Controller, String>) + 'static,
 ) -> Result<(), String> {
-    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
-        done(match (result, controller) {
-            (Ok(()), Some(c)) => Ok(c),
-            (Err(e), _) => Err(hresult_message(&e)),
-            (Ok(()), None) => Err("WebView2 沒有回傳控制器".into()),
-        });
-        Ok(())
-    }));
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |result, controller| {
+            done(match (result, controller) {
+                (Ok(()), Some(c)) => Ok(c),
+                (Err(e), _) => Err(hresult_message(&e)),
+                (Ok(()), None) => Err("WebView2 did not return a controller".into()),
+            });
+            Ok(())
+        },
+    ));
     unsafe {
         // A private tab gets a controller whose profile is in-memory: no cookies, cache or history
         // survive it. Needs ICoreWebView2Environment10; older runtimes simply get a normal tab.
         if private {
             if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
-                let options = env10.CreateCoreWebView2ControllerOptions().map_err(|e| hresult_message(&e))?;
-                options.SetIsInPrivateModeEnabled(true).map_err(|e| hresult_message(&e))?;
+                let options = env10
+                    .CreateCoreWebView2ControllerOptions()
+                    .map_err(|e| hresult_message(&e))?;
+                options
+                    .SetIsInPrivateModeEnabled(true)
+                    .map_err(|e| hresult_message(&e))?;
                 return env10
                     .CreateCoreWebView2ControllerWithOptions(parent, &options, &handler)
                     .map_err(|e| hresult_message(&e));
             }
-            return Err("這個版本的 WebView2 Runtime 不支援無痕模式".into());
+            return Err("This WebView2 Runtime version does not support private mode".into());
         }
-        env.CreateCoreWebView2Controller(parent, &handler).map_err(|e| hresult_message(&e))
+        env.CreateCoreWebView2Controller(parent, &handler)
+            .map_err(|e| hresult_message(&e))
     }
 }
 
@@ -451,7 +504,10 @@ impl WebView {
                         wv.CanGoForward(&mut fwd)?;
                         post_engine(
                             tab,
-                            EngineEvent::HistoryChanged { can_back: back.as_bool(), can_forward: fwd.as_bool() },
+                            EngineEvent::HistoryChanged {
+                                can_back: back.as_bool(),
+                                can_forward: fwd.as_bool(),
+                            },
                         );
                     }
                     Ok(())
@@ -473,7 +529,8 @@ impl WebView {
                     // A sized/positioned window is a popup (e.g. a login dialog) that needs window.opener,
                     // so it always gets a live WebView. Ctrl/middle clicks become lazy background tabs.
                     let popup = has_size.as_bool() || has_pos.as_bool();
-                    let background = !popup && (modifiers().ctrl || crate::win::page_background_click());
+                    let background =
+                        !popup && (modifiers().ctrl || crate::win::page_background_click());
                     post_engine(
                         tab,
                         EngineEvent::NewWindow(NewWindowRequest {
@@ -489,14 +546,16 @@ impl WebView {
             )?;
 
             core.add_ContainsFullScreenElementChanged(
-                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
-                    if let Some(wv) = sender {
-                        let mut full = BOOL::from(false);
-                        wv.ContainsFullScreenElement(&mut full)?;
-                        post_engine(tab, EngineEvent::FullScreen(full.as_bool()));
-                    }
-                    Ok(())
-                })),
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                    move |sender, _| {
+                        if let Some(wv) = sender {
+                            let mut full = BOOL::from(false);
+                            wv.ContainsFullScreenElement(&mut full)?;
+                            post_engine(tab, EngineEvent::FullScreen(full.as_bool()));
+                        }
+                        Ok(())
+                    },
+                )),
                 &mut token,
             )?;
 
@@ -536,7 +595,13 @@ impl WebView {
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                     args.ProcessFailedKind(&mut kind)?;
                     let (detail, frame_hosts) = process_failure(kind, &args);
-                    post_engine(tab, EngineEvent::ProcessFailed { detail, frame_hosts });
+                    post_engine(
+                        tab,
+                        EngineEvent::ProcessFailed {
+                            detail,
+                            frame_hosts,
+                        },
+                    );
                     if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
                         post_engine(tab, EngineEvent::BrowserGone);
                     } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
@@ -554,7 +619,9 @@ impl WebView {
                     let mut vk = 0u32;
                     let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     args.KeyEventKind(&mut kind)?;
-                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
                         return Ok(());
                     }
                     args.VirtualKey(&mut vk)?;
@@ -594,7 +661,10 @@ impl WebView {
                     &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
                         // The view comes from `sender`: the view holds this handler, so capturing
                         // the view would be a reference cycle it can never be freed from.
-                        let Some(wv15) = sender.and_then(|s| s.cast::<ICoreWebView2_15>().ok()) else { return Ok(()) };
+                        let Some(wv15) = sender.and_then(|s| s.cast::<ICoreWebView2_15>().ok())
+                        else {
+                            return Ok(());
+                        };
                         // A page without an icon has an empty FaviconUri; GetFavicon would still
                         // hand back WebView2's generic globe, which would then be cached as the
                         // site's icon and shadow one imported from another browser.
@@ -604,17 +674,18 @@ impl WebView {
                             post_engine(tab, EngineEvent::Favicon(Vec::new()));
                             return Ok(());
                         }
-                        let handler = GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
-                            if result.is_ok() {
-                                if let Some(stream) = stream {
-                                    let bytes = read_stream(&stream);
-                                    if !bytes.is_empty() {
-                                        post_engine(tab, EngineEvent::Favicon(bytes));
+                        let handler =
+                            GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                                if result.is_ok() {
+                                    if let Some(stream) = stream {
+                                        let bytes = read_stream(&stream);
+                                        if !bytes.is_empty() {
+                                            post_engine(tab, EngineEvent::Favicon(bytes));
+                                        }
                                     }
                                 }
-                            }
-                            Ok(())
-                        }));
+                                Ok(())
+                            }));
                         let _ = wv15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler);
                         Ok(())
                     })),
@@ -625,14 +696,17 @@ impl WebView {
             // Sound: ICoreWebView2_8 (runtime 100 has it).
             if let Ok(wv8) = core.cast::<ICoreWebView2_8>() {
                 wv8.add_IsDocumentPlayingAudioChanged(
-                    &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _| {
-                        if let Some(wv8) = sender.and_then(|s| s.cast::<ICoreWebView2_8>().ok()) {
-                            let mut playing = BOOL(0);
-                            wv8.IsDocumentPlayingAudio(&mut playing)?;
-                            post_engine(tab, EngineEvent::Audible(playing.as_bool()));
-                        }
-                        Ok(())
-                    })),
+                    &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
+                        move |sender, _| {
+                            if let Some(wv8) = sender.and_then(|s| s.cast::<ICoreWebView2_8>().ok())
+                            {
+                                let mut playing = BOOL(0);
+                                wv8.IsDocumentPlayingAudio(&mut playing)?;
+                                post_engine(tab, EngineEvent::Audible(playing.as_bool()));
+                            }
+                            Ok(())
+                        },
+                    )),
                     &mut token,
                 )?;
             }
@@ -653,13 +727,19 @@ impl WebView {
                         debug!("download {id} starting: {}", take_pwstr(path));
                         // Always running first: the app lets only a running download finish, which
                         // is how it drops the repeats StateChanged sends.
-                        post(Event::Download { id, state: DownloadState::InProgress, path: String::new() });
+                        post(Event::Download {
+                            id,
+                            state: DownloadState::InProgress,
+                            path: String::new(),
+                        });
                         let mut token = 0i64;
                         download.add_StateChanged(
-                            &StateChangedEventHandler::create(Box::new(move |sender, _| match sender {
-                                Some(download) => report_download(id, &download),
-                                None => Ok(()),
-                            })),
+                            &StateChangedEventHandler::create(Box::new(
+                                move |sender, _| match sender {
+                                    Some(download) => report_download(id, &download),
+                                    None => Ok(()),
+                                },
+                            )),
                             &mut token,
                         )?;
                         // DownloadStarting can come when the file is nearly or fully done
@@ -734,14 +814,18 @@ impl WebView {
 
     pub fn focus(&self) {
         unsafe {
-            let _ = self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            let _ = self
+                .controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         }
     }
 
     /// Freezes the page (must already be hidden). Falls back to the low memory target if the
     /// page refuses to suspend (e.g. it plays audio).
     pub fn try_suspend(&self, tab: TabId) {
-        let Ok(wv3) = self.core.cast::<ICoreWebView2_3>() else { return };
+        let Ok(wv3) = self.core.cast::<ICoreWebView2_3>() else {
+            return;
+        };
         let handler = TrySuspendCompletedHandler::create(Box::new(move |result, ok| {
             post_engine(tab, EngineEvent::SuspendFinished(result.is_ok() && ok));
             Ok(())
@@ -763,8 +847,11 @@ impl WebView {
 
     pub fn set_low_memory(&self, low: bool) {
         if let Ok(wv19) = self.core.cast::<ICoreWebView2_19>() {
-            let level =
-                if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
+            let level = if low {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
             unsafe {
                 let _ = wv19.SetMemoryUsageTargetLevel(level);
             }
@@ -795,7 +882,11 @@ impl WebView {
 
     /// Runs JavaScript in the page. The result is the script's value encoded as JSON
     /// ("null" when it has none), matching WebView2's own ExecuteScript contract.
-    pub fn execute_script(&self, script: &str, done: impl FnOnce(Result<String, String>) + 'static) {
+    pub fn execute_script(
+        &self,
+        script: &str,
+        done: impl FnOnce(Result<String, String>) + 'static,
+    ) {
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
             done(match result {
                 Ok(()) => Ok(json),
@@ -811,7 +902,7 @@ impl WebView {
     /// Captures the page as a PNG.
     pub fn capture_png(&self, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
         let Some(stream) = (unsafe { windows::Win32::UI::Shell::SHCreateMemStream(None) }) else {
-            done(Err("無法建立影像緩衝區".into()));
+            done(Err("Could not create image buffer".into()));
             return;
         };
         let for_read = stream.clone();
@@ -820,7 +911,8 @@ impl WebView {
                 Ok(()) => {
                     // Rewind before reading: CapturePreview leaves the stream at the end.
                     unsafe {
-                        let _ = for_read.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None);
+                        let _ =
+                            for_read.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None);
                     }
                     Ok(read_stream(&for_read))
                 }
@@ -829,7 +921,11 @@ impl WebView {
             Ok(())
         }));
         let started = unsafe {
-            self.core.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
+            self.core.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            )
         };
         if let Err(e) = started {
             log!("CapturePreview failed: {}", hresult_message(&e));
@@ -853,7 +949,11 @@ impl WebView {
     /// Dark asks pages for their dark look (prefers-color-scheme); off leaves it to Windows. The
     /// setting belongs to the tab's profile, which every normal tab shares.
     pub fn set_dark(&self, dark: bool) {
-        let scheme = if dark { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK } else { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO };
+        let scheme = if dark {
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+        } else {
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO
+        };
         if let Ok(wv13) = self.core.cast::<ICoreWebView2_13>() {
             unsafe {
                 if let Ok(profile) = wv13.Profile() {
@@ -872,18 +972,22 @@ impl WebView {
     /// This only listens; [`WebView::set_page_log`] makes the page report.
     pub fn watch_page_errors(&self, tab: TabId) {
         for event in devtools::PAGE_ERROR_EVENTS {
-            let Ok(receiver) = (unsafe { self.core.GetDevToolsProtocolEventReceiver(&HSTRING::from(event)) }) else {
+            let Ok(receiver) = (unsafe {
+                self.core
+                    .GetDevToolsProtocolEventReceiver(&HSTRING::from(event))
+            }) else {
                 continue;
             };
-            let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else { return Ok(()) };
-                let mut json = PWSTR::null();
-                unsafe { args.ParameterObjectAsJson(&mut json)? };
-                if let Some(line) = devtools::page_error(event, &take_pwstr(json)) {
-                    debug!("tab {tab}: page {line}");
-                }
-                Ok(())
-            }));
+            let handler =
+                DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut json = PWSTR::null();
+                    unsafe { args.ParameterObjectAsJson(&mut json)? };
+                    if let Some(line) = devtools::page_error(event, &take_pwstr(json)) {
+                        debug!("tab {tab}: page {line}");
+                    }
+                    Ok(())
+                }));
             let mut token = 0i64;
             unsafe {
                 let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
@@ -926,14 +1030,20 @@ pub struct EngineProcess {
 
 /// Every WebView2 process but crashpad, for per-tab memory and the trace log's breakdown. Needs
 /// ICoreWebView2Environment13; older runtimes never call `done`.
-pub fn engine_processes(env: &ICoreWebView2Environment, done: impl FnOnce(Vec<EngineProcess>) + 'static) {
-    let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else { return };
-    let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(move |result, infos| {
-        if let (Ok(()), Some(infos)) = (result, infos) {
-            done(unsafe { read_processes(&infos) });
-        }
-        Ok(())
-    }));
+pub fn engine_processes(
+    env: &ICoreWebView2Environment,
+    done: impl FnOnce(Vec<EngineProcess>) + 'static,
+) {
+    let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
+        return;
+    };
+    let handler =
+        GetProcessExtendedInfosCompletedHandler::create(Box::new(move |result, infos| {
+            if let (Ok(()), Some(infos)) = (result, infos) {
+                done(unsafe { read_processes(&infos) });
+            }
+            Ok(())
+        }));
     unsafe {
         let _ = env13.GetProcessExtendedInfos(&handler);
     }
@@ -944,8 +1054,12 @@ unsafe fn read_processes(infos: &ICoreWebView2ProcessExtendedInfoCollection) -> 
     let mut count = 0;
     let _ = infos.Count(&mut count);
     for i in 0..count {
-        let Ok(info) = infos.GetValueAtIndex(i) else { continue };
-        let Ok(process) = info.ProcessInfo() else { continue };
+        let Ok(info) = infos.GetValueAtIndex(i) else {
+            continue;
+        };
+        let Ok(process) = info.ProcessInfo() else {
+            continue;
+        };
         let (mut kind, mut pid) = (COREWEBVIEW2_PROCESS_KIND::default(), 0);
         if process.Kind(&mut kind).is_err() || process.ProcessId(&mut pid).is_err() {
             continue;
@@ -960,7 +1074,11 @@ unsafe fn read_processes(infos: &ICoreWebView2ProcessExtendedInfoCollection) -> 
         let mut pages = Vec::new();
         // Keep the collection alive while iterating: WebView2 154's iterator doesn't hold a
         // reference to it, and iterating after dropping it crashed in EmbeddedBrowserWebView.dll.
-        let collection = if kind == "renderer" { info.AssociatedFrameInfos().ok() } else { None };
+        let collection = if kind == "renderer" {
+            info.AssociatedFrameInfos().ok()
+        } else {
+            None
+        };
         if let Some(iter) = collection.as_ref().and_then(|c| c.GetIterator().ok()) {
             let mut has = BOOL(0);
             while iter.HasCurrent(&mut has).is_ok() && has.as_bool() {
@@ -974,7 +1092,11 @@ unsafe fn read_processes(infos: &ICoreWebView2ProcessExtendedInfoCollection) -> 
                 }
             }
         }
-        out.push(EngineProcess { pid: pid as u32, kind, pages });
+        out.push(EngineProcess {
+            pid: pid as u32,
+            kind,
+            pages,
+        });
     }
     out
 }
@@ -985,7 +1107,11 @@ unsafe fn main_frame_id(frame: ICoreWebView2FrameInfo) -> Option<u32> {
     let mut frame = frame.cast::<ICoreWebView2FrameInfo2>().ok()?;
     // A depth cap, so a malformed chain can't spin the UI thread.
     for _ in 0..32 {
-        match frame.ParentFrameInfo().ok().and_then(|p| p.cast::<ICoreWebView2FrameInfo2>().ok()) {
+        match frame
+            .ParentFrameInfo()
+            .ok()
+            .and_then(|p| p.cast::<ICoreWebView2FrameInfo2>().ok())
+        {
             Some(parent) => frame = parent,
             None => break,
         }
@@ -1012,7 +1138,10 @@ fn install_blocker(
                     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
                 )?,
-                None => core.AddWebResourceRequestedFilter(&pattern, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
+                None => core.AddWebResourceRequestedFilter(
+                    &pattern,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                )?,
             }
         }
         let env = env.clone();
@@ -1025,12 +1154,19 @@ fn install_blocker(
                 let uri = take_pwstr(uri);
                 // The filter patterns are a coarse wildcard match; confirm the host really is listed.
                 if blocklist.is_blocked_url(&uri) {
-                    let response =
-                        env.CreateWebResourceResponse(None::<&IStream>, 403, &HSTRING::from("Blocked"), &HSTRING::new())?;
+                    let response = env.CreateWebResourceResponse(
+                        None::<&IStream>,
+                        403,
+                        &HSTRING::from("Blocked"),
+                        &HSTRING::new(),
+                    )?;
                     args.SetResponse(&response)?;
                     BLOCKED_REQUESTS.with(|c| c.set(c.get() + 1));
                     // A site that half works often needs something the list blocks.
-                    debug!("tab {tab}: blocked a request to {}", crate::url_input::host_of(&uri).unwrap_or_default());
+                    debug!(
+                        "tab {tab}: blocked a request to {}",
+                        crate::url_input::host_of(&uri).unwrap_or_default()
+                    );
                 }
                 Ok(())
             })),
@@ -1057,37 +1193,45 @@ fn extension_info(ext: &ICoreWebView2BrowserExtension) -> windows::core::Result<
         ext.Name(&mut name)?;
         ext.IsEnabled(&mut enabled)?;
     }
-    Ok(ExtensionInfo { id: take_pwstr(id), name: take_pwstr(name), enabled: enabled.as_bool() })
+    Ok(ExtensionInfo {
+        id: take_pwstr(id),
+        name: take_pwstr(name),
+        enabled: enabled.as_bool(),
+    })
 }
 
 fn with_extension_list(
     profile: &ICoreWebView2Profile7,
     done: impl FnOnce(Result<Vec<ICoreWebView2BrowserExtension>, String>) + 'static,
 ) {
-    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
-        let extensions = (|| -> windows::core::Result<Vec<ICoreWebView2BrowserExtension>> {
-            result?;
-            let mut out = Vec::new();
-            if let Some(list) = list {
-                let mut count = 0u32;
-                unsafe {
-                    list.Count(&mut count)?;
-                    for i in 0..count {
-                        out.push(list.GetValueAtIndex(i)?);
+    let handler =
+        ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+            let extensions = (|| -> windows::core::Result<Vec<ICoreWebView2BrowserExtension>> {
+                result?;
+                let mut out = Vec::new();
+                if let Some(list) = list {
+                    let mut count = 0u32;
+                    unsafe {
+                        list.Count(&mut count)?;
+                        for i in 0..count {
+                            out.push(list.GetValueAtIndex(i)?);
+                        }
                     }
                 }
-            }
-            Ok(out)
-        })();
-        done(extensions.map_err(|e| hresult_message(&e)));
-        Ok(())
-    }));
+                Ok(out)
+            })();
+            done(extensions.map_err(|e| hresult_message(&e)));
+            Ok(())
+        }));
     if let Err(e) = unsafe { profile.GetBrowserExtensions(&handler) } {
         log!("GetBrowserExtensions failed: {}", hresult_message(&e));
     }
 }
 
-pub fn list_extensions(profile: &ICoreWebView2Profile7, done: impl FnOnce(Result<Vec<ExtensionInfo>, String>) + 'static) {
+pub fn list_extensions(
+    profile: &ICoreWebView2Profile7,
+    done: impl FnOnce(Result<Vec<ExtensionInfo>, String>) + 'static,
+) {
     with_extension_list(profile, move |result| {
         done(result.map(|list| list.iter().filter_map(|e| extension_info(e).ok()).collect()));
     });
@@ -1099,14 +1243,15 @@ pub fn add_extension(
     folder: &Path,
     done: impl FnOnce(Result<ExtensionInfo, String>) + 'static,
 ) {
-    let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, ext| {
-        done(match (result, ext) {
-            (Ok(()), Some(ext)) => extension_info(&ext).map_err(|e| hresult_message(&e)),
-            (Err(e), _) => Err(hresult_message(&e)),
-            (Ok(()), None) => Err("沒有回傳擴充功能".into()),
-        });
-        Ok(())
-    }));
+    let handler =
+        ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, ext| {
+            done(match (result, ext) {
+                (Ok(()), Some(ext)) => extension_info(&ext).map_err(|e| hresult_message(&e)),
+                (Err(e), _) => Err(hresult_message(&e)),
+                (Ok(()), None) => Err("No extension returned".into()),
+            });
+            Ok(())
+        }));
     let path = HSTRING::from(folder.as_os_str());
     if let Err(e) = unsafe { profile.AddBrowserExtension(&path, &handler) } {
         log!("AddBrowserExtension failed: {}", hresult_message(&e));
@@ -1126,24 +1271,30 @@ pub fn change_extension(
 ) {
     with_extension_list(profile, move |result| {
         let ext = match result {
-            Ok(list) => list.into_iter().find(|e| extension_info(e).is_ok_and(|i| i.id == id)),
+            Ok(list) => list
+                .into_iter()
+                .find(|e| extension_info(e).is_ok_and(|i| i.id == id)),
             Err(e) => return done(Err(e)),
         };
-        let Some(ext) = ext else { return done(Err("找不到這個擴充功能".into())) };
+        let Some(ext) = ext else {
+            return done(Err("Extension not found".into()));
+        };
         let outcome = unsafe {
             match change {
                 ExtensionChange::Enable(enabled) => {
-                    let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
-                        done(result.map_err(|e| hresult_message(&e)));
-                        Ok(())
-                    }));
+                    let handler =
+                        BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
+                            done(result.map_err(|e| hresult_message(&e)));
+                            Ok(())
+                        }));
                     ext.Enable(enabled, &handler)
                 }
                 ExtensionChange::Remove => {
-                    let handler = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |result| {
-                        done(result.map_err(|e| hresult_message(&e)));
-                        Ok(())
-                    }));
+                    let handler =
+                        BrowserExtensionRemoveCompletedHandler::create(Box::new(move |result| {
+                            done(result.map_err(|e| hresult_message(&e)));
+                            Ok(())
+                        }));
                     ext.Remove(&handler)
                 }
             }

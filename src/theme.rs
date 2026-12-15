@@ -1,0 +1,189 @@
+//! User-customizable UI theme (`theme.toml`) and global website CSS (`user.css`).
+//!
+//! Editing `theme.toml` and pressing Reload Theme in Settings (or Ctrl+Alt+R) applies every color
+//! and bar height immediately with zero restart. `user.css` is injected into every web page loaded
+//! in WebView2.
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeConfig {
+    /// Tab strip background.
+    pub frame: String,
+    /// Active tab and toolbar background.
+    pub surface: String,
+    /// New tab and internal page background.
+    pub page: String,
+    /// Address bar / input field background.
+    pub field: String,
+    /// Address bar hover background.
+    pub field_hover: String,
+    /// Primary text color.
+    pub text: String,
+    /// Icon and inactive tab text color.
+    pub icon: String,
+    /// Muted/secondary text color.
+    pub dim: String,
+    /// Subtle borders and dividers.
+    pub border: String,
+    /// Hovered inactive tab fill.
+    pub tab_hover: String,
+    /// Primary accent color (focus rings, buttons, active icons).
+    pub accent: String,
+    /// Destructive / warning color.
+    pub danger: String,
+    /// Background tint for agent-opened tabs.
+    pub agent_bg: String,
+    /// Top accent stripe on agent-opened tabs.
+    pub agent_accent: String,
+    /// Pill badge background for the "AGENT" label.
+    pub agent_badge_bg: String,
+    /// Pill badge text color for the "AGENT" label.
+    pub agent_badge_fg: String,
+    /// Tab strip height in logical pixels (28..52).
+    pub tab_height: i32,
+    /// Toolbar height in logical pixels (34..56).
+    pub toolbar_height: i32,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self::dark_default()
+    }
+}
+
+impl ThemeConfig {
+    pub fn dark_default() -> Self {
+        Self {
+            frame: "#111317".into(),
+            surface: "#1a1d24".into(),
+            page: "#111317".into(),
+            field: "#13161c".into(),
+            field_hover: "#20242e".into(),
+            text: "#e6ebf2".into(),
+            icon: "#a4aec0".into(),
+            dim: "#7a8499".into(),
+            border: "#272c37".into(),
+            tab_hover: "#171a21".into(),
+            accent: "#7c9cff".into(),
+            danger: "#f87171".into(),
+            agent_bg: "#251a38".into(),
+            agent_accent: "#a855f7".into(),
+            agent_badge_bg: "#7c3aed".into(),
+            agent_badge_fg: "#f5f3ff".into(),
+            tab_height: 36,
+            toolbar_height: 42,
+        }
+    }
+
+    pub fn light_default() -> Self {
+        Self {
+            frame: "#dde3e9".into(),
+            surface: "#ffffff".into(),
+            page: "#f3f6fb".into(),
+            field: "#edf2fa".into(),
+            field_hover: "#e2e8f1".into(),
+            text: "#1f1f1f".into(),
+            icon: "#474747".into(),
+            dim: "#5e5e5e".into(),
+            border: "#e1e3e1".into(),
+            tab_hover: "#ecf0f3".into(),
+            accent: "#0b57d0".into(),
+            danger: "#c42b1c".into(),
+            agent_bg: "#efe8ff".into(),
+            agent_accent: "#7c3aed".into(),
+            agent_badge_bg: "#7c3aed".into(),
+            agent_badge_fg: "#ffffff".into(),
+            tab_height: 36,
+            toolbar_height: 42,
+        }
+    }
+
+    /// Loads `theme.toml`, creating a clean documented default when missing.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            let def = Self::default();
+            let _ = def.save(path);
+            return Ok(def);
+        };
+        toml::from_str::<Self>(&text)
+            .map_err(|e| format!("theme.toml parse error, using defaults: {e}"))
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let body = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let header = "# Tachyon custom UI theme\n\
+                      # Edit any hex color (#RRGGBB or #RRGGBBAA) or bar height, then press Ctrl+Alt+R\n\
+                      # (or click 'Reload Theme' in Settings) to apply immediately.\n\n";
+        crate::paths::write_atomic(path, format!("{header}{body}").as_bytes())
+    }
+}
+
+/// Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` into `(a, r, g, b)`.
+pub fn parse_hex_color(s: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex = s.trim().strip_prefix('#')?;
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some((255, r, g, b))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((255, r, g, b))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some((a, r, g, b))
+        }
+        _ => None,
+    }
+}
+
+/// Ensures `user.css` exists with a short comment and returns a JS snippet that injects it into
+/// every loaded document when non-empty.
+pub fn load_user_css_script(path: &Path) -> Option<String> {
+    if !path.exists() {
+        let _ = crate::paths::write_atomic(
+            path,
+            b"/* Tachyon global website CSS.\n * Rules added here are injected into every web page on load.\n * Example:\n *   *, *::before, *::after { scroll-behavior: auto !important; }\n */\n",
+        );
+        return None;
+    }
+    let css = std::fs::read_to_string(path).ok()?;
+    let trimmed = css.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Skip comment-only starter file so we don't inject empty style tags.
+    let has_rule = trimmed.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with("/*") && !t.starts_with('*') && !t.starts_with("*/")
+    });
+    if !has_rule {
+        return None;
+    }
+    let json_css = serde_json::to_string(&css).ok()?;
+    Some(format!(
+        "(() => {{\
+            const css = {json_css};\
+            const apply = () => {{\
+                if (document.getElementById('tachyon-user-css')) return;\
+                const s = document.createElement('style');\
+                s.id = 'tachyon-user-css';\
+                s.textContent = css;\
+                (document.head || document.documentElement).appendChild(s);\
+            }};\
+            if (document.head || document.documentElement) apply();\
+            else document.addEventListener('DOMContentLoaded', apply, {{ once: true }});\
+        }})();"
+    ))
+}

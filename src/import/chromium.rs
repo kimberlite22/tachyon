@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use super::{copy_db, open_db, BrowserKind, ImportData, ImportedBookmark, ImportedVisit, Profile, Selection};
+use super::{
+    copy_db, open_db, BrowserKind, ImportData, ImportedBookmark, ImportedVisit, Profile, Selection,
+};
 
 /// Lists profiles under a Chromium `User Data` directory, named from `Local State`.
 pub fn profiles(kind: BrowserKind, user_data: &Path) -> Vec<Profile> {
@@ -12,7 +14,9 @@ pub fn profiles(kind: BrowserKind, user_data: &Path) -> Vec<Profile> {
     }
     let names = profile_names(user_data);
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(user_data) else { return out };
+    let Ok(entries) = std::fs::read_dir(user_data) else {
+        return out;
+    };
     let mut dirs: Vec<std::path::PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -22,7 +26,11 @@ pub fn profiles(kind: BrowserKind, user_data: &Path) -> Vec<Profile> {
     // "Default" first, then "Profile 1", "Profile 2", … in order.
     dirs.sort_by_key(|p| p.file_name().map(|n| n != "Default").unwrap_or(true));
     for dir in dirs {
-        let folder = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let folder = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let name = names.get(&folder).cloned().unwrap_or(folder);
         out.push(Profile { kind, name, dir });
     }
@@ -30,15 +38,24 @@ pub fn profiles(kind: BrowserKind, user_data: &Path) -> Vec<Profile> {
 }
 
 fn is_profile_dir(dir: &Path) -> bool {
-    dir.join("Bookmarks").is_file() || dir.join("History").is_file() || dir.join("Preferences").is_file()
+    dir.join("Bookmarks").is_file()
+        || dir.join("History").is_file()
+        || dir.join("Preferences").is_file()
 }
 
 /// Maps folder name → display name from `Local State`'s `profile.info_cache`.
 fn profile_names(user_data: &Path) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
-    let Ok(text) = std::fs::read_to_string(user_data.join("Local State")) else { return map };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { return map };
-    if let Some(cache) = json.pointer("/profile/info_cache").and_then(|v| v.as_object()) {
+    let Ok(text) = std::fs::read_to_string(user_data.join("Local State")) else {
+        return map;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return map;
+    };
+    if let Some(cache) = json
+        .pointer("/profile/info_cache")
+        .and_then(|v| v.as_object())
+    {
         for (folder, info) in cache {
             if let Some(name) = info.get("name").and_then(|v| v.as_str()) {
                 map.insert(folder.clone(), name.to_string());
@@ -78,16 +95,18 @@ pub fn read_bookmarks(path: &Path) -> Result<Vec<ImportedBookmark>, String> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("無法讀取書籤：{e}"))?;
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("書籤格式錯誤：{e}"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("Could not read bookmarks: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid bookmarks JSON: {e}"))?;
     let mut out = Vec::new();
     if let Some(roots) = json.get("roots").and_then(|v| v.as_object()) {
-        // "書籤列" keeps items at the top level; other roots become named folders.
+        // "Bookmarks Bar" keeps items at the top level; other roots become named folders.
         for (root_key, node) in roots {
             let top = match root_key.as_str() {
                 "bookmark_bar" => String::new(),
                 "other" => crate::storage::OTHER_FOLDER.to_string(),
-                "synced" => "行動裝置書籤".to_string(),
+                "synced" => "Mobile Bookmarks".to_string(),
                 _ => continue,
             };
             // The root node itself is a folder ("Bookmarks bar"); its name is not part of the path,
@@ -107,13 +126,25 @@ fn walk_bookmarks(node: &serde_json::Value, folder: &str, out: &mut Vec<Imported
         Some("url") => {
             if let Some(url) = node.get("url").and_then(|v| v.as_str()) {
                 let title = node.get("name").and_then(|v| v.as_str()).unwrap_or(url);
-                out.push(ImportedBookmark { title: title.to_string(), url: url.to_string(), folder: folder.to_string() });
+                out.push(ImportedBookmark {
+                    title: title.to_string(),
+                    url: url.to_string(),
+                    folder: folder.to_string(),
+                });
             }
         }
         Some("folder") => {
             // "/" separates path segments, so a slash inside a name becomes a full-width one.
-            let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("").replace('/', "／");
-            let sub = if folder.is_empty() { name } else { format!("{folder}/{name}") };
+            let name = node
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('/', "／");
+            let sub = if folder.is_empty() {
+                name
+            } else {
+                format!("{folder}/{name}")
+            };
             if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
                 for child in children {
                     walk_bookmarks(child, &sub, out);
@@ -132,16 +163,21 @@ fn read_history(path: &Path, scratch: &Path) -> Result<Vec<ImportedVisit>, Strin
             "SELECT url, title, visit_count, last_visit_time FROM urls \
              WHERE hidden = 0 AND url LIKE 'http%' ORDER BY last_visit_time DESC LIMIT 20000",
         )
-        .map_err(|e| format!("讀取歷史紀錄失敗：{e}"))?;
+        .map_err(|e| format!("Failed to read history: {e}"))?;
     let rows = stmt
         .query_map([], |row| {
             let url: String = row.get(0)?;
             let title: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
             let visits: i64 = row.get(2)?;
             let ts: i64 = row.get(3)?;
-            Ok(ImportedVisit { url, title, visits: visits.max(0) as u32, last_visit: chromium_time(ts) })
+            Ok(ImportedVisit {
+                url,
+                title,
+                visits: visits.max(0) as u32,
+                last_visit: chromium_time(ts),
+            })
         })
-        .map_err(|e| format!("讀取歷史紀錄失敗：{e}"))?;
+        .map_err(|e| format!("Failed to read history: {e}"))?;
     Ok(rows.filter_map(Result::ok).collect())
 }
 
@@ -158,13 +194,13 @@ mod tests {
     #[test]
     fn parses_nested_bookmarks() {
         let json = r#"{"roots":{
-            "bookmark_bar":{"type":"folder","name":"書籤列","children":[
+            "bookmark_bar":{"type":"folder","name":"Bookmarks Bar","children":[
                 {"type":"url","name":"GitHub","url":"https://github.com"},
-                {"type":"folder","name":"工作","children":[
+                {"type":"folder","name":"Work","children":[
                     {"type":"url","name":"ClickUp","url":"https://app.clickup.com"}
                 ]}
             ]},
-            "other":{"type":"folder","name":"其他","children":[
+            "other":{"type":"folder","name":"Other","children":[
                 {"type":"url","name":"Blog","url":"https://blog.example"}
             ]},
             "synced":{"type":"folder","name":"mobile","children":[]}
@@ -175,12 +211,15 @@ mod tests {
         let mut b = read_bookmarks(&path).unwrap();
         b.sort_by(|a, c| a.url.cmp(&c.url));
         assert_eq!(b.len(), 3);
-        let clickup = b.iter().find(|x| x.url == "https://app.clickup.com").unwrap();
-        assert_eq!(clickup.folder, "工作");
+        let clickup = b
+            .iter()
+            .find(|x| x.url == "https://app.clickup.com")
+            .unwrap();
+        assert_eq!(clickup.folder, "Work");
         let github = b.iter().find(|x| x.url == "https://github.com").unwrap();
         assert_eq!(github.folder, "");
         let blog = b.iter().find(|x| x.url == "https://blog.example").unwrap();
-        assert_eq!(blog.folder, "其他書籤");
+        assert_eq!(blog.folder, "Other Bookmarks");
     }
 
     #[test]

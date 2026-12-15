@@ -5,9 +5,12 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    ClientToScreen, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -15,28 +18,34 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorPos, GetMenuItemCount,
-    GetWindowThreadProcessId, SendMessageW, SetForegroundWindow, SetMenuItemInfoW, TrackPopupMenuEx, HMENU, MENUITEMINFOW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WM_COPYDATA,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorPos,
+    GetMenuItemCount, GetWindowThreadProcessId, SendMessageW, SetForegroundWindow,
+    SetMenuItemInfoW, TrackPopupMenuEx, HMENU, MENUITEMINFOW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WM_COPYDATA,
 };
 
 /// A hidden window class/title used to find a running instance. Also the WM_COPYDATA tag.
-const SINGLETON_CLASS: PCWSTR = windows::core::w!("LiteBrowser_Singleton");
+const SINGLETON_CLASS: PCWSTR = windows::core::w!("Tachyon_Singleton");
 pub const WM_COPYDATA_OPEN_URL: usize = 0x4C42; // 'LB'
 
-/// Decrypts a DPAPI blob (CryptUnprotectData) for the current user. Used only for LiteBrowser's
+/// Decrypts a DPAPI blob (CryptUnprotectData) for the current user. Used only for Tachyon's
 /// own WebView2 key, to write imported passwords into our own store and show its saved ones.
 pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
     unsafe {
-        let input = CRYPT_INTEGER_BLOB { cbData: blob.len() as u32, pbData: blob.as_ptr() as *mut u8 };
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: blob.len() as u32,
+            pbData: blob.as_ptr() as *mut u8,
+        };
         let mut output = CRYPT_INTEGER_BLOB::default();
         CryptUnprotectData(&input, None, None, None, None, 0, &mut output).ok()?;
         if output.pbData.is_null() {
             return None;
         }
         let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(output.pbData as *mut _)));
+        let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+            output.pbData as *mut _,
+        )));
         Some(data)
     }
 }
@@ -48,9 +57,14 @@ pub struct SystemMemory {
 
 pub fn system_memory() -> SystemMemory {
     unsafe {
-        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         if GlobalMemoryStatusEx(&mut status).is_ok() {
-            SystemMemory { free_bytes: status.ullAvailPhys }
+            SystemMemory {
+                free_bytes: status.ullAvailPhys,
+            }
         } else {
             SystemMemory::default()
         }
@@ -60,9 +74,9 @@ pub fn system_memory() -> SystemMemory {
 // ---------------------------------------------------------------------------------------------
 // Default browser
 
-/// ProgID that http/https links point at once the user picks LiteBrowser.
-const URL_PROGID: &str = "LiteBrowserURL";
-const CLIENT_KEY: &str = r"Software\Clients\StartMenuInternet\LiteBrowser";
+/// ProgID that http/https links point at once the user picks Tachyon.
+const URL_PROGID: &str = "TachyonURL";
+const CLIENT_KEY: &str = r"Software\Clients\StartMenuInternet\Tachyon";
 
 fn set_reg_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
     use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
@@ -78,10 +92,11 @@ fn set_reg_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
             (data.len() * 2) as u32,
         )
     };
-    err.ok().map_err(|e| format!(r"HKCU\{subkey}: {}", e.message()))
+    err.ok()
+        .map_err(|e| format!(r"HKCU\{subkey}: {}", e.message()))
 }
 
-/// Lists LiteBrowser among the browsers in Windows' Default apps (per user, no admin rights) and
+/// Lists Tachyon among the browsers in Windows' Default apps (per user, no admin rights) and
 /// opens its page there. Since Windows 8 only the user may change the default browser, so this
 /// is as far as an app can go. Rewritten on every call: a portable exe may have moved.
 pub fn make_default_browser(exe: &std::path::Path) -> Result<(), String> {
@@ -91,33 +106,47 @@ pub fn make_default_browser(exe: &std::path::Path) -> Result<(), String> {
     let caps = format!(r"{CLIENT_KEY}\Capabilities");
     let progid = format!(r"Software\Classes\{URL_PROGID}");
     for (key, name, value) in [
-        (progid.as_str(), "", "LiteBrowser URL"),
+        (progid.as_str(), "", "Tachyon URL"),
         (progid.as_str(), "URL Protocol", ""),
         (&format!(r"{progid}\DefaultIcon"), "", &icon),
         (&format!(r"{progid}\shell\open\command"), "", &open),
-        (CLIENT_KEY, "", "LiteBrowser"),
+        (CLIENT_KEY, "", "Tachyon"),
         (&format!(r"{CLIENT_KEY}\DefaultIcon"), "", &icon),
-        (&format!(r"{CLIENT_KEY}\shell\open\command"), "", &format!("\"{exe}\"")),
-        (&caps, "ApplicationName", "LiteBrowser"),
-        (&caps, "ApplicationDescription", "給記憶體很少的電腦用的輕量瀏覽器"),
+        (
+            &format!(r"{CLIENT_KEY}\shell\open\command"),
+            "",
+            &format!("\"{exe}\""),
+        ),
+        (&caps, "ApplicationName", "Tachyon"),
+        (
+            &caps,
+            "ApplicationDescription",
+            "Fast, lightweight, customizable Rust browser",
+        ),
         (&caps, "ApplicationIcon", &icon),
         (&format!(r"{caps}\URLAssociations"), "http", URL_PROGID),
         (&format!(r"{caps}\URLAssociations"), "https", URL_PROGID),
-        (&format!(r"{caps}\StartMenu"), "StartMenuInternet", "LiteBrowser"),
-        (r"Software\RegisteredApplications", "LiteBrowser", &caps),
+        (
+            &format!(r"{caps}\StartMenu"),
+            "StartMenuInternet",
+            "Tachyon",
+        ),
+        (r"Software\RegisteredApplications", "Tachyon", &caps),
     ] {
         set_reg_string(key, name, value)?;
     }
     unsafe {
-        use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        use windows::Win32::UI::Shell::{
+            SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+        };
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
-        // Windows 11 opens LiteBrowser's own page; Windows 10 ignores the argument and shows the
+        // Windows 11 opens Tachyon's own page; Windows 10 ignores the argument and shows the
         // Default apps list, where the user picks the web browser.
         ShellExecuteW(
             None,
             &HSTRING::from("open"),
-            &HSTRING::from("ms-settings:defaultapps?registeredAppUser=LiteBrowser"),
+            &HSTRING::from("ms-settings:defaultapps?registeredAppUser=Tachyon"),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
@@ -128,7 +157,9 @@ pub fn make_default_browser(exe: &std::path::Path) -> Result<(), String> {
 
 /// A REG_SZ or REG_DWORD value as text; empty when it is missing.
 fn reg_value(root: windows::Win32::System::Registry::HKEY, subkey: &str, name: &str) -> String {
-    use windows::Win32::System::Registry::{RegGetValueW, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
     let mut buf = [0u16; 128];
     let mut len = std::mem::size_of_val(&buf) as u32;
     let mut kind = REG_VALUE_TYPE::default();
@@ -152,7 +183,7 @@ fn reg_value(root: windows::Win32::System::Registry::HKEY, subkey: &str, name: &
     }
 }
 
-/// Whether the user picked LiteBrowser for https links.
+/// Whether the user picked Tachyon for https links.
 pub fn is_default_browser() -> bool {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
     let key = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice";
@@ -170,7 +201,11 @@ pub fn os_version() -> String {
     if build.parse::<u32>().is_ok_and(|b| b >= 22000) {
         product = product.replacen("Windows 10", "Windows 11", 1);
     }
-    format!("{product} {}, build {build}.{}", get("DisplayVersion"), get("UBR"))
+    format!(
+        "{product} {}, build {build}.{}",
+        get("DisplayVersion"),
+        get("UBR")
+    )
 }
 
 /// Holds the single-instance mutex for the process lifetime.
@@ -190,7 +225,7 @@ impl Drop for SingleInstance {
 /// returns `Err(())` after handing it `url_to_open` (so clicking a link opens a tab there).
 pub fn acquire_single_instance(url_to_open: Option<&str>) -> Result<SingleInstance, ()> {
     unsafe {
-        let name = HSTRING::from("Local\\LiteBrowser_SingleInstance");
+        let name = HSTRING::from("Local\\Tachyon_SingleInstance");
         let handle = match CreateMutexW(None, true, &name) {
             Ok(h) => h,
             Err(_) => return Err(()), // treat as "cannot be sure" → let caller decide (it starts normally)
@@ -207,7 +242,9 @@ pub fn acquire_single_instance(url_to_open: Option<&str>) -> Result<SingleInstan
 
 fn send_to_existing(url: Option<&str>) {
     unsafe {
-        let Ok(hwnd) = FindWindowW(SINGLETON_CLASS, PCWSTR::null()) else { return };
+        let Ok(hwnd) = FindWindowW(SINGLETON_CLASS, PCWSTR::null()) else {
+            return;
+        };
         if hwnd.0.is_null() {
             return;
         }
@@ -216,14 +253,19 @@ fn send_to_existing(url: Option<&str>) {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let _ = AllowSetForegroundWindow(pid);
-        // Sent without a URL too: starting LiteBrowser again brings the running one up.
+        // Sent without a URL too: starting Tachyon again brings the running one up.
         let bytes = url.unwrap_or("").as_bytes();
         let cds = COPYDATASTRUCT {
             dwData: WM_COPYDATA_OPEN_URL,
             cbData: bytes.len() as u32,
             lpData: bytes.as_ptr() as *mut _,
         };
-        SendMessageW(hwnd, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&cds as *const _ as isize)));
+        SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const _ as isize)),
+        );
     }
 }
 
@@ -239,17 +281,39 @@ pub struct MenuIcon {
 
 #[derive(Clone, Debug)]
 pub enum MenuItem {
-    Entry { id: u32, label: String, checked: bool, enabled: bool, icon: Option<MenuIcon> },
+    Entry {
+        id: u32,
+        label: String,
+        checked: bool,
+        enabled: bool,
+        icon: Option<MenuIcon>,
+    },
     Separator,
-    Submenu { label: String, items: Vec<MenuItem>, icon: Option<MenuIcon> },
+    Submenu {
+        label: String,
+        items: Vec<MenuItem>,
+        icon: Option<MenuIcon>,
+    },
 }
 
 impl MenuItem {
     pub fn entry(id: u32, label: impl Into<String>) -> Self {
-        MenuItem::Entry { id, label: label.into(), checked: false, enabled: true, icon: None }
+        MenuItem::Entry {
+            id,
+            label: label.into(),
+            checked: false,
+            enabled: true,
+            icon: None,
+        }
     }
     pub fn disabled(label: impl Into<String>) -> Self {
-        MenuItem::Entry { id: 0, label: label.into(), checked: false, enabled: false, icon: None }
+        MenuItem::Entry {
+            id: 0,
+            label: label.into(),
+            checked: false,
+            enabled: false,
+            icon: None,
+        }
     }
     pub fn with_icon(mut self, new: Option<MenuIcon>) -> Self {
         if let MenuItem::Entry { icon, .. } | MenuItem::Submenu { icon, .. } = &mut self {
@@ -273,9 +337,16 @@ pub fn set_dark_menus(dark: bool) {
         return;
     }
     unsafe {
-        let Ok(uxtheme) = LoadLibraryW(windows::core::w!("uxtheme.dll")) else { return };
+        let Ok(uxtheme) = LoadLibraryW(windows::core::w!("uxtheme.dll")) else {
+            return;
+        };
         // Ordinals travel in the name pointer's address, like MAKEINTRESOURCE.
-        let ordinal = |n: usize| GetProcAddress(uxtheme, windows::core::PCSTR(std::ptr::without_provenance(n)));
+        let ordinal = |n: usize| {
+            GetProcAddress(
+                uxtheme,
+                windows::core::PCSTR(std::ptr::without_provenance(n)),
+            )
+        };
         if let (Some(set_mode), Some(flush)) = (ordinal(135), ordinal(136)) {
             let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
             let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
@@ -302,11 +373,21 @@ pub fn popup_menu(items: &[MenuItem]) -> u32 {
 /// its top-right corner for Chrome's main menu below the ⋮ button, by its top-left corner for a
 /// bookmarks-bar folder.
 pub fn popup_menu_below(items: &[MenuItem], x: i32, y: i32, right_aligned: bool) -> u32 {
-    let Some(owner) = OWNER.with(|o| *o.borrow()) else { return 0 };
+    let Some(owner) = OWNER.with(|o| *o.borrow()) else {
+        return 0;
+    };
     let mut pt = POINT { x, y };
     let _ = unsafe { ClientToScreen(owner, &mut pt) };
-    let align = if right_aligned { TPM_RIGHTALIGN } else { TPM_LEFTALIGN };
-    track_menu(items, pt, TPM_RETURNCMD | TPM_RIGHTBUTTON | align | TPM_TOPALIGN)
+    let align = if right_aligned {
+        TPM_RIGHTALIGN
+    } else {
+        TPM_LEFTALIGN
+    };
+    track_menu(
+        items,
+        pt,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | align | TPM_TOPALIGN,
+    )
 }
 
 /// Whether Ctrl is held, as of the last input this thread took: right after a menu returns, the
@@ -319,7 +400,9 @@ fn track_menu(items: &[MenuItem], pt: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> u
     let owner = OWNER.with(|o| *o.borrow());
     let Some(owner) = owner else { return 0 };
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        let Ok(menu) = CreatePopupMenu() else {
+            return 0;
+        };
         // A menu does not own its items' bitmaps; they are freed once it is gone.
         let mut bitmaps = Vec::new();
         for item in items {
@@ -340,10 +423,14 @@ fn track_menu(items: &[MenuItem], pt: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> u
 
 /// Shows a "choose a CSV" dialog and returns the picked path.
 pub fn open_csv_dialog(owner: HWND) -> Option<PathBuf> {
-    use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OPENFILENAMEW};
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OPENFILENAMEW,
+    };
     unsafe {
         // Double-null-terminated filter: "label\0pattern\0...\0\0".
-        let mut filter: Vec<u16> = "CSV 檔 (*.csv)\0*.csv\0所有檔案 (*.*)\0*.*\0\0".encode_utf16().collect();
+        let mut filter: Vec<u16> = "CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
         let mut buffer = [0u16; 1024];
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -369,7 +456,9 @@ pub fn open_csv_dialog(owner: HWND) -> Option<PathBuf> {
 /// Puts a password on the clipboard, kept out of Windows' clipboard history (Win+V) and cloud
 /// clipboard sync, as password managers do: it would otherwise sit there in plain text for days.
 pub fn copy_secret_to_clipboard(owner: HWND, text: &str) -> bool {
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+    };
     const CF_UNICODETEXT: u32 = 13;
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
@@ -377,7 +466,9 @@ pub fn copy_secret_to_clipboard(owner: HWND, text: &str) -> bool {
         if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
-        let exclude = RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let exclude = RegisterClipboardFormatW(windows::core::w!(
+            "ExcludeClipboardContentFromMonitorProcessing"
+        ));
         let ok = EmptyClipboard().is_ok()
             && exclude != 0
             && set_clipboard_bytes(exclude, &[0u8; 4])
@@ -396,7 +487,9 @@ unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
     use windows::Win32::Foundation::GlobalFree;
     use windows::Win32::System::DataExchange::SetClipboardData;
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
+    let Ok(block) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+        return false;
+    };
     let dst = GlobalLock(block);
     if dst.is_null() {
         let _ = GlobalFree(Some(block));
@@ -431,7 +524,9 @@ pub fn create_singleton_window(on_url: impl Fn(String) + 'static) {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, RegisterClassW, HMENU, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
         };
-        let hinstance = GetModuleHandleW(PCWSTR::null()).map(|h| h.into()).unwrap_or_default();
+        let hinstance = GetModuleHandleW(PCWSTR::null())
+            .map(|h| h.into())
+            .unwrap_or_default();
         let class = WNDCLASSW {
             lpfnWndProc: Some(singleton_proc),
             hInstance: hinstance,
@@ -475,7 +570,9 @@ unsafe extern "system" fn singleton_proc(
                 let bytes = if cds.lpData.is_null() || cds.cbData == 0 {
                     &[][..]
                 } else {
-                    unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) }
+                    unsafe {
+                        std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+                    }
                 };
                 if let Ok(url) = std::str::from_utf8(bytes) {
                     let url = url.to_string();
@@ -507,7 +604,13 @@ unsafe fn append(menu: HMENU, item: &MenuItem, bitmaps: &mut Vec<HBITMAP>) {
         MenuItem::Separator => {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
-        MenuItem::Entry { id, label, checked, enabled, icon } => {
+        MenuItem::Entry {
+            id,
+            label,
+            checked,
+            enabled,
+            icon,
+        } => {
             let mut flags = MF_STRING;
             if *checked {
                 flags |= MF_CHECKED;
@@ -534,7 +637,9 @@ unsafe fn append(menu: HMENU, item: &MenuItem, bitmaps: &mut Vec<HBITMAP>) {
 
 unsafe fn set_last_icon(menu: HMENU, icon: Option<&MenuIcon>, bitmaps: &mut Vec<HBITMAP>) {
     let Some(icon) = icon else { return };
-    let Some(bitmap) = icon_bitmap(icon) else { return };
+    let Some(bitmap) = icon_bitmap(icon) else {
+        return;
+    };
     let info = MENUITEMINFOW {
         cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
         fMask: MIIM_BITMAP,
@@ -570,7 +675,12 @@ unsafe fn icon_bitmap(icon: &MenuIcon) -> Option<HBITMAP> {
         return None;
     }
     let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, icon.rgba.len());
-    for (bgra, rgba) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(icon.rgba.as_chunks::<4>().0) {
+    for (bgra, rgba) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(icon.rgba.as_chunks::<4>().0)
+    {
         *bgra = [rgba[2], rgba[1], rgba[0], rgba[3]];
     }
     Some(bitmap)

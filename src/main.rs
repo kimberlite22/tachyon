@@ -14,6 +14,7 @@ mod paths;
 mod shortcuts;
 mod storage;
 mod tabs;
+mod theme;
 mod update;
 mod url_input;
 
@@ -39,6 +40,6 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("LiteBrowser runs on Windows only (it embeds Microsoft Edge WebView2).");
+    eprintln!("Tachyon runs on Windows only (it embeds Microsoft Edge WebView2).");
     std::process::exit(1);
 }

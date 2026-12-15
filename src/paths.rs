@@ -1,10 +1,10 @@
-//! Where LiteBrowser keeps its files.
+//! Where Tachyon keeps its files.
 //!
 //! Lookup order for the data directory:
-//! 1. `LITEBROWSER_DATA` environment variable
+//! 1. `TACHYON_DATA` environment variable
 //! 2. `<exe dir>\data` when `<exe dir>\portable.txt` or `<exe dir>\data` exists (portable mode)
-//! 3. `%LOCALAPPDATA%\LiteBrowser`
-//! 4. `.\LiteBrowserData` as a last resort
+//! 3. `%LOCALAPPDATA%\Tachyon`
+//! 4. `.\TachyonData` as a last resort
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +25,12 @@ impl Paths {
     pub fn config(&self) -> PathBuf {
         self.root.join("config.toml")
     }
+    pub fn theme(&self) -> PathBuf {
+        self.root.join("theme.toml")
+    }
+    pub fn user_css(&self) -> PathBuf {
+        self.root.join("user.css")
+    }
     pub fn bookmarks(&self) -> PathBuf {
         self.root.join("bookmarks.json")
     }
@@ -44,8 +50,12 @@ impl Paths {
     pub fn mcp_url(&self) -> PathBuf {
         self.root.join("mcp-url.txt")
     }
+    /// Where the active Chromium CDP port is written for local tools.
+    pub fn cdp_port(&self) -> PathBuf {
+        self.root.join("cdp-port.txt")
+    }
     pub fn log(&self) -> PathBuf {
-        self.root.join("litebrowser.log")
+        self.root.join("tachyon.log")
     }
     pub fn extensions_dir(&self) -> PathBuf {
         self.root.join("extensions")
@@ -57,19 +67,22 @@ impl Paths {
 }
 
 fn data_root() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LITEBROWSER_DATA").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("TACHYON_DATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
         let data = exe_dir.join("data");
         if exe_dir.join("portable.txt").exists() || data.is_dir() {
             return data;
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return PathBuf::from(local).join("LiteBrowser");
+        return PathBuf::from(local).join("Tachyon");
     }
-    PathBuf::from("LiteBrowserData")
+    PathBuf::from("TachyonData")
 }
 
 /// Writes `contents` to `path` via a temp file + rename so a crash never leaves a half-written file.

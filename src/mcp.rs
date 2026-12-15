@@ -19,6 +19,7 @@ pub enum Call {
     ListTabs,
     NewTab { url: Option<String>, activate: bool },
     CloseTab { tab: u64 },
+    CloseAgentTabs,
     ActivateTab { tab: u64 },
     Navigate { tab: Option<u64>, url: String },
     Back { tab: Option<u64> },
@@ -28,12 +29,13 @@ pub enum Call {
     PageHtml { tab: Option<u64> },
     ExecuteJs { tab: Option<u64>, script: String },
     Screenshot { tab: Option<u64> },
+    CdpInfo,
 }
 
 /// Runs a [`Call`] and returns its result, or a message explaining why it could not run.
 pub type Dispatcher = Arc<dyn Fn(Call) -> Result<Value, String> + Send + Sync>;
 
-pub const SERVER_NAME: &str = "litebrowser";
+pub const SERVER_NAME: &str = "tachyon";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
 /// Starts the server on `addr` (port 0 picks a free one) and returns the address it actually bound.
@@ -63,7 +65,44 @@ fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
         let _ = write_response(&mut out, 400, "application/json", b"{}");
         return;
     };
-    if request.path.trim_end_matches('/') != format!("/mcp/{token}") {
+    let clean_path = request.path.trim_end_matches('/');
+    if clean_path == "/health" {
+        let body = serde_json::to_vec(&json!({ "ok": true, "browser": "tachyon" }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        let _ = write_response(&mut out, 200, "application/json", &body);
+        return;
+    }
+    if clean_path == format!("/api/{token}/cdp") {
+        let body = match dispatch(Call::CdpInfo) {
+            Ok(v) => serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()),
+            Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+        };
+        let _ = write_response(&mut out, 200, "application/json", &body);
+        return;
+    }
+    if clean_path == format!("/api/{token}/open") && request.method == "POST" {
+        let v = serde_json::from_str::<Value>(&request.body).unwrap_or_else(|_| json!({}));
+        let url = v.get("url").and_then(Value::as_str).map(str::to_string);
+        let activate = v.get("activate").and_then(Value::as_bool).unwrap_or(false);
+        let body = match dispatch(Call::NewTab { url, activate }) {
+            Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+            Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+        };
+        let _ = write_response(&mut out, 200, "application/json", &body);
+        return;
+    }
+    if clean_path == format!("/api/{token}/close-agent") && request.method == "POST" {
+        let body = match dispatch(Call::CloseAgentTabs) {
+            Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+            Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+        };
+        let _ = write_response(&mut out, 200, "application/json", &body);
+        return;
+    }
+    if clean_path != format!("/mcp/{token}") {
         let _ = write_response(&mut out, 404, "text/plain", b"not found");
         return;
     }
@@ -74,7 +113,11 @@ fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
     }
     let response = match serde_json::from_str::<Value>(&request.body) {
         Ok(message) => handle_message(&message, dispatch),
-        Err(e) => Some(error_response(Value::Null, -32700, &format!("parse error: {e}"))),
+        Err(e) => Some(error_response(
+            Value::Null,
+            -32700,
+            &format!("parse error: {e}"),
+        )),
     };
     match response {
         // Notifications get no body, just an acknowledgement.
@@ -121,10 +164,19 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
     if !body.is_empty() {
         reader.read_exact(&mut body).ok()?;
     }
-    Some(Request { method, path, body: String::from_utf8_lossy(&body).into_owned() })
+    Some(Request {
+        method,
+        path,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
 }
 
-fn write_response(out: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+fn write_response(
+    out: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -145,7 +197,10 @@ fn write_response(out: &mut TcpStream, status: u16, content_type: &str, body: &[
 /// Handles one JSON-RPC message. Returns `None` for notifications (no reply expected).
 pub fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
     let id = message.get("id").cloned().unwrap_or(Value::Null);
-    let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+    let method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let params = message.get("params").cloned().unwrap_or(json!({}));
     let is_notification = message.get("id").is_none();
 
@@ -185,7 +240,10 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 /// Runs a `tools/call`. Tool failures are reported as `isError` results, not JSON-RPC errors,
 /// so the model sees the message and can adjust.
 fn call_tool(params: &Value, dispatch: &Dispatcher) -> Result<Value, (i64, String)> {
-    let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     let tab = args.get("tab_id").and_then(Value::as_u64);
     let text_arg = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
@@ -194,12 +252,16 @@ fn call_tool(params: &Value, dispatch: &Dispatcher) -> Result<Value, (i64, Strin
         "list_tabs" => Call::ListTabs,
         "new_tab" => Call::NewTab {
             url: text_arg("url"),
-            activate: args.get("activate").and_then(Value::as_bool).unwrap_or(true),
+            activate: args
+                .get("activate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "close_tab" => match tab {
             Some(tab) => Call::CloseTab { tab },
             None => return Ok(tool_error("close_tab needs tab_id")),
         },
+        "close_agent_tabs" => Call::CloseAgentTabs,
         "activate_tab" => match tab {
             Some(tab) => Call::ActivateTab { tab },
             None => return Ok(tool_error("activate_tab needs tab_id")),
@@ -224,7 +286,10 @@ fn call_tool(params: &Value, dispatch: &Dispatcher) -> Result<Value, (i64, Strin
     let is_screenshot = matches!(call, Call::Screenshot { .. });
     Ok(match dispatch(call) {
         Ok(value) if is_screenshot => {
-            let data = value.get("png_base64").and_then(Value::as_str).unwrap_or_default();
+            let data = value
+                .get("png_base64")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             json!({ "content": [{ "type": "image", "data": data, "mimeType": "image/png" }] })
         }
         Ok(value) => {
@@ -245,7 +310,11 @@ fn tool_error(message: &str) -> Value {
 pub fn tool_definitions() -> Vec<Value> {
     let tab_id = json!({ "type": "integer", "description": "Tab id from list_tabs; the active tab when omitted" });
     let no_args = |name: &str, description: &str, with_tab: bool| {
-        let properties = if with_tab { json!({ "tab_id": tab_id }) } else { json!({}) };
+        let properties = if with_tab {
+            json!({ "tab_id": tab_id })
+        } else {
+            json!({})
+        };
         json!({
             "name": name,
             "description": description,
@@ -256,12 +325,12 @@ pub fn tool_definitions() -> Vec<Value> {
         no_args("list_tabs", "List the open tabs with their id, title, URL and which one is active.", false),
         json!({
             "name": "new_tab",
-            "description": "Open a new tab, optionally at a URL.",
+            "description": "Open a new visible Agent-marked tab, optionally at a URL (background by default so it never steals focus).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "URL to open; a blank tab when omitted" },
-                    "activate": { "type": "boolean", "description": "Switch to the new tab (default true)" },
+                    "activate": { "type": "boolean", "description": "Switch to the new tab (default false)" },
                 },
             },
         }),
@@ -270,6 +339,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "Close a tab by id.",
             "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
         }),
+        no_args("close_agent_tabs", "Close every tab opened by an agent.", false),
         json!({
             "name": "activate_tab",
             "description": "Bring a tab to the foreground by id.",
@@ -380,8 +450,15 @@ mod tests {
                 _ => json!({}),
             };
             let reply = handle_message(&call(name, args), &dispatch).unwrap();
-            assert!(reply.get("error").is_none(), "{name} returned a JSON-RPC error: {reply}");
-            assert_ne!(reply["result"]["isError"], json!(true), "{name} failed: {reply}");
+            assert!(
+                reply.get("error").is_none(),
+                "{name} returned a JSON-RPC error: {reply}"
+            );
+            assert_ne!(
+                reply["result"]["isError"],
+                json!(true),
+                "{name} failed: {reply}"
+            );
         }
         assert_eq!(seen.lock().unwrap().len(), tools.len());
     }
@@ -389,11 +466,32 @@ mod tests {
     #[test]
     fn arguments_reach_the_dispatcher() {
         let (dispatch, seen) = recorder();
-        handle_message(&call("navigate", json!({ "url": "https://a.com", "tab_id": 2 })), &dispatch);
-        handle_message(&call("new_tab", json!({ "url": "https://b.com", "activate": false })), &dispatch);
+        handle_message(
+            &call("navigate", json!({ "url": "https://a.com", "tab_id": 2 })),
+            &dispatch,
+        );
+        handle_message(
+            &call(
+                "new_tab",
+                json!({ "url": "https://b.com", "activate": false }),
+            ),
+            &dispatch,
+        );
         let seen = seen.lock().unwrap();
-        assert_eq!(seen[0], Call::Navigate { tab: Some(2), url: "https://a.com".into() });
-        assert_eq!(seen[1], Call::NewTab { url: Some("https://b.com".into()), activate: false });
+        assert_eq!(
+            seen[0],
+            Call::Navigate {
+                tab: Some(2),
+                url: "https://a.com".into()
+            }
+        );
+        assert_eq!(
+            seen[1],
+            Call::NewTab {
+                url: Some("https://b.com".into()),
+                activate: false
+            }
+        );
     }
 
     #[test]
@@ -401,8 +499,14 @@ mod tests {
         let (dispatch, seen) = recorder();
         let reply = handle_message(&call("navigate", json!({})), &dispatch).unwrap();
         assert_eq!(reply["result"]["isError"], json!(true));
-        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("url"));
-        assert!(seen.lock().unwrap().is_empty(), "nothing should reach the browser");
+        assert!(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("url"));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "nothing should reach the browser"
+        );
     }
 
     #[test]
@@ -430,7 +534,10 @@ mod tests {
     fn unknown_methods_and_tools_are_rejected() {
         let (dispatch, _) = recorder();
         let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "nope" });
-        assert_eq!(handle_message(&msg, &dispatch).unwrap()["error"]["code"], -32601);
+        assert_eq!(
+            handle_message(&msg, &dispatch).unwrap()["error"]["code"],
+            -32601
+        );
         let reply = handle_message(&call("fly", json!({})), &dispatch).unwrap();
         assert_eq!(reply["error"]["code"], -32602);
     }

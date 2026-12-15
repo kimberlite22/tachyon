@@ -20,7 +20,11 @@ pub struct FaviconCache {
 impl FaviconCache {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        Self { dir, by_host: HashMap::new(), missing: HashMap::new() }
+        Self {
+            dir,
+            by_host: HashMap::new(),
+            missing: HashMap::new(),
+        }
     }
 
     fn file(&self, host: &str) -> PathBuf {
@@ -42,7 +46,10 @@ impl FaviconCache {
         if self.missing.contains_key(&host) {
             return None;
         }
-        match std::fs::read(self.file(&host)).ok().and_then(|bytes| decode_png(&bytes)) {
+        match std::fs::read(self.file(&host))
+            .ok()
+            .and_then(|bytes| decode_png(&bytes))
+        {
             Some(img) => {
                 self.by_host.insert(host, img.clone());
                 Some(img)
@@ -69,8 +76,11 @@ impl FaviconCache {
     pub fn import(&mut self, icons: &[(String, Vec<u8>)], hosts: &HashSet<String>) -> usize {
         let mut added = 0;
         for (url, bytes) in icons {
-            let Some(host) = url_input::host_of(url) else { continue };
-            if hosts.contains(&host) && self.get(url).is_none() && self.store(url, bytes).is_some() {
+            let Some(host) = url_input::host_of(url) else {
+                continue;
+            };
+            if hosts.contains(&host) && self.get(url).is_none() && self.store(url, bytes).is_some()
+            {
                 added += 1;
             }
         }
@@ -94,8 +104,18 @@ pub fn decode_png(bytes: &[u8]) -> Option<Image> {
     let src = &buf[..info.buffer_size()];
     let rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => src.to_vec(),
-        png::ColorType::Rgb => src.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => src.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Rgb => src
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => src
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
         png::ColorType::Grayscale => src.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::Indexed => return None, // next_frame expands palettes only with a transform
     };
@@ -113,9 +133,22 @@ pub fn menu_icon(image: &Image, px: u32) -> Option<MenuIcon> {
     let src = Pixmap::from_vec(src.as_bytes().to_vec(), IntSize::from_wh(w, h)?)?;
     let mut out = Pixmap::new(px, px)?;
     let scale = px as f32 / w.max(h) as f32;
-    let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() };
-    out.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(scale, scale), None);
-    Some(MenuIcon { size: px, rgba: out.take() })
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bicubic,
+        ..PixmapPaint::default()
+    };
+    out.draw_pixmap(
+        0,
+        0,
+        src.as_ref(),
+        &paint,
+        Transform::from_scale(scale, scale),
+        None,
+    );
+    Some(MenuIcon {
+        size: px,
+        rgba: out.take(),
+    })
 }
 
 /// One of the UI's outline glyphs (a path in a 24×24 box, like `Icons` in app.slint) drawn `px`
@@ -127,7 +160,10 @@ pub fn menu_glyph(path: &str, px: u32) -> Option<MenuIcon> {
     let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
     let mut pixmap = Pixmap::new(px, px)?;
     resvg::render(&tree, Transform::default(), &mut pixmap.as_mut());
-    Some(MenuIcon { size: px, rgba: pixmap.take() })
+    Some(MenuIcon {
+        size: px,
+        rgba: pixmap.take(),
+    })
 }
 
 #[cfg(test)]
@@ -139,14 +175,16 @@ mod tests {
         let mut encoder = png::Encoder::new(&mut out, size, size);
         encoder.set_color(png::ColorType::Rgba);
         let mut writer = encoder.write_header().unwrap();
-        writer.write_image_data(&vec![255; (size * size * 4) as usize]).unwrap();
+        writer
+            .write_image_data(&vec![255; (size * size * 4) as usize])
+            .unwrap();
         writer.finish().unwrap();
         out
     }
 
     #[test]
     fn import_takes_the_best_drawable_icon_per_bookmarked_host() {
-        let dir = std::env::temp_dir().join(format!("litebrowser-favicon-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tachyon-favicon-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut cache = FaviconCache::new(dir.clone());
         cache.store("https://visited.example/", &png(8));
@@ -161,8 +199,11 @@ mod tests {
         ];
         assert_eq!(cache.import(&icons, &hosts), 1);
         assert_eq!(cache.get("https://a.example/x").unwrap().size().width, 32);
-        // An icon LiteBrowser fetched itself is newer than anything in another browser's cache.
-        assert_eq!(cache.get("https://visited.example/").unwrap().size().width, 8);
+        // An icon Tachyon fetched itself is newer than anything in another browser's cache.
+        assert_eq!(
+            cache.get("https://visited.example/").unwrap().size().width,
+            8
+        );
         assert!(cache.get("https://not-bookmarked.example/").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

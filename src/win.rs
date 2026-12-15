@@ -7,18 +7,20 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::GetUpdateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState, VK_CAPITAL, VK_CONTROL, VK_MENU,
+    GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
+    VK_CAPITAL, VK_CONTROL, VK_MENU,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
-    WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_XBUTTONDOWN, WS_CLIPCHILDREN,
+    GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW,
+    SetWindowPos, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+    SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WA_INACTIVE,
+    WM_ACTIVATE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETICON,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_XBUTTONDOWN, WS_CLIPCHILDREN,
 };
-use windows::Win32::Graphics::Gdi::GetUpdateRect;
 
 use crate::logging::trace;
 
@@ -73,7 +75,15 @@ pub fn prepare_main_window(hwnd: HWND) {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         if style & WS_CLIPCHILDREN.0 as isize == 0 {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_CLIPCHILDREN.0 as isize);
-            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
         }
         let _ = SetWindowSubclass(hwnd, Some(subclass_proc), 1, 0);
     }
@@ -84,17 +94,27 @@ pub fn prepare_main_window(hwnd: HWND) {
 /// the window shows Windows' default application icon even though the .exe itself has one.
 fn set_window_icon(hwnd: HWND) {
     // MAKEINTRESOURCE(1): resource ids travel in the pointer's address, matching
-    // `1 ICON "icon.ico"` in assets/litebrowser.rc. It is an id, never dereferenced.
+    // `1 ICON "icon.ico"` in assets/tachyon.rc. It is an id, never dereferenced.
     const ICON_RESOURCE: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
     unsafe {
         let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
             .map(|h| h.into())
             .unwrap_or_default();
         for (which, size) in [(ICON_BIG, 32), (ICON_SMALL, 16)] {
-            if let Ok(icon) =
-                LoadImageW(Some(hinstance), ICON_RESOURCE, IMAGE_ICON, size, size, LR_DEFAULTSIZE | LR_SHARED)
-            {
-                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
+            if let Ok(icon) = LoadImageW(
+                Some(hinstance),
+                ICON_RESOURCE,
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTSIZE | LR_SHARED,
+            ) {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(which as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
             }
         }
     }
@@ -102,9 +122,16 @@ fn set_window_icon(hwnd: HWND) {
 
 /// Forces a full repaint of the window and its children.
 pub fn repaint_all(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW};
+    use windows::Win32::Graphics::Gdi::{
+        RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+    };
     unsafe {
-        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
     }
 }
 
@@ -181,7 +208,10 @@ unsafe extern "system" fn subclass_proc(
         // is the only word of it we get, and it comes while the button is still down.
         WM_PARENTNOTIFY => {
             let event = (wparam.0 & 0xFFFF) as u32;
-            if matches!(event, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN) {
+            if matches!(
+                event,
+                WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN
+            ) {
                 // The physical key, read now: Ctrl goes to the page's window in WebView2's process,
                 // so this thread's own key state need not have seen it.
                 let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -195,7 +225,11 @@ unsafe extern "system" fn subclass_proc(
         WM_ACTIVATE => unsafe {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 let focus = GetFocus();
-                PAGE_FOCUS.set(if IsChild(hwnd, focus).as_bool() { focus } else { HWND::default() });
+                PAGE_FOCUS.set(if IsChild(hwnd, focus).as_bool() {
+                    focus
+                } else {
+                    HWND::default()
+                });
             } else {
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                 restore_page_focus(hwnd);
@@ -203,7 +237,7 @@ unsafe extern "system" fn subclass_proc(
             }
         },
         // Slint's editing shortcuts only match lower-case letters, and with Caps Lock on winit
-        // reports Ctrl+V as "V", so copy/paste did nothing in every text field (with 注音, Caps
+        // reports Ctrl+V as "V", so copy/paste did nothing in every text field (with IME, Caps
         // Lock is how English gets typed). Hide the toggle while winit reads the key.
         WM_KEYDOWN | WM_KEYUP => unsafe {
             let down = |vk: u16| GetKeyState(vk as i32) < 0;
@@ -225,7 +259,9 @@ unsafe extern "system" fn subclass_proc(
         // A lone Alt (or F10) puts the window into the menu bar's keyboard mode. With no menu bar
         // nothing shows, and the next click only ends the mode: a tab could not be clicked or
         // dragged. Chrome never enters it. Alt+Space (lparam ' ') still opens the system menu.
-        WM_SYSCOMMAND if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU && lparam.0 == 0 => return LRESULT(0),
+        WM_SYSCOMMAND if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU && lparam.0 == 0 => {
+            return LRESULT(0)
+        }
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -266,7 +302,9 @@ pub fn window_state(hwnd: HWND) -> String {
 /// Restores the window if it is minimized and puts it in front. Only works while we may take the
 /// foreground, e.g. right after a second launch allowed it. Returns whether Windows let us.
 pub fn bring_to_front(hwnd: HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -281,7 +319,9 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
 /// pages that open the window themselves on the press were the only ones that got a background
 /// tab. The time limit keeps such a press on nothing from turning a later Enter on a link into one.
 pub fn page_background_click() -> bool {
-    PAGE_PRESS.get().is_some_and(|(background, at)| background && at.elapsed() < Duration::from_secs(2))
+    PAGE_PRESS
+        .get()
+        .is_some_and(|(background, at)| background && at.elapsed() < Duration::from_secs(2))
 }
 
 /// Moves keyboard focus from the web page back to the Slint window.
@@ -331,6 +371,13 @@ pub fn cursor_and_window_rect(hwnd: HWND) -> ((i32, i32), RECT) {
 pub fn shell_open(path: &std::path::Path) {
     let target = HSTRING::from(path.as_os_str());
     unsafe {
-        ShellExecuteW(None, &HSTRING::from("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        ShellExecuteW(
+            None,
+            &HSTRING::from("open"),
+            &target,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }

@@ -1,8 +1,8 @@
 [package]
-name = "lite-browser"
-version = "0.3.2"
+name = "tachyon"
+version = "0.1.0"
 edition = "2021"
-description = "Low-memory tabbed browser shell for Windows (Slint UI + WebView2)"
+description = "Tachyon: fast, lightweight, customizable Rust browser shell for Windows (Slint + WebView2)"
 license = "GPL-3.0-only"
 publish = false
 

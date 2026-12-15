@@ -2422,29 +2422,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
-name = "lite-browser"
-version = "0.3.2"
-dependencies = [
- "aes-gcm",
- "base64 0.22.1",
- "embed-resource",
- "getrandom 0.2.17",
- "png 0.17.16",
- "raw-window-handle",
- "resvg",
- "rusqlite",
- "serde",
- "serde_json",
- "slint",
- "slint-build",
- "toml",
- "webview2-com",
- "windows",
- "windows-core",
- "zip",
-]
-
-[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4223,6 +4200,29 @@ dependencies = [
  "libc",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "tachyon"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "embed-resource",
+ "getrandom 0.2.17",
+ "png 0.17.16",
+ "raw-window-handle",
+ "resvg",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "toml",
+ "webview2-com",
+ "windows",
+ "windows-core",
+ "zip",
 ]
 
 [[package]]

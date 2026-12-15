@@ -8,20 +8,26 @@ use std::path::Path;
 use super::ImportedLogin;
 
 pub fn read_logins_file(path: &Path) -> Result<Vec<ImportedLogin>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("無法讀取 {}：{e}", path.display()))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     parse(&text).map_err(|e| format!("{}：{e}", path.display()))
 }
 
 pub fn parse(text: &str) -> Result<Vec<ImportedLogin>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text); // UTF-8 BOM
     let mut rows = parse_rows(text).into_iter();
-    let header = rows.next().ok_or("CSV 檔是空的")?;
-    let lower: Vec<String> = header.iter().map(|h| h.trim().to_ascii_lowercase()).collect();
+    let header = rows.next().ok_or("CSV file is empty")?;
+    let lower: Vec<String> = header
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
     let find = |names: &[&str]| lower.iter().position(|h| names.contains(&h.as_str()));
 
-    let url_i = find(&["url", "login_uri", "origin", "website", "hostname"]).ok_or("找不到 url 欄位")?;
-    let user_i = find(&["username", "login_username", "user", "login"]).ok_or("找不到 username 欄位")?;
-    let pass_i = find(&["password", "login_password", "pass"]).ok_or("找不到 password 欄位")?;
+    let url_i =
+        find(&["url", "login_uri", "origin", "website", "hostname"]).ok_or("Missing url column")?;
+    let user_i =
+        find(&["username", "login_username", "user", "login"]).ok_or("Missing username column")?;
+    let pass_i = find(&["password", "login_password", "pass"]).ok_or("Missing password column")?;
 
     let mut out = Vec::new();
     for row in rows {
@@ -31,7 +37,11 @@ pub fn parse(text: &str) -> Result<Vec<ImportedLogin>, String> {
         if origin.trim().is_empty() || password.is_empty() {
             continue;
         }
-        out.push(ImportedLogin { origin: origin.trim().to_string(), username: get(user_i), password });
+        out.push(ImportedLogin {
+            origin: origin.trim().to_string(),
+            username: get(user_i),
+            password,
+        });
     }
     Ok(out)
 }
@@ -120,7 +130,10 @@ mod tests {
                       line two, with comma\"\r\n";
         let edge = "name,url,username,password,note\r\n\
                     stackoverflow.com,https://stackoverflow.com/users/login,edge-user,\"e-pw,4\"\"w\",\r\n";
-        for (csv, user, password) in [(chrome, "chrome-user", "c-pw,1\"x"), (edge, "edge-user", "e-pw,4\"w")] {
+        for (csv, user, password) in [
+            (chrome, "chrome-user", "c-pw,1\"x"),
+            (edge, "edge-user", "e-pw,4\"w"),
+        ] {
             let logins = parse(csv).unwrap();
             assert_eq!(logins.len(), 1);
             assert_eq!(logins[0].username, user);

@@ -1,5 +1,5 @@
 //! Tiny file logger. The release build has no console, so errors and panics go to
-//! `litebrowser.log` in the data directory.
+//! `tachyon.log` in the data directory.
 //!
 //! Every line carries the source file and line that wrote it. `log!` always writes; `debug!` and
 //! `trace!` only when the user raised the level in Settings, and skip formatting otherwise.
@@ -62,11 +62,23 @@ fn open(path: &Path) -> Option<Log> {
     let append = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if len <= MAX_LOG_BYTES {
-        return Some(Log { file: append(path).ok()?, path: path.to_path_buf(), len });
+        return Some(Log {
+            file: append(path).ok()?,
+            path: path.to_path_buf(),
+            len,
+        });
     }
     // Should the old copy be locked (open in an editor), start over rather than grow forever.
-    let file = if std::fs::rename(path, path.with_extension("old.log")).is_ok() { append(path) } else { File::create(path) };
-    Some(Log { file: file.ok()?, path: path.to_path_buf(), len: 0 })
+    let file = if std::fs::rename(path, path.with_extension("old.log")).is_ok() {
+        append(path)
+    } else {
+        File::create(path)
+    };
+    Some(Log {
+        file: file.ok()?,
+        path: path.to_path_buf(),
+        len: 0,
+    })
 }
 
 pub fn init(path: &Path) {
@@ -97,12 +109,17 @@ fn timestamp() -> String {
 
 #[cfg(not(windows))]
 fn timestamp() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
     format!("{}.{:03}", now.as_secs(), now.subsec_millis())
 }
 
 pub fn write_line(level: Level, file: &str, line: u32, msg: &str) {
-    let file = file.strip_prefix("src/").or_else(|| file.strip_prefix("src\\")).unwrap_or(file);
+    let file = file
+        .strip_prefix("src/")
+        .or_else(|| file.strip_prefix("src\\"))
+        .unwrap_or(file);
     let text = format!("[{}] {} {file}:{line} {msg}\n", timestamp(), level.tag());
     if cfg!(debug_assertions) {
         eprint!("{text}");
@@ -155,7 +172,11 @@ mod tests {
         set_level(Level::Info);
         assert!(!enabled(Level::Debug));
         assert_eq!(Level::from_name("trace"), Level::Trace);
-        assert_eq!(Level::from_name("nonsense"), Level::Info, "a typo in config.toml must not turn logging off");
+        assert_eq!(
+            Level::from_name("nonsense"),
+            Level::Info,
+            "a typo in config.toml must not turn logging off"
+        );
     }
 
     #[test]
@@ -163,10 +184,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lb-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("litebrowser.log");
+        let path = dir.join("tachyon.log");
         std::fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
         let log = open(&path).unwrap();
         assert_eq!(log.len, 0, "the new log starts empty");
-        assert_eq!(std::fs::metadata(dir.join("litebrowser.old.log")).unwrap().len(), MAX_LOG_BYTES + 1);
+        assert_eq!(
+            std::fs::metadata(dir.join("tachyon.old.log"))
+                .unwrap()
+                .len(),
+            MAX_LOG_BYTES + 1
+        );
     }
 }

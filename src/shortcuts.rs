@@ -24,6 +24,8 @@ pub enum Shortcut {
     ToggleDevtools,
     /// Ctrl+0: WebView2 zooms on Ctrl+± and the wheel by itself, but has no key back to 100 %.
     ResetZoom,
+    /// Ctrl+Alt+R: hot-reload theme.toml and user.css.
+    ReloadTheme,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -70,6 +72,7 @@ pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
             (VK_TAB, _) => Some(Shortcut::PrevTab),
             _ => None,
         },
+        (true, false, true) if key == Some('R') => Some(Shortcut::ReloadTheme),
         (false, false, true) if key == Some('D') => Some(Shortcut::FocusAddress),
         (false, false, false) if vk == VK_F6 => Some(Shortcut::FocusAddress),
         (false, false, false) if vk == VK_F11 => Some(Shortcut::ToggleFullScreen),
@@ -104,6 +107,7 @@ pub fn from_name(name: &str) -> Option<Shortcut> {
         "history" => Shortcut::ShowHistory,
         "downloads" => Shortcut::ShowDownloads,
         "reload" => Shortcut::Reload,
+        "reload-theme" => Shortcut::ReloadTheme,
         "fullscreen" => Shortcut::ToggleFullScreen,
         "exit-fullscreen" => Shortcut::ExitFullScreen,
         _ => {
@@ -117,58 +121,127 @@ pub fn from_name(name: &str) -> Option<Shortcut> {
 mod tests {
     use super::*;
 
-    const CTRL: Modifiers = Modifiers { ctrl: true, shift: false, alt: false };
-    const CTRL_SHIFT: Modifiers = Modifiers { ctrl: true, shift: true, alt: false };
+    const CTRL: Modifiers = Modifiers {
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    const CTRL_SHIFT: Modifiers = Modifiers {
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
 
     #[test]
     fn virtual_keys() {
         assert_eq!(from_virtual_key('T' as u32, CTRL), Some(Shortcut::NewTab));
-        assert_eq!(from_virtual_key('T' as u32, CTRL_SHIFT), Some(Shortcut::ReopenClosedTab));
-        assert_eq!(from_virtual_key('N' as u32, CTRL_SHIFT), Some(Shortcut::NewPrivateTab));
+        assert_eq!(
+            from_virtual_key('T' as u32, CTRL_SHIFT),
+            Some(Shortcut::ReopenClosedTab)
+        );
+        assert_eq!(
+            from_virtual_key('N' as u32, CTRL_SHIFT),
+            Some(Shortcut::NewPrivateTab)
+        );
         assert_eq!(from_name("new-private-tab"), Some(Shortcut::NewPrivateTab));
         assert_eq!(from_virtual_key(VK_TAB, CTRL), Some(Shortcut::NextTab));
-        assert_eq!(from_virtual_key(VK_TAB, CTRL_SHIFT), Some(Shortcut::PrevTab));
-        assert_eq!(from_virtual_key('3' as u32, CTRL), Some(Shortcut::SelectTab(2)));
+        assert_eq!(
+            from_virtual_key(VK_TAB, CTRL_SHIFT),
+            Some(Shortcut::PrevTab)
+        );
+        assert_eq!(
+            from_virtual_key('3' as u32, CTRL),
+            Some(Shortcut::SelectTab(2))
+        );
         assert_eq!(from_virtual_key('9' as u32, CTRL), Some(Shortcut::LastTab));
-        assert_eq!(from_virtual_key(VK_F6, Modifiers::default()), Some(Shortcut::FocusAddress));
-        assert_eq!(from_virtual_key('D' as u32, Modifiers { alt: true, ..Default::default() }), Some(Shortcut::FocusAddress));
+        assert_eq!(
+            from_virtual_key(VK_F6, Modifiers::default()),
+            Some(Shortcut::FocusAddress)
+        );
+        assert_eq!(
+            from_virtual_key(
+                'D' as u32,
+                Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }
+            ),
+            Some(Shortcut::FocusAddress)
+        );
     }
 
     #[test]
     fn devtools_keys_are_taken_from_the_page() {
         // Otherwise WebView2 opens its own floating window instead of the docked one.
-        assert_eq!(from_virtual_key(VK_F12, Modifiers::default()), Some(Shortcut::ToggleDevtools));
-        assert_eq!(from_virtual_key('I' as u32, CTRL_SHIFT), Some(Shortcut::ToggleDevtools));
-        assert_eq!(from_virtual_key('I' as u32, CTRL), None, "italic in editors");
+        assert_eq!(
+            from_virtual_key(VK_F12, Modifiers::default()),
+            Some(Shortcut::ToggleDevtools)
+        );
+        assert_eq!(
+            from_virtual_key('I' as u32, CTRL_SHIFT),
+            Some(Shortcut::ToggleDevtools)
+        );
+        assert_eq!(
+            from_virtual_key('I' as u32, CTRL),
+            None,
+            "italic in editors"
+        );
     }
 
     #[test]
     fn full_screen() {
         let none = Modifiers::default();
-        assert_eq!(from_virtual_key(VK_F11, none), Some(Shortcut::ToggleFullScreen));
+        assert_eq!(
+            from_virtual_key(VK_F11, none),
+            Some(Shortcut::ToggleFullScreen)
+        );
         assert_eq!(from_name("fullscreen"), Some(Shortcut::ToggleFullScreen));
 
         // Esc only becomes a shortcut while the browser is full screen.
         assert_eq!(from_virtual_key(VK_ESCAPE, none), None);
-        assert_eq!(from_virtual_key_in_fullscreen(VK_ESCAPE, none), Some(Shortcut::ExitFullScreen));
-        assert_eq!(from_virtual_key_in_fullscreen(VK_ESCAPE, CTRL_SHIFT), None, "the page keeps Ctrl+Shift+Esc");
+        assert_eq!(
+            from_virtual_key_in_fullscreen(VK_ESCAPE, none),
+            Some(Shortcut::ExitFullScreen)
+        );
+        assert_eq!(
+            from_virtual_key_in_fullscreen(VK_ESCAPE, CTRL_SHIFT),
+            None,
+            "the page keeps Ctrl+Shift+Esc"
+        );
         // Everything else works the same either way.
-        assert_eq!(from_virtual_key_in_fullscreen('T' as u32, CTRL), Some(Shortcut::NewTab));
+        assert_eq!(
+            from_virtual_key_in_fullscreen('T' as u32, CTRL),
+            Some(Shortcut::NewTab)
+        );
     }
 
     #[test]
     fn ctrl_0_resets_zoom() {
         // WebView2 ignores Ctrl+0, which would leave a site's remembered zoom with no quick way back.
-        assert_eq!(from_virtual_key('0' as u32, CTRL), Some(Shortcut::ResetZoom));
-        assert_eq!(from_virtual_key(VK_NUMPAD0, CTRL), Some(Shortcut::ResetZoom));
-        assert_eq!(from_virtual_key(0xBB, CTRL), None, "Ctrl+= stays with WebView2");
+        assert_eq!(
+            from_virtual_key('0' as u32, CTRL),
+            Some(Shortcut::ResetZoom)
+        );
+        assert_eq!(
+            from_virtual_key(VK_NUMPAD0, CTRL),
+            Some(Shortcut::ResetZoom)
+        );
+        assert_eq!(
+            from_virtual_key(0xBB, CTRL),
+            None,
+            "Ctrl+= stays with WebView2"
+        );
     }
 
     #[test]
     fn page_shortcuts_are_left_alone() {
         assert_eq!(from_virtual_key('F' as u32, CTRL), None, "find in page");
         assert_eq!(from_virtual_key('C' as u32, CTRL), None, "copy");
-        assert_eq!(from_virtual_key('T' as u32, Modifiers::default()), None, "typing");
+        assert_eq!(
+            from_virtual_key('T' as u32, Modifiers::default()),
+            None,
+            "typing"
+        );
     }
 
     #[test]
