@@ -1846,7 +1846,7 @@ export component AppWindow inherits Window {
     in property <SettingsData> settings;
     in property <bool> reduced-motion;
     in property <bool> home-paused;
-    pure callback home-frame(int, color) -> image;
+    pure callback home-frame(int, color, int) -> image;
     in property <string> data-dir;
     in property <string> app-version;
     // Windows opens http/https links from other apps in Tachyon.
@@ -2916,7 +2916,7 @@ export component AppWindow inherits Window {
                         light: ntp.light;
                         reduced-motion: root.reduced-motion;
                         tab: root.active-tab;
-                        render-frame(ms, sky) => { root.home-frame(ms, sky) }
+                        render-frame(ms, sky, pixels) => { root.home-frame(ms, sky, pixels) }
                     }
 
                     if !ntp.minimal: Rectangle {

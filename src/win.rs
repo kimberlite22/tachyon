@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::wgpu_30::{wgpu, WGPUConfiguration};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -23,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CLIPCHILDREN,
 };
 
-use crate::logging::trace;
+use crate::logging::{log, trace};
 
 /// Read the Windows animation preference once at startup.
 pub fn reduced_motion() -> bool {
@@ -63,10 +64,55 @@ thread_local! {
     static MAKING_MENU: Cell<Option<(u8, u8, u8)>> = const { Cell::new(None) };
 }
 
+/// Share one Direct3D device across browser windows, menus and dialogs. Ask for the
+/// device before selecting Slint's backend so a failed driver can fall back cleanly.
+fn gpu() -> Result<WGPUConfiguration, String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = spin_on::spin_on(instance.request_adapter(&Default::default()))
+        .map_err(|e| e.to_string())?;
+    let info = adapter.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return Err("only a software adapter was found".into());
+    }
+    let (device, queue) = spin_on::spin_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    }))
+    .map_err(|e| e.to_string())?;
+    log!("UI renderer: Direct3D 12 on {}", info.name);
+    Ok(WGPUConfiguration::Manual {
+        instance,
+        adapter,
+        device,
+        queue,
+    })
+}
+
 /// Picks Slint's winit backend with a hook that lets `own_later_windows` hand windows their owner.
-pub fn select_backend() -> Result<(), slint::PlatformError> {
+pub fn select_backend(
+    disable_gpu: bool,
+) -> Result<Option<WGPUConfiguration>, slint::PlatformError> {
     use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
-    slint::BackendSelector::new()
+    let selector = slint::BackendSelector::new();
+    let graphics = if disable_gpu {
+        log!("UI renderer: software (GPU disabled in settings)");
+        None
+    } else {
+        gpu()
+            .inspect_err(|e| log!("Direct3D 12 unavailable, using software rendering: {e}"))
+            .ok()
+    };
+    let selector = match &graphics {
+        Some(config) => selector
+            .renderer_name("femtovg-wgpu".into())
+            .require_wgpu_30(config.clone()),
+        None => selector.renderer_name("software".into()),
+    };
+    selector
         .with_winit_window_attributes_hook(|attributes| {
             if MAKING_UNOWNED.get() {
                 return attributes;
@@ -80,7 +126,8 @@ pub fn select_backend() -> Result<(), slint::PlatformError> {
                 None => attributes,
             }
         })
-        .select()
+        .select()?;
+    Ok(graphics)
 }
 
 /// Makes every window Slint creates from now on owned by `owner`, as a modal dialog is: above it,

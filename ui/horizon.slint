@@ -8,7 +8,7 @@ export component Horizon inherits Rectangle {
     in property <bool> reduced-motion;
     in property <bool> lettering;
     in property <int> tab;
-    pure callback render-frame(int, color) -> image;
+    pure callback render-frame(int, color, int) -> image;
 
     property <duration> last-tick;
     property <int> ms;
@@ -33,10 +33,13 @@ export component Horizon inherits Rectangle {
         interval: root.ms < 1480 ? 16ms : 32ms;
         running: !root.reduced-motion && !root.paused;
         triggered => {
-            root.ms += Math.clamp((animation-tick() - root.last-tick) / 1ms, 0, 100);
-            root.last-tick = animation-tick();
-            if root.reveal < 1480 { root.reveal = min(1480, root.ms); }
-            if root.ms >= 26000 { root.ms -= 24000; }
+            // A tick can already be queued when the window pauses.
+            if !root.paused && !root.reduced-motion {
+                root.ms += Math.clamp((animation-tick() - root.last-tick) / 1ms, 0, 100);
+                root.last-tick = animation-tick();
+                if root.reveal < 1480 { root.reveal = min(1480, root.ms); }
+                if root.ms >= 26000 { root.ms -= 24000; }
+            }
         }
     }
 
@@ -55,12 +58,15 @@ export component Horizon inherits Rectangle {
     }
 
     Image {
-        source: root.render-frame(root.time, root.sky);
-        width: root.size * 2;
-        height: root.size;
-        x: (parent.width - self.width) / 2;
-        y: root.middle - self.height / 2;
+        // Keep texture and destination on the same physical pixel grid at fractional DPI.
+        property <int> pixels: max(1, Math.round(root.size / 1phx));
+        source: root.render-frame(root.time, root.sky, self.pixels);
+        width: self.height * 2;
+        height: self.pixels * 1phx;
+        x: Math.round((parent.width - self.width) / 2 / 1phx) * 1phx;
+        y: Math.round((root.middle - self.height / 2) / 1phx) * 1phx;
         image-fit: fill;
+        image-rendering: smooth;
     }
 
     if !root.reduced-motion: TouchArea {
