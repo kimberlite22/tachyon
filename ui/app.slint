@@ -4341,6 +4341,17 @@ export component MenuWindow inherits Window {
     // What the lines need, for Rust to size and place the window before it shows.
     out property <length> natural-width: max(248px, lines.preferred-width);
     out property <length> natural-height: lines.preferred-height;
+    // The lines need another size: Rust places the window again. Slint makes the lines as the
+    // window shows, so the first time they measure as empty until then; this still runs before
+    // the window is seen.
+    callback size-changed();
+
+    changed natural-width => {
+        root.size-changed();
+    }
+    changed natural-height => {
+        root.size-changed();
+    }
 
     title: "Tachyon";
     no-frame: true;

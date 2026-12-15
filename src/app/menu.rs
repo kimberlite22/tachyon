@@ -21,6 +21,9 @@ pub(super) struct Menu {
     /// only, so the menu is made again for another window.
     owner: Option<HWND>,
     entries: Rc<VecModel<MenuEntry>>,
+    /// The button the menu last opened from (screen pixels) and the scale of the window it opened
+    /// over: the menu is placed again from these whenever its size changes.
+    anchor: Rc<Cell<Option<(RECT, f32)>>>,
     /// The window the menu is open over: its picks act there.
     pub(super) over: WinId,
     open: bool,
@@ -212,6 +215,31 @@ pub(super) fn rgb(color: Color) -> (u8, u8, u8) {
     (color.red(), color.green(), color.blue())
 }
 
+/// Where a menu `w` by `h` hanging from `button` goes: its right edge on the button's, `gap`
+/// below it, kept inside `area`, and above the button when there is no room below.
+pub(super) fn position(button: RECT, (w, h): (i32, i32), gap: i32, area: RECT) -> (i32, i32) {
+    let x = (button.right - w).min(area.right - w).max(area.left);
+    let mut y = button.bottom + gap;
+    if y + h > area.bottom {
+        y = (button.top - gap - h).max(area.top);
+    }
+    (x, y)
+}
+
+/// Places `window` under `button` at the size its lines need now, on the button's monitor.
+fn place(window: &MenuWindow, button: RECT, scale: f32) {
+    let size = (
+        (window.get_natural_width() * scale).round() as i32,
+        (window.get_natural_height() * scale).round() as i32,
+    );
+    let gap = (GAP * scale).round() as i32;
+    let area = win::work_area_at((button.right, button.bottom));
+    let (x, y) = position(button, size, gap, area);
+    window
+        .window()
+        .set_position(slint::PhysicalPosition::new(x, y));
+}
+
 impl Menu {
     pub(super) fn is_open(&self) -> bool {
         self.open
@@ -266,6 +294,16 @@ impl Menu {
         });
         let dismiss = |how| post(Event::Ui(ANY_WINDOW, UiEvent::MenuDismissed(how)));
         window.on_dismissed(move || dismiss(Dismissal::Key));
+        // Slint makes the lines only as the window shows, so until then they measure as empty
+        // and the menu as narrow as it can be. Their real size comes in here, still before the
+        // window shows; placed by the first size, the menu would grow to the right past ⋮.
+        let anchor = self.anchor.clone();
+        let menu = window.as_weak();
+        window.on_size_changed(move || {
+            if let (Some(menu), Some((button, scale))) = (menu.upgrade(), anchor.get()) {
+                place(&menu, button, scale);
+            }
+        });
         // Alt+F4 on the menu closes only the menu.
         window.window().on_close_requested(move || {
             dismiss(Dismissal::Key);
@@ -300,19 +338,9 @@ impl Menu {
         window.set_highlighted(-1);
         window.set_outline(!win::draws_menu_frame());
         win::set_menu_border(window.window(), border);
-        let w = (window.get_natural_width() * scale).round() as i32;
-        let h = (window.get_natural_height() * scale).round() as i32;
-        let gap = (GAP * scale).round() as i32;
-        // Kept on the monitor; above the button when there is no room below it.
-        let area = win::work_area_at((button.right, button.bottom));
-        let x = (button.right - w).min(area.right - w).max(area.left);
-        let mut y = button.bottom + gap;
-        if y + h > area.bottom {
-            y = (button.top - gap - h).max(area.top);
-        }
-        window
-            .window()
-            .set_position(slint::PhysicalPosition::new(x, y));
+        // Placed now for when its size stays as it was, and again from size-changed if not.
+        self.anchor.set(Some((button, scale)));
+        place(window, button, scale);
         if let Err(e) = window.show() {
             log!("cannot show the menu: {e}");
             return;
@@ -422,6 +450,39 @@ mod tests {
         assert_eq!(step(&e, 1, "\u{1b}"), 1);
         assert_eq!(step(&e, 1, "ab"), 1);
         assert_eq!(step(&e, 1, "x"), 1);
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn the_menu_hangs_left_from_its_button_and_stays_on_the_monitor() {
+        let area = rect(0, 0, 1920, 1040);
+        let button = rect(1400, 36, 1432, 68);
+        // Right edges lined up, just below the button.
+        assert_eq!(position(button, (295, 600), 4, area), (1137, 72));
+        // Wider than the room left of the button: kept on the monitor.
+        assert_eq!(
+            position(rect(100, 36, 132, 68), (295, 600), 4, area),
+            (0, 72)
+        );
+        // Taller than the room below: above the button instead.
+        assert_eq!(
+            position(rect(1400, 900, 1432, 932), (295, 600), 4, area),
+            (1137, 296)
+        );
+        // A monitor left of the main one.
+        let left = rect(-1920, 0, 0, 1040);
+        assert_eq!(
+            position(rect(-40, 36, -8, 68), (295, 600), 4, left),
+            (-303, 72)
+        );
     }
 
     #[test]
