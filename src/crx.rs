@@ -1,6 +1,6 @@
 //! Installing an extension from the Chrome Web Store or the Microsoft Edge Add-ons site.
 //!
-//! WebView2 can only load an *unpacked* extension folder, so a store install is three steps:
+//! Chromium can only load an *unpacked* extension folder, so a store install is three steps:
 //! work out the extension id from the URL the user pasted, download the `.crx` the store serves,
 //! and unpack it into our extensions folder. A `.crx` is a short header followed by an ordinary
 //! zip, so the only real work is stripping that header and extracting safely.
@@ -114,7 +114,7 @@ pub fn zip_payload(bytes: &[u8]) -> Result<&[u8], String> {
 }
 
 /// Rejects entry names that would write outside the destination folder, and the `_metadata`
-/// folder the store adds (WebView2 refuses an unpacked extension that still carries it).
+/// folder the store adds (Chromium refuses an unpacked extension that still carries it).
 fn safe_entry_path(name: &str) -> Option<PathBuf> {
     let name = name.replace('\\', "/");
     if name.ends_with('/') {
@@ -227,8 +227,7 @@ pub fn manifest_name(dir: &Path) -> Option<String> {
 }
 
 /// Downloads an extension from the first of `stores` that has it and unpacks it under
-/// `extensions_dir`, returning its folder name. Windows-only: it needs WinHTTP.
-#[cfg(windows)]
+/// `extensions_dir`, returning its folder name.
 pub fn install(id: &str, stores: &[Store], extensions_dir: &Path) -> Result<String, String> {
     let mut errors = Vec::new();
     for &store in stores {
@@ -245,7 +244,6 @@ pub fn install(id: &str, stores: &[Store], extensions_dir: &Path) -> Result<Stri
     Err(errors.join("；"))
 }
 
-#[cfg(windows)]
 fn download(store: Store, id: &str) -> Result<Vec<u8>, String> {
     let url = download_url(store, id);
     let url = match store {

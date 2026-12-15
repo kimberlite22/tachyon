@@ -47,6 +47,13 @@ impl Accounts {
         self.entries.as_deref().map_err(Clone::clone)
     }
 
+    pub(super) fn check_account(&self, id: u64) -> Result<(), String> {
+        if id != 0 && !self.entries()?.iter().any(|a| a.id == id) {
+            return Err("Account removed. Reopen the list.".into());
+        }
+        Ok(())
+    }
+
     fn save(&mut self, entries: Vec<Account>) -> Result<(), String> {
         let bytes = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
         crate::paths::write_atomic(&self.path, &bytes)
@@ -214,9 +221,7 @@ impl App {
             }
             Action::Switch(key) => {
                 let id = key.parse::<u64>().map_err(|_| "Unknown account")?;
-                if id != 0 && !self.roblox.entries()?.iter().any(|a| a.id == id) {
-                    return Err("Account removed. Reopen the list.".into());
-                }
+                self.roblox.check_account(id)?;
                 if id == current && is_roblox(&tab.url) {
                     return self.try_roblox_action(Action::Close);
                 }
@@ -234,11 +239,15 @@ impl App {
                 tab.view
                     .as_ref()
                     .ok_or("Wait for the page to load.")?
-                    .remove_account_profile(current)?;
+                    .remove_account_profile(&self.paths.webview_data(), current)?;
                 self.closed.retain(|t| t.roblox_profile != current);
                 self.switch_roblox(0, HOME);
-                if let Err(e) = self.roblox.save(entries) {
-                    self.ui.set_notice(e.into());
+                match self.roblox.save(entries) {
+                    Ok(()) => self.ui.set_notice(
+                        "Account removed. Its site data will be deleted when Tachyon closes."
+                            .into(),
+                    ),
+                    Err(e) => self.ui.set_notice(e.into()),
                 }
             }
             _ => {}

@@ -1,8 +1,7 @@
 //! Domain based request blocking.
 //!
 //! Deliberately simple: a set of domains, matched against the request host and its parent
-//! domains. Each domain becomes a WebView2 request filter, so only matching requests ever reach
-//! our code. For full EasyList-style blocking, install uBlock Origin Lite as an extension.
+//! domains. The CEF request handler shares this list across tabs.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -129,14 +128,6 @@ impl Blocklist {
     pub fn is_blocked_url(&self, url: &str) -> bool {
         crate::url_input::host_of(url).is_some_and(|h| self.is_blocked_host(&h))
     }
-
-    /// WebView2 `AddWebResourceRequestedFilter` URI patterns covering every domain and its subdomains.
-    pub fn filter_patterns(&self) -> Vec<String> {
-        self.domains
-            .iter()
-            .flat_map(|d| [format!("*://{d}/*"), format!("*://*.{d}/*")])
-            .collect()
-    }
 }
 
 #[cfg(test)]
@@ -171,9 +162,11 @@ mod tests {
     }
 
     #[test]
-    fn patterns_cover_subdomains() {
+    fn user_rules_cover_subdomains() {
         let mut list = Blocklist::default();
         list.add_lines("a.com");
-        assert_eq!(list.filter_patterns(), vec!["*://a.com/*", "*://*.a.com/*"]);
+        assert!(list.is_blocked_url("https://a.com/"));
+        assert!(list.is_blocked_url("https://b.a.com/path"));
+        assert!(!list.is_blocked_url("https://nota.com/"));
     }
 }

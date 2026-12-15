@@ -36,7 +36,7 @@ const SOUND_GRACE_MS: u64 = 60 * 1000;
 pub enum Residency {
     /// WebView exists and runs (or is being created).
     Live,
-    /// WebView exists but is frozen with TrySuspend.
+    /// WebView exists but is frozen by Chromium.
     Suspended,
     /// No WebView; only URL and title are kept.
     Discarded,
@@ -106,7 +106,7 @@ impl Policy {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryState {
-    /// Everything the browser uses (this process and all WebView2 processes).
+    /// Everything the browser uses (this process and all CEF processes).
     pub browser_bytes: u64,
 }
 
@@ -513,5 +513,22 @@ mod tests {
             },
         );
         assert_eq!(actions, vec![Action::Discard(2), Action::Discard(3)]);
+    }
+    #[test]
+    fn defaults_cap_normal_tabs_and_preserve_protected_ones() {
+        let policy = Policy::from_config(&crate::config::Config::default());
+        let mut tabs = (1..=7)
+            .map(|id| tab(id, Live, id == 7, id * SEC))
+            .collect::<Vec<_>>();
+        tabs[0].agent = true;
+        tabs[1].audible = true;
+        tabs[2].unsaved = true;
+        let actions = plan(&tabs, 8 * SEC, None, &policy);
+        assert_eq!(
+            actions,
+            vec![Action::Discard(4), Action::Suspend(5), Action::Suspend(6)]
+        );
+        assert_eq!(policy.suspend_after_ms, 15 * SEC);
+        assert_eq!(policy.unload_after_ms, Some(5 * MIN));
     }
 }

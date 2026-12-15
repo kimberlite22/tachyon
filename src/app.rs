@@ -1,6 +1,6 @@
-//! The browser: owns the tabs and WebViews, reacts to UI and WebView2 events.
+//! The browser: owns the tabs and WebViews, reacts to UI and CEF events.
 //!
-//! Everything runs on the UI thread. UI callbacks and WebView2 event handlers only `post()` an
+//! Everything runs on the UI thread. UI callbacks and CEF event handlers only `post()` an
 //! [`Event`]; the queue is drained from a zero-delay Slint timer, so `App::handle` is never
 //! re-entered while it is already running.
 //!
@@ -9,17 +9,13 @@
 //! event first brings in the window it concerns (`App::enter`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
-use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Controller, ICoreWebView2Environment,
-};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
 use crate::adblock::Blocklist;
 use crate::config::{Config, DevtoolsDock};
@@ -39,9 +35,11 @@ use crate::tabs::{self, Action, MemoryState, Policy, Residency, TabId, TabSnapsh
 use crate::theme::{self, ThemeConfig};
 use crate::url_input;
 use crate::webview::{
-    self, DownloadState, EngineEvent, ExtensionChange, ExtensionInfo, NewWindowRequest, WebView,
+    self, CefEnvironment, DownloadState, EngineEvent, ExtensionChange, ExtensionInfo,
+    NewWindowRequest, WebView,
 };
-use crate::{crx, devtools, mcp, update, win};
+use crate::win::{self, Bounds, NativeWindow};
+use crate::{crx, devtools, mcp, update};
 
 slint::include_modules!();
 
@@ -56,8 +54,6 @@ pub(crate) mod tab_drag;
 use menu::{
     Anchor, BookmarkAction, FolderAction, Line, MainAction, Menu, MenuKind, Outcome, TabAction,
 };
-
-const WEBVIEW2_DOWNLOAD: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 
 /// Internal pages are tabs whose URL names the page, so they open, switch and close like any other
 /// tab (Chrome's chrome:// pages): page, URL, tab title.
@@ -98,8 +94,6 @@ fn page_of(url: &str) -> Page {
         .map_or(Page::Web, |p| p.0)
 }
 
-const NO_EXTENSION_PROFILE: &str = "Extensions are not ready yet: WebView2 is still starting or the Runtime is too old. Try again in a moment.";
-
 // ---------------------------------------------------------------------------------------------
 // Event queue
 
@@ -116,30 +110,23 @@ pub enum Event {
     /// A window shown for the first time may have its native window now.
     WindowNative(WinId),
     /// Windows made this window the active one.
-    WindowActivated(HWND),
+    WindowActivated(NativeWindow),
     /// A one-tab window was released over another window's tab strip.
-    DropTab(HWND, TabId, HWND, usize),
-    EnvironmentReady(Result<ICoreWebView2Environment, String>),
+    DropTab(NativeWindow, TabId, NativeWindow, usize),
+    EnvironmentReady(Result<CefEnvironment, String>),
     RobloxName(TabId, String),
     ViewCreated {
         tab: TabId,
-        result: Result<ICoreWebView2Controller, String>,
-        new_window: Option<NewWindowRequest>,
+        requested: String,
+        result: Result<WebView, String>,
     },
     ExtensionsListed(Result<Vec<ExtensionInfo>, String>),
-    ExtensionInstalled {
-        folder: String,
-        result: Result<ExtensionInfo, String>,
-    },
     /// A store download finished; the payload is the unpacked folder name.
     ExtensionDownloaded(Result<String, String>),
     ExtensionChanged(Result<(), String>),
-    /// The docked DevTools controller of a window finished being created.
-    DevtoolsViewCreated(WinId, Result<ICoreWebView2Controller, String>),
-    /// The hidden WebView that gives the extensions page a profile finished being created.
-    ExtensionHostCreated(Result<ICoreWebView2Controller, String>),
-    /// Every WebView2 process, with the pages each renderer runs frames of.
-    EngineProcesses(Vec<webview::EngineProcess>),
+    /// The docked DevTools view finished being created.
+    DevtoolsTarget(WinId, u64, Result<String, String>),
+    DevtoolsViewCreated(WinId, u64, Result<WebView, String>),
     /// A download started, finished, or moved between running and interrupted.
     Download {
         id: u64,
@@ -149,8 +136,8 @@ pub enum Event {
     /// The background update check moved on.
     Update(UpdateStep),
     /// Windows asked to paint a part of a window that something had covered.
-    RepaintAll(HWND),
-    HomePaused(HWND, bool),
+    RepaintAll(NativeWindow),
+    HomePaused(NativeWindow, bool),
     Tick,
 }
 
@@ -329,15 +316,16 @@ pub fn run() {
     let launch_url = std::env::args().skip(1).find(|a| !a.starts_with('-'));
 
     // Single instance: a second launch forwards its URL to the first and exits.
-    let instance = match platform::acquire_single_instance(launch_url.as_deref()) {
-        Ok(guard) => Some(guard),
-        Err(()) => {
-            log!("another instance is running; forwarded URL and exiting");
+    let instance = match platform::acquire_single_instance(&paths.root, launch_url.as_deref()) {
+        Ok(guard) => Rc::new(guard),
+        Err(e) => {
+            log!("single instance: {e}");
             return;
         }
     };
 
-    // Install a build downloaded last time, before any window or WebView2 exists.
+    // Swap only a verified Windows bundle before initializing CEF.
+    #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
         match update::apply_staged(&paths.root, &exe) {
             update::Applied::Replaced => {
@@ -345,7 +333,12 @@ pub fn run() {
                 // Let go of the single-instance mutex first: if the new build got there while we
                 // still held it, it would take itself for a second launch and exit.
                 drop(instance);
-                let _ = std::process::Command::new(&exe).spawn();
+                if let Err(e) = std::process::Command::new(&exe)
+                    .args(std::env::args_os().skip(1))
+                    .spawn()
+                {
+                    log!("could not launch updated Tachyon: {e}");
+                }
                 return;
             }
             update::Applied::Failed(e) => log!("update not installed: {e}"),
@@ -353,13 +346,18 @@ pub fn run() {
         }
     }
 
+    #[cfg(windows)]
     unsafe {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    // Apply queued password imports before WebView2 locks its Login Data.
+    let profile_root = paths.webview_data();
+    webview::purge_removed_profiles(&profile_root);
+    // Apply queued password imports before CEF locks its Login Data.
     apply_pending_password_imports(&paths);
 
+    #[cfg(windows)]
     platform::create_singleton_window(|url| {
         post(Event::Ui(
             ANY_WINDOW,
@@ -369,6 +367,7 @@ pub fn run() {
 
     let config = Config::load(&paths.config());
     let horizon = match win::select_backend(config.as_ref().is_ok_and(|cfg| cfg.disable_gpu)) {
+        #[cfg(windows)]
         Ok(Some(slint::wgpu_30::WGPUConfiguration::Manual { device, queue, .. })) => {
             Horizon::gpu(device, queue)
         }
@@ -388,27 +387,54 @@ pub fn run() {
     wire_callbacks(&ui, FIRST_WINDOW, &horizon);
     ui.set_reduced_motion(win::reduced_motion());
 
+    let _ = std::fs::remove_file(paths.cdp_port());
+    let _ = std::fs::remove_file(paths.mcp_url());
     let app = App::new(ui.clone_strong(), paths, launch_url, config, horizon);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
-
     start_mcp_server();
 
     let tick = slint::Timer::default();
-    tick.start(slint::TimerMode::Repeated, Duration::from_secs(2), || {
-        post(Event::Tick)
-    });
+    #[cfg(unix)]
+    let listener = Rc::downgrade(&instance);
+    tick.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(2),
+        move || {
+            #[cfg(unix)]
+            if let Some(listener) = listener.upgrade() {
+                listener.forward_pending(|url| {
+                    post(Event::Ui(
+                        ANY_WINDOW,
+                        UiEvent::OpenUrlFromOtherInstance(url),
+                    ))
+                });
+            }
+            post(Event::Tick)
+        },
+    );
     slint::Timer::single_shot(Duration::from_millis(20), || post(Event::InitNative));
 
-    if let Err(e) = ui.run() {
+    // Keep every native parent alive through asynchronous CEF teardown.
+    // AppWindow::run() would hide the first window before its views close.
+    if let Err(e) = ui.show().and_then(|_| slint::run_event_loop()) {
         log!("event loop error: {e}");
     }
 
     tick.stop();
     let mut restart = false;
-    if let Some(mut app) = APP.with(|cell| cell.borrow_mut().take()) {
+    let mut app = APP.with(|cell| cell.borrow_mut().take());
+    if let Some(app) = &mut app {
         app.shutdown();
         restart = app.restart;
     }
+    QUEUE.with(|q| q.borrow_mut().clear());
+    webview::shutdown_engine(&profile_root);
+    if let Some(app) = app {
+        app.each_ui(|ui| {
+            let _ = ui.hide();
+        });
+    }
+    #[cfg(windows)]
     platform::destroy_singleton_window();
     log!("Tachyon exited");
     if restart {
@@ -454,7 +480,7 @@ fn start_mcp_server() {
                 });
             }
             let url = format!("http://{bound}/mcp/{token}");
-            log!("MCP endpoint listening on {url}");
+            log!("MCP endpoint listening on {bound}");
             // The token is new on every run, so write the current URL out for client config.
             let _ = crate::paths::write_atomic(&paths.mcp_url(), url.as_bytes());
             APP.with(|cell| {
@@ -468,8 +494,8 @@ fn start_mcp_server() {
     }
 }
 
-/// Writes any CSV-exported passwords queued earlier into our own WebView2 store, before the
-/// environment is created (WebView2 locks `Login Data` once it runs).
+/// Writes any CSV-exported passwords queued earlier into our own CEF store, before the
+/// environment is created (CEF locks `Login Data` once it runs).
 fn apply_pending_password_imports(paths: &Paths) {
     let pending_path = paths.root.join("pending-import.json");
     let pending = import::PendingImport::load(&pending_path);
@@ -478,7 +504,7 @@ fn apply_pending_password_imports(paths: &Paths) {
     }
     let login_data = login_data_path(paths);
     let Some(key) = webview_password_key(paths) else {
-        log!("pending password import deferred: WebView2 key not available yet");
+        log!("pending password import deferred: CEF key not available yet");
         return;
     };
     let mut logins = Vec::new();
@@ -501,14 +527,14 @@ fn apply_pending_password_imports(paths: &Paths) {
     }
 }
 
-/// WebView2's own saved-passwords database.
+/// CEF's own saved-passwords database.
 fn login_data_path(paths: &Paths) -> PathBuf {
-    paths.webview_data().join("EBWebView/Default/Login Data")
+    paths.webview_data().join("Default/Login Data")
 }
 
-/// The AES key WebView2 encrypts our saved passwords with; `None` before WebView2's first run.
+/// The AES key Chromium/CEF encrypts saved passwords with; `None` before first run.
 fn webview_password_key(paths: &Paths) -> Option<import::crypto::Key> {
-    let local_state = paths.webview_data().join("EBWebView/Local State");
+    let local_state = paths.webview_data().join("Local State");
     import::crypto::key_from_local_state(&local_state, &platform::dpapi_unprotect)
 }
 
@@ -648,7 +674,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
 // ---------------------------------------------------------------------------------------------
 // MCP bridge
 //
-// The MCP server runs on its own thread, but WebView2 may only be touched on the UI thread, so
+// The MCP server runs on its own thread, but CEF may only be touched on the UI thread, so
 // every call hops across with `invoke_from_event_loop` and waits for the answer on a channel.
 
 type McpAnswer = std::sync::mpsc::Sender<Result<serde_json::Value, String>>;
@@ -705,7 +731,7 @@ struct Tab {
     view: Option<WebView>,
     /// A controller is being created for this tab.
     creating: bool,
-    /// Frozen with TrySuspend (or asked to be).
+    suspending: bool,
     suspended: bool,
     /// The tab whose page opened this one (window.open / target=_blank).
     opener: Option<TabId>,
@@ -746,6 +772,7 @@ impl Tab {
             view: None,
             creating: false,
             suspended: false,
+            suspending: false,
             opener: None,
             recorded_url: String::new(),
             favicon: Image::default(),
@@ -764,6 +791,7 @@ impl Tab {
     fn drop_view(&mut self) {
         self.view = None;
         self.suspended = false;
+        self.suspending = false;
         self.loading = false;
         self.bytes = 0;
         self.unsaved = false;
@@ -823,7 +851,7 @@ struct Models {
 struct WindowSlot {
     id: WinId,
     ui: AppWindow,
-    hwnd: Option<HWND>,
+    hwnd: Option<NativeWindow>,
     tabs_model: Rc<VecModel<TabData>>,
     suggestions_model: Rc<VecModel<SuggestionData>>,
     tabs: Vec<Tab>,
@@ -839,6 +867,7 @@ struct WindowSlot {
     init_attempts: u32,
     devtools_view: Option<WebView>,
     devtools_creating: bool,
+    devtools_generation: u64,
     pending_devtools_url: Option<String>,
     devtools_tab: TabId,
     tear_grab: Option<(i32, i32)>,
@@ -869,6 +898,7 @@ impl WindowSlot {
             init_attempts: 0,
             devtools_view: None,
             devtools_creating: false,
+            devtools_generation: 0,
             pending_devtools_url: None,
             devtools_tab: 0,
             tear_grab: None,
@@ -914,15 +944,15 @@ struct App {
     horizon: Horizon,
     theme: ThemeConfig,
     user_css_script: Option<String>,
-    cdp_port_written: bool,
+    engine_starting: bool,
     /// Per window: `tabs` and `suggestions`.
     models: Models,
     /// Per window.
-    hwnd: Option<HWND>,
+    hwnd: Option<NativeWindow>,
     /// Per window.
     init_attempts: u32,
-    env: Option<ICoreWebView2Environment>,
-    blocklist: Rc<Blocklist>,
+    env: Option<CefEnvironment>,
+    blocklist: Arc<Blocklist>,
     /// Per window.
     tabs: Vec<Tab>,
     /// Per window.
@@ -952,9 +982,6 @@ struct App {
     user_fullscreen: bool,
     /// Set when the browser is quitting because its last tab was closed: the next start is blank.
     forget_session: bool,
-    /// Extension folder name → installed extension id.
-    installed_extensions: BTreeMap<String, String>,
-    extensions_synced: bool,
     /// A store download is in flight; the install button stays disabled until it lands.
     extension_installing: bool,
     status_message: String,
@@ -978,7 +1005,7 @@ struct App {
     devtools_view: Option<WebView>,
     /// Per window.
     devtools_creating: bool,
-    /// Per window.
+    devtools_generation: u64,
     pending_devtools_url: Option<String>,
     /// Per window: the tab the docked DevTools inspect.
     devtools_tab: TabId,
@@ -988,19 +1015,13 @@ struct App {
     /// The bookmark editor window, made on first use and kept, hidden, for the next one.
     bookmark_editor: Option<BookmarkEditor>,
     /// The browser window the editor was made over, which owns it.
-    editor_owner: Option<HWND>,
+    editor_owner: Option<NativeWindow>,
     /// The window the editor is open for.
     editor_window: WinId,
     /// The bookmark the editor shows: its index and URL as it opened, in case the list changed.
     editing_bookmark: Option<(usize, String)>,
     /// The ⋮ menu's window.
     menu: Menu,
-    /// A hidden WebView for the extensions page while no tab has one: extensions live in the
-    /// WebView2 profile, and only a WebView leads to it.
-    extension_host: Option<WebView>,
-    extension_host_creating: bool,
-    /// The window the hidden extensions WebView was made in.
-    extension_host_window: WinId,
     launch_url: Option<String>,
     /// The MCP endpoint URL, when the server is running.
     mcp_url: String,
@@ -1056,11 +1077,6 @@ impl App {
         ui.set_app_version(update::VERSION.into());
         ui.set_search_hint(url_input::search_hint(&cfg.search_url).into());
 
-        let installed_extensions = std::fs::read(paths.root.join("extensions.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-
         let favicons = FaviconCache::new(paths.root.join("favicons"));
         let theme = match ThemeConfig::load(&paths.theme()) {
             Ok(t) => t,
@@ -1072,7 +1088,7 @@ impl App {
         let user_css_script = theme::load_user_css_script(&paths.user_css());
         let mut app = Self {
             roblox: roblox::Accounts::load(paths.root.join("roblox-accounts.json")),
-            blocklist: Rc::new(Blocklist::load(&paths.blocklist())),
+            blocklist: Arc::new(Blocklist::load(&paths.blocklist())),
             bookmarks: Bookmarks::load(&paths.bookmarks()),
             history: History::load(&paths.history()),
             zoom: ZoomLevels::load(&paths.zoom()),
@@ -1088,7 +1104,7 @@ impl App {
             horizon,
             theme,
             user_css_script,
-            cdp_port_written: false,
+            engine_starting: false,
             models,
             hwnd: None,
             init_attempts: 0,
@@ -1109,8 +1125,6 @@ impl App {
             page_fullscreen: false,
             user_fullscreen: false,
             forget_session: false,
-            installed_extensions,
-            extensions_synced: false,
             extension_installing: false,
             status_message: String::new(),
             status_message_ms: 0,
@@ -1125,6 +1139,7 @@ impl App {
             password_query: String::new(),
             devtools_view: None,
             devtools_creating: false,
+            devtools_generation: 0,
             pending_devtools_url: None,
             devtools_tab: 0,
             devtools_tabs: HashSet::new(),
@@ -1133,9 +1148,6 @@ impl App {
             editor_window: FIRST_WINDOW,
             editing_bookmark: None,
             menu: Menu::default(),
-            extension_host: None,
-            extension_host_creating: false,
-            extension_host_window: FIRST_WINDOW,
             launch_url,
             mcp_url: String::new(),
             last_tick_ms: 0,
@@ -1151,8 +1163,9 @@ impl App {
             app.ui.set_notice(e.into());
         }
         log!(
-            "{:?}; default browser: {}",
-            app.cfg,
+            "live tab limit {}, memory budget {} MB, default browser: {}",
+            app.cfg.max_live_tabs,
+            app.cfg.memory_budget_mb,
             platform::is_default_browser()
         );
 
@@ -1230,55 +1243,19 @@ impl App {
             }
         }
         self.user_css_script = theme::load_user_css_script(&self.paths.user_css());
-        // Live-update injected user.css in already loaded tabs too.
-        let live_script = if let Ok(css) = std::fs::read_to_string(self.paths.user_css()) {
-            if let Ok(json_css) = serde_json::to_string(&css) {
-                Some(format!(
-                    "(() => {{\
-                        let s = document.getElementById('tachyon-user-css');\
-                        if (!s) {{\
-                            s = document.createElement('style');\
-                            s.id = 'tachyon-user-css';\
-                            (document.head || document.documentElement).appendChild(s);\
-                        }}\
-                        s.textContent = {json_css};\
-                    }})();"
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(script) = live_script {
-            for view in self.all_tabs().filter_map(|t| t.view.as_ref()) {
-                view.execute_script(&script, |_| {});
-            }
+        let script = self
+            .user_css_script
+            .as_deref()
+            .unwrap_or("document.getElementById('tachyon-user-css')?.remove()");
+        for view in self.all_tabs().filter_map(|t| t.view.as_ref()) {
+            view.apply_page_hooks(Some(script));
         }
         self.for_each_window(Self::layout_views);
         self.set_status("Theme and user.css reloaded");
     }
 
     fn active_cdp_port(&self) -> Option<u16> {
-        devtools::read_active_port(&self.paths.webview_data().join("EBWebView"))
-            .or_else(|| devtools::read_active_port(&self.paths.webview_data()))
-            .or_else(|| (self.cfg.cdp_port > 0).then_some(self.cfg.cdp_port))
-    }
-
-    fn active_cdp_ws(&self) -> Option<String> {
-        devtools::read_active_ws_url(&self.paths.webview_data().join("EBWebView"))
-            .or_else(|| devtools::read_active_ws_url(&self.paths.webview_data()))
-    }
-
-    fn record_cdp_port(&mut self) {
-        if self.cdp_port_written {
-            return;
-        }
-        if let Some(port) = self.active_cdp_port() {
-            let _ = crate::paths::write_atomic(&self.paths.cdp_port(), port.to_string().as_bytes());
-            log!("CDP remote debugging active on http://127.0.0.1:{port}");
-            self.cdp_port_written = true;
-        }
+        self.env.as_ref().map(|env| env.cdp_port)
     }
 
     fn now_ms(&self) -> u64 {
@@ -1296,8 +1273,9 @@ impl App {
                 self.window_of_tab(*tab)
             }
             Event::InitNative => Some(FIRST_WINDOW),
-            Event::WindowNative(win) | Event::DevtoolsViewCreated(win, _) => Some(*win),
-            Event::ExtensionHostCreated(_) => Some(self.extension_host_window),
+            Event::WindowNative(win)
+            | Event::DevtoolsTarget(win, ..)
+            | Event::DevtoolsViewCreated(win, ..) => Some(*win),
             Event::RepaintAll(hwnd)
             | Event::HomePaused(hwnd, _)
             | Event::WindowActivated(hwnd)
@@ -1307,16 +1285,6 @@ impl App {
         let focused = self.focused;
         if !self.enter(target.unwrap_or(focused)) && target.is_some() {
             // The window closed while this was on its way.
-            if matches!(event, Event::ExtensionHostCreated(_)) {
-                self.extension_host_creating = false;
-            }
-            if let Event::DevtoolsViewCreated(_, Ok(controller))
-            | Event::ExtensionHostCreated(Ok(controller)) = event
-            {
-                unsafe {
-                    let _ = controller.Close();
-                }
-            }
             return;
         }
         match event {
@@ -1329,25 +1297,29 @@ impl App {
             Event::EnvironmentReady(result) => self.on_environment(result),
             Event::ViewCreated {
                 tab,
+                requested,
                 result,
-                new_window,
-            } => self.on_view_created(tab, result, new_window),
+            } => self.on_view_created(tab, requested, result),
             Event::ExtensionsListed(result) => self.on_extensions_listed(result),
-            Event::ExtensionInstalled { folder, result } => {
-                self.on_extension_installed(folder, result)
-            }
             Event::ExtensionDownloaded(result) => self.on_extension_downloaded(result),
             Event::ExtensionChanged(result) => {
                 if let Err(e) = result {
-                    self.each_ui(|ui| {
-                        ui.set_extensions_message(format!("Operation failed: {e}").into())
-                    });
+                    self.set_extensions_message(format!("Operation failed: {e}").into());
+                } else {
+                    self.set_extensions_message("Restart Tachyon to apply the change.".into());
                 }
                 self.request_extension_list();
             }
-            Event::DevtoolsViewCreated(_, result) => self.on_devtools_view_created(result),
-            Event::ExtensionHostCreated(result) => self.on_extension_host_created(result),
-            Event::EngineProcesses(processes) => self.on_engine_processes(processes),
+            Event::DevtoolsTarget(_, generation, result) => {
+                if generation == self.devtools_generation {
+                    self.attach_devtools(result);
+                }
+            }
+            Event::DevtoolsViewCreated(_, generation, result) => {
+                if generation == self.devtools_generation {
+                    self.on_devtools_view_created(result);
+                }
+            }
             Event::Download { id, state, path } => self.on_download(id, state, path),
             Event::Update(step) => self.on_update(step),
             Event::RepaintAll(_) => self.ui.set_repaint(!self.ui.get_repaint()),
@@ -1406,6 +1378,7 @@ impl App {
         swap(&mut self.init_attempts, &mut slot.init_attempts);
         swap(&mut self.devtools_view, &mut slot.devtools_view);
         swap(&mut self.devtools_creating, &mut slot.devtools_creating);
+        swap(&mut self.devtools_generation, &mut slot.devtools_generation);
         swap(
             &mut self.pending_devtools_url,
             &mut slot.pending_devtools_url,
@@ -1466,7 +1439,7 @@ impl App {
             .map(|s| s.id)
     }
 
-    fn window_of_hwnd(&self, hwnd: HWND) -> Option<WinId> {
+    fn window_of_hwnd(&self, hwnd: NativeWindow) -> Option<WinId> {
         if self.hwnd == Some(hwnd) {
             return Some(self.win);
         }
@@ -1622,7 +1595,7 @@ impl App {
         tab
     }
 
-    /// Inserts a tab after transferring its page (or before the new HWND is ready).
+    /// Inserts a tab after transferring its page (or before the new native window is ready).
     fn adopt_tab(&mut self, at: usize, tab: Tab) -> usize {
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, tab);
@@ -1701,13 +1674,22 @@ impl App {
             self.menu.forget_owner(hwnd);
             win::forget_window(hwnd);
         }
-        if self.extension_host_window == closing {
-            self.extension_host = None;
-        }
-        // Dropping the WebViews closes them.
+        // Hide the native window immediately but keep its handle valid until
+        // all of its CEF children have closed or moved into another window.
         self.devtools_view = None;
         self.tabs.clear();
-        let _ = self.ui.hide();
+        if let Some(hwnd) = self.hwnd {
+            use slint::winit_030::WinitWindowAccessor;
+            self.ui
+                .window()
+                .with_winit_window(|window| window.set_visible(false));
+            let ui = self.ui.clone_strong();
+            webview::after_children_close(hwnd, move || {
+                let _ = ui.hide();
+            });
+        } else {
+            let _ = self.ui.hide();
+        }
         self.enter(next);
         self.parked.retain(|s| s.id != closing);
         self.focused = next;
@@ -1728,7 +1710,7 @@ impl App {
         if self.hwnd.is_some() {
             return;
         }
-        let Some(hwnd) = win::hwnd_of(self.ui.window()) else {
+        let Some(hwnd) = win::window_of(self.ui.window()) else {
             // The native window appears after the first event loop iterations.
             self.init_attempts += 1;
             if self.init_attempts < 400 {
@@ -1745,13 +1727,10 @@ impl App {
         };
         self.hwnd = Some(hwnd);
         win::prepare_main_window(hwnd);
-        if self.env.is_none() {
-            if self.win == FIRST_WINDOW {
-                // The bookmark editor belongs to the first window until another window opens it.
-                win::own_later_windows(hwnd);
-                self.create_environment();
-            }
-            return;
+        #[cfg(unix)]
+        win::watch_window(self.ui.window(), hwnd);
+        if self.win == FIRST_WINDOW {
+            win::own_later_windows(hwnd);
         }
         // The pages that came along with a torn-off tab go on in this window, as they were.
         for view in self
@@ -1772,38 +1751,40 @@ impl App {
     }
 
     fn create_environment(&mut self) {
-        // Clear stale DevToolsActivePort from earlier runs so CDP port detection never reads an old port.
-        let _ = std::fs::remove_file(
-            self.paths
-                .webview_data()
-                .join("EBWebView")
-                .join("DevToolsActivePort"),
+        if self.hwnd.is_none() || self.env.is_some() || self.engine_starting {
+            return;
+        }
+        self.engine_starting = true;
+        let args = self.cfg.browser_args();
+        log!("initializing CEF Alloy engine");
+        let result = webview::create_environment(
+            &self.paths.webview_data(),
+            args,
+            self.cfg.cdp_port,
+            self.cfg.dark_mode,
+            &self.paths.extensions_dir(),
+            |result| {
+                post(Event::EnvironmentReady(result));
+            },
         );
-        let _ = std::fs::remove_file(self.paths.webview_data().join("DevToolsActivePort"));
-        // Always enable the remote-debugging server so DevTools and chrome-devtools-mcp can attach (localhost only).
-        let args = format!(
-            "{} {}",
-            self.cfg.browser_args(),
-            devtools::browser_switches(self.cfg.cdp_port)
-        );
-        log!("creating WebView2 environment with args: {args}");
-        let result = webview::create_environment(&self.paths.webview_data(), args, |result| {
-            post(Event::EnvironmentReady(result));
-        });
         if let Err(e) = result {
             self.on_environment(Err(e));
         }
     }
 
-    fn on_environment(&mut self, result: Result<ICoreWebView2Environment, String>) {
+    fn on_environment(&mut self, result: Result<CefEnvironment, String>) {
+        self.engine_starting = false;
         match result {
             Ok(env) => {
                 log!(
-                    "WebView2 environment ready, runtime {}",
+                    "CEF engine ready, runtime {}",
                     webview::browser_version(&env)
                 );
+                let port = env.cdp_port;
                 self.env = Some(env);
-                self.record_cdp_port();
+                let _ =
+                    crate::paths::write_atomic(&self.paths.cdp_port(), port.to_string().as_bytes());
+                log!("CDP listening on loopback port {port}");
                 // Every window with a native window gets its page; the one the user is in last,
                 // so it keeps the focus.
                 let mut ids = self.window_ids();
@@ -1812,19 +1793,21 @@ impl App {
                 for id in ids {
                     if self.enter(id) && self.hwnd.is_some() {
                         let active = self.active;
-                        self.activate(active);
+                        self.ensure_view(active);
+                        for i in 0..self.tabs.len() {
+                            if self.tabs[i].agent {
+                                self.ensure_view(i);
+                            }
+                        }
                     }
                 }
                 self.enter(home);
             }
             Err(e) => {
-                log!("WebView2 environment failed: {e}");
+                log!("CEF engine initialization failed: {e}");
                 self.each_ui(|ui| {
                     ui.set_notice(
-                        format!(
-                            "Could not start Microsoft Edge WebView2: {e}\nPlease install the WebView2 Runtime ({WEBVIEW2_DOWNLOAD}) and reopen Tachyon."
-                        )
-                        .into(),
+                        format!("Could not start Tachyon's Chromium (CEF) engine: {e}").into(),
                     )
                 });
             }
@@ -1833,7 +1816,9 @@ impl App {
 
     fn shutdown(&mut self) {
         self.save_all();
-        // Dropping the WebViews closes their controllers.
+        let _ = std::fs::remove_file(self.paths.cdp_port());
+        let _ = std::fs::remove_file(self.paths.mcp_url());
+        // Dropping the WebViews closes their CEF browsers.
         self.for_each_window(|app| {
             app.devtools_view = None;
             app.tabs.clear();
@@ -1841,6 +1826,8 @@ impl App {
                 win::forget_window(hwnd);
             }
         });
+        // Release the process-wide CEF task observer before cef_shutdown.
+        self.env = None;
     }
 
     fn save_all(&mut self) {
@@ -2102,7 +2089,11 @@ impl App {
             }
             UiEvent::RemoveExtension(id) => self.change_extension(id, ExtensionChange::Remove),
             UiEvent::OpenExtensionsFolder => win::shell_open(&self.paths.extensions_dir()),
-            UiEvent::ReloadExtensions => self.sync_extensions(true),
+            UiEvent::ReloadExtensions => {
+                self.ui
+                    .set_extensions_message("Restart Tachyon to apply extension changes.".into());
+                self.request_extension_list();
+            }
             UiEvent::OpenDataFolder => win::shell_open(&self.paths.root),
             UiEvent::OpenLogFile => self.open_in_notepad(&self.paths.log()),
             UiEvent::EditBlocklist => self.open_in_notepad(&self.paths.blocklist()),
@@ -2238,20 +2229,14 @@ impl App {
             Shortcut::ShowHistory => self.show_page(Page::History),
             Shortcut::ShowDownloads => {
                 self.each_ui(|ui| ui.set_download_done(false));
-                let opened = self.tabs[self.active]
-                    .view
-                    .as_ref()
-                    .is_some_and(WebView::open_downloads);
-                if !opened {
-                    // WebView2's list lives inside a page; without one, the folder is the next best.
-                    match self.last_download.as_deref().and_then(Path::parent) {
-                        Some(dir) => {
-                            win::shell_open(dir);
-                            self.set_status("Opened downloads folder");
-                        }
-                        None => self.set_status("Open a web tab to view WebView2 downloads"),
-                    }
-                }
+                let dir = self
+                    .last_download
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(webview::default_downloads_dir);
+                win::shell_open(&dir);
+                self.set_status("Opened downloads folder");
             }
             Shortcut::Reload => self.reload_active(),
             Shortcut::ToggleFullScreen => {
@@ -2294,15 +2279,19 @@ impl App {
     }
 
     fn open_in_notepad(&self, path: &Path) {
-        // Windows 11 has no app for .log (it asks with "Open With"), and .txt may belong to an
-        // app that cannot save; Notepad reads and writes both. Where Notepad was removed, the
-        // folder still lets the user pick the file up.
-        if std::process::Command::new("notepad.exe")
-            .arg(path)
-            .spawn()
-            .is_err()
+        #[cfg(windows)]
         {
-            win::shell_open(&self.paths.root);
+            if std::process::Command::new("notepad.exe")
+                .arg(path)
+                .spawn()
+                .is_err()
+            {
+                win::shell_open(&self.paths.root);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            win::shell_open(path);
         }
     }
 
@@ -2403,16 +2392,11 @@ impl App {
         let tab = &mut self.tabs[idx];
         tab.last_active_ms = now;
         if let Some(view) = &tab.view {
-            if tab.suspended {
+            if tab.suspended || tab.suspending {
                 view.resume();
+                tab.suspending = false;
                 tab.suspended = false;
             }
-            view.set_low_memory(false);
-        }
-        if page == Page::Extensions {
-            self.ensure_extension_host();
-        } else if self.extension_host_window == self.win {
-            self.extension_host = None;
         }
         // An internal page loads its data as it comes on screen, when its fields start out empty.
         if page != self.ui.get_page() {
@@ -2568,44 +2552,42 @@ impl App {
         if tab.view.is_some() || tab.creating || page_of(&tab.url) != Page::Web {
             return;
         }
-        let id = tab.id;
-        self.start_create_view(id, None);
-    }
-
-    fn start_create_view(&mut self, id: TabId, new_window: Option<NewWindowRequest>) {
-        let (Some(env), Some(hwnd), Some(idx)) = (self.env.clone(), self.hwnd, self.index_of(id))
-        else {
-            if let Some(req) = new_window {
-                req.complete_handled();
-            }
+        if self.env.is_none() {
+            self.create_environment();
             return;
-        };
+        }
+        let id = tab.id;
+        let Some(hwnd) = self.hwnd else { return };
+        let requested = tab.url.clone();
+        if let Err(e) = self.roblox.check_account(tab.roblox_profile) {
+            self.tabs[idx].loading = false;
+            self.show_view_error(idx, &e);
+            return;
+        }
+        let profile = webview::Profile::for_tab(tab.private, tab.roblox_profile, &self.paths);
         self.tabs[idx].creating = true;
         self.tabs[idx].loading = true;
-        let pending = Rc::new(RefCell::new(new_window));
-        let pending_cb = pending.clone();
-        let private = self.tabs[idx].private;
-        let started = webview::create_controller(
-            &env,
+        let bounds = self.web_view_bounds();
+        let blocklist = self.cfg.adblock.then(|| self.blocklist.clone());
+        let started = webview::create_view(
+            &self.tabs[idx].url,
             hwnd,
-            private,
-            self.tabs[idx].roblox_profile,
+            bounds,
+            profile,
+            id,
+            blocklist,
             move |result| {
-                let new_window = pending_cb.borrow_mut().take();
                 post(Event::ViewCreated {
                     tab: id,
+                    requested,
                     result,
-                    new_window,
                 });
             },
         );
         if let Err(e) = started {
-            log!("CreateCoreWebView2Controller failed: {e}");
+            log!("CEF create_view failed: {e}");
             self.tabs[idx].creating = false;
             self.tabs[idx].loading = false;
-            if let Some(req) = pending.borrow_mut().take() {
-                req.complete_handled();
-            }
             self.show_view_error(idx, &e);
         }
     }
@@ -2619,39 +2601,17 @@ impl App {
         }
     }
 
-    fn on_view_created(
-        &mut self,
-        id: TabId,
-        result: Result<ICoreWebView2Controller, String>,
-        new_window: Option<NewWindowRequest>,
-    ) {
+    fn on_view_created(&mut self, id: TabId, requested: String, result: Result<WebView, String>) {
         let Some(idx) = self
             .index_of(id)
             .filter(|&i| page_of(&self.tabs[i].url) == Page::Web)
         else {
             // Tab closed, or turned into an internal page, while its WebView was being created.
-            if let Ok(controller) = result {
-                unsafe {
-                    let _ = controller.Close();
-                }
-            }
-            if let Some(req) = new_window {
-                req.complete_handled();
-            }
+            drop(result);
             return;
         };
         self.tabs[idx].creating = false;
-        let env = self.env.clone();
-        let attached = match (result, env) {
-            (Ok(controller), Some(env)) => {
-                let blocklist = self.cfg.adblock.then(|| self.blocklist.clone());
-                WebView::attach(controller, &env, id, blocklist)
-                    .map_err(|e| e.message().to_string())
-            }
-            (Err(e), _) => Err(e),
-            (Ok(_), None) => Err("WebView2 environment is closed".into()),
-        };
-        match attached {
+        match result {
             Ok(view) => {
                 log!("tab {id}: page view created ({})", self.tabs[idx].site());
                 // The tab may have moved to another window while its page was being made.
@@ -2663,32 +2623,19 @@ impl App {
                         );
                     }
                 }
-                self.record_cdp_port();
-                if !self.tabs[idx].private {
-                    view.watch_page_errors(id);
-                    if logging::enabled(Level::Debug) {
-                        view.set_page_log(true);
-                    }
+                if !self.tabs[idx].private && logging::enabled(Level::Debug) {
+                    view.set_page_log(true);
                 }
                 if self.tabs[idx].muted {
                     view.set_muted(true);
                 }
                 view.set_dark(self.cfg.dark_mode);
-                if let Some(script) = &self.user_css_script {
-                    view.add_startup_script(script);
-                }
-                match new_window {
-                    // The page's window.open() gets this WebView, so window.opener keeps working.
-                    Some(req) => unsafe {
-                        let _ = req.args.SetNewWindow(&view.core);
-                        let _ = req.deferral.Complete();
-                    },
-                    None => {
-                        let url = self.tabs[idx].url.clone();
-                        view.navigate(&url);
-                    }
-                }
                 let tab = &mut self.tabs[idx];
+                // CEF loaded the requested URL directly. Navigate again only if
+                // the user changed destinations while the view was being created.
+                if tab.url != requested {
+                    view.navigate(&tab.url);
+                }
                 tab.view = Some(view);
                 tab.suspended = false;
                 self.apply_zoom(idx);
@@ -2697,19 +2644,10 @@ impl App {
                 if idx == self.active && !self.address_edited && !self.ui.get_accounts_open() {
                     self.with_active_view(WebView::focus);
                 }
-                if !self.extensions_synced
-                    && !self.tabs[idx].private
-                    && self.tabs[idx].roblox_profile == 0
-                {
-                    self.sync_extensions(false);
-                }
             }
             Err(e) => {
                 log!("tab {id}: cannot create WebView: {e}");
                 self.tabs[idx].loading = false;
-                if let Some(req) = new_window {
-                    req.complete_handled();
-                }
                 self.show_view_error(idx, &e);
             }
         }
@@ -2730,7 +2668,7 @@ impl App {
     fn layout_views(&mut self) {
         let show = self.web_shown();
         let bounds = self.web_view_bounds();
-        let mut active_controller = None;
+        let mut active_host = None;
         for (i, tab) in self.tabs.iter().enumerate() {
             let Some(view) = &tab.view else { continue };
             if i == self.active {
@@ -2741,13 +2679,13 @@ impl App {
                 );
                 view.set_bounds(bounds);
                 view.set_visible(show);
-                active_controller = Some(view.controller.clone());
+                active_host = view.host();
             } else {
                 view.set_visible(false);
             }
         }
         if let Some(hwnd) = self.hwnd {
-            win::set_active_controller(hwnd, active_controller);
+            win::set_active_host(hwnd, active_host);
         }
 
         if let Some(view) = &self.devtools_view {
@@ -2779,10 +2717,10 @@ impl App {
         }
     }
 
-    fn rect_from(&self, x: f32, y: f32, w: f32, h: f32) -> RECT {
+    fn rect_from(&self, x: f32, y: f32, w: f32, h: f32) -> Bounds {
         let scale = self.ui.window().scale_factor();
         let (x, y, w, h) = (x * scale, y * scale, w * scale, h * scale);
-        RECT {
+        Bounds {
             left: x.round() as i32,
             top: y.round() as i32,
             right: (x + w).round() as i32,
@@ -2790,7 +2728,7 @@ impl App {
         }
     }
 
-    fn web_view_bounds(&self) -> RECT {
+    fn web_view_bounds(&self) -> Bounds {
         self.rect_from(
             self.ui.get_web_view_x(),
             self.ui.get_web_view_y(),
@@ -2799,7 +2737,7 @@ impl App {
         )
     }
 
-    fn devtools_bounds(&self) -> RECT {
+    fn devtools_bounds(&self) -> Bounds {
         self.rect_from(
             self.ui.get_devtools_x(),
             self.ui.get_devtools_y(),
@@ -2838,14 +2776,18 @@ impl App {
         let Some(idx) = self.index_of(id) else { return };
         let now = self.now_ms();
         let tab = &mut self.tabs[idx];
-        if idx == self.active || tab.suspended {
+        if idx == self.active || tab.suspended || tab.suspending {
             return;
         }
         if let Some(view) = &tab.view {
-            log!("tab {id}: frozen ({}, {})", tab.site(), tab.sound(now));
+            log!(
+                "tab {id}: requesting freeze ({}, {})",
+                tab.site(),
+                tab.sound(now)
+            );
             view.set_visible(false);
             view.try_suspend(id);
-            tab.suspended = true;
+            tab.suspending = true;
         }
     }
 
@@ -2865,10 +2807,6 @@ impl App {
     /// like Chrome.
     fn set_site_zoom(&mut self, idx: usize, factor: f64) {
         let tab = &self.tabs[idx];
-        // WebView2 keeps a zoom we set across the tab's navigations, but drops one made with
-        // Ctrl+± or the wheel on the next page and reports that drop as a change, which would
-        // forget the site's zoom. Setting it ourselves makes it stick. Our own sets raise no
-        // ZoomFactorChanged, so this does not come back here.
         if let Some(view) = &tab.view {
             view.set_zoom(factor);
         }
@@ -2889,43 +2827,6 @@ impl App {
             }
         }
         self.enter(home);
-    }
-
-    fn on_engine_processes(&mut self, processes: Vec<webview::EngineProcess>) {
-        let bytes: HashMap<u32, u64> = processes
-            .iter()
-            .map(|p| (p.pid, memory::private_memory(p.pid)))
-            .collect();
-        // Renderers can be shared by tabs in different windows: measure them all together.
-        let frames: Vec<Option<u32>> = self
-            .all_tabs()
-            .map(|t| t.view.as_ref().and_then(WebView::frame_id))
-            .collect();
-        let renderers: Vec<(u32, Vec<u32>)> = processes
-            .iter()
-            .filter(|p| p.kind == "renderer")
-            .map(|p| (p.pid, p.pages.clone()))
-            .collect();
-        let size = |pid: u32| bytes.get(&pid).copied().unwrap_or(0);
-        for (tab, bytes) in self
-            .all_tabs_mut()
-            .zip(memory::per_tab(&frames, &renderers, size))
-        {
-            tab.bytes = bytes;
-        }
-        // What the browser holds besides its tabs, so a log can tell a leak (a renderer no tab
-        // owns) from the shared processes every page needs.
-        if logging::enabled(Level::Trace) {
-            let rows: Vec<_> = processes
-                .iter()
-                .map(|p| (p.kind, p.pages.as_slice(), size(p.pid)))
-                .collect();
-            trace!(
-                "memory by process: app {} MB, {}",
-                memory::private_memory(std::process::id()) >> 20,
-                memory::by_kind(&rows, &frames)
-            );
-        }
     }
 
     fn apply_policy(&mut self, memory: Option<MemoryState>) {
@@ -2976,17 +2877,16 @@ impl App {
     }
 
     // -----------------------------------------------------------------------------------------
-    // WebView2 events
+    // CEF events
 
     fn handle_engine(&mut self, id: TabId, event: EngineEvent) {
         let Some(idx) = self.index_of(id) else {
             match event {
-                EngineEvent::NewWindow(req) => req.complete_handled(),
                 // The docked DevTools view is not a tab (id 0), but its keys still drive the
                 // browser — F12 there must close it.
                 EngineEvent::Shortcut(s) => self.run_shortcut(s),
                 EngineEvent::ProcessFailed { detail, .. } => {
-                    log!("view {id} (not a tab): WebView2 {detail}")
+                    log!("view {id} (not a tab): CEF {detail}")
                 }
                 _ => {}
             }
@@ -3034,10 +2934,15 @@ impl App {
                 }
             }
             EngineEvent::NavigationStarting => {
+                if let Some(view) = &self.tabs[idx].view {
+                    view.apply_page_hooks(self.user_css_script.as_deref());
+                }
                 debug!("tab {id}: navigation starting");
                 self.tabs[idx].loading = true;
                 // The new document starts without the old one's typing.
                 self.tabs[idx].unsaved = false;
+                self.tabs[idx].audible = false;
+                self.tabs[idx].sound_stopped_ms = None;
                 self.refresh_tabs();
                 if is_active {
                     self.refresh_toolbar();
@@ -3052,7 +2957,12 @@ impl App {
                         "tab {id}: page failed to load ({}): {error}",
                         self.tabs[idx].site()
                     ),
-                    None => debug!("tab {id}: page loaded ({})", self.tabs[idx].site()),
+                    None => {
+                        if let Some(view) = &self.tabs[idx].view {
+                            view.apply_page_hooks(self.user_css_script.as_deref());
+                        }
+                        debug!("tab {id}: page loaded ({})", self.tabs[idx].site());
+                    }
                 }
                 self.tabs[idx].loading = false;
                 self.refresh_tabs();
@@ -3109,7 +3019,7 @@ impl App {
                         .collect();
                     format!("; frames: {}", hosts.join(", "))
                 };
-                log!("tab {id} ({}): WebView2 {detail}{frames}", tab.site());
+                log!("tab {id} ({}): CEF {detail}{frames}", tab.site());
             }
             EngineEvent::RendererGone => {
                 log!(
@@ -3123,24 +3033,21 @@ impl App {
                 }
                 self.refresh_all();
             }
-            EngineEvent::BrowserGone => self.on_browser_gone(),
             EngineEvent::Shortcut(s) => {
                 debug!("tab {id}: shortcut {s:?}");
                 self.run_shortcut(s)
             }
             EngineEvent::SuspendFinished(ok) => {
-                debug!(
-                    "tab {id}: {}",
-                    if ok {
-                        "frozen"
-                    } else {
-                        "refused to freeze; asked to trim memory"
-                    }
-                );
-                if !ok {
-                    // Could not freeze (e.g. audio playing); at least ask it to trim memory.
-                    if let Some(view) = &self.tabs[idx].view {
-                        view.set_low_memory(true);
+                let tab = &mut self.tabs[idx];
+                if !tab.suspending || is_active {
+                    return;
+                }
+                tab.suspending = false;
+                tab.suspended = ok;
+                debug!("tab {id}: frozen={ok}");
+                if ok {
+                    if let Some(view) = &tab.view {
+                        view.trim_memory();
                     }
                 }
                 self.refresh_tabs();
@@ -3169,9 +3076,10 @@ impl App {
                 tab.audible = playing;
                 self.refresh_tabs();
             }
-            EngineEvent::Zoom(factor) => {
-                trace!("tab {id}: zoom {factor}");
-                self.set_site_zoom(idx, factor);
+            EngineEvent::Zoom(ratio) => {
+                if let Some(view) = &self.tabs[idx].view {
+                    self.set_site_zoom(idx, (view.zoom() * ratio).clamp(0.25, 5.0));
+                }
             }
             EngineEvent::FullScreen(on) => {
                 debug!("tab {id}: page full screen {on}");
@@ -3227,25 +3135,25 @@ impl App {
     }
 
     fn on_new_window(&mut self, opener_idx: usize, req: NewWindowRequest) {
-        let opener = self.tabs[opener_idx].id;
-        let lazy_url = !req.uri.is_empty() && req.uri != "about:blank";
-        if req.background && lazy_url {
-            // Ctrl/middle click: a discarded tab that loads when first opened. Costs no memory.
-            req.complete_handled();
-            self.insert_tab(opener_idx + 1, req.uri, String::new(), Some(opener));
-            self.refresh_all();
-            return;
-        }
-        // window.open() without a URL: the opener fills the page in; show it as a web page anyway.
+        let opener = &self.tabs[opener_idx];
+        let (id, private, agent) = (opener.id, opener.private, opener.agent);
         let url = if req.uri.is_empty() {
-            "about:blank".to_string()
+            "about:blank".into()
         } else {
-            req.uri.clone()
+            req.uri
         };
-        let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(opener));
-        let id = self.tabs[idx].id;
-        self.start_create_view(id, Some(req));
-        self.activate(idx);
+        let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(id));
+        // A popup must never escape a private or agent session.
+        self.tabs[idx].private = private;
+        self.tabs[idx].agent = agent;
+        if req.background {
+            if agent {
+                self.ensure_view(idx);
+            }
+            self.refresh_all();
+        } else {
+            self.activate(idx);
+        }
     }
 
     fn on_download(&mut self, id: u64, state: DownloadState, path: String) {
@@ -3283,32 +3191,6 @@ impl App {
             ui.set_downloads_visible(true);
             ui.set_downloading(downloading);
         });
-    }
-
-    fn on_browser_gone(&mut self) {
-        if self.env.is_none() {
-            return; // already restarting
-        }
-        log!("WebView2 browser process exited; restarting");
-        for tab in self.all_tabs_mut() {
-            tab.drop_view();
-            tab.creating = false;
-        }
-        self.for_each_window(|app| {
-            if let Some(hwnd) = app.hwnd {
-                win::set_active_controller(hwnd, None);
-            }
-        });
-        self.env = None;
-        self.cdp_port_written = false;
-        // The browser process took its downloads with it.
-        self.downloads_running.clear();
-        self.each_ui(|ui| ui.set_downloading(false));
-        self.extensions_synced = false;
-        self.extension_host = None;
-        self.extension_host_creating = false;
-        self.set_status("WebView2 restarted");
-        self.create_environment();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -3516,148 +3398,13 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Extensions
 
-    fn any_profile(
-        &self,
-    ) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7> {
-        self.all_tabs()
-            .filter(|t| !t.private && t.roblox_profile == 0)
-            .filter_map(|t| t.view.as_ref())
-            .chain(self.extension_host.as_ref())
-            .find_map(WebView::profile)
-    }
-
-    /// Gives the extensions page a hidden WebView of its own when no tab has one (a fresh start,
-    /// only the new tab page open), so extensions can be listed and installed right away.
-    fn ensure_extension_host(&mut self) {
-        if self.extension_host.is_some()
-            || self.extension_host_creating
-            || self.any_profile().is_some()
-        {
-            return;
-        }
-        let (Some(env), Some(hwnd)) = (self.env.clone(), self.hwnd) else {
-            return;
-        };
-        match webview::create_controller(&env, hwnd, false, 0, |result| {
-            post(Event::ExtensionHostCreated(result))
-        }) {
-            Ok(()) => {
-                self.extension_host_creating = true;
-                self.extension_host_window = self.win;
-            }
-            Err(e) => log!("extension host WebView failed: {e}"),
-        }
-    }
-
-    fn on_extension_host_created(&mut self, result: Result<ICoreWebView2Controller, String>) {
-        self.extension_host_creating = false;
-        let Some(env) = self.env.clone() else { return };
-        // Tab id 0, like DevTools: no tab, so its events go nowhere. It stays hidden and blank.
-        match result
-            .and_then(|c| WebView::attach(c, &env, 0, None).map_err(|e| e.message().to_string()))
-        {
-            // Left the page meanwhile: dropping the view closes it.
-            Ok(_) if self.page() != Page::Extensions => {}
-            Ok(host) => {
-                self.extension_host = Some(host);
-                if !self.extensions_synced {
-                    self.sync_extensions(false);
-                }
-                self.request_extension_list();
-            }
-            Err(e) => {
-                log!("extension host WebView failed: {e}");
-                self.set_extensions_message(format!("Could not read extensions: {e}").into());
-            }
-        }
-    }
-
-    /// Installs extension folders that were not installed yet (or all of them when `force`).
-    fn sync_extensions(&mut self, force: bool) {
-        let Some(profile) = self.any_profile() else {
-            self.set_extensions_message(NO_EXTENSION_PROFILE.into());
-            return;
-        };
-        self.extensions_synced = true;
-        let Ok(entries) = std::fs::read_dir(self.paths.extensions_dir()) else {
-            return;
-        };
-        let mut folders: Vec<(String, PathBuf)> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter_map(|p| {
-                Some((
-                    p.file_name()?.to_string_lossy().into_owned(),
-                    crx::manifest_dir(&p)?,
-                ))
-            })
-            .collect();
-        folders.sort();
-        let mut started = 0;
-        for (name, path) in folders {
-            if !force && self.installed_extensions.contains_key(&name) {
-                continue;
-            }
-            started += 1;
-            webview::add_extension(&profile, &path, move |result| {
-                post(Event::ExtensionInstalled {
-                    folder: name,
-                    result,
-                });
-            });
-        }
-        if force {
-            self.set_extensions_message(
-                if started == 0 {
-                    "No unpacked extensions found in the extensions folder (needs a subfolder with manifest.json)."
-                } else {
-                    "Installing..."
-                }
-                .into(),
-            );
-            if started == 0 {
-                self.request_extension_list();
-            }
-        }
-    }
-
-    fn on_extension_installed(&mut self, folder: String, result: Result<ExtensionInfo, String>) {
-        match result {
-            Ok(info) => {
-                log!("extension installed: {} ({})", info.name, info.id);
-                self.set_extensions_message(
-                    format!("Installed '{}'. Reload open pages to apply.", info.name).into(),
-                );
-                self.installed_extensions.insert(folder, info.id);
-            }
-            Err(e) => {
-                log!("extension {folder} failed: {e}");
-                self.set_extensions_message(format!("Failed to install '{folder}': {e}").into());
-                // Remember the failure too so it is not retried on every start; Reload retries.
-                self.installed_extensions.insert(folder, String::new());
-            }
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.installed_extensions) {
-            let _ = crate::paths::write_atomic(&self.paths.root.join("extensions.json"), &bytes);
-        }
-        self.request_extension_list();
-    }
-
     fn request_extension_list(&mut self) {
         if self.page() != Page::Extensions {
             return;
         }
-        match self.any_profile() {
-            Some(profile) => {
-                webview::list_extensions(&profile, |result| post(Event::ExtensionsListed(result)))
-            }
-            // The extension host lists them once it is up.
-            None if self.extension_host_creating => {}
-            None => {
-                self.models.extensions.set_vec(Vec::new());
-                self.set_extensions_message(NO_EXTENSION_PROFILE.into());
-            }
-        }
+        webview::list_extensions(&self.paths.extensions_dir(), |result| {
+            post(Event::ExtensionsListed(result))
+        });
     }
 
     fn on_extensions_listed(&mut self, result: Result<Vec<ExtensionInfo>, String>) {
@@ -3692,10 +3439,6 @@ impl App {
             );
             return;
         };
-        if self.any_profile().is_none() {
-            self.set_extensions_message(NO_EXTENSION_PROFILE.into());
-            return;
-        }
         self.extension_installing = true;
         self.set_extension_installing(true);
         self.set_extensions_message(format!("Downloading {id}...").into());
@@ -3703,7 +3446,6 @@ impl App {
         let dir = self.paths.extensions_dir();
         std::thread::spawn(move || {
             let result = crx::install(&id, stores, &dir);
-            // Events carry COM pointers, so one is only ever built on the UI thread.
             let _ = slint::invoke_from_event_loop(move || post(Event::ExtensionDownloaded(result)));
         });
     }
@@ -3719,34 +3461,13 @@ impl App {
                 return;
             }
         };
-        let path = self.paths.extensions_dir().join(&folder);
-        let name = crx::manifest_name(&path).unwrap_or_else(|| folder.clone());
-        log!("downloaded extension {folder} ({name})");
-        // Dropping the bookkeeping entry means a re-download reinstalls rather than being skipped,
-        // here or, without a profile yet, at the next sync.
-        self.installed_extensions.remove(&folder);
-        let Some(profile) = self.any_profile() else {
-            self.set_extensions_message(
-                format!(
-                    "Downloaded '{name}', but WebView2 is not ready yet. Click Reload shortly."
-                )
-                .into(),
-            );
-            return;
-        };
-        self.set_extensions_message(format!("Downloaded '{name}', installing...").into());
-        webview::add_extension(&profile, &path, move |result| {
-            post(Event::ExtensionInstalled { folder, result });
-        });
+        self.change_extension(folder, ExtensionChange::Enable(true));
     }
 
     fn change_extension(&mut self, id: String, change: ExtensionChange) {
-        match self.any_profile() {
-            Some(profile) => webview::change_extension(&profile, id, change, |result| {
-                post(Event::ExtensionChanged(result))
-            }),
-            None => self.set_extensions_message(NO_EXTENSION_PROFILE.into()),
-        }
+        webview::change_extension(&self.paths.extensions_dir(), id, change, |result| {
+            post(Event::ExtensionChanged(result))
+        });
     }
 
     // -----------------------------------------------------------------------------------------
@@ -3860,6 +3581,24 @@ impl App {
         self.last_tick_ms = now;
         self.for_each_window(Self::tick_window);
 
+        // Rank background pages across all windows, but only bill each OS process once.
+        let track = self
+            .all_tabs()
+            .filter(|tab| tab.view.is_some())
+            .nth(1)
+            .is_some();
+        if let Some(env) = &mut self.env {
+            env.track_tasks(track);
+            for tab in self
+                .tabs
+                .iter_mut()
+                .chain(self.parked.iter_mut().flat_map(|slot| &mut slot.tabs))
+            {
+                if let Some(view) = &tab.view {
+                    tab.bytes = view.task_memory(env).unwrap_or(tab.bytes);
+                }
+            }
+        }
         let usage = memory::browser_usage();
         self.cpu_percent = memory::cpu_percent(&self.usage, &usage, memory::cpu_count());
         self.usage = usage;
@@ -3879,10 +3618,6 @@ impl App {
         self.apply_policy(Some(MemoryState {
             browser_bytes: self.usage.bytes,
         }));
-        // Per-tab sizes for the next round's policy: the answer comes back asynchronously.
-        if let Some(env) = &self.env {
-            webview::engine_processes(env, |processes| post(Event::EngineProcesses(processes)));
-        }
         // Every message is a one-off notice ("bookmark added", "private tab: …"); left up, it
         // goes on describing a tab or an action that is long gone.
         if !self.status_message.is_empty()
@@ -3924,9 +3659,13 @@ impl App {
         let minimized = self.ui.window().is_minimized();
         if minimized != self.minimized {
             self.minimized = minimized;
+            #[cfg(unix)]
+            self.ui.set_home_paused(minimized);
             // A minimized browser lets the visible page trim its memory too.
             if let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
-                view.set_low_memory(minimized);
+                if minimized {
+                    view.trim_memory();
+                }
             }
             self.layout_views();
             if !minimized {
@@ -4431,16 +4170,28 @@ impl App {
         editor.set_url_text(url.clone().into());
         editor.set_folder_text(folder.into());
 
-        // Hang it below the pointer, where the menu was, kept inside the browser window.
         let scale = self.ui.window().scale_factor();
-        let ((px, py), frame) = win::cursor_and_window_rect(hwnd);
         let (w, h) = ((440.0 * scale) as i32, (250.0 * scale) as i32);
-        let x = (px - (24.0 * scale) as i32)
-            .min(frame.right - w - 8)
-            .max(frame.left + 8);
-        let y = (py + (12.0 * scale) as i32)
-            .min(frame.bottom - h - 8)
-            .max(frame.top + 8);
+        #[cfg(windows)]
+        let (x, y) = {
+            let ((px, py), frame) = win::cursor_and_window_rect(hwnd);
+            let x = (px - (24.0 * scale) as i32)
+                .min(frame.right - w - 8)
+                .max(frame.left + 8);
+            let y = (py + (12.0 * scale) as i32)
+                .min(frame.bottom - h - 8)
+                .max(frame.top + 8);
+            (x, y)
+        };
+        #[cfg(unix)]
+        let (x, y) = {
+            let position = self.ui.window().position();
+            let size = self.ui.window().size();
+            (
+                position.x + (size.width as i32 - w) / 2,
+                position.y + (size.height as i32 - h) / 2,
+            )
+        };
         editor
             .window()
             .set_position(slint::PhysicalPosition::new(x, y));
@@ -4655,13 +4406,7 @@ impl App {
     // Import
 
     fn refresh_import(&mut self) {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let roaming = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        self.import_profiles = import::detect_profiles(&local, &roaming);
+        self.import_profiles = import::detect_profiles();
         let rows: Vec<ImportProfileData> = self
             .import_profiles
             .iter()
@@ -4751,6 +4496,12 @@ impl App {
     }
 
     fn import_passwords_csv(&mut self) {
+        if !cfg!(windows) {
+            self.ui.set_import_message(
+                "Password import requires the Windows encrypted profile store.".into(),
+            );
+            return;
+        }
         let Some(hwnd) = self.hwnd else { return };
         let Some(path) = platform::open_csv_dialog(hwnd) else {
             return;
@@ -4777,7 +4528,7 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Passwords page
 
-    /// Reads WebView2's saved logins from a copy of `Login Data` (WebView2 keeps the file locked
+    /// Reads CEF's saved logins from a copy of `Login Data` (CEF keeps the file locked
     /// while it runs, but copying it works). Passwords stay encrypted until one is revealed.
     fn load_passwords(&mut self) {
         self.password_query.clear();
@@ -4948,11 +4699,18 @@ impl App {
                                 "pinned": t.pinned,
                                 "agent": t.agent,
                                 "loaded": t.view.is_some(),
+                                "suspended": t.suspended,
+                                "task_bytes": t.bytes,
                             })
                         })
                     })
                     .collect();
-                reply(&answer, Ok(serde_json::json!({ "tabs": tabs })));
+                reply(
+                    &answer,
+                    Ok(
+                        serde_json::json!({ "tabs": tabs, "browser_bytes": self.usage.bytes, "processes": self.usage.processes }),
+                    ),
+                );
             }
             Call::NewTab { url, activate } => {
                 let url = url
@@ -4987,20 +4745,21 @@ impl App {
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));
             }
             Call::CdpInfo => {
-                self.record_cdp_port();
+                self.create_environment();
                 let port = self.active_cdp_port();
-                let ws = self.active_cdp_ws();
                 let agent_tabs = self.all_tabs().filter(|t| t.agent).count();
-                reply(
-                    &answer,
-                    Ok(serde_json::json!({
-                        "ok": true,
+                let tabs = self.all_tabs().count();
+                // Do not block CEF's UI thread waiting on its own debug server.
+                std::thread::spawn(move || {
+                    let ws = port.and_then(devtools::browser_ws_url);
+                    let _ = answer.send(Ok(serde_json::json!({
+                        "ok": port.is_some(),
                         "cdp_port": port,
                         "cdp_ws": ws,
-                        "tabs": self.all_tabs().count(),
+                        "tabs": tabs,
                         "agent_tabs": agent_tabs,
-                    })),
-                );
+                    })));
+                });
             }
             Call::ActivateTab { tab } => match self.mcp_tab_index(Some(tab)) {
                 Ok(idx) => {
@@ -5057,8 +4816,7 @@ impl App {
             }
             Call::ExecuteJs { tab, script } => self.mcp_script(tab, &script, answer),
             Call::Screenshot { tab } => {
-                // CapturePreview never completes for a hidden WebView, which would leave the
-                // caller hanging until the MCP timeout; say so up front instead.
+                // Only an active, visible page has a current composited frame.
                 let idx = self.mcp_tab_index(tab).and_then(|idx| {
                     if idx == self.active && self.web_shown() {
                         Ok(idx)
@@ -5084,7 +4842,7 @@ impl App {
         }
     }
 
-    /// Runs a script in a tab and answers with its value. WebView2 hands back JSON, so a string
+    /// Runs a script in a tab and answers with its value. CEF hands back JSON, so a string
     /// result is unwrapped to plain text and anything else is passed through as-is.
     fn mcp_script(&mut self, tab: Option<TabId>, script: &str, answer: McpAnswer) {
         match self
@@ -5151,64 +4909,53 @@ impl App {
     }
 
     fn open_devtools(&mut self) {
-        let (Some(env), Some(hwnd)) = (self.env.clone(), self.hwnd) else {
+        let Some(port) = self.active_cdp_port() else {
             return;
         };
-        let id = self.tabs[self.active].id;
-        let page_url = self.tabs[self.active].url.clone();
-        let frontend = match self.devtools_frontend_url(&page_url) {
-            Ok(url) => url,
-            Err(e) => {
-                log!("docked devtools unavailable ({e}); opening a window instead");
-                // A window of its own does not come and go with the tab.
-                self.devtools_tabs.remove(&id);
-                self.with_active_view(WebView::open_devtools_window);
-                return;
-            }
+        let tab = &self.tabs[self.active];
+        let Some(view) = &tab.view else { return };
+        self.devtools_creating = true;
+        self.devtools_tab = tab.id;
+        self.devtools_generation += 1;
+        let generation = self.devtools_generation;
+        self.ui.set_devtools_open(true);
+        let win = self.win;
+        view.inspector_url(port, move |result| {
+            post(Event::DevtoolsTarget(win, generation, result))
+        });
+    }
+
+    fn attach_devtools(&mut self, result: Result<String, String>) {
+        let Some(hwnd) = self.hwnd else {
+            return;
         };
         let win = self.win;
-        let started = webview::create_controller(&env, hwnd, false, 0, move |result| {
-            post(Event::DevtoolsViewCreated(win, result))
+        let generation = self.devtools_generation;
+        let started = result.and_then(|frontend| {
+            self.pending_devtools_url = Some(frontend);
+            webview::create_view(
+                "about:blank",
+                hwnd,
+                self.devtools_bounds(),
+                webview::Profile::Default,
+                0,
+                None,
+                move |result| post(Event::DevtoolsViewCreated(win, generation, result)),
+            )
         });
         if let Err(e) = started {
-            log!("devtools controller failed: {e}");
-            self.devtools_tabs.remove(&id);
-            self.with_active_view(WebView::open_devtools_window);
-            return;
+            self.on_devtools_view_created(Err(e));
         }
-        self.devtools_creating = true;
-        self.devtools_tab = id;
-        self.pending_devtools_url = Some(frontend);
-        self.ui.set_devtools_open(true);
     }
 
-    fn devtools_frontend_url(&self, page_url: &str) -> Result<String, String> {
-        let port = self
-            .active_cdp_port()
-            .ok_or("Could not find active DevTools CDP port")?;
-        let targets = devtools::fetch_targets(port)?;
-        let target = devtools::pick_target(&targets, page_url)
-            .ok_or("Could not find inspectable page target")?;
-        devtools::frontend_url(port, target)
-            .ok_or_else(|| "Could not build DevTools frontend URL".to_string())
-    }
-
-    fn on_devtools_view_created(&mut self, result: Result<ICoreWebView2Controller, String>) {
+    fn on_devtools_view_created(&mut self, result: Result<WebView, String>) {
         self.devtools_creating = false;
-        // The user may have toggled DevTools off while the controller was being created.
+        // The user may have toggled DevTools off while the view was being created.
         if !self.ui.get_devtools_open() {
-            if let Ok(controller) = result {
-                unsafe {
-                    let _ = controller.Close();
-                }
-            }
+            drop(result);
             return;
         }
-        let Some(env) = self.env.clone() else { return };
-        // DevTools gets a dummy tab id (0) — it never participates in the memory policy.
-        match result
-            .and_then(|c| WebView::attach(c, &env, 0, None).map_err(|e| e.message().to_string()))
-        {
+        match result {
             Ok(view) => {
                 view.add_startup_script(devtools::FRONTEND_DEFAULTS_SCRIPT);
                 if let Some(url) = self.pending_devtools_url.take() {
@@ -5227,12 +4974,12 @@ impl App {
     }
 
     /// A rectangle of this window (x, y, width, height in logical pixels) on the screen.
-    fn screen_rect(&self, [x, y, w, h]: [f32; 4]) -> Option<RECT> {
+    fn screen_rect(&self, [x, y, w, h]: [f32; 4]) -> Option<Bounds> {
         let hwnd = self.hwnd?;
         let scale = self.ui.window().scale_factor();
         let ((ox, oy), _) = win::client_origin_and_width(hwnd);
         let px = |v: f32| (v * scale).round() as i32;
-        Some(RECT {
+        Some(Bounds {
             left: ox + px(x),
             top: oy + px(y),
             right: ox + px(x + w),
@@ -5396,7 +5143,8 @@ impl App {
     }
 
     fn close_devtools(&mut self) {
-        self.devtools_view = None; // dropping the WebView closes its controller
+        self.devtools_generation += 1;
+        self.devtools_view = None;
         self.devtools_creating = false;
         self.pending_devtools_url = None;
         self.ui.set_devtools_open(false);

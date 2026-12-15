@@ -248,12 +248,14 @@ fn blank_or_reduced_motion_never_starts_playback() {
 
 // Use the real UI renderer with a texture instead of a desktop window. Windows
 // runners without a physical GPU can exercise the same shaders via Direct3D WARP.
+#[cfg(windows)]
 struct Offscreen {
     window: slint::Window,
     renderer: slint::platform::femtovg_renderer::FemtoVGWGPURenderer,
     size: Cell<PhysicalSize>,
 }
 
+#[cfg(windows)]
 impl WindowAdapter for Offscreen {
     fn window(&self) -> &slint::Window {
         &self.window
@@ -268,6 +270,7 @@ impl WindowAdapter for Offscreen {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn direct3d_draws_horizon_at_display_resolution() {
     use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;

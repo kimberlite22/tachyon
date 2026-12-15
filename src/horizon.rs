@@ -1,11 +1,15 @@
 //! Horizon uses the original 256-unit icon coordinates. Both renderers share
 //! the static artwork, reveal timing and paths of all the moving lights.
 
-use slint::{wgpu_30::wgpu, Color, Image, Rgb8Pixel, SharedPixelBuffer};
+#[cfg(windows)]
+use slint::wgpu_30::wgpu;
+use slint::{Color, Image, Rgb8Pixel, SharedPixelBuffer};
 use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
+#[cfg(windows)]
 use std::rc::Rc;
 
+#[cfg(windows)]
 mod gpu;
 
 const WIDTH: usize = 1024;
@@ -21,8 +25,12 @@ type Pixels = SharedPixelBuffer<Rgb8Pixel>;
 /// All windows submit on Slint's queue. Share the pipeline and static textures,
 /// but give each window its own frame so two visible tabs can animate independently.
 #[derive(Default)]
-pub struct Horizon(Option<Rc<SharedGpu>>);
+pub struct Horizon {
+    #[cfg(windows)]
+    gpu: Option<Rc<SharedGpu>>,
+}
 
+#[cfg(windows)]
 struct SharedGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -30,16 +38,20 @@ struct SharedGpu {
 }
 
 impl Horizon {
+    #[cfg(windows)]
     pub fn gpu(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        Self(Some(Rc::new(SharedGpu {
-            device,
-            queue,
-            renderer: RefCell::default(),
-        })))
+        Self {
+            gpu: Some(Rc::new(SharedGpu {
+                device,
+                queue,
+                renderer: RefCell::default(),
+            })),
+        }
     }
 
     pub fn connect(&self, ui: &crate::app::AppWindow) {
-        if let Some(gpu) = self.0.clone() {
+        #[cfg(windows)]
+        if let Some(gpu) = self.gpu.clone() {
             let output = RefCell::new(None);
             ui.on_home_frame(move |ms, page, pixels| {
                 // Leave the shader and artwork unallocated until a new tab actually needs them.
@@ -49,16 +61,16 @@ impl Horizon {
                 });
                 renderer.frame(ms, page, pixels.max(1) as u32, &mut output.borrow_mut())
             });
-        } else {
-            let software = RefCell::new(None::<Scene>);
-            ui.on_home_frame(move |ms, page, _| {
-                let mut scene = software.borrow_mut();
-                if scene.as_ref().is_some_and(|s| s.page != page) {
-                    *scene = None;
-                }
-                scene.get_or_insert_with(|| Scene::new(page)).draw(ms)
-            });
+            return;
         }
+        let software = RefCell::new(None::<Scene>);
+        ui.on_home_frame(move |ms, page, _| {
+            let mut scene = software.borrow_mut();
+            if scene.as_ref().is_some_and(|s| s.page != page) {
+                *scene = None;
+            }
+            scene.get_or_insert_with(|| Scene::new(page)).draw(ms)
+        });
     }
 }
 

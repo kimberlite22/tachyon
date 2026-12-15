@@ -1,47 +1,12 @@
-// No console window in release builds.
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-// The core modules are only wired up to the UI on Windows; elsewhere they exist for the tests.
-#![cfg_attr(not(windows), allow(dead_code))]
-
-mod adblock;
-mod config;
-mod crx;
-mod devtools;
-mod import;
-mod logging;
-mod mcp;
-mod paths;
-mod shortcuts;
-mod storage;
-mod tabs;
-mod theme;
-mod update;
-mod url_input;
-
-#[cfg(windows)]
-mod app;
-#[cfg(windows)]
-mod favicon;
-#[cfg(windows)]
-mod horizon;
-#[cfg(windows)]
-mod memory;
-#[cfg(windows)]
-mod net;
-#[cfg(windows)]
-mod platform;
-#[cfg(windows)]
-mod webview;
-#[cfg(windows)]
-mod win;
-
-#[cfg(windows)]
+#[cfg(unix)]
 fn main() {
-    app::run();
+    std::process::exit(tachyon::launch());
 }
 
-#[cfg(not(windows))]
+#[cfg(windows)]
 fn main() {
-    eprintln!("Tachyon runs on Windows only (it embeds Microsoft Edge WebView2).");
+    eprintln!(
+        "Windows requires CEF's sandbox bootstrap. Launch tachyon.exe from the packaged build."
+    );
     std::process::exit(1);
 }

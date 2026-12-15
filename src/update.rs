@@ -1,10 +1,13 @@
-//! Checking GitHub Releases for a newer build, and swapping the executable at the next start.
-//!
-//! Windows will not let a running program be overwritten, but it does allow it to be *renamed*.
-//! So a download is staged next to the data directory, and at the next start — before any window
-//! exists — the running exe is renamed aside and the staged one takes its place.
+//! Update the application and its matched Chromium runtime as a single bundle.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+#[cfg(windows)]
+const ASSET: &str = "tachyon-windows-x64.zip";
+#[cfg(target_os = "linux")]
+const ASSET: &str = "tachyon-linux-x64.deb";
+#[cfg(target_os = "macos")]
+const ASSET: &str = "tachyon-macos-arm64.tar.gz";
 
 /// Where releases are published. Every build of main is one, so "latest" is the newest main.
 pub const RELEASES_API: &str = "https://api.github.com/repos/kimberlite22/tachyon/releases/latest";
@@ -16,8 +19,8 @@ pub const VERSION: &str = env!("TACHYON_VERSION");
 #[derive(Clone, Debug, PartialEq)]
 pub struct Available {
     pub version: String,
-    /// Direct download URL of the bare `Tachyon.exe` asset.
-    pub exe_url: String,
+    pub url: String,
+    pub sha256: String,
 }
 
 /// Splits "v1.2.3" into numbers, ignoring anything that is not a number.
@@ -54,124 +57,260 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     false
 }
 
-/// Reads a GitHub "latest release" response, returning it only when it is newer than `current`
-/// and carries a plain `.exe` asset (the zip is for people, the exe is for the updater).
-pub fn parse_release(json: &str, current: &str) -> Option<Available> {
+/// Never offer an old single-executable release to a bundled installation.
+fn parse_release(json: &str, current: &str) -> Option<Available> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    if value
-        .get("draft")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+    let version = value["tag_name"].as_str()?;
+    if value["draft"].as_bool().unwrap_or(false) || !is_newer(version, current) {
+        return None;
+    }
+    let asset = value["assets"].as_array()?.iter().find(|asset| {
+        asset["name"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(ASSET))
+    })?;
+    let url = asset["browser_download_url"].as_str()?;
+    let digest = asset["digest"].as_str()?.strip_prefix("sha256:")?;
+    if !url.starts_with("https://github.com/kimberlite22/tachyon/releases/download/")
+        || digest.len() != 64
+        || !digest.bytes().all(|c| c.is_ascii_hexdigit())
     {
         return None;
     }
-    let version = value
-        .get("tag_name")
-        .and_then(serde_json::Value::as_str)?
-        .to_string();
-    if !is_newer(&version, current) {
-        return None;
-    }
-    let exe_url = value
-        .get("assets")?
-        .as_array()?
-        .iter()
-        .find(|asset| {
-            asset
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|name| name.eq_ignore_ascii_case("Tachyon.exe"))
-        })?
-        .get("browser_download_url")?
-        .as_str()?
-        .to_string();
-    Some(Available { version, exe_url })
+    Some(Available {
+        version: version.into(),
+        url: url.into(),
+        sha256: digest.to_ascii_lowercase(),
+    })
 }
 
-/// Where a downloaded build waits for the next start.
-pub fn staged_exe(data_dir: &Path) -> PathBuf {
-    data_dir.join("update").join("Tachyon.exe")
-}
-
-/// The name the outgoing executable is renamed to.
-fn retired_exe(exe: &Path) -> PathBuf {
-    exe.with_extension("old")
-}
-
-/// Result of trying to install a staged update at startup.
-#[derive(Debug, PartialEq)]
-pub enum Applied {
-    /// Nothing was waiting.
-    Nothing,
-    /// The executable was replaced; the caller should relaunch and exit.
-    Replaced,
-    Failed(String),
-}
-
-/// Installs a staged update over `exe`. Call this before creating any window.
-pub fn apply_staged(data_dir: &Path, exe: &Path) -> Applied {
-    // A leftover from a previous update: it is no longer running, so it can go now.
-    let _ = std::fs::remove_file(retired_exe(exe));
-
-    let staged = staged_exe(data_dir);
-    if !staged.is_file() {
-        return Applied::Nothing;
-    }
-    // Refuse to install something that is obviously not a program.
-    match std::fs::metadata(&staged) {
-        Ok(meta) if meta.len() > 1024 => {}
-        _ => {
-            let _ = std::fs::remove_file(&staged);
-            return Applied::Failed(
-                "Downloaded update file is incomplete and was discarded.".into(),
-            );
-        }
-    }
-
-    let retired = retired_exe(exe);
-    if let Err(e) = std::fs::rename(exe, &retired) {
-        return Applied::Failed(format!("Could not move old executable: {e}"));
-    }
-    match std::fs::rename(&staged, exe).or_else(|_| std::fs::copy(&staged, exe).map(|_| ())) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&staged);
-            Applied::Replaced
-        }
-        Err(e) => {
-            // Put the old one back so the browser still starts.
-            let _ = std::fs::rename(&retired, exe);
-            Applied::Failed(format!("Could not install new executable: {e}"))
-        }
-    }
-}
-
-/// Downloads `release` into the staging slot. Windows-only: it needs WinHTTP.
-#[cfg(windows)]
-pub fn download(release: &Available, data_dir: &Path) -> Result<(), String> {
-    // 200 MB is far more than the real binary and still bounded.
-    let bytes = crate::net::get(
-        &release.exe_url,
-        "application/octet-stream",
-        200 * 1024 * 1024,
-    )?;
-    if bytes.len() < 1024 || &bytes[..2] != b"MZ" {
-        return Err("Downloaded file is not a valid Windows executable.".into());
-    }
-    let staged = staged_exe(data_dir);
-    if let Some(parent) = staged.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create update folder: {e}"))?;
-    }
-    crate::paths::write_atomic(&staged, &bytes)
-        .map_err(|e| format!("Could not write update file: {e}"))
-}
-
-/// Asks GitHub whether there is a newer release. Windows-only: it needs WinHTTP.
-#[cfg(windows)]
 pub fn check(current: &str) -> Result<Option<Available>, String> {
     let body = crate::net::get(RELEASES_API, "application/vnd.github+json", 4 * 1024 * 1024)?;
-    let text = String::from_utf8_lossy(&body);
-    Ok(parse_release(&text, current))
+    Ok(parse_release(&String::from_utf8_lossy(&body), current))
+}
+
+#[cfg(not(windows))]
+pub fn download(release: &Available, _data_dir: &Path) -> Result<(), String> {
+    Err(format!(
+        "Install the new desktop bundle from {}",
+        release.url
+    ))
+}
+
+#[cfg(windows)]
+pub use windows_bundle::{apply_staged, download, Applied};
+
+#[cfg(windows)]
+mod windows_bundle {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::{self, Read, Seek},
+        path::PathBuf,
+    };
+
+    const MAX_ARCHIVE: usize = 300 * 1024 * 1024;
+    const MAX_EXPANDED: u64 = 700 * 1024 * 1024;
+
+    fn files() -> impl Iterator<Item = &'static str> {
+        include_str!("../assets/windows-runtime.txt")
+            .lines()
+            .chain(["SHA256SUMS.txt"])
+    }
+
+    fn verify(file: &mut fs::File, expected: &str) -> io::Result<()> {
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        io::copy(file, &mut hash)?;
+        if format!("{:x}", hash.finalize()) != expected {
+            return Err(io::Error::other("Update SHA-256 mismatch"));
+        }
+        file.rewind()
+    }
+
+    // Stream the archive to disk. A Chromium update should never need its
+    // compressed or expanded size in extra resident memory.
+    pub fn download(release: &Available, data_dir: &Path) -> Result<(), String> {
+        let dir = data_dir.join("update");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        crate::net::get_into(
+            &release.url,
+            "application/octet-stream",
+            MAX_ARCHIVE,
+            temp.as_file_mut(),
+        )?;
+        verify(temp.as_file_mut(), &release.sha256).map_err(|e| e.to_string())?;
+        temp.persist(dir.join(ASSET)).map_err(|e| e.to_string())?;
+        crate::paths::write_atomic(&dir.join("ready.sha256"), release.sha256.as_bytes())
+            .map_err(|e| e.to_string())
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub enum Applied {
+        Nothing,
+        Replaced,
+        Failed(String),
+    }
+
+    fn extract(mut archive: fs::File, digest: &str, dest: &Path) -> io::Result<()> {
+        verify(&mut archive, digest)?;
+        let mut zip = zip::ZipArchive::new(archive)?;
+        let mut budget = MAX_EXPANDED;
+        // Only literal paths from our own package manifest become filesystem paths.
+        for name in files() {
+            let path = dest.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            let entry = zip.by_name(name)?;
+            let size = entry.size();
+            if size == 0 || size > budget || !entry.is_file() {
+                return Err(io::Error::other(format!("Invalid update file: {name}")));
+            }
+            let mut out = fs::File::create_new(path)?;
+            if io::copy(&mut entry.take(size + 1), &mut out)? != size {
+                return Err(io::Error::other(format!("Truncated update file: {name}")));
+            }
+            budget -= size;
+        }
+        Ok(())
+    }
+
+    fn install(bin: &Path, incoming: &Path, backup: &Path) -> io::Result<()> {
+        let mut moved: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        let result = (|| {
+            for name in files() {
+                let target = bin.join(name);
+                let old = backup.join(name);
+                fs::create_dir_all(target.parent().unwrap())?;
+                let retired = if target.try_exists()? {
+                    if !target.is_file() || old.try_exists()? {
+                        return Err(io::Error::other(format!("Cannot replace {name}")));
+                    }
+                    fs::create_dir_all(old.parent().unwrap())?;
+                    fs::rename(&target, &old)?;
+                    Some(old)
+                } else {
+                    None
+                };
+                moved.push((target.clone(), retired));
+                fs::rename(incoming.join(name), target)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for (target, old) in moved.into_iter().rev() {
+                if target.is_file() {
+                    fs::remove_file(&target)?;
+                }
+                if let Some(old) = old {
+                    fs::rename(old, target)?;
+                }
+            }
+        }
+        result
+    }
+
+    pub fn apply_staged(data_dir: &Path, exe: &Path) -> Applied {
+        let Some(bin) = exe.parent() else {
+            return Applied::Nothing;
+        };
+        let dir = data_dir.join("update");
+        let marker = dir.join("ready.sha256");
+        let backup = bin.join(".tachyon-previous");
+        let done = backup.join("complete");
+        // Mapped Windows DLLs can be renamed, but deleting them has to wait
+        // until the prior process has exited. Never remove an incomplete backup.
+        if done.is_file() {
+            for name in files() {
+                let _ = fs::remove_file(backup.join(name));
+            }
+            if files().all(|name| !backup.join(name).exists()) {
+                let _ = fs::remove_file(done);
+            }
+        }
+        if !marker.is_file() {
+            return Applied::Nothing;
+        }
+        let archive = dir.join(ASSET);
+        let result = (|| -> io::Result<()> {
+            let digest = fs::read_to_string(&marker)?;
+            let incoming = tempfile::tempdir_in(bin)?;
+            extract(fs::File::open(&archive)?, &digest, incoming.path())?;
+            fs::remove_file(&marker)?;
+            install(bin, incoming.path(), &backup)?;
+            let _ = fs::write(backup.join("complete"), []);
+            Ok(())
+        })();
+        let _ = fs::remove_file(marker);
+        let _ = fs::remove_file(archive);
+        match result {
+            Ok(()) => Applied::Replaced,
+            Err(e) => Applied::Failed(e.to_string()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_complete_verified_bundle_replaces_the_app_and_runtime() {
+            use std::io::Write;
+            let root = tempfile::tempdir().unwrap();
+            let exe = root.path().join("tachyon.exe");
+            let dir = root.path().join("update");
+            fs::create_dir(&dir).unwrap();
+            fs::write(&exe, b"old launcher").unwrap();
+            let mut writer = zip::ZipWriter::new(fs::File::create(dir.join(ASSET)).unwrap());
+            for name in files() {
+                writer
+                    .start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(b"new").unwrap();
+            }
+            drop(writer.finish().unwrap());
+            let digest = Sha256::digest(fs::read(dir.join(ASSET)).unwrap());
+            fs::write(dir.join("ready.sha256"), format!("{digest:x}")).unwrap();
+            assert_eq!(apply_staged(root.path(), &exe), Applied::Replaced);
+            for name in files() {
+                assert_eq!(fs::read(root.path().join(name)).unwrap(), b"new");
+            }
+            assert_eq!(apply_staged(root.path(), &exe), Applied::Nothing);
+            assert!(!root.path().join(".tachyon-previous/tachyon.exe").exists());
+        }
+
+        #[test]
+        fn a_partial_install_rolls_back_the_previous_files() {
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path();
+            let next = bin.join("next");
+            fs::create_dir(&next).unwrap();
+            fs::write(bin.join("tachyon.exe"), b"old launcher").unwrap();
+            fs::write(bin.join("tachyon.dll"), b"old code").unwrap();
+            fs::write(next.join("tachyon.exe"), b"new launcher").unwrap();
+            assert!(install(bin, &next, &bin.join("backup")).is_err());
+            assert_eq!(fs::read(bin.join("tachyon.exe")).unwrap(), b"old launcher");
+            assert_eq!(fs::read(bin.join("tachyon.dll")).unwrap(), b"old code");
+        }
+
+        #[test]
+        fn mismatched_download_is_rejected_before_swapping_any_file() {
+            let root = tempfile::tempdir().unwrap();
+            let exe = root.path().join("tachyon.exe");
+            let dir = root.path().join("update");
+            fs::create_dir(&dir).unwrap();
+            fs::write(&exe, b"current").unwrap();
+            fs::write(dir.join(ASSET), b"bad").unwrap();
+            fs::write(dir.join("ready.sha256"), "0".repeat(64)).unwrap();
+            assert!(matches!(
+                apply_staged(root.path(), &exe),
+                Applied::Failed(_)
+            ));
+            assert_eq!(fs::read(&exe).unwrap(), b"current");
+            assert_eq!(apply_staged(root.path(), &exe), Applied::Nothing);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -198,87 +337,32 @@ mod tests {
         assert!(!is_newer("latest", "0.1.0"));
     }
 
-    const RELEASE: &str = r#"{
-        "tag_name": "v0.3.0",
-        "draft": false,
-        "assets": [
-            {"name": "Tachyon-windows-x64.zip", "browser_download_url": "https://x/zip"},
-            {"name": "Tachyon.exe", "browser_download_url": "https://x/exe"}
-        ]
-    }"#;
-
-    #[test]
-    fn picks_the_exe_asset_of_a_newer_release() {
-        let found = parse_release(RELEASE, "0.1.0").unwrap();
-        assert_eq!(
-            found,
-            Available {
-                version: "v0.3.0".into(),
-                exe_url: "https://x/exe".into()
-            }
-        );
+    fn release() -> serde_json::Value {
+        serde_json::json!({"tag_name": "v0.3.0", "draft": false, "assets": [{
+            "name": ASSET,
+            "browser_download_url": format!("https://github.com/kimberlite22/tachyon/releases/download/v0.3.0/{ASSET}"),
+            "digest": format!("sha256:{}", "a".repeat(64))
+        }]})
     }
 
     #[test]
-    fn ignores_releases_that_are_not_upgrades() {
-        assert!(parse_release(RELEASE, "0.3.0").is_none());
-        assert!(parse_release(RELEASE, "1.0.0").is_none());
+    fn chooses_only_a_newer_matching_bundle() {
+        let mut r = release();
+        let found = parse_release(&r.to_string(), "0.1.0").unwrap();
+        assert_eq!(found.version, "v0.3.0");
+        assert_eq!(found.sha256, "a".repeat(64));
+        assert!(parse_release(&r.to_string(), "0.3.0").is_none());
+        r["assets"][0]["name"] = "tachyon.exe".into();
+        assert!(parse_release(&r.to_string(), "0.1.0").is_none());
     }
 
     #[test]
-    fn ignores_drafts_and_releases_without_an_exe() {
-        let draft = RELEASE.replace("\"draft\": false", "\"draft\": true");
-        assert!(parse_release(&draft, "0.1.0").is_none());
-        let zip_only = r#"{"tag_name":"v9.0.0","assets":[{"name":"x.zip","browser_download_url":"https://x/zip"}]}"#;
-        assert!(parse_release(zip_only, "0.1.0").is_none());
-        assert!(parse_release("not json", "0.1.0").is_none());
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lb-update-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn nothing_staged_is_not_an_error() {
-        let dir = scratch("none");
-        let exe = dir.join("Tachyon.exe");
-        std::fs::write(&exe, b"MZ current").unwrap();
-        assert_eq!(apply_staged(&dir, &exe), Applied::Nothing);
-        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ current");
-    }
-
-    #[test]
-    fn a_staged_build_replaces_the_running_one() {
-        let dir = scratch("apply");
-        let exe = dir.join("Tachyon.exe");
-        std::fs::write(&exe, b"MZ old").unwrap();
-        let staged = staged_exe(&dir);
-        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
-        std::fs::write(&staged, vec![b'M'; 2048]).unwrap();
-
-        assert_eq!(apply_staged(&dir, &exe), Applied::Replaced);
-        assert_eq!(std::fs::read(&exe).unwrap().len(), 2048);
-        assert!(!staged.exists(), "the staging slot is cleared");
-
-        // The retired copy is removed on the following start.
-        assert_eq!(apply_staged(&dir, &exe), Applied::Nothing);
-        assert!(!retired_exe(&exe).exists());
-    }
-
-    #[test]
-    fn a_truncated_download_is_discarded_and_the_old_build_kept() {
-        let dir = scratch("short");
-        let exe = dir.join("Tachyon.exe");
-        std::fs::write(&exe, b"MZ good").unwrap();
-        let staged = staged_exe(&dir);
-        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
-        std::fs::write(&staged, b"tiny").unwrap();
-
-        assert!(matches!(apply_staged(&dir, &exe), Applied::Failed(_)));
-        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ good");
-        assert!(!staged.exists());
+    fn rejects_drafts_and_missing_checksums() {
+        let mut r = release();
+        r["draft"] = true.into();
+        assert!(parse_release(&r.to_string(), "0.1.0").is_none());
+        r["draft"] = false.into();
+        r["assets"][0]["digest"] = serde_json::Value::Null;
+        assert!(parse_release(&r.to_string(), "0.1.0").is_none());
     }
 }

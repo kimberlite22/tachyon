@@ -1,0 +1,411 @@
+"""Exercise only the packaged browser on an isolated GitHub Actions runner."""
+import base64
+import json
+import os
+import re
+import statistics
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import Request, urlopen
+
+
+def tab_center(width, index, count):
+    # The test profile has no pinned tabs. Match the strip's normal slot width.
+    pitch = min(238, max(48, (width - 191) / count))
+    return int(5 + (index + .5) * pitch)
+
+
+def detach_linux_tab(index, count, wait_for):
+    window = subprocess.check_output(["xdotool", "getactivewindow"], text=True).strip()
+    geometry = subprocess.check_output(
+        ["xdotool", "getwindowgeometry", "--shell", window], text=True)
+    width = int(dict(line.split("=", 1) for line in geometry.splitlines())["WIDTH"])
+
+    # Opening the menu over a live CEF page must give it keyboard focus.
+    # A briefly mapped X11 popup can disappear again before Escape gets there.
+    def active():
+        result = subprocess.run(["xdotool", "getactivewindow"], text=True, capture_output=True, timeout=4)
+        return result.stdout.strip()
+
+    def menu_visible():
+        result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Tachyon$"],
+                                text=True, capture_output=True, timeout=4)
+        return active() in result.stdout.splitlines()
+
+    for dismiss in (["key", "Escape"], ["mousemove", "--window", window, "170", "390", "click", "1"]):
+        subprocess.run(["xdotool", "mousemove", "--window", window, str(width - 24), "57",
+                        "click", "1"], check=True, timeout=4)
+        wait_for("the focused menu over Chromium", menu_visible, 8)
+        menu = active()
+        owner = subprocess.check_output(["xprop", "-id", menu, "WM_TRANSIENT_FOR"], text=True)
+        assert owner.strip().endswith(hex(int(window))), owner
+        subprocess.run(["xdotool", *dismiss], check=True, timeout=4)
+        wait_for("focus to return to the browser", lambda: active() == window, 8)
+        assert "IsUnMapped" in subprocess.check_output(["xwininfo", "-id", menu], text=True)
+    print("Focused menu dismissed with Escape and an outside click", flush=True)
+
+    x = str(tab_center(width, index, count))
+    subprocess.run(["xdotool", "mousemove", "--window", window, x, "20", "mousedown", "1",
+                    "sleep", ".15", "mousemove", "--window", window, x, "160",
+                    "sleep", ".85", "mouseup", "1"], check=True, timeout=10)
+    return window
+
+
+def rejoin_linux_tab(original, wait_for):
+    # The window manager may focus the original window when mouse capture
+    # ends. Identify the new window by its document and raise it for the drag.
+    def moved_windows():
+        result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Tachyon - Page 1$"],
+                                text=True, capture_output=True, timeout=4)
+        return set(result.stdout.splitlines()) - {original}
+
+    wait_for("the detached page window", lambda: len(moved_windows()) == 1, 8)
+    detached, = moved_windows()
+    subprocess.run(["xdotool", "windowactivate", "--sync", detached], check=True, timeout=5)
+    # Drag the detached window by its only tab, then let go over the original strip.
+    subprocess.run(["xdotool", "mousemove", "--window", detached, "105", "20",
+                    "sleep", ".1", "mousedown", "1", "sleep", ".14",
+                    "mousemove", "--window", detached, "105", "130", "sleep", ".4",
+                    "mousemove", "--window", original, "316", "18", "sleep", ".55",
+                    "mouseup", "1"], check=True, timeout=10)
+
+
+def detach_windows_tab(pid, index, count, wait_for):
+    """Drag a live tab in the runner's isolated window and track its native child."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    window = int(subprocess.check_output([
+        "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
+    ]))
+    assert window
+    user.GetWindow.restype = user.GetAncestor.restype = wintypes.HWND
+    user.GetWindow.argtypes = user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    def width(hwnd):
+        bounds = wintypes.RECT()
+        assert user.GetClientRect(hwnd, ctypes.byref(bounds))
+        return bounds.right
+
+    parent_width = width(window)
+    child = user.GetWindow(window, 5)  # GW_CHILD
+    while child and (not user.IsWindowVisible(child) or width(child) < parent_width // 2):
+        child = user.GetWindow(child, 2)  # GW_HWNDNEXT
+    assert child, "No visible Chromium page window"
+
+    def popup():
+        found = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def record(hwnd, _):
+            if (user.GetWindow(hwnd, 4) == window and user.IsWindowVisible(hwnd)
+                    and 135 < width(hwnd) < parent_width // 2):
+                found.append(hwnd)
+            return True
+
+        assert user.EnumWindows(record, 0)
+        return next(iter(found), None)
+
+    assert not popup()
+    for msg, buttons in [(512, 0), (513, 1), (514, 0)]:
+        assert user.PostMessageW(window, msg, buttons, (parent_width - 24) | (57 << 16))
+        time.sleep(.1)
+    wait_for("the owned menu over Chromium", popup, 8)
+    assert user.PostMessageW(popup(), 16, 0, 0)  # WM_CLOSE
+    wait_for("the menu to close", lambda: not popup(), 8)
+    assert user.IsWindowVisible(child) and user.GetAncestor(child, 2) == window
+    print("The owned menu opened and closed over the original Chromium page", flush=True)
+
+    x = tab_center(parent_width, index, count)
+    for msg, buttons, y in [(512, 0, 20), (513, 1, 20), (512, 1, 48),
+                            (512, 1, 148), (514, 0, 148)]:
+        assert user.PostMessageW(window, msg, buttons, x | (y << 16))
+        time.sleep(.1)
+    wait_for("the existing CEF child in another window",
+             lambda: user.GetAncestor(child, 2) not in (None, window) and user.IsWindowVisible(child))
+    detached = user.GetAncestor(child, 2)  # GA_ROOT
+    assert detached and user.IsWindowVisible(detached)
+    assert not user.GetWindow(detached, 4), "Detached browser window still has an owner"  # GW_OWNER
+    print("Detached page has an independent top-level window", flush=True)
+
+
+def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
+    settings = "mcp_port = 0\ncdp_port = 0\n"
+    if not defaults:
+        settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
+    settings += 'log_level = "trace"\n' if benchmark else 'log_level = "info"\n'
+    (root / "config.toml").write_text(settings, encoding="utf-8")
+    if not benchmark:
+        (root / "user.css").write_text("h1 { color: rgb(17, 34, 51) !important; }", encoding="utf-8")
+    pages = []
+    site = root / "site" if profile_case else root
+    for i in range(8 if defaults else 3):
+        page = site / f"test{i}.html"
+        page.write_text(f"<title>Page {i}</title><h1>Tachyon page {i}</h1><input>", encoding="utf-8")
+        pages.append(page.as_uri())
+    if profile_case:
+        origin, restored = profile_case
+        pages = [f"{origin}/test{i}.html" for i in range(len(pages))]
+    tabs = [{"title": "", "url": url} for url in ["", *pages]]
+    if profile_case:
+        accounts = [{"id": 7, "name": "First"}, {"id": 8, "name": "Second"}]
+        (root / "roblox-accounts.json").write_text(json.dumps(accounts), encoding="utf-8")
+        for tab, account in zip(tabs[2:], accounts):
+            tab["roblox_profile"] = account["id"]
+    (root / "session.json").write_text(json.dumps({"tabs": tabs, "active": 0}), encoding="utf-8")
+    process = subprocess.Popen([executable], cwd=executable.parent,
+                               env={**os.environ, "TACHYON_DATA": str(root)})
+
+    def wait_for(description, check, timeout=30):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            if process.poll() is not None:
+                raise RuntimeError(f"Exited during {description}: {process.returncode:#x}")
+            if check():
+                return
+            time.sleep(.2)
+        print("Last tab state", state(), flush=True)
+        if (root / "cdp-port.txt").exists():
+            port = int((root / "cdp-port.txt").read_text())
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as r:
+                    print("CDP targets", [(item["type"], item["title"], item["url"]) for item in json.load(r)])
+            except OSError:
+                print("CDP did not respond")
+        raise RuntimeError(f"Timeout waiting for {description}")
+
+    def call(name, **args):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": name, "arguments": args}}).encode()
+        try:
+            with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}),
+                         timeout=12) as response:
+                result = json.load(response)["result"]
+        except Exception as error:
+            if sys.platform == "linux" and name == "screenshot":
+                subprocess.run(["xwininfo", "-root", "-tree"], timeout=4)
+            raise RuntimeError(f"{name} request failed ({type(error).__name__})") from None
+        if result.get("isError"):
+            raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
+        return result["content"][0]
+
+    def check_cdp():
+        path = root / "cdp-port.txt"
+        if not path.is_file():
+            return False
+        port = int(path.read_text())
+        try:
+            with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as response:
+                return any(t["type"] == "page" and t["title"] == "Page 0" for t in json.load(response))
+        except OSError:
+            return False
+
+    def state():
+        return json.loads(call("list_tabs")["text"])
+
+    def sample(label):
+        if benchmark:
+            # The legacy WebView2 build and the CEF build use the same OS counter
+            # and process-tree walk. Avoid counting shared DLL pages per process.
+            def measurements():
+                text = (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
+                return re.findall(r"memory: browser (\d+) MB in (\d+) processes", text)
+            before = len(measurements())
+            wait_for("memory samples", lambda: len(measurements()) >= before + 5)
+            readings = measurements()[-5:]
+            info = state()
+            print(f"{label}: {statistics.median(int(mb) for mb, _ in readings)} MiB median "
+                  f"with {sum(t['loaded'] for t in info['tabs'])} views over 5 samples {readings}", flush=True)
+            return info
+        time.sleep(2.5)
+        info = state()
+        print(f"{label}: {info['browser_bytes'] / 1048576:.1f} MiB in {info['processes']} processes, "
+              f"{sum(t['loaded'] for t in info['tabs'])} views", flush=True)
+        return info
+
+    try:
+        path = root / "mcp-url.txt"
+        wait_for("the native shell", path.is_file)
+        endpoint = path.read_text().strip()
+        info = sample("Native new tab")
+        if not benchmark:
+            assert info["processes"] == 1 and not any(t["loaded"] for t in info["tabs"])
+        ids = [t["tab_id"] for t in info["tabs"]]
+        assert len(ids) == len(pages) + 1
+
+        def activate(index):
+            print(f"Activating test page {index}", flush=True)
+            call("activate_tab", tab_id=ids[index + 1])
+            wait_for("page title", lambda: any(
+                t["active"] and t["loaded"] and t["title"] == f"Page {index}" for t in state()["tabs"]))
+            wait_for("document", lambda: f"Tachyon page {index}" in call("get_page_text")["text"])
+
+        if profile_case:
+            # One origin, three profiles. Any fallback to the ordinary browser
+            # context or to a temporary context must fail this check.
+            for index, tag in enumerate(["ordinary", "first", "second"]):
+                activate(index)
+                prior = call("execute_js", script="localStorage.getItem('scope') || 'empty'")["text"]
+                assert prior == (tag if restored else "empty"), (index, tag, prior)
+                call("execute_js", script=f"localStorage.setItem('scope', '{tag}')")
+            print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
+        elif defaults:
+            for index in range(len(pages)):
+                activate(index)
+                if index in (0, 1, 2, 7):
+                    sample(f"{index+1} pages with default settings")
+            assert len(state()["tabs"]) == len(ids)
+        else:
+            activate(0)
+            if not benchmark:
+                wait_for("the CDP page target", check_cdp)
+                wait_for("the custom stylesheet", lambda: call(
+                    "execute_js", script="getComputedStyle(document.querySelector('h1')).color"
+                )["text"] == "rgb(17, 34, 51)", timeout=5)
+                call("execute_js", script="window.freezeMarker = 42")
+                assert base64.b64decode(call("screenshot")["data"])[:8] == b"\x89PNG\r\n\x1a\n"
+            info = sample("One local page")
+            if not benchmark:
+                assert info["processes"] > 1
+            activate(1)
+            if benchmark:
+                time.sleep(7)
+            else:
+                wait_for("freeze", lambda: state()["tabs"][1]["suspended"])
+            info = sample("Two pages, one idle")
+            if not benchmark:
+                print("Per-page CEF footprints", [t["task_bytes"] for t in info["tabs"] if t["loaded"]])
+            activate(0)
+            if not benchmark:
+                assert not state()["tabs"][1]["suspended"]
+                assert call("execute_js", script="window.freezeMarker")["text"] == "42"
+            activate(2)
+            wait_for("discard", lambda: not state()["tabs"][2]["loaded"])
+            info = sample("Three pages with two-view limit")
+            assert len(info["tabs"]) == 4 and sum(t["loaded"] for t in info["tabs"]) == 2
+            activate(1)
+            assert len(state()["tabs"]) == 4
+            print("Discarded page restored successfully", flush=True)
+            if not benchmark:
+                opened = json.loads(call("new_tab", url=pages[0], activate=False)["text"])
+                wait_for("background agent page", lambda: any(
+                    t["agent"] and t["loaded"] and t["tab_id"] == opened["tab_id"]
+                    and t["title"] == "Page 0" for t in state()["tabs"]))
+                assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
+                assert json.loads(call("close_agent_tabs")["text"])["closed"] == 1
+                assert [t["tab_id"] for t in state()["tabs"]] == ids
+                print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
+                # A script setting input.value is not a trusted edit. Send real input
+                # through the renderer and make this tab the oldest of three.
+                call("execute_js", script="document.querySelector('input').focus(); document.addEventListener('input', e => window.inputTrusted=e.isTrusted)")
+                subprocess.run(["node", "--input-type=module", "-e", """
+                    import { once } from 'node:events';
+                    const port = process.argv[1];
+                    const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+                    const page = targets.find(t => t.type === 'page' && t.title === 'Page 1');
+                    const ws = new WebSocket(page.webSocketDebuggerUrl);
+                    await once(ws, 'open');
+                    const reply = once(ws, 'message');
+                    ws.send(JSON.stringify({id: 1, method: 'Input.insertText', params: {text: 'Draft'}}));
+                    const [event] = await reply;
+                    if (JSON.parse(event.data).error) throw Error('Input failed');
+                    ws.close();
+                """, (root / "cdp-port.txt").read_text().strip()], check=True, timeout=30)
+                print("Input diagnostics", call("execute_js", script="""({
+                    inputActive: document.activeElement.tagName, trusted: window.inputTrusted,
+                    entered: document.querySelector('input').value === 'Draft',
+                    watching: typeof window.__tachyonWatching, binding: typeof window.__tachyonUnsaved
+                })""")["text"])
+                assert call("execute_js", script="document.querySelector('input').value")["text"] == "Draft"
+                activate(0)
+                activate(2)
+                assert state()["tabs"][2]["loaded"], "Unsaved form was discarded"
+                activate(1)
+                assert call("execute_js", script="document.querySelector('input').value")["text"] == "Draft"
+                print("Unsent text protected under tab pressure", flush=True)
+                if sys.platform in ("win32", "linux"):
+                    call("execute_js", script="window.detachMarker = 81")
+                    if sys.platform == "win32":
+                        detach_windows_tab(process.pid, 2, len(ids), wait_for)
+                    else:
+                        original = detach_linux_tab(2, len(ids), wait_for)
+                    wait_for("the detached tab", lambda: len({t["window"] for t in state()["tabs"]}) == 2)
+                    moved = next(t for t in state()["tabs"] if t["tab_id"] == ids[2])
+                    assert moved["active"] and moved["window"] != state()["tabs"][0]["window"]
+                    assert call("execute_js", tab_id=ids[2], script="window.detachMarker")["text"] == "81"
+                    assert call("execute_js", tab_id=ids[2], script="document.querySelector('input').value")["text"] == "Draft"
+                    assert base64.b64decode(call("screenshot", tab_id=ids[2])["data"])[:8] == b"\x89PNG\r\n\x1a\n"
+                    print("Detached native page retained its renderer, draft and script state", flush=True)
+                    if sys.platform == "linux":
+                        rejoin_linux_tab(original, wait_for)
+                        wait_for("the tab to rejoin its original window",
+                                 lambda: len({t["window"] for t in state()["tabs"]}) == 1, 10)
+                        assert len(state()["tabs"]) == len(ids)
+                        assert call("execute_js", tab_id=ids[2], script="window.detachMarker")["text"] == "81"
+                        assert call("execute_js", tab_id=ids[2], script="document.querySelector('input').value")["text"] == "Draft"
+                        print("The live tab rejoined the original window with its draft intact", flush=True)
+                    call("close_tab", tab_id=ids[2])
+                    wait_for("closing the moved tab", lambda: len(state()["tabs"]) == 3)
+        if sys.platform == "win32":
+            subprocess.run(["pwsh", "-NoProfile", "-Command",
+                            f"if (-not (Get-Process -Id {process.pid}).CloseMainWindow()) {{ exit 1 }}"],
+                           check=True)
+        else:
+            for tab in state()["tabs"]:
+                call("close_tab", tab_id=tab["tab_id"])
+        assert process.wait(timeout=15) == 0
+        assert "did not finish closing" not in (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        cef_log = root / "cef/cef.log"
+        if cef_log.exists():
+            for line in cef_log.read_text(encoding="utf-8", errors="replace").splitlines()[-12:]:
+                if not any(key in line.lower() for key in ["token", "cookie", "mcp/", "password"]):
+                    print(line)
+        log = root / "tachyon.log"
+        if log.exists() and not benchmark:
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+            for line in [line for line in lines if "mcp ListTabs" not in line][-70:]:
+                if not any(key in line.lower() for key in ["token", "cookie", "mcp/", "password", "config {"]):
+                    print(line)
+
+
+def check_profiles(executable, root):
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    site = root / "site"
+    site.mkdir()
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            for restored in (False, True):
+                smoke(executable, root, profile_case=(origin, restored))
+        finally:
+            server.shutdown()
+            runner.join()
+
+
+if __name__ == "__main__":
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise SystemExit("Use the cloud build workflow to run the browser smoke check.")
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+        defaults = "--benchmark-defaults" in sys.argv
+        executable = Path(sys.argv[1]).resolve()
+        benchmark = "--benchmark" in sys.argv or defaults
+        smoke(executable, Path(scratch), benchmark, defaults)
+        if not benchmark:
+            profiles = Path(scratch) / "profiles"
+            profiles.mkdir()
+            check_profiles(executable, profiles)

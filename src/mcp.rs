@@ -5,7 +5,7 @@
 //! by guessing the port.
 //!
 //! The HTTP side lives on its own thread; every tool call is handed to the UI thread through
-//! `dispatch`, because WebView2 may only be touched there.
+//! `dispatch`, because Chromium may only be touched there.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

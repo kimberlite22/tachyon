@@ -1,6 +1,6 @@
 // Tachyon main window.
 //
-// The web page itself is a native WebView2 child window that Rust places over the `content`
+// The web page itself is a native CEF child window that Rust places over the `content`
 // rectangle. Anything drawn by Slint inside `content` (internal pages, address suggestions) is only
 // visible while Rust keeps the WebView hidden, so nothing here pops up over the content area.
 //
@@ -1896,7 +1896,7 @@ export component AppWindow inherits Window {
     in property <string> status-text;
     in property <string> memory-text;
     in property <bool> memory-over;
-    // Error banner (e.g. WebView2 runtime missing). Empty = hidden.
+    // Error banner (e.g. CEF initialization failed). Empty = hidden.
     in property <string> notice;
     // The notice is about a downloaded update, so it offers to restart into it.
     in property <bool> update-ready;
@@ -2130,7 +2130,7 @@ export component AppWindow inherits Window {
 
     keys := FocusScope {
         // Browser shortcuts while a Slint element has focus. (When the web page has focus, the
-        // same shortcuts come from WebView2's AcceleratorKeyPressed event instead.)
+        // same shortcuts come from CEF's keyboard handler instead.)
         capture-key-pressed(e) => {
             if (root.accounts-open && e.text == Key.Escape) {
                 root.close-accounts();
@@ -2531,8 +2531,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Chrome's download button: brings WebView2's download list back after it was
-                    // dismissed, and shows a download running or finished meanwhile.
+                    // Open the downloads folder and show pending or completed downloads.
                     if root.downloads-visible: VerticalLayout {
                         alignment: center;
                         Rectangle {

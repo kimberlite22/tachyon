@@ -16,7 +16,7 @@ use slint::{LogicalPosition, PhysicalSize, Rgb8Pixel, Rgba8Pixel, SharedPixelBuf
 const WIDTH: f32 = 1280.0;
 const HEIGHT: f32 = 720.0;
 const FRAME: Duration = Duration::from_millis(16);
-const SCREEN: RECT = RECT {
+const SCREEN: Bounds = Bounds {
     left: 0,
     top: 0,
     right: WIDTH as i32,
@@ -592,7 +592,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     );
     let main_place = place(
         Anchor::Below {
-            button: RECT {
+            button: Bounds {
                 left: px(right - 32.0),
                 top: px(bottom - 32.0),
                 right: px(right),
@@ -682,7 +682,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     assert_eq!(folder.menu.get_highlighted(), reading_line as i32);
     let folder_shot = folder.draw(1.0);
     let sub_shot = sub.draw(1.0);
-    let chip = RECT {
+    let chip = Bounds {
         left: px(cx),
         top: px(cy),
         right: px(cx + cw),
@@ -697,7 +697,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
         SCREEN,
         4,
     );
-    let parent = RECT {
+    let parent = Bounds {
         left: folder_place.0,
         top: folder_place.1,
         right: folder_place.0 + px(folder.size.0),

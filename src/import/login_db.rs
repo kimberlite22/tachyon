@@ -1,13 +1,6 @@
-//! Tachyon's own WebView2 "Login Data" SQLite file: imported logins go in, and the passwords
-//! page reads the saved ones back out.
-//!
-//! There is no WebView2 API to add or list saved passwords, so the only way to make imported
-//! passwords autofill is to insert them into WebView2's own `logins` table, with `password_value`
-//! encrypted using WebView2's own key (see `crypto`). Writing runs at startup, before the WebView2
-//! environment is created, because WebView2 keeps the file locked while it runs; reading works on a
-//! copy taken while it runs.
-//!
-//! It never touches another browser's store; imported logins come from a user-exported CSV.
+//! Read and update Tachyon's own compatible Chromium login database on Windows.
+//! Only user-exported CSV files supply new logins. Writes run before browser
+//! initialization and reads use a copy so a live database can remain locked.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -21,16 +14,19 @@ pub struct Applied {
     pub skipped_existing: usize,
 }
 
-/// Inserts `logins` into an existing WebView2 `Login Data` file. The file must already exist
-/// (WebView2 creates it on its first run); callers defer the import otherwise.
+/// Inserts `logins` into an existing Chromium `Login Data` file. The file must already exist
+/// (Chromium creates it on its first run); callers defer the import otherwise.
 pub fn apply(login_data: &Path, key: &Key, logins: &[ImportedLogin]) -> Result<Applied, String> {
     if !login_data.is_file() {
-        return Err("WebView2 password database is not initialized yet. Open Tachyon once, then restart to finish importing.".into());
+        return Err(
+            "Tachyon has no login database yet. Visit a website, then restart to retry the import."
+                .into(),
+        );
     }
     let conn = super::open_db(login_data)?;
     let columns = table_columns(&conn, "logins")?;
     if !columns.contains("password_value") || !columns.contains("signon_realm") {
-        return Err("WebView2 password database schema mismatch; skipped password import.".into());
+        return Err("The login database format is incompatible. Password import skipped.".into());
     }
     let existing = existing_keys(&conn)?;
 
@@ -63,7 +59,7 @@ pub fn apply(login_data: &Path, key: &Key, logins: &[ImportedLogin]) -> Result<A
     Ok(applied)
 }
 
-/// One login WebView2 saved, its password still encrypted: it is decrypted only when the user asks
+/// One login Chromium saved, its password still encrypted: it is decrypted only when the user asks
 /// to see or copy it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedLogin {
@@ -74,7 +70,7 @@ pub struct SavedLogin {
 }
 
 /// Reads the saved logins from a `Login Data` file, sorted by site then username. Sites the user
-/// told WebView2 never to save for (`blacklisted_by_user`) carry no password and are left out.
+/// told Chromium never to save for (`blacklisted_by_user`) carry no password and are left out.
 pub fn read(login_data: &Path) -> Result<Vec<SavedLogin>, String> {
     let conn = super::open_db(login_data)?;
     let mut stmt = conn
@@ -279,7 +275,7 @@ mod tests {
         assert_eq!(applied.added, 1);
         assert_eq!(applied.skipped_existing, 1);
 
-        // The stored password is WebView2-format and decrypts back with the same key.
+        // The stored password is Chromium-format and decrypts back with the same key.
         let conn = rusqlite::Connection::open(&path).unwrap();
         let blob: Vec<u8> = conn
             .query_row(
