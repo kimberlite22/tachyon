@@ -1,17 +1,27 @@
-//! The browser chrome and its menus drawn into software buffers. Set `TACHYON_SHOT_DIR`
-//! to a folder to get the frames as PNGs.
+//! The browser chrome and its menus drawn into software buffers: the browser window and each
+//! menu window into a buffer of its own. Set `TACHYON_SHOT_DIR` to a folder to get the frames
+//! as PNGs, with where each menu goes over the browser window (`menus.txt`).
 
-use super::menu::{main_menu_entries, step, MainAction};
+use super::menu::{
+    address_menu_entries, bookmark_menu_entries, main_menu_entries, place, place_beside, row_top,
+    tab_menu_entries, Anchor, MainAction, TabMenu,
+};
 use super::*;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
     Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
 };
-use slint::{LogicalPosition, PhysicalSize, Rgb8Pixel};
+use slint::{LogicalPosition, PhysicalSize, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 
 const WIDTH: f32 = 1280.0;
 const HEIGHT: f32 = 720.0;
 const FRAME: Duration = Duration::from_millis(16);
+const SCREEN: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: WIDTH as i32,
+    bottom: HEIGHT as i32,
+};
 
 /// Every window gets a buffer of its own; the newest is last.
 struct Headless {
@@ -83,12 +93,21 @@ fn draw(window: &MinimalSoftwareWindow, scale: f32, size: (f32, f32)) -> Shot {
     }
 }
 
-fn press(window: &MinimalSoftwareWindow, x: f32, y: f32) {
+fn click(window: &MinimalSoftwareWindow, x: f32, y: f32, button: PointerEventButton) {
     let position = LogicalPosition::new(x, y);
-    let button = PointerEventButton::Left;
     window.dispatch_event(WindowEvent::PointerMoved { position });
     window.dispatch_event(WindowEvent::PointerPressed { position, button });
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+fn press(window: &MinimalSoftwareWindow, x: f32, y: f32) {
+    click(window, x, y, PointerEventButton::Left);
+}
+
+fn hover(window: &MinimalSoftwareWindow, x: f32, y: f32) {
+    window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(x, y),
+    });
 }
 
 fn key(window: &MinimalSoftwareWindow, text: impl Into<SharedString>) {
@@ -97,10 +116,87 @@ fn key(window: &MinimalSoftwareWindow, text: impl Into<SharedString>) {
     window.dispatch_event(WindowEvent::KeyReleased { text });
 }
 
-/// Where line `i` of the menu has its middle, from the top of the window.
+/// Where line `i` of a menu has its middle, from the top of its window.
 fn middle_of(entries: &[MenuEntry], i: usize) -> f32 {
-    let height = |e: &MenuEntry| if e.separator { 9.0 } else { 32.0 };
-    6.0 + entries[..i].iter().map(height).sum::<f32>() + 16.0
+    row_top(entries, i) + 16.0
+}
+
+/// A made-up site icon: a disc in one color.
+fn site_icon(r: u8, g: u8, b: u8) -> Image {
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(32, 32);
+    for (i, p) in buffer.make_mut_slice().iter_mut().enumerate() {
+        let (x, y) = ((i % 32) as f32 - 15.5, (i / 32) as f32 - 15.5);
+        let edge = (15.0 - (x * x + y * y).sqrt()).clamp(0.0, 1.0);
+        *p = Rgba8Pixel::new(r, g, b, (edge * 255.0) as u8);
+    }
+    Image::from_rgba8(buffer)
+}
+
+/// A menu window with `entries`, shown, and the buffer it draws into.
+struct Open {
+    menu: MenuWindow,
+    window: Rc<MinimalSoftwareWindow>,
+    entries: Vec<MenuEntry>,
+    size: (f32, f32),
+}
+
+fn open(windows: &RefCell<Vec<Rc<MinimalSoftwareWindow>>>, entries: Vec<MenuEntry>) -> Open {
+    let menu = MenuWindow::new().unwrap();
+    let window = windows.borrow().last().unwrap().clone();
+    // As Menu does: made with no lines, given them just before it shows, and placed by the size
+    // it reports then and again whenever that size changes.
+    let model = Rc::new(VecModel::<MenuEntry>::default());
+    menu.set_entries(ModelRc::from(model.clone()));
+    let natural = {
+        let menu = menu.as_weak();
+        move || {
+            let menu = menu.unwrap();
+            (menu.get_natural_width(), menu.get_natural_height())
+        }
+    };
+    let placed = Rc::new(Cell::new((0.0, 0.0)));
+    menu.on_size_changed({
+        let (placed, natural) = (placed.clone(), natural.clone());
+        move || placed.set(natural())
+    });
+    menu.set_icons(
+        entries
+            .iter()
+            .any(|e| !e.icon.is_empty() || e.image.size().width > 0),
+    );
+    model.set_vec(entries.clone());
+    placed.set(natural());
+    menu.show().unwrap();
+    let size = natural();
+    // Placed by a smaller size, a menu would grow past its button or off the screen.
+    assert_eq!(
+        placed.get(),
+        size,
+        "a menu is placed by the size it shows at"
+    );
+    Open {
+        menu,
+        window,
+        entries,
+        size,
+    }
+}
+
+impl Open {
+    fn hover_line(&self, i: usize) {
+        hover(&self.window, self.size.0 / 2.0, middle_of(&self.entries, i));
+    }
+
+    fn line_of(&self, id: i32) -> usize {
+        self.entries
+            .iter()
+            .position(|e| e.id == id && !e.separator)
+            .unwrap()
+    }
+
+    fn draw(&self, scale: f32) -> Shot {
+        draw(&self.window, scale, self.size)
+    }
 }
 
 fn setup() -> (Headless, Option<PathBuf>) {
@@ -262,16 +358,29 @@ fn tab_landing_slot_and_tear_off() {
 }
 
 #[test]
-fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
+fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     let (Headless { windows, now }, dump) = setup();
-    // A browser window on the new tab page, a second tab and a few bookmarks beside it.
+    let tick = |ms: u64| {
+        for _ in 0..ms / 16 {
+            now.set(now.get() + FRAME);
+            slint::platform::update_timers_and_animations();
+        }
+    };
+    let mut places = Vec::new();
+
+    // A browser window on the new tab page, a second tab, a folder and a few bookmarks.
     let ui = AppWindow::new().unwrap();
     let browser = windows.borrow().last().unwrap().clone();
     wire_callbacks(&ui, FIRST_WINDOW, &Horizon::default());
-    let opened = Rc::new(Cell::new(None));
+    let main_at = Rc::new(Cell::new(None));
     ui.on_main_menu({
-        let opened = opened.clone();
-        move |x, y| opened.set(Some((x, y)))
+        let main_at = main_at.clone();
+        move |x, y| main_at.set(Some((x, y)))
+    });
+    let folder_at = Rc::new(RefCell::new(None));
+    ui.on_bookmark_folder_menu({
+        let folder_at = folder_at.clone();
+        move |path, x, y, w, h| *folder_at.borrow_mut() = Some((path, [x, y, w, h]))
     });
     ui.set_settings(SettingsData {
         minimal_new_tab: true,
@@ -294,36 +403,37 @@ fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
             Page::Web,
         ),
     ])));
-    let chip = |title: &str, index| BarItemData {
+    let chip = |title: &str, url: &str, index, folder| BarItemData {
         title: title.into(),
-        url: "https://example.com/".into(),
+        url: url.into(),
         index,
+        folder,
         ..Default::default()
     };
     ui.set_bar_items(ModelRc::new(VecModel::from(vec![
-        chip("GitHub", 0),
-        chip("Docs", 1),
-        chip("Slint", 2),
+        chip("Work", "Work", -1, true),
+        chip("GitHub", "https://github.com/", 0, false),
+        chip("Docs", "https://doc.rust-lang.org/", 1, false),
     ])));
     ui.set_active_tab(0);
     ui.show().unwrap();
     draw(&browser, 1.0, (WIDTH, HEIGHT));
     // Let the new tab page's logo land.
     for _ in 0..200 {
-        now.set(now.get() + FRAME);
-        slint::platform::update_timers_and_animations();
+        tick(16);
         browser.draw_if_needed(|_| {});
     }
+    let plain = draw(&browser, 1.0, (WIDTH, HEIGHT));
 
     // The ⋮ button sits at the toolbar's right end and hands Rust its bottom-right corner.
     let toolbar_middle = 36.0 + 21.0;
     for x in (1230..1280).rev().step_by(4) {
         press(&browser, x as f32, toolbar_middle);
-        if opened.get().is_some() {
+        if main_at.get().is_some() {
             break;
         }
     }
-    let (right, bottom) = opened.get().expect("the ⋮ button asks for the menu");
+    let (right, bottom) = main_at.get().expect("the ⋮ button asks for the menu");
     assert!(
         right > WIDTH - 40.0 && right <= WIDTH,
         "⋮ ends at x {right}"
@@ -332,132 +442,261 @@ fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
         bottom > 36.0 && bottom < 36.0 + 42.0,
         "⋮ ends at y {bottom}"
     );
+    // A folder chip hands Rust its path and where it is.
+    let bar_middle = 36.0 + 42.0 + 14.0;
+    for x in (10..200).step_by(4) {
+        press(&browser, x as f32, bar_middle);
+        if folder_at.borrow().is_some() {
+            break;
+        }
+    }
+    let (path, [cx, cy, cw, ch]) = folder_at.borrow().clone().expect("the folder chip opens");
+    assert_eq!(path, "Work");
+    assert!(
+        cw > 30.0 && ch > 15.0 && cy > 36.0 + 42.0,
+        "chip at {cx},{cy} {cw}x{ch}"
+    );
     ui.set_menu_open(true);
     let lit = draw(&browser, 1.0, (WIDTH, HEIGHT));
+    let px = |v: f32| v.round() as i32;
 
-    // The menu, as main_menu() fills it.
-    let menu = MenuWindow::new().unwrap();
-    let window = windows.borrow().last().unwrap().clone();
-    let entries = main_menu_entries(true, true, false);
-    // As Menu does: made with no lines, given them just before it shows, and placed by the size
-    // it reports then and again whenever that size changes.
-    let model = Rc::new(VecModel::<MenuEntry>::default());
-    menu.set_entries(ModelRc::from(model.clone()));
-    let natural = {
-        let menu = menu.as_weak();
-        move || {
-            let menu = menu.unwrap();
-            (menu.get_natural_width(), menu.get_natural_height())
-        }
-    };
-    let placed = Rc::new(Cell::new((0.0, 0.0)));
-    menu.on_size_changed({
-        let (placed, natural) = (placed.clone(), natural.clone());
-        move || placed.set(natural())
-    });
-    model.set_vec(entries.clone());
-    placed.set(natural());
-    let picked = Rc::new(Cell::new(-1));
-    menu.on_picked({
-        let picked = picked.clone();
-        move |i| picked.set(i)
-    });
-    let dismissed = Rc::new(Cell::new(false));
-    menu.on_dismissed({
-        let dismissed = dismissed.clone();
-        move || dismissed.set(true)
-    });
-    menu.on_step(move |key, from| {
-        let entries: Vec<MenuEntry> = model.iter().collect();
-        step(&entries, from, &key)
-    });
-    menu.show().unwrap();
-    menu.invoke_begin();
-    let (w, h) = natural();
-    // Placed by a smaller size, the menu would grow to the right past ⋮.
-    assert_eq!(
-        placed.get(),
-        (w, h),
-        "the menu is placed by the size it shows at"
-    );
-    let lines = entries.iter().filter(|e| !e.separator).count() as f32;
-    let gaps = entries.len() as f32 - lines;
+    // The ⋮ menu: sized by its lines, lit under the pointer, picking by click and keys.
+    let main = open(&windows, main_menu_entries(true, true, false));
+    let lines = main.entries.iter().filter(|e| !e.separator).count() as f32;
+    let gaps = main.entries.len() as f32 - lines;
     let expected = 12.0 + lines * 32.0 + gaps * 9.0;
     assert!(
-        (h - expected).abs() < 0.5,
-        "menu is {h} high, not {expected}"
+        (main.size.1 - expected).abs() < 0.5,
+        "menu is {} high, not {expected}",
+        main.size.1
     );
-    assert!((248.0..400.0).contains(&w), "menu is {w} wide");
-    let rest = draw(&window, 1.0, (w, h));
-
-    // The pointer lights the line it is over; a click picks it.
-    let downloads = entries
-        .iter()
-        .position(|e| e.id == MainAction::Downloads as i32)
-        .unwrap();
-    window.dispatch_event(WindowEvent::PointerMoved {
-        position: LogicalPosition::new(w / 2.0, middle_of(&entries, downloads)),
-    });
-    assert_eq!(menu.get_highlighted(), downloads as i32);
-    let hover = draw(&window, 1.0, (w, h));
-    let y = middle_of(&entries, downloads) as usize;
-    let (lit_px, rest_px) = (hover.at(9, y), rest.at(9, y));
+    assert!((220.0..=440.0).contains(&main.size.0));
+    let picked = Rc::new(Cell::new((-1, false)));
+    let settled = Rc::new(Cell::new(-2));
+    let keys = Rc::new(RefCell::new(Vec::<String>::new()));
+    let listen = |open: &Open| {
+        let (picked, settled, keys) = (picked.clone(), settled.clone(), keys.clone());
+        open.menu
+            .on_picked(move |i, new_tab| picked.set((i, new_tab)));
+        open.menu.on_settled(move |i| settled.set(i));
+        open.menu.on_key(move |k| keys.borrow_mut().push(k.into()));
+    };
+    listen(&main);
+    let rest = main.draw(1.0);
+    let downloads = main.line_of(MainAction::Downloads.id());
+    main.hover_line(downloads);
+    assert_eq!(main.menu.get_highlighted(), downloads as i32);
+    // It settles once the pointer rests there.
+    assert_eq!(settled.get(), -2);
+    tick(240);
+    assert_eq!(settled.get(), downloads as i32);
+    let hot = main.draw(1.0);
+    let y = middle_of(&main.entries, downloads) as usize;
+    let (lit_px, rest_px) = (hot.at(9, y), rest.at(9, y));
     assert!(
         lit_px.r > rest_px.r + 8,
         "the hovered line lights up: {lit_px:?} over {rest_px:?}"
     );
-    let shot_1x = hover;
-    let shot_2x = draw(&window, 2.0, (w, h));
-    press(&window, w / 2.0, middle_of(&entries, downloads));
-    assert_eq!(picked.get(), downloads as i32);
-
-    // Keys walk the lines that can be picked; a letter jumps to the next line starting with it.
-    key(&window, Key::DownArrow);
-    assert_eq!(
-        entries[menu.get_highlighted() as usize].id,
-        MainAction::Bookmarks as i32
+    let main_2x = main.draw(2.0);
+    press(
+        &main.window,
+        main.size.0 / 2.0,
+        middle_of(&main.entries, downloads),
     );
-    key(&window, "r");
-    assert_eq!(
-        entries[menu.get_highlighted() as usize].id,
-        MainAction::ReopenClosedTab as i32
+    assert_eq!(picked.get(), (downloads as i32, false));
+    let history = main.line_of(MainAction::History.id());
+    click(
+        &main.window,
+        main.size.0 / 2.0,
+        middle_of(&main.entries, history),
+        PointerEventButton::Middle,
     );
-    key(&window, Key::End);
+    assert_eq!(picked.get(), (history as i32, true));
+    main.menu.invoke_begin();
+    for k in [
+        Key::DownArrow.into(),
+        SharedString::from("r"),
+        Key::End.into(),
+        Key::RightArrow.into(),
+        Key::LeftArrow.into(),
+        Key::Return.into(),
+        Key::Escape.into(),
+        Key::Alt.into(),
+    ] {
+        key(&main.window, k);
+    }
     assert_eq!(
-        entries[menu.get_highlighted() as usize].id,
-        MainAction::Exit as i32
+        *keys.borrow(),
+        ["down", "r", "last", "right", "left", "enter", "escape", "close"]
     );
-    key(&window, Key::DownArrow);
-    assert_eq!(
-        entries[menu.get_highlighted() as usize].id,
-        MainAction::NewTab as i32
+    let main_place = place(
+        Anchor::Below {
+            button: RECT {
+                left: px(right - 32.0),
+                top: px(bottom - 32.0),
+                right: px(right),
+                bottom: px(bottom),
+            },
+            right_aligned: true,
+        },
+        (px(main.size.0), px(main.size.1)),
+        SCREEN,
+        4,
     );
-    key(&window, Key::Return);
-    assert_eq!(entries[picked.get() as usize].id, MainAction::NewTab as i32);
-    key(&window, Key::Escape);
-    assert!(dismissed.get());
+    places.push(("main", main_place));
 
     // A line that cannot be picked stays dark under the pointer and ignores clicks.
-    let off = main_menu_entries(false, false, true);
-    menu.set_entries(ModelRc::new(VecModel::from(off.clone())));
-    let reopen = off
-        .iter()
-        .position(|e| e.id == MainAction::ReopenClosedTab as i32)
-        .unwrap();
-    picked.set(-1);
-    press(&window, w / 2.0, middle_of(&off, reopen));
-    assert_eq!(picked.get(), -1);
-    let dim = draw(&window, 1.0, (w, menu.get_natural_height()));
+    let off = open(&windows, main_menu_entries(false, false, true));
+    listen(&off);
+    let reopen = off.line_of(MainAction::ReopenClosedTab.id());
+    picked.set((-1, false));
+    press(
+        &off.window,
+        off.size.0 / 2.0,
+        middle_of(&off.entries, reopen),
+    );
+    assert_eq!(picked.get(), (-1, false));
+    let off_shot = off.draw(1.0);
 
-    lit.save(dump.as_deref(), "browser");
-    shot_1x.save(dump.as_deref(), "menu-1x");
-    shot_2x.save(dump.as_deref(), "menu-2x");
-    dim.save(dump.as_deref(), "menu-off");
+    // A tab's right-click menu: words only, hanging from the pointer over the second tab.
+    let tab_menu = open(
+        &windows,
+        tab_menu_entries(&TabMenu {
+            discard: "Discard tab (182 MB)".into(),
+            can_discard: true,
+            can_move_left: true,
+            others: true,
+            can_reopen: true,
+            ..Default::default()
+        }),
+    );
+    assert!(!tab_menu.menu.get_icons());
+    tab_menu.hover_line(1);
+    let tab_shot = tab_menu.draw(1.0);
+    let tab_place = place(
+        Anchor::Pointer((330, 20)),
+        (px(tab_menu.size.0), px(tab_menu.size.1)),
+        SCREEN,
+        4,
+    );
+    places.push(("tab", tab_place));
+
+    // A bookmarks folder below its chip, with a folder of its own open beside it.
+    let mark = |id: i32, label: &str, image: Option<Image>| {
+        let mut line = menu::line(id, label, "", "globe");
+        line.image = image.unwrap_or_default();
+        line
+    };
+    let mut reading = menu::line(-1, "Reading", "", "folder");
+    reading.submenu = true;
+    let folder = open(
+        &windows,
+        vec![
+            mark(
+                0,
+                "Rust Programming Language",
+                Some(site_icon(0xe0, 0x6c, 0x2f)),
+            ),
+            mark(1, "GitHub", Some(site_icon(0xf0, 0xf0, 0xf0))),
+            mark(2, "Slint documentation", Some(site_icon(0x2d, 0x7d, 0xe6))),
+            mark(3, "Hacker News", None),
+            reading,
+        ],
+    );
+    assert!(folder.menu.get_icons());
+    let reading_line = 4;
+    folder.menu.set_open_row(reading_line as i32);
+    folder.hover_line(reading_line);
+    let sub = open(
+        &windows,
+        vec![
+            mark(4, "The Rust Programming Language", None),
+            mark(5, "The Rustonomicon", Some(site_icon(0x9b, 0x59, 0xb6))),
+            mark(6, "Asynchronous Programming in Rust", None),
+        ],
+    );
+    sub.hover_line(1);
+    // The folder line stays lit while the pointer is over the menu beside it.
+    hover(&folder.window, -50.0, -50.0);
+    assert_eq!(folder.menu.get_highlighted(), reading_line as i32);
+    let folder_shot = folder.draw(1.0);
+    let sub_shot = sub.draw(1.0);
+    let chip = RECT {
+        left: px(cx),
+        top: px(cy),
+        right: px(cx + cw),
+        bottom: px(cy + ch),
+    };
+    let folder_place = place(
+        Anchor::Below {
+            button: chip,
+            right_aligned: false,
+        },
+        (px(folder.size.0), px(folder.size.1)),
+        SCREEN,
+        4,
+    );
+    let parent = RECT {
+        left: folder_place.0,
+        top: folder_place.1,
+        right: folder_place.0 + px(folder.size.0),
+        bottom: folder_place.1 + px(folder.size.1),
+    };
+    let line_top = parent.top + px(row_top(&folder.entries, reading_line));
+    let sub_place = place_beside(
+        parent,
+        line_top,
+        (px(sub.size.0), px(sub.size.1)),
+        SCREEN,
+        2,
+        6,
+    );
+    assert_eq!(sub_place.0, parent.right - 2);
+    assert_eq!(sub_place.1, line_top - 6);
+    places.push(("folder", folder_place));
+    places.push(("sub", sub_place));
+
+    // A bookmark's right-click menu, and the address bar's.
+    let bookmark = open(&windows, bookmark_menu_entries());
+    bookmark.hover_line(1);
+    let bookmark_shot = bookmark.draw(1.0);
+    places.push((
+        "bookmark",
+        place(
+            Anchor::Pointer((px(cx + cw) + 40, px(cy + ch / 2.0))),
+            (px(bookmark.size.0), px(bookmark.size.1)),
+            SCREEN,
+            4,
+        ),
+    ));
+    let address = open(&windows, address_menu_entries());
+    address.hover_line(4);
+    let address_shot = address.draw(1.0);
+    places.push((
+        "address",
+        place(
+            Anchor::Pointer((420, 57)),
+            (px(address.size.0), px(address.size.1)),
+            SCREEN,
+            4,
+        ),
+    ));
+
+    plain.save(dump.as_deref(), "browser");
+    lit.save(dump.as_deref(), "browser-lit");
+    hot.save(dump.as_deref(), "main");
+    main_2x.save(dump.as_deref(), "main-2x");
+    off_shot.save(dump.as_deref(), "main-off");
+    tab_shot.save(dump.as_deref(), "tab");
+    folder_shot.save(dump.as_deref(), "folder");
+    sub_shot.save(dump.as_deref(), "sub");
+    bookmark_shot.save(dump.as_deref(), "bookmark");
+    address_shot.save(dump.as_deref(), "address");
     if let Some(dir) = &dump {
-        std::fs::write(
-            dir.join("menu.txt"),
-            format!("button {right} {bottom}\nmenu {w} {h}\n"),
-        )
-        .expect("positions written");
+        let mut text = format!("button {right} {bottom}\nchip {cx} {cy} {cw} {ch}\n");
+        for (name, (x, y)) in places {
+            text += &format!("{name} {x} {y}\n");
+        }
+        std::fs::write(dir.join("menus.txt"), text).expect("places written");
     }
 }

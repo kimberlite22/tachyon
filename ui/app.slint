@@ -97,11 +97,15 @@ export struct MenuEntry {
     shortcut: string,
     // The glyph's name (see MenuRow); empty leaves its place blank.
     icon: string,
+    // A site's icon, drawn instead of the glyph when it has one.
+    image: image,
     enabled: bool,
     // A switch at the right instead of a shortcut, on while `checked`. Picking it keeps the menu
     // open, so the switch is seen to flip.
     toggle: bool,
     checked: bool,
+    // Opens a menu of its own beside this one (a bookmarks folder), marked with a chevron.
+    submenu: bool,
     separator: bool,
 }
 
@@ -262,6 +266,7 @@ global Icons {
     out property <string> code: "M 8.5 7.5 L 4 12 L 8.5 16.5 M 15.5 7.5 L 20 12 L 15.5 16.5 M 13.5 5 L 10.5 19";
     out property <string> palette: "M 12 3.5 A 8.5 8.5 0 0 0 12 20.5 A 1.75 1.75 0 0 0 13.5 17.8 A 1.75 1.75 0 0 1 15 15 L 16.5 15 A 4 4 0 0 0 20.5 11 A 7.5 7.5 0 0 0 12 3.5 Z M 7 12 A 0.5 0.5 0 1 0 8 12 A 0.5 0.5 0 1 0 7 12 M 9 7.75 A 0.5 0.5 0 1 0 10 7.75 A 0.5 0.5 0 1 0 9 7.75 M 14 7.75 A 0.5 0.5 0 1 0 15 7.75 A 0.5 0.5 0 1 0 14 7.75";
     out property <string> power: "M 12 3.5 L 12 11 M 7.2 6.4 A 7.5 7.5 0 1 0 16.8 6.4";
+    out property <string> chevron-right: "M 9.5 6 L 15.5 12 L 9.5 18";
 }
 
 // Icon button: a grey glyph that turns white under the pointer, over a faint circle.
@@ -1619,16 +1624,20 @@ component MenuSwitch inherits Rectangle {
     }
 }
 
-// A line of a menu: its glyph, its name, and its shortcut or switch, over a soft pill while the
-// pointer or the keyboard is on it.
+// A line of a menu: its glyph or site icon, its name, and its shortcut, switch or submenu chevron,
+// over a soft pill while the pointer or the keyboard is on it.
 component MenuRow inherits Rectangle {
     in property <MenuEntry> entry;
     in property <bool> highlighted;
+    // The menu leaves room for glyphs; a menu of words only (a right-click menu) does not.
+    in property <bool> icons: true;
     // The pointer came onto the line (true) or left it.
     callback hovered(bool);
-    callback picked;
+    // Clicked; true for a middle click, which opens a bookmark in a new tab.
+    callback picked(bool);
 
     property <bool> hot: root.highlighted && root.entry.enabled;
+    property <color> ink: !root.entry.enabled ? Theme.disabled : root.hot ? Theme.strong : Theme.icon;
     property <string> glyph: root.entry.icon == "tab" ? Icons.tab
         : root.entry.icon == "private" ? Icons.private
         : root.entry.icon == "history" ? Icons.history
@@ -1644,7 +1653,9 @@ component MenuRow inherits Rectangle {
         : root.entry.icon == "import" ? Icons.import
         : root.entry.icon == "tune" ? Icons.tune
         : root.entry.icon == "reload" ? Icons.reload
-        : root.entry.icon == "power" ? Icons.power : "";
+        : root.entry.icon == "power" ? Icons.power
+        : root.entry.icon == "folder" ? Icons.folder
+        : root.entry.icon == "globe" ? Icons.globe : "";
 
     height: 32px;
     border-radius: 6px;
@@ -1653,7 +1664,12 @@ component MenuRow inherits Rectangle {
     touch := TouchArea {
         enabled: root.entry.enabled;
         clicked => {
-            root.picked();
+            root.picked(false);
+        }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.middle) {
+                root.picked(true);
+            }
         }
         changed has-hover => {
             root.hovered(self.has-hover);
@@ -1661,19 +1677,25 @@ component MenuRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: root.icons ? 10px : 12px;
         padding-right: 12px;
         spacing: 12px;
 
-        Rectangle {
+        if root.icons: Rectangle {
             width: 16px;
-            if root.glyph != "": Path {
+            if root.entry.image.width > 0: Image {
+                width: 16px;
+                height: 16px;
+                source: root.entry.image;
+                opacity: root.entry.enabled ? 1 : 0.4;
+            }
+            if root.entry.image.width <= 0 && root.glyph != "": Path {
                 width: 16px;
                 height: 16px;
                 viewbox-width: 24;
                 viewbox-height: 24;
                 commands: root.glyph;
-                stroke: !root.entry.enabled ? Theme.disabled : root.hot ? Theme.strong : Theme.icon;
+                stroke: root.ink;
                 stroke-width: 1.6px;
                 stroke-line-cap: round;
                 stroke-line-join: round;
@@ -1694,7 +1716,7 @@ component MenuRow inherits Rectangle {
             horizontal-stretch: 1;
         }
 
-        if !root.entry.toggle && root.entry.shortcut != "": Text {
+        if !root.entry.toggle && !root.entry.submenu && root.entry.shortcut != "": Text {
             text: root.entry.shortcut;
             font-size: 12px;
             color: !root.entry.enabled ? Theme.disabled : root.hot ? Theme.muted : Theme.dim;
@@ -1706,6 +1728,20 @@ component MenuRow inherits Rectangle {
                 on: root.entry.checked;
                 enabled: root.entry.enabled;
                 hot: root.hot;
+            }
+        }
+        if root.entry.submenu: VerticalLayout {
+            alignment: center;
+            Path {
+                width: 14px;
+                height: 14px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: Icons.chevron-right;
+                stroke: root.ink;
+                stroke-width: 1.6px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
             }
         }
     }
@@ -1916,8 +1952,8 @@ export component AppWindow inherits Window {
     callback main-menu(length, length);
     // The ⋮ menu is open over this window.
     in property <bool> menu-open;
-    // Right-click on the omnibox; Rust shows a native edit menu (a Slint one would sink under
-    // the WebView) and answers through address-action().
+    // Right-click on the omnibox; Rust shows the edit menu in a window of its own (a Slint popup
+    // here would sink under the WebView) and answers through address-action().
     callback address-menu();
     callback navigate(string);
     callback open-url(string);
@@ -1934,14 +1970,15 @@ export component AppWindow inherits Window {
     callback show-page(Page);
     callback remove-bookmark(int);
     callback save-bookmark(int, string, string, string);
-    // Right-click on a bookmarks-bar chip; a native menu, for the same reason as address-menu().
+    // Right-click on a bookmarks-bar chip; Rust shows the menu in a window of its own, for the same
+    // reason as address-menu().
     callback bookmark-menu(int);
-    // A bookmarks-bar folder was clicked: its path and the chip's bottom-left corner in window
-    // coordinates, where its native menu hangs from.
-    callback bookmark-folder-menu(string, length, length);
-    // The bookmarks bar's » button: the first chip that did not fit, and the button's bottom-right
-    // corner, where the menu of the hidden chips hangs from.
-    callback bookmark-overflow-menu(int, length, length);
+    // A bookmarks-bar folder was clicked: its path and the chip's place in window coordinates (x,
+    // y, width, height); its menu hangs below it.
+    callback bookmark-folder-menu(string, length, length, length, length);
+    // The bookmarks bar's » button: the first chip that did not fit, and the button's place (x, y,
+    // width, height); the menu of the hidden chips hangs below it, right edges lined up.
+    callback bookmark-overflow-menu(int, length, length, length, length);
     // Right-click on a bookmarks-bar folder: its path.
     callback bookmark-folder-context-menu(string);
     // A bookmarks-bar chip was dragged from its place to a gap between chips (0 = before the first).
@@ -2599,7 +2636,7 @@ export component AppWindow inherits Window {
                                         // The release that ends a drag is not a click.
                                         if (!bookmarks-bar.dragging) {
                                             if (b.folder) {
-                                                root.bookmark-folder-menu(b.url, self.absolute-position.x, self.absolute-position.y + self.height);
+                                                root.bookmark-folder-menu(b.url, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                                             } else {
                                                 root.open-url(b.url);
                                             }
@@ -2656,7 +2693,7 @@ export component AppWindow inherits Window {
                     icon-size: 14px;
                     icon: Icons.chevrons;
                     clicked => {
-                        root.bookmark-overflow-menu(bookmarks-bar.first-hidden, self.absolute-position.x + self.width, self.absolute-position.y + self.height);
+                        root.bookmark-overflow-menu(bookmarks-bar.first-hidden, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     }
                 }
 
@@ -2669,7 +2706,7 @@ export component AppWindow inherits Window {
                     title: root.other-folder;
                     folder: true;
                     clicked => {
-                        root.bookmark-folder-menu(root.other-folder, self.absolute-position.x, self.absolute-position.y + self.height);
+                        root.bookmark-folder-menu(root.other-folder, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
                     }
                     right-clicked => {
                         root.bookmark-folder-context-menu(root.other-folder);
@@ -4360,24 +4397,34 @@ export component BookmarkEditor inherits Window {
     }
 }
 
-// Tachyon's own menu (the ⋮ menu): a small window of its own, so it shows over the web page,
-// which covers anything drawn inside the browser window. Windows 11 rounds its corners, draws its
-// hairline border and drops its shadow (win.rs); Windows 10 gets the outline drawn here.
+// Tachyon's own menus (the ⋮ menu, right-click menus, bookmarks folders): each a small window of
+// its own, so it shows over the web page, which covers anything drawn inside the browser window.
+// Windows 11 rounds its corners, draws its hairline border and drops its shadow (win.rs); Windows 10
+// gets the outline drawn here. A folder's lines open another of these beside it.
 export component MenuWindow inherits Window {
     in property <[MenuEntry]> entries;
     // The line under the pointer or the keyboard, or -1.
     in-out property <int> highlighted: -1;
+    // The line whose menu is open beside this one, or -1: it stays lit while the pointer is there.
+    in property <int> open-row: -1;
+    // Whether the lines leave room for glyphs.
+    in property <bool> icons: true;
     in property <bool> outline;
-    // A line was clicked or Enter pressed on it: its index in `entries`.
-    callback picked(int);
-    // Escape, Alt or F10: the menu closes with nothing picked.
-    callback dismissed();
-    // The line a key moves the highlight to from `from`: "up", "down", "first", "last" or a
-    // typed character. Rust walks the lines, which Slint cannot loop over.
-    callback step(string, int) -> int;
+    // The tallest the window may be (its monitor); a longer list scrolls.
+    in property <length> height-limit: 4000px;
+    // How far the list is scrolled, as the Flickable has it (0 or less).
+    in-out property <length> scroll <=> list.content-y;
+    // A line was clicked (true for a middle click) or Enter pressed on it: its index in `entries`.
+    callback picked(int, bool);
+    // The pointer rested on a line for a moment (-1: it left them all), so its folder opens or the
+    // one beside closes, without flickering on the way across.
+    callback settled(int);
+    // A key, for Rust to act on across this menu and those beside it: "up", "down", "left",
+    // "right", "first", "last", "enter", "escape", "close" (Alt, F10) or a typed character.
+    callback key(string);
 
     // What the lines need, for Rust to size and place the window before it shows.
-    out property <length> natural-width: max(248px, lines.preferred-width);
+    out property <length> natural-width: max(220px, min(440px, lines.preferred-width));
     out property <length> natural-height: lines.preferred-height;
     // The lines need another size: Rust places the window again. Slint makes the lines as the
     // window shows, so the first time they measure as empty until then; this still runs before
@@ -4394,7 +4441,7 @@ export component MenuWindow inherits Window {
     title: "Tachyon";
     no-frame: true;
     width: root.natural-width;
-    height: root.natural-height;
+    height: min(root.natural-height, root.height-limit);
     background: Theme.popup;
     default-font-family: Theme.font-family;
     default-font-size: 13px;
@@ -4408,56 +4455,73 @@ export component MenuWindow inherits Window {
         keys.focus();
     }
 
+    settle := Timer {
+        interval: 200ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.settled(root.highlighted);
+        }
+    }
+
     keys := FocusScope {
         key-pressed(e) => {
             if (e.modifiers.control || e.modifiers.meta) {
                 return reject;
             }
-            if (e.text == Key.Escape || e.text == Key.Alt || e.text == Key.AltGr || e.text == Key.F10) {
-                root.dismissed();
-                return accept;
-            }
-            if (e.text == Key.Return || e.text == " ") {
-                if (root.highlighted >= 0) {
-                    root.picked(root.highlighted);
-                }
-                return accept;
-            }
-            root.highlighted = root.step(
-                e.text == Key.DownArrow || (e.text == Key.Tab && !e.modifiers.shift) ? "down"
+            root.key(
+                e.text == Key.Escape ? "escape"
+                    : e.text == Key.Alt || e.text == Key.AltGr || e.text == Key.F10 ? "close"
+                    : e.text == Key.Return || e.text == " " ? "enter"
+                    : e.text == Key.DownArrow || (e.text == Key.Tab && !e.modifiers.shift) ? "down"
                     : e.text == Key.UpArrow || e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift) ? "up"
+                    : e.text == Key.RightArrow ? "right"
+                    : e.text == Key.LeftArrow ? "left"
                     : e.text == Key.Home || e.text == Key.PageUp ? "first"
-                    : e.text == Key.End || e.text == Key.PageDown ? "last" : e.text,
-                root.highlighted);
+                    : e.text == Key.End || e.text == Key.PageDown ? "last" : e.text);
             return accept;
         }
 
-        lines := VerticalLayout {
-            padding: 6px;
+        list := Flickable {
+            // Wheel only: a press on a line is a click, never the start of a drag.
+            mouse-drag-pan-enabled: false;
+            content-height: lines.preferred-height;
 
-            for entry[i] in root.entries: VerticalLayout {
-                if entry.separator: Rectangle {
-                    height: 9px;
-                    Rectangle {
-                        x: 10px;
-                        y: 4px;
-                        width: parent.width - 20px;
-                        height: 1px;
-                        background: Theme.border;
-                    }
-                }
-                if !entry.separator: MenuRow {
-                    entry: entry;
-                    highlighted: i == root.highlighted;
-                    hovered(on) => {
-                        if (on) {
-                            root.highlighted = i;
-                        } else if (root.highlighted == i) {
-                            root.highlighted = -1;
+            lines := VerticalLayout {
+                width: list.width;
+                padding: 6px;
+
+                for entry[i] in root.entries: VerticalLayout {
+                    if entry.separator: Rectangle {
+                        height: 9px;
+                        Rectangle {
+                            x: 10px;
+                            y: 4px;
+                            width: parent.width - 20px;
+                            height: 1px;
+                            background: Theme.border;
                         }
                     }
-                    picked => {
-                        root.picked(i);
+                    if !entry.separator: MenuRow {
+                        entry: entry;
+                        icons: root.icons;
+                        highlighted: i == root.highlighted || i == root.open-row;
+                        hovered(on) => {
+                            // The pause counts again from each move. A timer that never ran does
+                            // not restart, so it is started first.
+                            if (on) {
+                                root.highlighted = i;
+                                settle.start();
+                                settle.restart();
+                            } else if (root.highlighted == i && i != root.open-row) {
+                                root.highlighted = -1;
+                                settle.start();
+                                settle.restart();
+                            }
+                        }
+                        picked(new-tab) => {
+                            root.picked(i, new-tab);
+                        }
                     }
                 }
             }

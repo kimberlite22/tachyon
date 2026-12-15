@@ -29,7 +29,7 @@ use crate::import::{self, Profile};
 use crate::logging::{self, debug, log, trace, Level};
 use crate::memory;
 use crate::paths::Paths;
-use crate::platform::{self, MenuItem};
+use crate::platform;
 use crate::shortcuts::{self, Shortcut};
 use crate::storage::{
     self, Bookmarks, FolderEntry, History, Session, SessionTab, SessionWindow, SuggestionKind,
@@ -52,7 +52,9 @@ mod horizon_tests;
 mod menu;
 pub(crate) mod tab_drag;
 
-use menu::{MainAction, Menu};
+use menu::{
+    Anchor, BookmarkAction, FolderAction, Line, MainAction, Menu, MenuKind, Outcome, TabAction,
+};
 
 const WEBVIEW2_DOWNLOAD: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 
@@ -191,11 +193,11 @@ pub enum UiEvent {
         folder: String,
     },
     BookmarkMenu(usize),
-    /// A bookmarks-bar folder: its path and the chip's bottom-left corner, logical pixels.
-    BookmarkFolderMenu(String, f32, f32),
-    /// The bookmarks bar's » button: the first chip that did not fit, and the button's
-    /// bottom-right corner, logical pixels.
-    BookmarkOverflowMenu(usize, f32, f32),
+    /// A bookmarks-bar folder: its path and the chip's place (x, y, width, height), logical
+    /// pixels.
+    BookmarkFolderMenu(String, [f32; 4]),
+    /// The bookmarks bar's » button: the first chip that did not fit, and the button's place.
+    BookmarkOverflowMenu(usize, [f32; 4]),
     /// Right-click on a bookmarks-bar folder: its path.
     BookmarkFolderContextMenu(String),
     /// A bookmarks-bar chip was dragged from its place to a gap between chips (0 = first).
@@ -231,10 +233,8 @@ pub enum UiEvent {
     ToggleMute(usize),
     /// The ⋮ button was clicked; its bottom-right corner in logical window coordinates.
     MainMenu(f32, f32),
-    /// A line of the ⋮ menu was picked: its id.
-    MenuPicked(i32),
-    /// The ⋮ menu went away with nothing picked.
-    MenuDismissed(menu::Dismissal),
+    /// What an open menu's window heard.
+    Menu(menu::MenuInput),
     AddressMenu,
     ToggleDevtools,
     /// A dock button on the DevTools strip.
@@ -509,44 +509,35 @@ fn webview_password_key(paths: &Paths) -> Option<import::crypto::Key> {
     import::crypto::key_from_local_state(&local_state, &platform::dpapi_unprotect)
 }
 
-// Icons.folder and Icons.globe in app.slint, for native menus.
-const FOLDER_GLYPH: &str = "M 3.5 6.5 A 1.5 1.5 0 0 1 5 5 L 9.5 5 L 11.5 7 L 19 7 A 1.5 1.5 0 0 1 20.5 8.5 L 20.5 17.5 A 1.5 1.5 0 0 1 19 19 L 5 19 A 1.5 1.5 0 0 1 3.5 17.5 Z";
-const GLOBE_GLYPH: &str = "M 3.5 12 A 8.5 8.5 0 1 0 20.5 12 A 8.5 8.5 0 1 0 3.5 12 M 3.5 12 L 20.5 12 M 12 3.5 A 5 8.5 0 0 0 12 20.5 A 5 8.5 0 0 0 12 3.5";
-
-/// What a bookmark menu's icons are drawn with, at the menu's pixel size.
-struct MenuIcons<'a> {
-    favicons: &'a mut FaviconCache,
-    px: u32,
-    folder: Option<platform::MenuIcon>,
-    globe: Option<platform::MenuIcon>,
-}
-
-/// Menu items for bookmark-folder entries, subfolders as submenus, each with its icon like on the
-/// bookmarks bar. Item ids are bookmark index + 1.
-fn bookmark_menu_items(
-    bookmarks: &Bookmarks,
-    icons: &mut MenuIcons,
-    entries: Vec<FolderEntry>,
-) -> Vec<MenuItem> {
-    entries
-        .into_iter()
-        .map(|entry| match entry {
-            FolderEntry::Bookmark(i) => {
-                let b = &bookmarks.items()[i];
-                let icon = icons
-                    .favicons
-                    .get(&b.url)
-                    .and_then(|img| favicon::menu_icon(&img, icons.px));
-                MenuItem::entry(i as u32 + 1, b.title.replace('&', "&&"))
-                    .with_icon(icon.or_else(|| icons.globe.clone()))
-            }
-            FolderEntry::Folder(sub, name) => MenuItem::Submenu {
-                label: name.replace('&', "&&"),
-                items: bookmark_menu_items(bookmarks, icons, bookmarks.folder_entries(&sub)),
-                icon: icons.folder.clone(),
-            },
-        })
-        .collect()
+/// Hands theme.toml to one window's Theme: each Slint window has its own.
+fn theme_globals(config: &ThemeConfig, g: &Theme) {
+    // A color theme.toml gets wrong falls back to the default's.
+    let default = ThemeConfig::default();
+    let parse = |hex: &str, fallback: &str| -> Color {
+        theme::parse_hex_color(hex)
+            .or_else(|| theme::parse_hex_color(fallback))
+            .map(|(a, r, g, b)| Color::from_argb_u8(a, r, g, b))
+            .unwrap_or_default()
+    };
+    g.set_custom_frame(parse(&config.frame, &default.frame));
+    g.set_custom_surface(parse(&config.surface, &default.surface));
+    g.set_custom_page(parse(&config.page, &default.page));
+    g.set_custom_field(parse(&config.field, &default.field));
+    g.set_custom_field_hover(parse(&config.field_hover, &default.field_hover));
+    g.set_custom_text(parse(&config.text, &default.text));
+    g.set_custom_icon(parse(&config.icon, &default.icon));
+    g.set_custom_dim(parse(&config.dim, &default.dim));
+    g.set_custom_border(parse(&config.border, &default.border));
+    g.set_custom_tab_hover(parse(&config.tab_hover, &default.tab_hover));
+    g.set_custom_accent(parse(&config.accent, &default.accent));
+    g.set_custom_danger(parse(&config.danger, &default.danger));
+    g.set_agent_bg(parse(&config.agent_bg, &default.agent_bg));
+    g.set_agent_accent(parse(&config.agent_accent, &default.agent_accent));
+    g.set_agent_badge_bg(parse(&config.agent_badge_bg, &default.agent_badge_bg));
+    g.set_agent_badge_fg(parse(&config.agent_badge_fg, &default.agent_badge_fg));
+    g.set_tab_height(config.tab_height.clamp(28, 52) as f32);
+    g.set_toolbar_height(config.toolbar_height.clamp(34, 56) as f32);
+    g.set_use_custom(true);
 }
 
 fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
@@ -590,11 +581,14 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
         })
     });
     ui.on_bookmark_menu(move |i| ui_post(UiEvent::BookmarkMenu(i.max(0) as usize)));
-    ui.on_bookmark_folder_menu(move |path, x, y| {
-        ui_post(UiEvent::BookmarkFolderMenu(path.into(), x, y))
+    ui.on_bookmark_folder_menu(move |path, x, y, w, h| {
+        ui_post(UiEvent::BookmarkFolderMenu(path.into(), [x, y, w, h]))
     });
-    ui.on_bookmark_overflow_menu(move |first, x, y| {
-        ui_post(UiEvent::BookmarkOverflowMenu(first.max(0) as usize, x, y))
+    ui.on_bookmark_overflow_menu(move |first, x, y, w, h| {
+        ui_post(UiEvent::BookmarkOverflowMenu(
+            first.max(0) as usize,
+            [x, y, w, h],
+        ))
     });
     ui.on_bookmark_folder_context_menu(move |path| {
         ui_post(UiEvent::BookmarkFolderContextMenu(path.into()))
@@ -1209,38 +1203,7 @@ impl App {
     }
 
     fn apply_theme_to(&self, ui: &AppWindow) {
-        self.set_theme(&ui.global::<Theme>());
-    }
-
-    /// Hands theme.toml to one window's Theme: each Slint window has its own.
-    fn set_theme(&self, g: &Theme) {
-        // A color theme.toml gets wrong falls back to the default's.
-        let default = ThemeConfig::default();
-        let parse = |hex: &str, fallback: &str| -> Color {
-            theme::parse_hex_color(hex)
-                .or_else(|| theme::parse_hex_color(fallback))
-                .map(|(a, r, g, b)| Color::from_argb_u8(a, r, g, b))
-                .unwrap_or_default()
-        };
-        g.set_custom_frame(parse(&self.theme.frame, &default.frame));
-        g.set_custom_surface(parse(&self.theme.surface, &default.surface));
-        g.set_custom_page(parse(&self.theme.page, &default.page));
-        g.set_custom_field(parse(&self.theme.field, &default.field));
-        g.set_custom_field_hover(parse(&self.theme.field_hover, &default.field_hover));
-        g.set_custom_text(parse(&self.theme.text, &default.text));
-        g.set_custom_icon(parse(&self.theme.icon, &default.icon));
-        g.set_custom_dim(parse(&self.theme.dim, &default.dim));
-        g.set_custom_border(parse(&self.theme.border, &default.border));
-        g.set_custom_tab_hover(parse(&self.theme.tab_hover, &default.tab_hover));
-        g.set_custom_accent(parse(&self.theme.accent, &default.accent));
-        g.set_custom_danger(parse(&self.theme.danger, &default.danger));
-        g.set_agent_bg(parse(&self.theme.agent_bg, &default.agent_bg));
-        g.set_agent_accent(parse(&self.theme.agent_accent, &default.agent_accent));
-        g.set_agent_badge_bg(parse(&self.theme.agent_badge_bg, &default.agent_badge_bg));
-        g.set_agent_badge_fg(parse(&self.theme.agent_badge_fg, &default.agent_badge_fg));
-        g.set_tab_height(self.theme.tab_height.clamp(28, 52) as f32);
-        g.set_toolbar_height(self.theme.toolbar_height.clamp(34, 56) as f32);
-        g.set_use_custom(true);
+        theme_globals(&self.theme, &ui.global::<Theme>());
     }
 
     fn reload_theme(&mut self) {
@@ -1316,9 +1279,7 @@ impl App {
         // one the user is in.
         let target = match &event {
             Event::Ui(_, UiEvent::BookmarkEditor(_)) => Some(self.editor_window),
-            Event::Ui(_, UiEvent::MenuPicked(_) | UiEvent::MenuDismissed(_)) => {
-                Some(self.menu.over)
-            }
+            Event::Ui(_, UiEvent::Menu(_)) => Some(self.menu.over),
             Event::Ui(win, _) if *win != ANY_WINDOW => Some(*win),
             Event::Engine(tab, _) | Event::ViewCreated { tab, .. } => self.window_of_tab(*tab),
             Event::InitNative => Some(FIRST_WINDOW),
@@ -1407,10 +1368,6 @@ impl App {
         let mut slot = self.parked.swap_remove(i);
         self.swap_window(&mut slot);
         self.parked.push(slot);
-        // Native menus hang from the window they are about.
-        if let Some(hwnd) = self.hwnd {
-            platform::set_menu_owner(hwnd);
-        }
         true
     }
 
@@ -1774,7 +1731,6 @@ impl App {
         };
         self.hwnd = Some(hwnd);
         win::prepare_main_window(hwnd);
-        platform::set_menu_owner(hwnd);
         if self.env.is_none() {
             if self.win == FIRST_WINDOW {
                 // The bookmark editor belongs to the first window until another window opens it.
@@ -2023,11 +1979,11 @@ impl App {
             UiEvent::TabContextMenu(i) => self.tab_context_menu(i),
             UiEvent::ToggleMute(i) => self.toggle_mute(i),
             UiEvent::MainMenu(x, y) => self.main_menu(x, y),
-            UiEvent::MenuPicked(id) => self.main_menu_picked(id),
-            UiEvent::MenuDismissed(how) => {
-                self.menu.dismissed(how);
-                self.ui.set_menu_open(false);
-            }
+            UiEvent::Menu(input) => match self.menu.input(input) {
+                Outcome::Picked { id, new_tab } => self.menu_picked(id, new_tab),
+                Outcome::Closed => self.ui.set_menu_open(false),
+                Outcome::Nothing => {}
+            },
             UiEvent::AddressMenu => self.address_menu(),
             UiEvent::Navigate(text) => {
                 if let Some(url) =
@@ -2103,8 +2059,8 @@ impl App {
                 self.refresh_toolbar();
             }
             UiEvent::BookmarkMenu(i) => self.bookmark_menu(i),
-            UiEvent::BookmarkFolderMenu(path, x, y) => self.bookmark_folder_menu(&path, x, y),
-            UiEvent::BookmarkOverflowMenu(first, x, y) => self.bookmark_overflow_menu(first, x, y),
+            UiEvent::BookmarkFolderMenu(path, at) => self.bookmark_folder_menu(path, at),
+            UiEvent::BookmarkOverflowMenu(first, at) => self.bookmark_overflow_menu(first, at),
             UiEvent::BookmarkFolderContextMenu(path) => self.bookmark_folder_context_menu(&path),
             UiEvent::MoveBarItem(from, to) => self.move_bar_item(from, to),
             UiEvent::BookmarkEditor(action) => self.on_bookmark_editor(action),
@@ -4190,88 +4146,67 @@ impl App {
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
-        let pinned = tab.pinned;
-        let (id, releasable) = (
-            tab.id,
-            idx != self.active && tab.view.is_some() && !tab.creating,
-        );
-        let agent_count = self.all_tabs().filter(|t| t.agent).count();
         // The size the measurement put on this tab, so the user can see what releasing it buys.
-        let release = match (tab.bytes >> 20, tab.unsaved) {
-            (0, false) => "Discard Tab".to_string(),
-            (0, true) => "Discard Tab (unsaved input)".to_string(),
-            (mb, false) => format!("Discard Tab ({mb} MB)"),
-            (mb, true) => format!("Discard Tab ({mb} MB, unsaved input)"),
+        let discard = match (tab.bytes >> 20, tab.unsaved) {
+            (0, false) => "Discard tab".to_string(),
+            (0, true) => "Discard tab (unsaved input)".to_string(),
+            (mb, false) => format!("Discard tab ({mb} MB)"),
+            (mb, true) => format!("Discard tab ({mb} MB, unsaved input)"),
         };
-        let mut menu = vec![
-            MenuItem::entry(1, if pinned { "Unpin Tab" } else { "Pin Tab" }),
-            MenuItem::entry(2, "Duplicate Tab"),
-            MenuItem::entry(10, "New Private Tab"),
-            MenuItem::entry(3, "Reload"),
-            MenuItem::entry(12, if tab.muted { "Unmute Tab" } else { "Mute Tab" }),
-            if releasable {
-                MenuItem::entry(11, release)
-            } else {
-                MenuItem::disabled(release)
-            },
-            MenuItem::Separator,
-            MenuItem::entry(4, "Move Left"),
-            MenuItem::entry(5, "Move Right"),
-            if self.tabs.len() > 1 {
-                MenuItem::entry(14, "Move to New Window")
-            } else {
-                MenuItem::disabled("Move to New Window")
-            },
-            MenuItem::Separator,
-            MenuItem::entry(6, "Close Tab"),
-            if self.tabs.len() > 1 {
-                MenuItem::entry(7, "Close Other Tabs")
-            } else {
-                MenuItem::disabled("Close Other Tabs")
-            },
-            MenuItem::entry(8, "Close Tabs to Right"),
-            if self.closed.is_empty() {
-                MenuItem::disabled("Reopen Closed Tab")
-            } else {
-                MenuItem::entry(9, "Reopen Closed Tab")
-            },
-        ];
-        if agent_count > 0 {
-            menu.push(MenuItem::Separator);
-            menu.push(MenuItem::entry(
-                13,
-                format!("Close All Agent Tabs ({agent_count})"),
-            ));
-        }
-        match platform::popup_menu(&menu) {
-            1 => self.toggle_pin(idx),
-            2 => self.duplicate_tab(idx),
-            3 => {
-                if let Some(view) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) {
+        // Moves stay on their side of the pinned tabs, as move_tab() keeps them.
+        let neighbour = |at: Option<usize>| {
+            at.and_then(|at| self.tabs.get(at))
+                .is_some_and(|t| t.pinned == tab.pinned)
+        };
+        let entries = menu::tab_menu_entries(&menu::TabMenu {
+            pinned: tab.pinned,
+            muted: tab.muted,
+            discard,
+            can_discard: idx != self.active && tab.view.is_some() && !tab.creating,
+            can_move_left: neighbour(idx.checked_sub(1)),
+            can_move_right: neighbour(Some(idx + 1)),
+            tabs_to_right: idx + 1 < self.tabs.len(),
+            others: self.tabs.len() > 1,
+            can_reopen: !self.closed.is_empty(),
+            agent_tabs: self.all_tabs().filter(|t| t.agent).count(),
+        });
+        let anchor = Anchor::Pointer(win::cursor_pos());
+        self.open_menu(MenuKind::Tab(tab.id), anchor, Line::flat(entries));
+    }
+
+    fn tab_menu_picked(&mut self, tab: TabId, action: TabAction) {
+        let Some(idx) = self.index_of(tab) else {
+            return;
+        };
+        match action {
+            TabAction::Pin => self.toggle_pin(idx),
+            TabAction::Duplicate => self.duplicate_tab(idx),
+            TabAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
+            TabAction::Reload => {
+                if let Some(view) = self.tabs[idx].view.as_ref() {
                     view.reload();
                 } else {
                     self.ensure_view(idx);
                 }
             }
-            4 => self.move_tab(idx, idx.wrapping_sub(1)),
-            5 => self.move_tab(idx, idx + 1),
-            6 => self.close_tab(idx),
-            7 => self.close_other_tabs(idx),
-            8 => self.close_tabs_to_right(idx),
-            9 => self.run_shortcut(Shortcut::ReopenClosedTab),
-            10 => self.run_shortcut(Shortcut::NewPrivateTab),
-            11 => {
-                self.discard(id);
+            TabAction::Mute => self.toggle_mute(idx),
+            TabAction::Discard => {
+                self.discard(tab);
                 self.refresh_tabs();
                 self.refresh_status();
             }
-            12 => self.toggle_mute(idx),
-            13 => {
+            TabAction::MoveLeft => self.move_tab(idx, idx.wrapping_sub(1)),
+            TabAction::MoveRight => self.move_tab(idx, idx + 1),
+            TabAction::MoveToNewWindow if self.tabs.len() > 1 => self.move_to_new_window(idx, None),
+            TabAction::MoveToNewWindow => {}
+            TabAction::Close => self.close_tab(idx),
+            TabAction::CloseOthers => self.close_other_tabs(idx),
+            TabAction::CloseToRight => self.close_tabs_to_right(idx),
+            TabAction::ReopenClosed => self.run_shortcut(Shortcut::ReopenClosedTab),
+            TabAction::CloseAgentTabs => {
                 let closed = self.close_agent_tabs();
                 self.set_status(&format!("Closed {closed} agent tab(s)"));
             }
-            14 if self.tabs.len() > 1 => self.move_to_new_window(idx, None),
-            _ => {}
         }
     }
 
@@ -4322,37 +4257,39 @@ impl App {
         let Some(url) = self.bookmarks.items().get(idx).map(|b| b.url.clone()) else {
             return;
         };
-        let menu = vec![
-            MenuItem::entry(1, "Open"),
-            MenuItem::entry(2, "Open in New Tab"),
-            MenuItem::Separator,
-            MenuItem::entry(3, "Edit..."),
-            MenuItem::entry(4, "Delete"),
-            MenuItem::Separator,
-            MenuItem::entry(5, "Sort Bookmarks Bar by Name"),
-        ];
-        match platform::popup_menu(&menu) {
-            1 => self.open_url(url),
-            2 => self.handle_ui(UiEvent::OpenUrlNewTab(url)),
-            3 => self.open_bookmark_editor(idx),
-            4 => self.handle_ui(UiEvent::RemoveBookmark(idx)),
-            5 => self.sort_bookmarks(""),
-            _ => {}
+        let kind = MenuKind::Bookmark { index: idx, url };
+        let anchor = Anchor::Pointer(win::cursor_pos());
+        self.open_menu(kind, anchor, Line::flat(menu::bookmark_menu_entries()));
+    }
+
+    fn bookmark_menu_picked(&mut self, index: usize, url: String, action: BookmarkAction) {
+        // The list may have changed under the menu (an MCP call, a sync): find the bookmark again.
+        let idx = if self
+            .bookmarks
+            .items()
+            .get(index)
+            .is_some_and(|b| b.url == url)
+        {
+            Some(index)
+        } else {
+            self.bookmarks.items().iter().position(|b| b.url == url)
+        };
+        match (action, idx) {
+            (BookmarkAction::Open, _) => self.open_url(url),
+            (BookmarkAction::OpenInNewTab, _) => self.handle_ui(UiEvent::OpenUrlNewTab(url)),
+            (BookmarkAction::Edit, Some(idx)) => self.open_bookmark_editor(idx),
+            (BookmarkAction::Delete, Some(idx)) => self.handle_ui(UiEvent::RemoveBookmark(idx)),
+            (BookmarkAction::SortBar, _) => self.sort_bookmarks(""),
+            (BookmarkAction::Edit | BookmarkAction::Delete, None) => {}
         }
     }
 
     /// A bookmarks-bar folder's right-click menu.
     fn bookmark_folder_context_menu(&mut self, path: &str) {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let menu = vec![
-            MenuItem::entry(1, format!("Sort '{name}' by Name")),
-            MenuItem::entry(2, "Sort Bookmarks Bar by Name"),
-        ];
-        match platform::popup_menu(&menu) {
-            1 => self.sort_bookmarks(path),
-            2 => self.sort_bookmarks(""),
-            _ => {}
-        }
+        let lines = Line::flat(menu::folder_menu_entries(name));
+        let anchor = Anchor::Pointer(win::cursor_pos());
+        self.open_menu(MenuKind::BookmarkFolder(path.to_string()), anchor, lines);
     }
 
     fn sort_bookmarks(&mut self, folder: &str) {
@@ -4500,54 +4437,74 @@ impl App {
         self.refresh_toolbar();
     }
 
-    /// A bookmarks-bar folder drops down as a native menu (a Slint one would sink under the
-    /// WebView), its subfolders as submenus.
-    fn bookmark_folder_menu(&mut self, path: &str, x: f32, y: f32) {
-        let entries = self.bookmarks.folder_entries(path);
-        self.open_bookmark_menu(entries, x, y, false);
+    /// A bookmarks-bar folder drops down as a menu, its subfolders opening beside it.
+    fn bookmark_folder_menu(&mut self, path: String, chip: [f32; 4]) {
+        let entries = self.bookmarks.folder_entries(&path);
+        self.open_bookmark_menu(MenuKind::Bookmarks(path), entries, chip, false);
     }
 
     /// The » button lists the bar's chips from the first one that did not fit.
-    fn bookmark_overflow_menu(&mut self, first: usize, x: f32, y: f32) {
+    fn bookmark_overflow_menu(&mut self, first: usize, button: [f32; 4]) {
         let entries = self.bar_entries().into_iter().skip(first).collect();
-        self.open_bookmark_menu(entries, x, y, true);
+        self.open_bookmark_menu(MenuKind::Bookmarks("»".into()), entries, button, true);
     }
 
-    /// Shows a menu of bookmark entries hanging from (x, y), logical pixels, and opens the pick.
+    /// Shows a menu of bookmark entries below the chip or button at `at` (logical pixels). A
+    /// second click on the chip whose menu is open closes it.
     fn open_bookmark_menu(
         &mut self,
+        kind: MenuKind,
         entries: Vec<FolderEntry>,
-        x: f32,
-        y: f32,
+        at: [f32; 4],
         right_aligned: bool,
     ) {
-        let scale = self.ui.window().scale_factor();
-        // Menu icons are small icons: 16 px at 100 %.
-        let px = (16.0 * scale).round() as u32;
-        let mut icons = MenuIcons {
-            favicons: &mut self.favicons,
-            px,
-            folder: favicon::menu_glyph(FOLDER_GLYPH, px),
-            globe: favicon::menu_glyph(GLOBE_GLYPH, px),
+        let Some(button) = self.screen_rect(at) else {
+            return;
         };
-        let menu = bookmark_menu_items(&self.bookmarks, &mut icons, entries);
-        let chosen = platform::popup_menu_below(
-            &menu,
-            (x * scale).round() as i32,
-            (y * scale).round() as i32,
-            right_aligned,
-        );
-        if let Some(b) = (chosen as usize)
-            .checked_sub(1)
-            .and_then(|i| self.bookmarks.items().get(i))
-        {
-            let url = b.url.clone();
-            if platform::ctrl_down() {
-                self.handle_ui(UiEvent::OpenUrlNewTab(url));
-            } else {
-                self.open_url(url);
-            }
+        if self.menu.press_closed_it(self.win, &kind, button) {
+            return;
         }
+        let lines = self.bookmark_lines(entries);
+        let anchor = Anchor::Below {
+            button,
+            right_aligned,
+        };
+        self.open_menu(kind, anchor, lines);
+    }
+
+    /// Menu lines for bookmark-folder entries, each with its icon like on the bookmarks bar, and
+    /// subfolders opening beside. A line's id is its bookmark's index.
+    fn bookmark_lines(&mut self, entries: Vec<FolderEntry>) -> Vec<Line> {
+        if entries.is_empty() {
+            let mut empty = menu::line(-1, "Empty", "", "");
+            empty.enabled = false;
+            return Line::flat(vec![empty]);
+        }
+        entries
+            .into_iter()
+            .map(|entry| match entry {
+                FolderEntry::Bookmark(i) => {
+                    let b = &self.bookmarks.items()[i];
+                    let label = if b.title.is_empty() { &b.url } else { &b.title };
+                    let mut line = menu::line(i as i32, label, "", "globe");
+                    let url = b.url.clone();
+                    line.image = self.favicons.get(&url).unwrap_or_default();
+                    Line {
+                        entry: line,
+                        sub: Vec::new(),
+                    }
+                }
+                FolderEntry::Folder(path, name) => {
+                    let mut line = menu::line(-1, &name, "", "folder");
+                    line.submenu = true;
+                    let sub = self.bookmarks.folder_entries(&path);
+                    Line {
+                        entry: line,
+                        sub: self.bookmark_lines(sub),
+                    }
+                }
+            })
+            .collect()
     }
 
     fn toggle_pin(&mut self, idx: usize) {
@@ -5212,55 +5169,40 @@ impl App {
         }
     }
 
-    /// The ⋮ menu, hung from the button's bottom-right corner: a Tachyon window of its own rather
-    /// than a native menu, so it has the browser's look.
-    fn main_menu(&mut self, x: f32, y: f32) {
-        let Some(hwnd) = self.hwnd else { return };
+    /// A rectangle of this window (x, y, width, height in logical pixels) on the screen.
+    fn screen_rect(&self, [x, y, w, h]: [f32; 4]) -> Option<RECT> {
+        let hwnd = self.hwnd?;
         let scale = self.ui.window().scale_factor();
         let ((ox, oy), _) = win::client_origin_and_width(hwnd);
-        let (right, bottom) = (
-            ox + (x * scale).round() as i32,
-            oy + (y * scale).round() as i32,
-        );
-        let size = (32.0 * scale).round() as i32;
-        let button = RECT {
-            left: right - size,
-            top: bottom - size,
-            right,
-            bottom,
-        };
-        // A click on ⋮ while the menu is open closes it, as in Chrome.
-        if self.menu.is_open() || self.menu.press_closed_it(self.win, button) {
-            self.menu.close();
-            self.ui.set_menu_open(false);
-            return;
-        }
-        let border = menu::rgb(self.ui.global::<Theme>().get_popup_border());
-        if !self.menu.prepare(hwnd, border) {
-            return;
-        }
-        if let Some(window) = self.menu.window() {
-            self.set_theme(&window.global::<Theme>());
-        }
-        let entries = self.main_menu_entries();
-        self.menu.show(self.win, button, scale, entries, border);
-        self.ui.set_menu_open(self.menu.is_open());
+        let px = |v: f32| (v * scale).round() as i32;
+        Some(RECT {
+            left: ox + px(x),
+            top: oy + px(y),
+            right: ox + px(x + w),
+            bottom: oy + px(y + h),
+        })
     }
 
-    fn main_menu_entries(&self) -> Vec<MenuEntry> {
-        menu::main_menu_entries(
-            self.cfg.show_bookmarks_bar,
-            !self.closed.is_empty(),
-            self.restart_when_checked,
-        )
+    /// Opens a menu of `lines` over this window, in a window of its own: Tachyon's look, and
+    /// above the web page, which covers anything Slint draws inside the browser window.
+    fn open_menu(&mut self, kind: MenuKind, anchor: Anchor, lines: Vec<Line>) {
+        let Some(hwnd) = self.hwnd else { return };
+        let style = menu::Style {
+            scale: self.ui.window().scale_factor(),
+            border: menu::rgb(self.ui.global::<Theme>().get_popup_border()),
+            theme: self.theme.clone(),
+        };
+        let main = kind == MenuKind::Main;
+        let opened = self.menu.open(hwnd, self.win, kind, anchor, lines, style);
+        self.ui.set_menu_open(opened && main);
     }
 
-    fn main_menu_picked(&mut self, id: i32) {
-        let Some(action) = MainAction::from_id(id) else {
-            return;
-        };
-        // The switch flips where it is and the menu stays, so the bar is seen to come and go.
-        if action == MainAction::BookmarksBar {
+    /// A line of the open menu was picked.
+    fn menu_picked(&mut self, id: i32, new_tab: bool) {
+        let kind = self.menu.kind.clone();
+        // The bookmarks bar's switch flips where it is and the menu stays, so the bar is seen to
+        // come and go.
+        if kind == MenuKind::Main && MainAction::from_id(id) == Some(MainAction::BookmarksBar) {
             let mut s = self.settings_data();
             s.show_bookmarks_bar = !self.cfg.show_bookmarks_bar;
             self.save_settings(s);
@@ -5269,12 +5211,88 @@ impl App {
         }
         self.menu.close();
         self.ui.set_menu_open(false);
+        match kind {
+            MenuKind::Main => {
+                if let Some(action) = MainAction::from_id(id) {
+                    self.main_menu_picked(action);
+                }
+            }
+            MenuKind::Tab(tab) => {
+                if let Some(action) = TabAction::from_id(id) {
+                    self.tab_menu_picked(tab, action);
+                }
+            }
+            MenuKind::Bookmark { index, url } => {
+                if let Some(action) = BookmarkAction::from_id(id) {
+                    self.bookmark_menu_picked(index, url, action);
+                }
+            }
+            MenuKind::BookmarkFolder(path) => match FolderAction::from_id(id) {
+                Some(FolderAction::SortFolder) => self.sort_bookmarks(&path),
+                Some(FolderAction::SortBar) => self.sort_bookmarks(""),
+                None => {}
+            },
+            MenuKind::Address => {
+                let action = match menu::AddressAction::from_id(id) {
+                    Some(menu::AddressAction::Undo) => "undo",
+                    Some(menu::AddressAction::Cut) => "cut",
+                    Some(menu::AddressAction::Copy) => "copy",
+                    Some(menu::AddressAction::Paste) => "paste",
+                    Some(menu::AddressAction::SelectAll) => "select-all",
+                    None => return,
+                };
+                self.ui.invoke_address_action(action.into());
+            }
+            MenuKind::Bookmarks(_) => {
+                let Some(url) = usize::try_from(id)
+                    .ok()
+                    .and_then(|i| self.bookmarks.items().get(i))
+                    .map(|b| b.url.clone())
+                else {
+                    return;
+                };
+                // A middle click or Ctrl+click opens it in a new tab, as on the bookmarks bar.
+                if new_tab || platform::ctrl_down() {
+                    self.handle_ui(UiEvent::OpenUrlNewTab(url));
+                } else {
+                    self.open_url(url);
+                }
+            }
+        }
+    }
+
+    /// The ⋮ menu, hung from the button's bottom-right corner.
+    fn main_menu(&mut self, x: f32, y: f32) {
+        let Some(button) = self.screen_rect([x - 32.0, y - 32.0, 32.0, 32.0]) else {
+            return;
+        };
+        // A click on ⋮ while the menu is open closes it, as in Chrome.
+        let open = self.menu.is_open() && self.menu.kind == MenuKind::Main;
+        if open || self.menu.press_closed_it(self.win, &MenuKind::Main, button) {
+            self.menu.close();
+            self.ui.set_menu_open(false);
+            return;
+        }
+        let entries = menu::main_menu_entries(
+            self.cfg.show_bookmarks_bar,
+            !self.closed.is_empty(),
+            self.restart_when_checked,
+        );
+        let anchor = Anchor::Below {
+            button,
+            right_aligned: true,
+        };
+        self.open_menu(MenuKind::Main, anchor, Line::flat(entries));
+    }
+
+    fn main_menu_picked(&mut self, action: MainAction) {
         match action {
             MainAction::NewTab => self.run_shortcut(Shortcut::NewTab),
             MainAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
             MainAction::History => self.run_shortcut(Shortcut::ShowHistory),
             MainAction::Downloads => self.run_shortcut(Shortcut::ShowDownloads),
             MainAction::Bookmarks => self.run_shortcut(Shortcut::ShowBookmarks),
+            // Flipped in menu_picked(), with the menu left open.
             MainAction::BookmarksBar => {}
             MainAction::ReopenClosedTab => self.run_shortcut(Shortcut::ReopenClosedTab),
             MainAction::FullScreen => self.run_shortcut(Shortcut::ToggleFullScreen),
@@ -5289,31 +5307,16 @@ impl App {
         }
     }
 
-    /// The omnibox's edit menu, native so it is not hidden under the WebView like a Slint popup.
+    /// The omnibox's edit menu.
     fn address_menu(&mut self) {
-        let menu = vec![
-            MenuItem::entry(1, "Undo"),
-            MenuItem::Separator,
-            MenuItem::entry(2, "Cut"),
-            MenuItem::entry(3, "Copy"),
-            MenuItem::entry(4, "Paste"),
-            MenuItem::Separator,
-            MenuItem::entry(5, "Select All"),
-        ];
         // A right click no longer takes the focus from the page (win.rs), and pasting into the
-        // bar must leave the keyboard there.
+        // bar must leave the keyboard there: the window gets it back when the menu closes.
         if let Some(hwnd) = self.hwnd {
             win::focus_main_window(hwnd);
         }
-        let action = match platform::popup_menu(&menu) {
-            1 => "undo",
-            2 => "cut",
-            3 => "copy",
-            4 => "paste",
-            5 => "select-all",
-            _ => return,
-        };
-        self.ui.invoke_address_action(action.into());
+        let lines = Line::flat(menu::address_menu_entries());
+        let anchor = Anchor::Pointer(win::cursor_pos());
+        self.open_menu(MenuKind::Address, anchor, lines);
     }
 
     /// Ends the event loop. The session is kept for next time unless `forget_session` is set.
