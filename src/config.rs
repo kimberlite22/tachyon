@@ -32,8 +32,6 @@ pub struct Config {
     /// The tab limit and memory budget don't discard the two most recently used background tabs
     /// within this many minutes; they are only frozen.
     pub discard_grace_mins: u64,
-    /// When the machine has less free memory than this, background tabs are discarded right away.
-    pub low_memory_free_mb: u64,
     /// Block requests to known ad / tracker domains.
     pub adblock: bool,
     /// Pass `--disable-gpu` to WebView2. Saves a process, but some sites' bot checks need WebGL,
@@ -98,7 +96,6 @@ impl Default for Config {
             unload_after_mins: 5,
             memory_budget_mb: 1200,
             discard_grace_mins: 5,
-            low_memory_free_mb: 250,
             adblock: true,
             disable_gpu: false,
             devtools_dock: DevtoolsDock::Bottom,
@@ -147,7 +144,6 @@ impl Config {
         self.unload_after_mins = self.unload_after_mins.clamp(1, 24 * 60);
         self.memory_budget_mb = self.memory_budget_mb.clamp(100, 64 * 1024);
         self.discard_grace_mins = self.discard_grace_mins.min(24 * 60);
-        self.low_memory_free_mb = self.low_memory_free_mb.clamp(50, 8 * 1024);
         if !self.search_url.contains("{}") {
             self.search_url = Config::default().search_url;
         }
