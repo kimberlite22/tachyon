@@ -214,7 +214,7 @@ pub fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
             Ok(json!({
                 "protocolVersion": protocol,
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": SERVER_NAME, "version": crate::update::VERSION },
             }))
         }
         "ping" => Ok(json!({})),

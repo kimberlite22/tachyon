@@ -6,8 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// Where releases are published.
+/// Where releases are published. Every build of main is one, so "latest" is the newest main.
 pub const RELEASES_API: &str = "https://api.github.com/repos/kimberlite22/tachyon/releases/latest";
+
+/// This build's version: the crate's, plus the GitHub run number on GitHub's builds ("0.1.0.57").
+pub const VERSION: &str = env!("TACHYON_VERSION");
 
 /// A release newer than what is running.
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +187,12 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.2.0"));
         assert!(!is_newer("v0.1.0", "0.1.0"));
+        // Builds of main carry their run number as a fourth part.
+        assert!(is_newer("v0.1.0.58", "0.1.0.57"));
+        assert!(is_newer("v0.1.0.26", "0.1.0"));
+        assert!(!is_newer("v0.1.0.57", "0.1.0.57"));
+        assert!(!is_newer("v0.1.0.9", "0.1.0.10"));
+        assert!(is_newer("v0.2.0", "0.1.0.57"));
         // Garbage never counts as an upgrade.
         assert!(!is_newer("", "0.1.0"));
         assert!(!is_newer("latest", "0.1.0"));

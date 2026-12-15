@@ -210,8 +210,10 @@ pub enum UiEvent {
     EditUserCss,
     ReloadTheme,
     MakeDefaultBrowser,
-    /// The notice's or the settings page's Restart Now after an update was downloaded.
+    /// The update notice's Restart Now after an update was downloaded.
     RestartToUpdate,
+    /// The settings page's Restart: reopens on the newest build of main.
+    RestartApp,
     /// The settings page's Check Now.
     CheckUpdate,
     SaveSettings(SettingsData),
@@ -297,7 +299,7 @@ pub fn run() {
     logging::init(&paths.log());
     log!(
         "Tachyon {} starting; data dir {}",
-        env!("CARGO_PKG_VERSION"),
+        update::VERSION,
         paths.root.display()
     );
     log!(
@@ -604,6 +606,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId) {
     ui.on_reload_theme(move || ui_post(UiEvent::ReloadTheme));
     ui.on_make_default_browser(move || ui_post(UiEvent::MakeDefaultBrowser));
     ui.on_restart_to_update(move || ui_post(UiEvent::RestartToUpdate));
+    ui.on_restart_app(move || ui_post(UiEvent::RestartApp));
     ui.on_check_update(move || ui_post(UiEvent::CheckUpdate));
     ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
     ui.on_dismiss_notice(move || ui_post(UiEvent::DismissNotice));
@@ -972,6 +975,8 @@ struct App {
     restart: bool,
     /// An update check (and download) is running in the background.
     update_checking: bool,
+    /// Restart once the running update check is done, into what it downloaded if anything.
+    restart_when_checked: bool,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
     /// Where the last finished download was saved.
@@ -1006,7 +1011,7 @@ impl App {
         ui.set_import_profiles(ModelRc::from(models.import_profiles.clone()));
         ui.set_password_items(ModelRc::from(models.passwords.clone()));
         ui.set_data_dir(paths.root.display().to_string().into());
-        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_app_version(update::VERSION.into());
         ui.set_search_hint(url_input::search_hint(&cfg.search_url).into());
 
         let installed_extensions = std::fs::read(paths.root.join("extensions.json"))
@@ -1091,6 +1096,7 @@ impl App {
             logged_window_state: String::new(),
             restart: false,
             update_checking: false,
+            restart_when_checked: false,
             downloads_running: HashSet::new(),
             last_download: None,
         };
@@ -1331,6 +1337,7 @@ impl App {
     shared_property!(set_notice: SharedString);
     shared_property!(set_update_ready: bool);
     shared_property!(set_update_checking: bool);
+    shared_property!(set_restarting: bool);
     shared_property!(set_update_status: SharedString);
     shared_property!(set_update_downloaded: SharedString);
     shared_property!(set_extensions_message: SharedString);
@@ -1469,6 +1476,7 @@ impl App {
         ui.set_update_ready(from.get_update_ready());
         ui.set_update_status(from.get_update_status());
         ui.set_update_checking(from.get_update_checking());
+        ui.set_restarting(from.get_restarting());
         ui.set_update_downloaded(from.get_update_downloaded());
         ui.set_extensions_message(from.get_extensions_message());
         ui.set_extension_installing(from.get_extension_installing());
@@ -2164,9 +2172,9 @@ impl App {
             }
             UiEvent::SaveSettings(s) => self.save_settings(s),
             UiEvent::RestartToUpdate => {
-                self.restart = true;
-                self.quit("restarting to install the downloaded update");
+                self.restart_now("restarting to install the downloaded update");
             }
+            UiEvent::RestartApp => self.restart_app(),
             UiEvent::CheckUpdate => self.check_for_update(),
             UiEvent::DismissNotice => self.each_ui(|ui| {
                 ui.set_notice(SharedString::new());
@@ -3748,7 +3756,7 @@ impl App {
             let report = |step: UpdateStep| {
                 let _ = slint::invoke_from_event_loop(move || post(Event::Update(step)));
             };
-            match update::check(env!("CARGO_PKG_VERSION")) {
+            match update::check(update::VERSION) {
                 Ok(Some(release)) => {
                     log!("update available: {}", release.version);
                     report(UpdateStep::Downloading(release.version.clone()));
@@ -3775,6 +3783,26 @@ impl App {
         });
     }
 
+    /// The settings page's Restart: Tachyon reopens on the newest build of main. A build already
+    /// downloaded is installed as it starts; otherwise it looks for one first, and restarts
+    /// whatever the check finds, so a failed check still restarts the build that runs.
+    fn restart_app(&mut self) {
+        if !self.ui.get_update_downloaded().is_empty() {
+            self.restart_now("restarting to install the downloaded update");
+            return;
+        }
+        log!("restart asked for: looking for a newer build first");
+        self.restart_when_checked = true;
+        self.set_restarting(true);
+        // A check already running restarts when it ends.
+        self.check_for_update();
+    }
+
+    fn restart_now(&mut self, reason: &str) {
+        self.restart = true;
+        self.quit(reason);
+    }
+
     fn on_update(&mut self, step: UpdateStep) {
         let status = match step {
             UpdateStep::Downloading(version) => {
@@ -3795,6 +3823,14 @@ impl App {
         self.set_update_status(status.into());
         self.update_checking = false;
         self.set_update_checking(false);
+        if self.restart_when_checked {
+            let installing = !self.ui.get_update_downloaded().is_empty();
+            self.restart_now(if installing {
+                "restarting into the build just downloaded"
+            } else {
+                "restarting; no newer build to install"
+            });
+        }
     }
 
     // -----------------------------------------------------------------------------------------
