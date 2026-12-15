@@ -57,8 +57,10 @@ pub struct Config {
     pub show_bookmarks_bar: bool,
     /// Show the bottom status/RAM bar. Off by default for a clean minimal look.
     pub show_status_bar: bool,
-    /// Pure blank new-tab page with no search box, tiles, or tips.
+    /// Hide the search box and tiles on new tabs.
     pub minimal_new_tab: bool,
+    /// Show the one-shot Horizon opening on new tabs.
+    pub home_animation: bool,
     /// Dark browser UI, and pages that have a dark look are asked for it.
     pub dark_mode: bool,
     /// Extra Chromium command-line switches for WebView2. Needs a restart.
@@ -109,6 +111,7 @@ impl Default for Config {
             show_bookmarks_bar: false,
             show_status_bar: false,
             minimal_new_tab: true,
+            home_animation: true,
             dark_mode: true,
             extra_browser_args: String::new(),
             log_level: "info".into(),

@@ -24,6 +24,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::logging::trace;
 
+/// Read the Windows animation preference once at startup.
+pub fn reduced_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    };
+    let mut enabled = windows::core::BOOL::default();
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the supplied pointer.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(std::ptr::from_mut(&mut enabled).cast()),
+            Default::default(),
+        )
+    }
+    .is_ok()
+        && !enabled.as_bool()
+}
+
 thread_local! {
     /// Controller of the visible tab, so window moves can be forwarded without touching app state.
     static ACTIVE_CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
