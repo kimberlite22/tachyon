@@ -56,6 +56,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# Reads the bundled UI font in a test (theme.rs). Slint already builds this version.
+ttf-parser = "0.25"
+
 [build-dependencies]
 slint-build = "1.18"
 embed-resource = "3"

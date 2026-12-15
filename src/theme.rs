@@ -256,4 +256,48 @@ mod tests {
         assert_eq!(theme.surface, "#000000");
         assert_eq!(theme.accent, "#ff8800");
     }
+
+    /// The UI asks for its font by family name, and Slint quietly draws in a system font when no
+    /// loaded font has that name, so the bundled file has to carry the name app.slint asks for.
+    #[test]
+    fn bundled_font_is_the_one_the_ui_asks_for() {
+        let slint = include_str!("../ui/app.slint");
+        assert!(slint.contains("import \"../assets/fonts/TachyonInter.ttf\";"));
+        let family = slint
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("out property <string> font-family: \"")
+            })
+            .and_then(|rest| rest.strip_suffix("\";"))
+            .expect("Theme.font-family in app.slint");
+        let face = ttf_parser::Face::parse(include_bytes!("../assets/fonts/TachyonInter.ttf"), 0)
+            .expect("the bundled font parses");
+        let names: Vec<String> = face
+            .names()
+            .into_iter()
+            .filter(|name| name.name_id == ttf_parser::name_id::FAMILY)
+            .filter_map(|name| name.to_string())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == family),
+            "{names:?} has no {family}"
+        );
+
+        // Regular, semibold and bold all come from the one variable font.
+        let weight = face
+            .variation_axes()
+            .into_iter()
+            .find(|axis| axis.tag == ttf_parser::Tag::from_bytes(b"wght"))
+            .expect("a weight axis");
+        assert!(weight.min_value <= 400.0 && weight.max_value >= 700.0);
+
+        // Latin with accents, Greek, Cyrillic, Vietnamese, and the symbols the UI writes.
+        for c in "Tachyon äöüß ÆØ ŁŞ Ωλ Жя ệ •…—→±×°»".chars() {
+            assert!(
+                c == ' ' || face.glyph_index(c).is_some(),
+                "no glyph for {c}"
+            );
+        }
+    }
 }
