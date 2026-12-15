@@ -27,6 +27,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'native.ps1')
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $workflow = 'tests.yml'
 $branchPrefix = 'test-run/'
@@ -42,7 +43,7 @@ Require-Tool 'git'
 Require-Tool 'gh'
 
 function Get-OriginRepo {
-    $url = (& git -C $repoRoot remote get-url origin 2>$null)
+    $url = Invoke-Native git @('-C', $repoRoot, 'remote', 'get-url', 'origin')
     if ($LASTEXITCODE -ne 0 -or -not $url) {
         throw 'Git remote "origin" is not configured.'
     }
@@ -55,7 +56,10 @@ function Get-OriginRepo {
 
 function Remove-RemoteBranch([string]$Branch) {
     if ([string]::IsNullOrWhiteSpace($Branch)) { return }
-    & git -C $repoRoot push origin --delete $Branch 2>$null | Out-Null
+    Invoke-Native git @('-C', $repoRoot, 'push', 'origin', '--delete', $Branch) | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Could not delete the throwaway branch $Branch : $script:NativeStderr" -ForegroundColor Yellow
+    }
 }
 
 function Show-RunResult {
@@ -63,9 +67,9 @@ function Show-RunResult {
         [Parameter(Mandatory)][string]$RunId,
         [Parameter(Mandatory)][string]$Repo
     )
-    $metaJson = & gh run view $RunId --repo $Repo --json status,conclusion,headBranch,url 2>&1
+    $metaJson = Invoke-Native gh @('run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,url')
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "Could not query run $RunId : $metaJson" -ForegroundColor Red
+        Write-Host "Could not query run $RunId : $script:NativeStderr" -ForegroundColor Red
         exit 1
     }
     $meta = $metaJson | ConvertFrom-Json
@@ -77,7 +81,10 @@ function Show-RunResult {
     $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("tachyon-test-" + $RunId)
     if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-    & gh run download $RunId --repo $Repo --name test-report --dir $tmpDir 2>$null | Out-Null
+    Invoke-Native gh @('run', 'download', $RunId, '--repo', $Repo, '--name', 'test-report', '--dir', $tmpDir) | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Could not download the report of run $RunId : $script:NativeStderr" -ForegroundColor Yellow
+    }
 
     $summaryPath = Join-Path $tmpDir 'summary.txt'
     if (Test-Path -LiteralPath $summaryPath) {
@@ -185,7 +192,7 @@ $runId = ''
 $runUrl = ''
 for ($attempt = 0; $attempt -lt 20; $attempt++) {
     Start-Sleep -Seconds 3
-    $listJson = & gh run list --repo $repo --workflow $workflow --branch $branch --limit 5 --json databaseId,displayTitle,url 2>$null
+    $listJson = Invoke-Native gh @('run', 'list', '--repo', $repo, '--workflow', $workflow, '--branch', $branch, '--limit', '5', '--json', 'databaseId,displayTitle,url')
     if ($LASTEXITCODE -eq 0 -and $listJson) {
         $runs = $listJson | ConvertFrom-Json
         $match = $runs | Where-Object { $_.displayTitle -eq $runKey } | Select-Object -First 1
@@ -213,7 +220,7 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $lastMinute = -1
 while ($true) {
     Start-Sleep -Seconds 15
-    $statusJson = & gh run view $runId --repo $repo --json status 2>$null
+    $statusJson = Invoke-Native gh @('run', 'view', $runId, '--repo', $repo, '--json', 'status')
     if ($LASTEXITCODE -eq 0 -and $statusJson) {
         $st = ($statusJson | ConvertFrom-Json).status
         if ($st -eq 'completed') { break }
