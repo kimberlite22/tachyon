@@ -709,6 +709,8 @@ struct Tab {
     unsaved: bool,
     /// The page plays sound (even while muted).
     audible: bool,
+    /// When the page last stopped playing sound; `None` if it has not since it loaded.
+    sound_stopped_ms: Option<u64>,
     /// The user muted the tab; outlives its WebView, like its URL.
     muted: bool,
 }
@@ -735,6 +737,7 @@ impl Tab {
             bytes: 0,
             unsaved: false,
             audible: false,
+            sound_stopped_ms: None,
             muted: false,
         }
     }
@@ -747,6 +750,16 @@ impl Tab {
         self.bytes = 0;
         self.unsaved = false;
         self.audible = false;
+        self.sound_stopped_ms = None;
+    }
+
+    /// Whether the page played sound, for the log lines that say why a tab was frozen or unloaded.
+    fn sound(&self, now_ms: u64) -> String {
+        match (self.audible, self.sound_stopped_ms) {
+            (true, _) => "playing sound".into(),
+            (false, Some(ms)) => format!("sound stopped {}s ago", now_ms.saturating_sub(ms) / 1000),
+            (false, None) => "no sound".into(),
+        }
     }
 
     /// Which site the tab shows, for the log: the host only, and nothing of a private tab's.
@@ -2822,17 +2835,20 @@ impl App {
         if idx == self.active || tab.creating || tab.view.is_none() {
             return;
         }
-        // Enough to tell which rule fired: idle time, the tab cap, the budget or low free memory.
-        let idle_s = self.now_ms().saturating_sub(tab.last_active_ms) / 1000;
+        // Enough to tell which rule fired (idle time, the tab cap or the budget), and whether the
+        // page's sound should have kept it.
+        let now = self.now_ms();
+        let idle_s = now.saturating_sub(tab.last_active_ms) / 1000;
         let resident = self
             .all_tabs()
             .filter(|t| t.residency() != Residency::Discarded)
             .count();
         let tab = &mut self.tabs[idx];
         log!(
-            "tab {id}: discarded ({}, {} MB, idle {idle_s}s; {resident} tabs hold pages, browser {} MB, {} MB free)",
+            "tab {id}: discarded ({}, {} MB, idle {idle_s}s, {}; {resident} tabs hold pages, browser {} MB, {} MB free)",
             tab.site(),
             tab.bytes >> 20,
+            tab.sound(now),
             self.usage.bytes >> 20,
             self.system_memory_free >> 20
         );
@@ -2841,12 +2857,13 @@ impl App {
 
     fn suspend(&mut self, id: TabId) {
         let Some(idx) = self.index_of(id) else { return };
+        let now = self.now_ms();
         let tab = &mut self.tabs[idx];
         if idx == self.active || tab.suspended {
             return;
         }
         if let Some(view) = &tab.view {
-            log!("tab {id}: frozen ({})", tab.site());
+            log!("tab {id}: frozen ({}, {})", tab.site(), tab.sound(now));
             view.set_visible(false);
             view.try_suspend(id);
             tab.suspended = true;
@@ -2947,6 +2964,7 @@ impl App {
                     unsaved: t.unsaved,
                     // Muting is how the user says the sound may go.
                     audible: t.audible && !t.muted,
+                    sound_stopped_ms: t.sound_stopped_ms.filter(|_| !t.muted),
                     last_active_ms: t.last_active_ms,
                     bytes: t.bytes,
                 })
@@ -3161,7 +3179,12 @@ impl App {
             }
             EngineEvent::Audible(playing) => {
                 trace!("tab {id}: audible={playing}");
-                self.tabs[idx].audible = playing;
+                let now = self.now_ms();
+                let tab = &mut self.tabs[idx];
+                if tab.audible && !playing {
+                    tab.sound_stopped_ms = Some(now);
+                }
+                tab.audible = playing;
                 self.refresh_tabs();
             }
             EngineEvent::Zoom(factor) => {
@@ -3872,7 +3895,6 @@ impl App {
         );
         self.apply_policy(Some(MemoryState {
             browser_bytes: self.usage.bytes,
-            system_free_bytes: sys.free_bytes,
         }));
         // Per-tab sizes for the next round's policy: the answer comes back asynchronously.
         if let Some(env) = &self.env {

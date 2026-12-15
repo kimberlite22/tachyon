@@ -11,14 +11,15 @@
 //! The unload timer is a setting ("Unload inactive tabs", on by default); without it a tab stays
 //! frozen until one of the limits below needs its memory.
 //!
-//! On top of the timers:
-//! - at most `max_live` tabs keep a WebView (the least recently used go first), and while the
-//!   browser uses more than the budget the largest background tab is discarded. The
-//!   [`GRACE_TABS`] most recently used background tabs are only frozen until they have been in
-//!   the background for `grace`, so switching back and forth between a few tabs never reloads
-//!   them — while a run of newly visited sites doesn't keep every one of them resident;
-//! - when the machine itself runs low on free memory, the largest background tab is discarded
-//!   right away.
+//! On top of the timers, at most `max_live` tabs keep a WebView (the least recently used go
+//! first), and while the browser uses more than the budget the largest background tab is
+//! discarded. The [`GRACE_TABS`] most recently used background tabs are only frozen until they
+//! have been in the background for `grace`, so switching back and forth between a few tabs never
+//! reloads them — while a run of newly visited sites doesn't keep every one of them resident.
+//!
+//! How much memory the rest of the machine has left plays no part: Windows pages memory out on
+//! its own, and a game or another app filling the RAM used to make every tab the user left
+//! reload, music included.
 
 pub type TabId = u64;
 
@@ -26,6 +27,10 @@ pub type TabId = u64;
 /// VM, ten sites visited in a row kept 800 MB resident for the whole grace period when it
 /// protected every tab.
 const GRACE_TABS: usize = 2;
+
+/// A tab that went quiet this recently still counts as playing: the gap between two videos, an
+/// ad break or a stall while buffering would otherwise be enough to freeze or unload it.
+const SOUND_GRACE_MS: u64 = 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Residency {
@@ -47,6 +52,9 @@ pub struct TabSnapshot {
     pub unsaved: bool,
     /// Playing sound that is not muted. Not even frozen: freezing stops the sound.
     pub audible: bool,
+    /// When the page last stopped playing sound that was not muted; `None` if it has not since
+    /// it loaded.
+    pub sound_stopped_ms: Option<u64>,
     /// Opened by an AI agent via MCP/CDP; kept loaded while active.
     pub agent: bool,
     /// Last time (ms) this tab was the active tab.
@@ -56,10 +64,18 @@ pub struct TabSnapshot {
 }
 
 impl TabSnapshot {
+    /// Playing sound now, or a moment ago (see [`SOUND_GRACE_MS`]).
+    fn playing(&self, now_ms: u64) -> bool {
+        self.audible
+            || self
+                .sound_stopped_ms
+                .is_some_and(|ms| now_ms.saturating_sub(ms) < SOUND_GRACE_MS)
+    }
+
     /// Discarding would lose something the user can't get back by reloading — a half-written
     /// comment, the music, or a live agent session — so these tabs are not auto-discarded.
-    fn keep_loaded(&self) -> bool {
-        self.pinned || self.unsaved || self.audible || self.agent
+    fn keep_loaded(&self, now_ms: u64) -> bool {
+        self.pinned || self.unsaved || self.agent || self.playing(now_ms)
     }
 }
 
@@ -72,8 +88,6 @@ pub struct Policy {
     pub budget_bytes: u64,
     /// Cap and budget spare the [`GRACE_TABS`] most recently used background tabs for this long.
     pub grace_ms: u64,
-    /// Below this much free system memory, discard without waiting for the grace period.
-    pub low_free_bytes: u64,
 }
 
 impl Policy {
@@ -86,7 +100,6 @@ impl Policy {
                 .then_some(cfg.unload_after_mins * 60 * 1000),
             budget_bytes: cfg.memory_budget_mb * 1024 * 1024,
             grace_ms: cfg.discard_grace_mins * 60 * 1000,
-            low_free_bytes: cfg.low_memory_free_mb * 1024 * 1024,
         }
     }
 }
@@ -95,8 +108,6 @@ impl Policy {
 pub struct MemoryState {
     /// Everything the browser uses (this process and all WebView2 processes).
     pub browser_bytes: u64,
-    /// Free physical memory of the machine.
-    pub system_free_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +136,7 @@ pub fn plan(
     let in_grace: Vec<TabId> = background
         .iter()
         .rev()
-        .filter(|t| !t.keep_loaded())
+        .filter(|t| !t.keep_loaded(now_ms))
         .take(GRACE_TABS)
         .filter(|t| idle(t) < policy.grace_ms)
         .map(|t| t.id)
@@ -139,10 +150,10 @@ pub fn plan(
 
     // 1. Timers.
     for t in &background {
-        if !t.keep_loaded() && policy.unload_after_ms.is_some_and(|ms| idle(t) >= ms) {
+        if !t.keep_loaded(now_ms) && policy.unload_after_ms.is_some_and(|ms| idle(t) >= ms) {
             discard(t, &mut actions, &mut discarded);
         } else if t.residency == Residency::Live
-            && !t.audible
+            && !t.playing(now_ms)
             && !t.agent
             && idle(t) >= policy.suspend_after_ms
         {
@@ -161,7 +172,7 @@ pub fn plan(
         if excess == 0 {
             break;
         }
-        if t.keep_loaded() || discarded.contains(&t.id) {
+        if t.keep_loaded(now_ms) || discarded.contains(&t.id) {
             continue;
         }
         if !in_grace.contains(&t.id) {
@@ -172,28 +183,17 @@ pub fn plan(
         excess -= 1;
     }
 
-    // 3. Memory: one tab per round, so the next measurement can reflect it. The largest goes
+    // 3. Budget: one tab per round, so the next measurement can reflect it. The largest goes
     // first: one heavy app frees more than several small pages, which would all have to reload.
     // Equal or unknown sizes fall back to least recently used.
-    if let Some(mem) = memory {
-        let candidate = |respect_grace: bool| {
-            background
-                .iter()
-                .filter(|t| {
-                    !t.keep_loaded()
-                        && !discarded.contains(&t.id)
-                        && !(respect_grace && in_grace.contains(&t.id))
-                })
-                .min_by_key(|t| std::cmp::Reverse(t.bytes))
-                .copied()
-        };
-        let pick = if mem.system_free_bytes > 0 && mem.system_free_bytes < policy.low_free_bytes {
-            candidate(false)
-        } else if mem.browser_bytes > policy.budget_bytes {
-            candidate(true)
-        } else {
-            None
-        };
+    if memory.is_some_and(|mem| mem.browser_bytes > policy.budget_bytes) {
+        let pick = background
+            .iter()
+            .filter(|t| {
+                !t.keep_loaded(now_ms) && !discarded.contains(&t.id) && !in_grace.contains(&t.id)
+            })
+            .min_by_key(|t| std::cmp::Reverse(t.bytes))
+            .copied();
         if let Some(t) = pick {
             discard(t, &mut actions, &mut discarded);
         }
@@ -218,7 +218,6 @@ mod tests {
             unload_after_ms: Some(15 * MIN),
             budget_bytes: 500 * MB,
             grace_ms: 5 * MIN,
-            low_free_bytes: 250 * MB,
         }
     }
 
@@ -230,6 +229,7 @@ mod tests {
             pinned: false,
             unsaved: false,
             audible: false,
+            sound_stopped_ms: None,
             agent: false,
             last_active_ms,
             bytes: 0,
@@ -239,30 +239,13 @@ mod tests {
     fn browser(bytes: u64) -> Option<MemoryState> {
         Some(MemoryState {
             browser_bytes: bytes,
-            system_free_bytes: 2048 * MB,
-        })
-    }
-
-    fn system_free(bytes: u64) -> Option<MemoryState> {
-        Some(MemoryState {
-            browser_bytes: 0,
-            system_free_bytes: bytes,
         })
     }
 
     #[test]
     fn active_tab_is_never_touched() {
         let tabs = [tab(1, Live, true, 0)];
-        assert!(plan(
-            &tabs,
-            100 * MIN,
-            Some(MemoryState {
-                browser_bytes: u64::MAX,
-                system_free_bytes: 1
-            }),
-            &policy()
-        )
-        .is_empty());
+        assert!(plan(&tabs, 100 * MIN, browser(u64::MAX), &policy()).is_empty());
     }
 
     #[test]
@@ -296,9 +279,9 @@ mod tests {
         ];
         assert_eq!(plan(&tabs, now, None, &off), vec![Action::Suspend(3)]);
 
-        // The limits still apply: low free memory unloads the tab anyway.
+        // The limits still apply: over the budget the tab is unloaded anyway.
         assert_eq!(
-            plan(&tabs, now, system_free(MB), &off),
+            plan(&tabs, now, browser(900 * MB), &off),
             vec![Action::Suspend(3), Action::Discard(2)]
         );
     }
@@ -340,35 +323,27 @@ mod tests {
     }
 
     #[test]
-    fn low_system_memory_ignores_grace() {
+    fn a_tab_quiet_for_under_a_minute_still_counts_as_playing() {
+        // The reported bug: YouTube between two videos, or reloading, was unloaded as soon as
+        // it went quiet. Its music is still what the user is listening to.
         let now = 100 * MIN;
-        let tabs = [
-            tab(1, Live, true, now),
-            tab(2, Live, false, now - 3 * SEC),
-            tab(3, Live, false, now - 2 * SEC),
-        ];
+        let quiet_for = |ms| TabSnapshot {
+            sound_stopped_ms: Some(now - ms),
+            bytes: 900 * MB,
+            ..tab(2, Live, false, now - 60 * MIN)
+        };
+        let squeeze = Policy {
+            max_live: 1,
+            ..policy()
+        };
+        let tabs = [tab(1, Live, true, now), quiet_for(10 * SEC)];
+        assert!(plan(&tabs, now, browser(u64::MAX), &squeeze).is_empty());
+
+        let tabs = [tab(1, Live, true, now), quiet_for(61 * SEC)];
         assert_eq!(
-            plan(
-                &tabs,
-                now,
-                system_free(100 * MB),
-                &Policy {
-                    max_live: 5,
-                    ..policy()
-                }
-            ),
+            plan(&tabs, now, browser(u64::MAX), &squeeze),
             vec![Action::Discard(2)]
         );
-        assert!(plan(
-            &tabs,
-            now,
-            system_free(800 * MB),
-            &Policy {
-                max_live: 5,
-                ..policy()
-            }
-        )
-        .is_empty());
     }
 
     #[test]
@@ -445,10 +420,6 @@ mod tests {
             plan(&tabs, now, browser(900 * MB), &policy),
             vec![Action::Discard(3)]
         );
-        assert_eq!(
-            plan(&tabs, now, system_free(100 * MB), &policy),
-            vec![Action::Discard(3)]
-        );
     }
 
     #[test]
@@ -462,7 +433,7 @@ mod tests {
             tab(3, Live, false, now - 10 * MIN),
         ];
         assert_eq!(
-            plan(&tabs, now, system_free(MB), &policy()),
+            plan(&tabs, now, browser(u64::MAX), &policy()),
             vec![Action::Suspend(2), Action::Discard(3)]
         );
     }
@@ -488,7 +459,7 @@ mod tests {
             tab(4, Live, false, now - 10 * MIN),
         ];
         assert_eq!(
-            plan(&tabs, now, system_free(MB), &policy()),
+            plan(&tabs, now, browser(u64::MAX), &policy()),
             vec![Action::Suspend(2), Action::Discard(4)]
         );
         assert_eq!(
