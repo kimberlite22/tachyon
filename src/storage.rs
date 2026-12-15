@@ -522,6 +522,12 @@ pub struct SessionTab {
     pub title: String,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "is_default_profile")]
+    pub roblox_profile: u64,
+}
+
+fn is_default_profile(id: &u64) -> bool {
+    *id == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -830,6 +836,7 @@ mod tests {
                 url: "https://a.com".into(),
                 title: "A".into(),
                 pinned: true,
+                roblox_profile: 0,
             }],
             active: 0,
             window: Some(WindowState {
@@ -842,6 +849,7 @@ mod tests {
                     url: "https://b.com".into(),
                     title: "B".into(),
                     pinned: false,
+                    roblox_profile: 123,
                 }],
                 active: 0,
                 window: None,

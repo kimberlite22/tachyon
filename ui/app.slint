@@ -115,6 +115,12 @@ export struct ExtensionData {
     enabled: bool,
 }
 
+export struct RobloxAccount {
+    key: string,
+    label: string,
+    current: bool,
+}
+
 export struct SettingsData {
     max-live-tabs: int,
     suspend-after-secs: int,
@@ -1857,6 +1863,23 @@ export component AppWindow inherits Window {
     in property <bool> can-go-forward;
     in property <bool> loading;
     in property <bool> bookmarked;
+    in property <bool> show-accounts;
+    in property <bool> accounts-open;
+    in property <[RobloxAccount]> account-rows;
+    in property <string> account-error;
+    in-out property <string> account-query;
+    private property <string> removing-account;
+    callback open-accounts();
+    callback close-accounts();
+    callback search-accounts();
+    callback add-account();
+    callback switch-account(string);
+    callback remove-account(string);
+    public function focus-account-search() {
+        root.removing-account = "";
+        account-search.focus();
+        account-list.content-y = 0px;
+    }
     in property <Page> page: Page.new-tab;
     in property <bool> suggestions-open;
     in property <[SuggestionData]> suggestions;
@@ -2109,6 +2132,10 @@ export component AppWindow inherits Window {
         // Browser shortcuts while a Slint element has focus. (When the web page has focus, the
         // same shortcuts come from WebView2's AcceleratorKeyPressed event instead.)
         capture-key-pressed(e) => {
+            if (root.accounts-open && e.text == Key.Escape) {
+                root.close-accounts();
+                return accept;
+            }
             if (e.modifiers.control && e.modifiers.alt && (e.text == "r" || e.text == "R")) {
                 root.reload-theme();
                 return accept;
@@ -2493,6 +2520,15 @@ export component AppWindow inherits Window {
 
                     Rectangle {
                         width: 8px;
+                    }
+
+                    if root.show-accounts: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Accounts";
+                            primary: root.accounts-open;
+                            clicked => { root.open-accounts(); }
+                        }
                     }
 
                     // Chrome's download button: brings WebView2's download list back after it was
@@ -4248,6 +4284,147 @@ export component AppWindow inherits Window {
                     }
                     middle-clicked => {
                         root.open-url-new-tab(s.url);
+                    }
+                }
+            }
+        }
+
+        // The WebView is hidden while this list is open. No account data enters the site.
+        Rectangle {
+            visible: root.accounts-open;
+            y: Theme.tab-height;
+            height: parent.height - self.y;
+            TouchArea { clicked => { root.close-accounts(); } }
+            Rectangle {
+                y: Theme.toolbar-height;
+                height: parent.height - self.y;
+                background: Theme.page;
+                TouchArea { clicked => { root.close-accounts(); } }
+                Rectangle {
+                    width: min(440px, parent.width - 32px);
+                    height: min(parent.height - 24px, 160px + max(1, min(root.account-rows.length, 8)) * 42px
+                        + (root.account-error != "" ? 42px : 0px) + (root.removing-account != "" ? 80px : 0px));
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 16px;
+                    background: Theme.popup;
+                    border-width: 1px;
+                    border-color: Theme.popup-border;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            height: 30px;
+                            Text {
+                                text: "Roblox accounts";
+                                color: Theme.strong;
+                                font-size: 17px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            Button {
+                                text: "Add account";
+                                primary: true;
+                                clicked => { root.add-account(); }
+                            }
+                        }
+                        account-search := Field {
+                            placeholder: "Search accounts";
+                            text <=> root.account-query;
+                            edited => {
+                                root.removing-account = "";
+                                account-list.content-y = 0px;
+                                root.search-accounts();
+                            }
+                            accepted => {
+                                if (root.account-rows.length == 1 && root.removing-account == "") {
+                                    root.switch-account(root.account-rows[0].key);
+                                }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            if root.account-rows.length == 0 && root.account-error == "": EmptyText {
+                                width: parent.width;
+                                text: "No matching accounts";
+                            }
+                            account-list := ListView {
+                                width: parent.width;
+                                height: parent.height;
+                                for account in root.account-rows: Rectangle {
+                                    height: 42px;
+                                    border-radius: 8px;
+                                    background: row-touch.has-hover ? Theme.hover : account.current ? Theme.row-hover : transparent;
+                                    row-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.switch-account(account.key); }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        spacing: 12px;
+                                        Text {
+                                            text: account.label;
+                                            color: Theme.text;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        if account.current: Text {
+                                            text: "Current";
+                                            color: Theme.hover-text;
+                                            vertical-alignment: center;
+                                            font-size: 12px;
+                                        }
+                                        if account.current && account.key != "0": VerticalLayout {
+                                            alignment: center;
+                                            TextButton {
+                                                text: "Remove";
+                                                danger: true;
+                                                clicked => { root.removing-account = account.key; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.removing-account != "": VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Remove the current profile and all its saved site data from this PC?";
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                spacing: 18px;
+                                TextButton {
+                                    text: "Cancel";
+                                    clicked => { root.removing-account = ""; }
+                                }
+                                TextButton {
+                                    text: "Remove profile";
+                                    danger: true;
+                                    clicked => {
+                                        root.remove-account(root.removing-account);
+                                        root.removing-account = "";
+                                    }
+                                }
+                            }
+                        }
+                        if root.account-error != "": Text {
+                            text: root.account-error;
+                            color: Theme.danger;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            TextButton {
+                                text: "Close";
+                                clicked => { root.close-accounts(); }
+                            }
+                        }
                     }
                 }
             }
