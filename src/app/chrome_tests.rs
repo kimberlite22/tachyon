@@ -1,6 +1,5 @@
-//! The ⋮ menu drawn with no screen behind it, as horizon_tests draws the new tab page: the
-//! browser window and the menu window each into a buffer of its own. Set `TACHYON_SHOT_DIR` to a
-//! folder to get them as PNGs, with where the ⋮ button put the menu.
+//! The browser chrome and its menus drawn into software buffers. Set `TACHYON_SHOT_DIR`
+//! to a folder to get the frames as PNGs.
 
 use super::menu::{main_menu_entries, step, MainAction};
 use super::*;
@@ -104,8 +103,7 @@ fn middle_of(entries: &[MenuEntry], i: usize) -> f32 {
     6.0 + entries[..i].iter().map(height).sum::<f32>() + 16.0
 }
 
-#[test]
-fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
+fn setup() -> (Headless, Option<PathBuf>) {
     let windows = Rc::new(RefCell::new(Vec::new()));
     let now = Rc::new(Cell::new(Duration::ZERO));
     slint::platform::set_platform(Box::new(Headless {
@@ -118,6 +116,154 @@ fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
         std::fs::create_dir_all(dir).expect("the shot folder is made");
     }
 
+    (Headless { windows, now }, dump)
+}
+
+#[test]
+fn tab_landing_slot_and_tear_off() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let tab = |title: &str, page| TabData {
+        title: title.into(),
+        page,
+        ..Default::default()
+    };
+    let tabs = vec![
+        TabData {
+            pinned: true,
+            ..tab("History", Page::History)
+        },
+        tab("New Tab", Page::NewTab),
+        tab("Settings", Page::Settings),
+        tab("Extensions", Page::Extensions),
+    ];
+    ui.set_tabs(ModelRc::new(VecModel::from(tabs.clone())));
+    ui.set_active_tab(1);
+    ui.set_pinned_count(1);
+    ui.show().unwrap();
+    let render = || draw(&window, 1.0, (960.0, 540.0));
+    let before = render();
+    let slot = |x, y, pin| ui.invoke_tab_drop_index(x, y, pin);
+    assert_eq!(slot(15., 20., true), 0);
+    assert_eq!(slot(600., 20., true), 1);
+    assert_eq!(slot(15., 20., false), 1);
+    assert_eq!(slot(810., 20., false), 4);
+    for (x, y) in [(-1., 10.), (200., -1.), (200., 36.), (822., 20.)] {
+        assert_eq!(slot(x, y, false), -1);
+    }
+
+    // At 960px the three regular tabs shrink from 238px to 181.25px on insertion.
+    let incoming = tab("Bookmarks", Page::Bookmarks);
+    let at = slot(255., 20., false);
+    assert_eq!(at, 2);
+    ui.set_incoming_tab(incoming.clone());
+    ui.set_incoming_index(at);
+    let preview = render();
+    preview.save(dump.as_deref(), "tab-landing");
+    assert_eq!(slot(255., 20., false), at);
+    assert!(preview.at(300, 5).r > 200 && before.at(300, 5).r < 100);
+    ui.set_incoming_index(-1);
+    let cleared = render();
+    assert_eq!(&cleared.pixels[..960 * 36], &before.pixels[..960 * 36]);
+    ui.set_incoming_tab(TabData {
+        pinned: true,
+        ..incoming.clone()
+    });
+    ui.set_incoming_index(slot(600., 20., true));
+    let pinned = render();
+    assert!(pinned.at(70, 5).r > 200 && pinned.at(105, 5).r < 100);
+    ui.set_incoming_index(-1);
+    let mut after = tabs.clone();
+    after.insert(at as usize, incoming);
+    ui.set_tabs(ModelRc::new(VecModel::from(after)));
+    ui.set_active_tab(at);
+    let landed = render();
+    for y in 7..36 {
+        let row = y * 960 + 234..y * 960 + 407;
+        assert_eq!(&preview.pixels[row.clone()], &landed.pixels[row]);
+    }
+
+    ui.set_tabs(ModelRc::new(VecModel::from(tabs.clone())));
+    ui.set_active_tab(1);
+    ui.global::<Theme>().set_tab_height(48.);
+    draw(&window, 1.5, (960., 540.));
+    assert_eq!(slot(255., 47., false), at);
+    ui.set_fullscreen(true);
+    assert_eq!(slot(255., 20., false), -1);
+    ui.set_fullscreen(false);
+    render();
+
+    let torn = Rc::new(Cell::new(None));
+    ui.on_tear_off_tab({
+        let torn = torn.clone();
+        move |i, x, y| torn.set(Some((i, x, y)))
+    });
+    let moved = Rc::new(Cell::new(None));
+    ui.on_move_tab({
+        let moved = moved.clone();
+        move |i, j| moved.set(Some((i, j)))
+    });
+    let position = LogicalPosition::new(100., 20.);
+    let button = PointerEventButton::Left;
+    for (x, y) in [(990., 20.), (100., 80.), (-30., 20.), (100., -30.)] {
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(300., 20.),
+        });
+        assert!(torn.get().is_none());
+        let outside = LogicalPosition::new(x, y);
+        window.dispatch_event(WindowEvent::PointerMoved { position: outside });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: outside,
+            button,
+        });
+        assert_eq!(torn.take(), Some((1, 48., 16.)));
+        assert!(moved.get().is_none());
+    }
+
+    // Inside the strip the same mark shows the slot a reorder will commit.
+    let start = LogicalPosition::new(100., 0.);
+    let end = LogicalPosition::new(300., 0.);
+    ui.set_window_maximized(true);
+    render();
+    window.dispatch_event(WindowEvent::PointerMoved { position: start });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button,
+    });
+    window.dispatch_event(WindowEvent::PointerMoved { position: end });
+    let reordering = render();
+    reordering.save(dump.as_deref(), "tab-reorder");
+    assert!(reordering.at(400, 5).r > 200 && reordering.at(200, 5).r < 100);
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: end,
+        button,
+    });
+    assert_eq!(moved.take(), Some((1, 2)));
+    ui.invoke_end_tab_drag();
+
+    // A window's only tab should still carry the whole window after a short drag.
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![tabs[1].clone()])));
+    ui.set_active_tab(0);
+    ui.set_pinned_count(0);
+    render();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(104., 20.),
+    });
+    assert!(torn.get().is_none());
+    window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(109., 20.),
+    });
+    assert_eq!(torn.take(), Some((0, 92., 16.)));
+}
+
+#[test]
+fn the_dots_open_a_menu_that_picks_by_pointer_and_keys() {
+    let (Headless { windows, now }, dump) = setup();
     // A browser window on the new tab page, a second tab and a few bookmarks beside it.
     let ui = AppWindow::new().unwrap();
     let browser = windows.borrow().last().unwrap().clone();
