@@ -931,6 +931,9 @@ struct App {
     window_state: Option<WindowState>,
     favicons: FaviconCache,
     system_memory_free: u64,
+    system_memory_total: u64,
+    /// The browser's share of the machine's CPU over the last tick; `None` before the second.
+    cpu_percent: Option<f64>,
     /// Detected browser profiles for the import page, in UI order.
     import_profiles: Vec<Profile>,
     /// The passwords page's logins and the key to decrypt them, held only while the page shows.
@@ -1069,6 +1072,8 @@ impl App {
             status_window: FIRST_WINDOW,
             window_state: None,
             system_memory_free: 0,
+            system_memory_total: 0,
+            cpu_percent: None,
             import_profiles: Vec::new(),
             saved_logins: Vec::new(),
             password_key: None,
@@ -3813,9 +3818,12 @@ impl App {
         self.last_tick_ms = now;
         self.for_each_window(Self::tick_window);
 
-        self.usage = memory::browser_usage();
+        let usage = memory::browser_usage();
+        self.cpu_percent = memory::cpu_percent(&self.usage, &usage, memory::cpu_count());
+        self.usage = usage;
         let sys = platform::system_memory();
         self.system_memory_free = sys.free_bytes;
+        self.system_memory_total = sys.total_bytes;
         trace!(
             "memory: browser {} MB in {} processes, free {} MB; tabs {}",
             self.usage.bytes >> 20,
@@ -3994,19 +4002,12 @@ impl App {
         self.ui.set_status_text(status.into());
 
         if self.usage.bytes > 0 {
-            let mb = self.usage.bytes / (1024 * 1024);
-            let mut text = format!(
-                "RAM {mb} MB / {} MB ({} procs)",
-                self.cfg.memory_budget_mb, self.usage.processes
-            );
-            if self.system_memory_free > 0 {
-                text.push_str(&format!(
-                    ", {} MB free",
-                    self.system_memory_free / (1024 * 1024)
-                ));
-            }
+            let text =
+                memory::status_text(self.cpu_percent, self.usage.bytes, self.system_memory_total);
             self.ui.set_memory_text(text.into());
-            self.ui.set_memory_over(mb > self.cfg.memory_budget_mb);
+            // Over the memory budget, background tabs are being unloaded.
+            self.ui
+                .set_memory_over(self.usage.bytes >> 20 > self.cfg.memory_budget_mb);
         }
     }
 
