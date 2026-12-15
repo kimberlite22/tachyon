@@ -59,6 +59,8 @@ thread_local! {
     static DIALOG_OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
     /// Set while a browser window is being made: it gets no owner.
     static MAKING_UNOWNED: Cell<bool> = const { Cell::new(false) };
+    /// Set while a menu window is being made: the color of its border.
+    static MAKING_MENU: Cell<Option<(u8, u8, u8)>> = const { Cell::new(None) };
 }
 
 /// Picks Slint's winit backend with a hook that lets `own_later_windows` hand windows their owner.
@@ -69,6 +71,10 @@ pub fn select_backend() -> Result<(), slint::PlatformError> {
             if MAKING_UNOWNED.get() {
                 return attributes;
             }
+            let attributes = match MAKING_MENU.get() {
+                Some(border) => menu_attributes(attributes, border),
+                None => attributes,
+            };
             match DIALOG_OWNER.get() {
                 Some(owner) => attributes.with_owner_window(owner.0 as isize),
                 None => attributes,
@@ -99,6 +105,62 @@ pub fn make_unowned<T>(make: impl FnOnce() -> T) -> T {
     let made = make();
     MAKING_UNOWNED.set(false);
     made
+}
+
+/// Makes a menu window with `make`: owned like a dialog, and on Windows 11 with the frame Windows
+/// draws round its own menus, its border in `border`.
+pub fn make_menu<T>(border: (u8, u8, u8), make: impl FnOnce() -> T) -> T {
+    MAKING_MENU.set(Some(border));
+    let made = make();
+    MAKING_MENU.set(None);
+    made
+}
+
+/// Round corners, a hairline border and a drop shadow. The shadow comes with the one pixel of
+/// frame winit leaves above an undecorated window when asked for one, which the border covers.
+fn menu_attributes(
+    attributes: slint::winit_030::winit::window::WindowAttributes,
+    (r, g, b): (u8, u8, u8),
+) -> slint::winit_030::winit::window::WindowAttributes {
+    use slint::winit_030::winit::platform::windows::{
+        Color, CornerPreference, WindowAttributesExtWindows,
+    };
+    attributes
+        .with_resizable(false)
+        .with_skip_taskbar(true)
+        .with_undecorated_shadow(true)
+        .with_corner_preference(CornerPreference::Round)
+        .with_border_color(Some(Color::from_rgb(r, g, b)))
+}
+
+/// Sets a menu window's border color again, after a theme change.
+pub fn set_menu_border(window: &slint::Window, (r, g, b): (u8, u8, u8)) {
+    use slint::winit_030::winit::platform::windows::{Color, WindowExtWindows};
+    use slint::winit_030::WinitWindowAccessor;
+    window.with_winit_window(|w| w.set_border_color(Some(Color::from_rgb(r, g, b))));
+}
+
+/// Whether Windows draws the frame `make_menu` asks for: Windows 11 and later.
+pub fn draws_menu_frame() -> bool {
+    static WINDOWS_11: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINDOWS_11.get_or_init(|| crate::platform::os_build().is_some_and(|build| build >= 22000))
+}
+
+/// The part of the screen windows may use (the taskbar left out) on the monitor nearest `pt`.
+pub fn work_area_at(pt: (i32, i32)) -> RECT {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: pt.0, y: pt.1 }, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcWork
 }
 
 /// Records the tab `hwnd` shows, whose page must hear when that window moves.

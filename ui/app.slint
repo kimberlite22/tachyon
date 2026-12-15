@@ -88,6 +88,23 @@ export struct PasswordData {
     favicon: image,
 }
 
+// One line of a Tachyon menu, or the gap between two groups of lines.
+export struct MenuEntry {
+    // What Rust does when it is picked.
+    id: int,
+    label: string,
+    // The keyboard shortcut, shown dim at the right.
+    shortcut: string,
+    // The glyph's name (see MenuRow); empty leaves its place blank.
+    icon: string,
+    enabled: bool,
+    // A switch at the right instead of a shortcut, on while `checked`. Picking it keeps the menu
+    // open, so the switch is seen to flip.
+    toggle: bool,
+    checked: bool,
+    separator: bool,
+}
+
 export struct ExtensionData {
     id: string,
     name: string,
@@ -238,6 +255,13 @@ global Icons {
     out property <string> dock-left: "M 4 5 L 20 5 L 20 19 L 4 19 Z M 10 5 L 10 19";
     out property <string> dock-bottom: "M 4 5 L 20 5 L 20 19 L 4 19 Z M 4 13 L 20 13";
     out property <string> dock-right: "M 4 5 L 20 5 L 20 19 L 4 19 Z M 14 5 L 14 19";
+    // The ⋮ menu's glyphs that no button uses.
+    out property <string> bookmarks-bar: "M 3.5 6.5 A 1.5 1.5 0 0 1 5 5 L 19 5 A 1.5 1.5 0 0 1 20.5 6.5 L 20.5 17.5 A 1.5 1.5 0 0 1 19 19 L 5 19 A 1.5 1.5 0 0 1 3.5 17.5 Z M 3.5 10 L 20.5 10";
+    out property <string> reopen: "M 9 13.5 L 4.5 9 L 9 4.5 M 4.5 9 L 14.5 9 A 5 5 0 0 1 14.5 19 L 11 19";
+    out property <string> fullscreen: "M 4 9 L 4 4 L 9 4 M 15 4 L 20 4 L 20 9 M 20 15 L 20 20 L 15 20 M 9 20 L 4 20 L 4 15";
+    out property <string> code: "M 8.5 7.5 L 4 12 L 8.5 16.5 M 15.5 7.5 L 20 12 L 15.5 16.5 M 13.5 5 L 10.5 19";
+    out property <string> palette: "M 12 3.5 A 8.5 8.5 0 0 0 12 20.5 A 1.75 1.75 0 0 0 13.5 17.8 A 1.75 1.75 0 0 1 15 15 L 16.5 15 A 4 4 0 0 0 20.5 11 A 7.5 7.5 0 0 0 12 3.5 Z M 7 12 A 0.5 0.5 0 1 0 8 12 A 0.5 0.5 0 1 0 7 12 M 9 7.75 A 0.5 0.5 0 1 0 10 7.75 A 0.5 0.5 0 1 0 9 7.75 M 14 7.75 A 0.5 0.5 0 1 0 15 7.75 A 0.5 0.5 0 1 0 14 7.75";
+    out property <string> power: "M 12 3.5 L 12 11 M 7.2 6.4 A 7.5 7.5 0 1 0 16.8 6.4";
 }
 
 // Icon button: a grey glyph that turns white under the pointer, over a faint circle.
@@ -1564,6 +1588,122 @@ component NtpTile inherits Rectangle {
     }
 }
 
+// The settings page's switch, made small for a menu line.
+component MenuSwitch inherits Rectangle {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    // The line is under the pointer or the keyboard.
+    in property <bool> hot;
+
+    width: 28px;
+    height: 16px;
+    border-radius: 8px;
+    background: root.on
+        ? (root.enabled ? Theme.accent : Theme.accent.with-alpha(0.4))
+        : root.enabled && root.hot ? Theme.outline : Theme.border;
+
+    Rectangle {
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        x: root.on ? root.width - self.width - 3px : 3px;
+        y: 3px;
+        background: root.on ? Theme.on-accent : root.enabled && root.hot ? Theme.muted : Theme.inactive;
+    }
+}
+
+// A line of a menu: its glyph, its name, and its shortcut or switch, over a soft pill while the
+// pointer or the keyboard is on it.
+component MenuRow inherits Rectangle {
+    in property <MenuEntry> entry;
+    in property <bool> highlighted;
+    // The pointer came onto the line (true) or left it.
+    callback hovered(bool);
+    callback picked;
+
+    property <bool> hot: root.highlighted && root.entry.enabled;
+    property <string> glyph: root.entry.icon == "tab" ? Icons.tab
+        : root.entry.icon == "private" ? Icons.private
+        : root.entry.icon == "history" ? Icons.history
+        : root.entry.icon == "download" ? Icons.download
+        : root.entry.icon == "bookmarks" ? Icons.bookmarks
+        : root.entry.icon == "bookmarks-bar" ? Icons.bookmarks-bar
+        : root.entry.icon == "reopen" ? Icons.reopen
+        : root.entry.icon == "fullscreen" ? Icons.fullscreen
+        : root.entry.icon == "code" ? Icons.code
+        : root.entry.icon == "palette" ? Icons.palette
+        : root.entry.icon == "key" ? Icons.key
+        : root.entry.icon == "puzzle" ? Icons.puzzle
+        : root.entry.icon == "import" ? Icons.import
+        : root.entry.icon == "tune" ? Icons.tune
+        : root.entry.icon == "reload" ? Icons.reload
+        : root.entry.icon == "power" ? Icons.power : "";
+
+    height: 32px;
+    border-radius: 6px;
+    background: !root.entry.enabled ? transparent : touch.pressed ? Theme.pressed : root.hot ? Theme.hover : transparent;
+
+    touch := TouchArea {
+        enabled: root.entry.enabled;
+        clicked => {
+            root.picked();
+        }
+        changed has-hover => {
+            root.hovered(self.has-hover);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 12px;
+
+        Rectangle {
+            width: 16px;
+            if root.glyph != "": Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.glyph;
+                stroke: !root.entry.enabled ? Theme.disabled : root.hot ? Theme.strong : Theme.icon;
+                stroke-width: 1.6px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+        }
+
+        Text {
+            text: root.entry.label;
+            font-size: 13px;
+            color: !root.entry.enabled ? Theme.disabled : root.hot ? Theme.strong : Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // Keeps the shortcut off the name, and takes up what the window has spare.
+        Rectangle {
+            min-width: 20px;
+            horizontal-stretch: 1;
+        }
+
+        if !root.entry.toggle && root.entry.shortcut != "": Text {
+            text: root.entry.shortcut;
+            font-size: 12px;
+            color: !root.entry.enabled ? Theme.disabled : root.hot ? Theme.muted : Theme.dim;
+            vertical-alignment: center;
+        }
+        if root.entry.toggle: VerticalLayout {
+            alignment: center;
+            MenuSwitch {
+                on: root.entry.checked;
+                enabled: root.entry.enabled;
+                hot: root.hot;
+            }
+        }
+    }
+}
+
 component EmptyText inherits Text {
     color: Theme.dim;
     font-size: 13px;
@@ -1764,6 +1904,8 @@ export component AppWindow inherits Window {
     callback toggle-tab-mute(int);
     // The ⋮ button; its bottom-right corner in window coordinates, where the menu hangs from.
     callback main-menu(length, length);
+    // The ⋮ menu is open over this window.
+    in property <bool> menu-open;
     // Right-click on the omnibox; Rust shows a native edit menu (a Slint one would sink under
     // the WebView) and answers through address-action().
     callback address-menu();
@@ -2313,6 +2455,8 @@ export component AppWindow inherits Window {
                         IconButton {
                             icon: Icons.more;
                             solid: true;
+                            // Stays lit while its menu is open, as Chrome's does.
+                            active: root.menu-open;
                             clicked => {
                                 root.main-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height);
                             }
@@ -4167,5 +4311,103 @@ export component BookmarkEditor inherits Window {
                 }
             }
         }
+    }
+}
+
+// Tachyon's own menu (the ⋮ menu): a small window of its own, so it shows over the web page,
+// which covers anything drawn inside the browser window. Windows 11 rounds its corners, draws its
+// hairline border and drops its shadow (win.rs); Windows 10 gets the outline drawn here.
+export component MenuWindow inherits Window {
+    in property <[MenuEntry]> entries;
+    // The line under the pointer or the keyboard, or -1.
+    in-out property <int> highlighted: -1;
+    in property <bool> outline;
+    // A line was clicked or Enter pressed on it: its index in `entries`.
+    callback picked(int);
+    // Escape, Alt or F10: the menu closes with nothing picked.
+    callback dismissed();
+    // The line a key moves the highlight to from `from`: "up", "down", "first", "last" or a
+    // typed character. Rust walks the lines, which Slint cannot loop over.
+    callback step(string, int) -> int;
+
+    // What the lines need, for Rust to size and place the window before it shows.
+    out property <length> natural-width: max(248px, lines.preferred-width);
+    out property <length> natural-height: lines.preferred-height;
+
+    title: "Tachyon";
+    no-frame: true;
+    width: root.natural-width;
+    height: root.natural-height;
+    background: Theme.popup;
+    default-font-size: 13px;
+    forward-focus: keys;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    public function begin() {
+        keys.focus();
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.modifiers.control || e.modifiers.meta) {
+                return reject;
+            }
+            if (e.text == Key.Escape || e.text == Key.Alt || e.text == Key.AltGr || e.text == Key.F10) {
+                root.dismissed();
+                return accept;
+            }
+            if (e.text == Key.Return || e.text == " ") {
+                if (root.highlighted >= 0) {
+                    root.picked(root.highlighted);
+                }
+                return accept;
+            }
+            root.highlighted = root.step(
+                e.text == Key.DownArrow || (e.text == Key.Tab && !e.modifiers.shift) ? "down"
+                    : e.text == Key.UpArrow || e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift) ? "up"
+                    : e.text == Key.Home || e.text == Key.PageUp ? "first"
+                    : e.text == Key.End || e.text == Key.PageDown ? "last" : e.text,
+                root.highlighted);
+            return accept;
+        }
+
+        lines := VerticalLayout {
+            padding: 6px;
+
+            for entry[i] in root.entries: VerticalLayout {
+                if entry.separator: Rectangle {
+                    height: 9px;
+                    Rectangle {
+                        x: 10px;
+                        y: 4px;
+                        width: parent.width - 20px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                }
+                if !entry.separator: MenuRow {
+                    entry: entry;
+                    highlighted: i == root.highlighted;
+                    hovered(on) => {
+                        if (on) {
+                            root.highlighted = i;
+                        } else if (root.highlighted == i) {
+                            root.highlighted = -1;
+                        }
+                    }
+                    picked => {
+                        root.picked(i);
+                    }
+                }
+            }
+        }
+    }
+
+    if root.outline: Rectangle {
+        border-width: 1px;
+        border-color: Theme.popup-border;
     }
 }
