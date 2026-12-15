@@ -21,8 +21,12 @@ pub struct Config {
     pub max_live_tabs: usize,
     /// A background tab is frozen (TrySuspend) after this many seconds.
     pub suspend_after_secs: u64,
-    /// A background tab is discarded (WebView destroyed) after this many minutes.
-    pub discard_after_mins: u64,
+    /// Unload (discard) background tabs that sit unused for `unload_after_mins`. They keep their
+    /// place in the tab strip and reload when opened.
+    pub unload_idle_tabs: bool,
+    /// Minutes a background tab may sit unused before it is unloaded. Replaces the old
+    /// `discard_after_mins` (20 by default), so existing configs move to the new 5 minutes.
+    pub unload_after_mins: u64,
     /// When the whole browser uses more than this, the largest background tab is discarded.
     pub memory_budget_mb: u64,
     /// The tab limit and memory budget don't discard the two most recently used background tabs
@@ -88,7 +92,8 @@ impl Default for Config {
             search_url: "https://www.google.com/search?q={}".into(),
             max_live_tabs: 8,
             suspend_after_secs: 60,
-            discard_after_mins: 20,
+            unload_idle_tabs: true,
+            unload_after_mins: 5,
             memory_budget_mb: 1200,
             discard_grace_mins: 5,
             low_memory_free_mb: 250,
@@ -136,7 +141,7 @@ impl Config {
     pub fn sanitized(mut self) -> Self {
         self.max_live_tabs = self.max_live_tabs.clamp(1, 32);
         self.suspend_after_secs = self.suspend_after_secs.clamp(5, 24 * 3600);
-        self.discard_after_mins = self.discard_after_mins.clamp(1, 24 * 60);
+        self.unload_after_mins = self.unload_after_mins.clamp(1, 24 * 60);
         self.memory_budget_mb = self.memory_budget_mb.clamp(100, 64 * 1024);
         self.discard_grace_mins = self.discard_grace_mins.min(24 * 60);
         self.low_memory_free_mb = self.low_memory_free_mb.clamp(50, 8 * 1024);

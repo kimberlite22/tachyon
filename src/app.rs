@@ -2659,7 +2659,8 @@ impl App {
         SettingsData {
             max_live_tabs: self.cfg.max_live_tabs as i32,
             suspend_after_secs: self.cfg.suspend_after_secs as i32,
-            discard_after_mins: self.cfg.discard_after_mins as i32,
+            unload_idle_tabs: self.cfg.unload_idle_tabs,
+            unload_after_mins: self.cfg.unload_after_mins as i32,
             memory_budget_mb: self.cfg.memory_budget_mb as i32,
             adblock: self.cfg.adblock,
             disable_gpu: self.cfg.disable_gpu,
@@ -2684,7 +2685,8 @@ impl App {
         self.cfg = Config {
             max_live_tabs: s.max_live_tabs.max(1) as usize,
             suspend_after_secs: s.suspend_after_secs.max(0) as u64,
-            discard_after_mins: s.discard_after_mins.max(0) as u64,
+            unload_idle_tabs: s.unload_idle_tabs,
+            unload_after_mins: s.unload_after_mins.max(0) as u64,
             memory_budget_mb: s.memory_budget_mb.max(0) as u64,
             adblock: s.adblock,
             disable_gpu: s.disable_gpu,

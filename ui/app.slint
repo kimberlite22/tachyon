@@ -83,7 +83,8 @@ export struct ExtensionData {
 export struct SettingsData {
     max-live-tabs: int,
     suspend-after-secs: int,
-    discard-after-mins: int,
+    unload-idle-tabs: bool,
+    unload-after-mins: int,
     memory-budget-mb: int,
     adblock: bool,
     disable-gpu: bool,
@@ -2820,7 +2821,8 @@ export component AppWindow inherits Window {
                         root.save-settings({
                             max-live-tabs: live.value,
                             suspend-after-secs: suspend.value,
-                            discard-after-mins: discard.value,
+                            unload-idle-tabs: unload.checked,
+                            unload-after-mins: unload-after.value,
                             memory-budget-mb: budget.value,
                             adblock: adblock.checked,
                             disable-gpu: gpu.checked,
@@ -2966,8 +2968,37 @@ export component AppWindow inherits Window {
                             Card {
                                 VerticalLayout {
                                     SettingRow {
+                                        label: "Unload inactive tabs";
+                                        sub: "Frees the memory of background tabs you have not opened for a while. They reload when you click them.";
+                                        unload := Toggle {
+                                            checked: root.settings.unload-idle-tabs;
+                                            toggled => {
+                                                settings-page.save();
+                                            }
+                                        }
+                                    }
+
+                                    Divider { }
+
+                                    SettingRow {
+                                        label: "Unload after (minutes)";
+                                        unload-after := SpinBox {
+                                            width: 120px;
+                                            enabled: unload.checked;
+                                            minimum: 1;
+                                            maximum: 1440;
+                                            value: root.settings.unload-after-mins;
+                                            edited => {
+                                                settings-page.save-soon();
+                                            }
+                                        }
+                                    }
+
+                                    Divider { }
+
+                                    SettingRow {
                                         label: "Max live tabs";
-                                        sub: "Includes active tab; older background tabs are discarded and reload on click";
+                                        sub: "Includes active tab; older background tabs are unloaded and reload on click";
                                         live := SpinBox {
                                             width: 120px;
                                             minimum: 1;
@@ -2996,26 +3027,12 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    Divider { }
-
-                                    SettingRow {
-                                        label: "Discard background tabs after (minutes)";
-                                        discard := SpinBox {
-                                            width: 120px;
-                                            minimum: 1;
-                                            maximum: 1440;
-                                            value: root.settings.discard-after-mins;
-                                            edited => {
-                                                settings-page.save-soon();
-                                            }
-                                        }
-                                    }
 
                                     Divider { }
 
                                     SettingRow {
                                         label: "Memory budget (MB)";
-                                        sub: "Discards heaviest background tabs first when WebView2 memory exceeds this limit";
+                                        sub: "Unloads heaviest background tabs first when WebView2 memory exceeds this limit";
                                         budget := SpinBox {
                                             width: 120px;
                                             minimum: 100;
