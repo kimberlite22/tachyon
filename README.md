@@ -51,6 +51,12 @@ powershell -ExecutionPolicy Bypass -File tools\test.ps1
 
 # Build an optimized release tachyon.exe on GitHub's Windows runner and download to dist\cloud\
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1
+
+# Install the downloaded cloud release binary to %LOCALAPPDATA%\Tachyon\bin\ and update shortcuts
+powershell -ExecutionPolicy Bypass -File tools\install-cloud.ps1
+
+# Switch your global AI agent browser bridge between Tachyon and Vivaldi
+powershell -ExecutionPolicy Bypass -File tools\switch-agent-browser.ps1 -Browser tachyon
 ```
 
 ## License
