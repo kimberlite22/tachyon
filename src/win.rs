@@ -60,8 +60,15 @@ thread_local! {
     static DIALOG_OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
     /// Set while a browser window is being made: it gets no owner.
     static MAKING_UNOWNED: Cell<bool> = const { Cell::new(false) };
-    /// Set while a menu window is being made: the color of its border.
-    static MAKING_MENU: Cell<Option<(u8, u8, u8)>> = const { Cell::new(None) };
+    /// Set while a menu window is being made.
+    static MAKING_MENU: Cell<Option<MenuMaking>> = const { Cell::new(None) };
+}
+
+/// A menu window being made: the color of its border, and whether it takes the focus.
+#[derive(Clone, Copy)]
+struct MenuMaking {
+    border: (u8, u8, u8),
+    takes_focus: bool,
 }
 
 /// Share one Direct3D device across browser windows, menus and dialogs. Ask for the
@@ -118,7 +125,9 @@ pub fn select_backend(
                 return attributes;
             }
             let attributes = match MAKING_MENU.get() {
-                Some(border) => menu_attributes(attributes, border),
+                Some(menu) => {
+                    menu_attributes(attributes, menu.border).with_active(menu.takes_focus)
+                }
                 None => attributes,
             };
             match DIALOG_OWNER.get() {
@@ -155,12 +164,44 @@ pub fn make_unowned<T>(make: impl FnOnce() -> T) -> T {
 }
 
 /// Makes a menu window with `make`: owned like a dialog, and on Windows 11 with the frame Windows
-/// draws round its own menus, its border in `border`.
-pub fn make_menu<T>(border: (u8, u8, u8), make: impl FnOnce() -> T) -> T {
-    MAKING_MENU.set(Some(border));
+/// draws round its own menus, its border in `border`. Unless it `takes_focus`, showing it leaves
+/// the focus where it is (a folder's menu beside the first; see `never_activate`).
+pub fn make_menu<T>(border: (u8, u8, u8), takes_focus: bool, make: impl FnOnce() -> T) -> T {
+    MAKING_MENU.set(Some(MenuMaking {
+        border,
+        takes_focus,
+    }));
     let made = make();
     MAKING_MENU.set(None);
     made
+}
+
+/// Keeps a click from activating `hwnd`: a folder's menu beside the first one, which keeps the
+/// focus (and with it the keyboard, and the click elsewhere that closes them all).
+pub fn never_activate(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(never_activate_proc), 2, 0);
+    }
+}
+
+unsafe extern "system" fn never_activate_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{MA_NOACTIVATE, WM_MOUSEACTIVATE};
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// The window the user is in now, of any app.
+pub fn foreground_window() -> HWND {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
 }
 
 /// Round corners, a hairline border and a drop shadow. The shadow comes with the one pixel of
@@ -347,7 +388,7 @@ unsafe extern "system" fn subclass_proc(
         trace!("{name} wparam={:#x} lparam={:#x}", wparam.0, lparam.0);
     }
     // winit stamps a button press with the last position a WM_MOUSEMOVE gave it, but while a
-    // native menu is open the moves go to the menu. The click that closes a tab's menu by landing
+    // menu is open the moves go to the menu's window. The click that closes a tab's menu by landing
     // on another tab was taken as a press on the first tab, and the move that followed as a drag:
     // the two tabs swapped. Hand winit the click's own position first; a move to where the cursor
     // already is raises no event, so ordinary clicks are unaffected.
