@@ -40,6 +40,9 @@ use crate::{crx, devtools, mcp, update, win};
 
 slint::include_modules!();
 
+#[cfg(test)]
+mod horizon_tests;
+
 const WEBVIEW2_DOWNLOAD: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 
 /// Internal pages are tabs whose URL names the page, so they open, switch and close like any other
@@ -335,6 +338,7 @@ pub fn run() {
         }
     };
     wire_callbacks(&ui);
+    ui.set_reduced_motion(win::reduced_motion());
     // Alt+F4, or "close window" from the taskbar or Task Manager. Our own ways out (the close
     // button, Exit, the last tab) log themselves in `App::quit`.
     ui.window().on_close_requested(|| {
@@ -507,6 +511,10 @@ fn bookmark_menu_items(
 }
 
 fn wire_callbacks(ui: &AppWindow) {
+    let horizon = crate::horizon::Horizon::default();
+    ui.on_home_frame(move |ms, light| horizon.frame(ms, light));
+    ui.on_home_halo(crate::horizon::halo);
+
     fn ui_post(event: UiEvent) {
         post(Event::Ui(event));
     }
@@ -2668,6 +2676,7 @@ impl App {
             show_bookmarks_bar: self.cfg.show_bookmarks_bar,
             show_status_bar: self.cfg.show_status_bar,
             minimal_new_tab: self.cfg.minimal_new_tab,
+            home_animation: self.cfg.home_animation,
             search_url: self.cfg.search_url.clone().into(),
             devtools_dock: dock_side(self.cfg.devtools_dock),
             auto_update: self.cfg.auto_update,
@@ -2694,6 +2703,7 @@ impl App {
             show_bookmarks_bar: s.show_bookmarks_bar,
             show_status_bar: s.show_status_bar,
             minimal_new_tab: s.minimal_new_tab,
+            home_animation: s.home_animation,
             search_url: s.search_url.to_string(),
             devtools_dock: devtools_dock(s.devtools_dock),
             auto_update: s.auto_update,

@@ -23,6 +23,8 @@ mod app;
 #[cfg(windows)]
 mod favicon;
 #[cfg(windows)]
+mod horizon;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod net;

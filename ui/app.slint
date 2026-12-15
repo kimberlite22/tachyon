@@ -4,9 +4,10 @@
 // rectangle. Anything drawn by Slint inside `content` (internal pages, address suggestions) is only
 // visible while Rust keeps the WebView hidden, so nothing here pops up over the content area.
 //
-// Zero animations, minimal chrome, live-customizable via theme.toml (Ctrl+Alt+R).
+// Minimal chrome, live-customizable via theme.toml (Ctrl+Alt+R).
 
 import { LineEdit, ListView, ScrollView, CheckBox, SpinBox, Palette } from "std-widgets.slint";
+import { Horizon } from "horizon.slint";
 
 export enum Page { web, new-tab, bookmarks, history, extensions, settings, import, passwords }
 
@@ -92,6 +93,7 @@ export struct SettingsData {
     show-bookmarks-bar: bool,
     show-status-bar: bool,
     minimal-new-tab: bool,
+    home-animation: bool,
     search-url: string,
     devtools-dock: DockSide,
     auto-update: bool,
@@ -1361,6 +1363,9 @@ export component AppWindow inherits Window {
     // "Search Google or type a URL", or without the engine when it isn't a known one.
     in property <string> search-hint: "Search or type a URL";
     in property <SettingsData> settings;
+    in property <bool> reduced-motion;
+    pure callback home-frame(int, bool) -> image;
+    pure callback home-halo(color, bool) -> image;
     in property <string> data-dir;
     in property <string> app-version;
     // Windows opens http/https links from other apps in Tachyon.
@@ -2304,75 +2309,92 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                 }
 
-                // New tab page: completely blank canvas in minimal mode, or clean search + top sites.
-                if root.page == Page.new-tab && root.settings.minimal-new-tab: Rectangle {
+                if root.page == Page.new-tab: ntp := Rectangle {
                     background: Theme.page;
-                }
-
-                if root.page == Page.new-tab && !root.settings.minimal-new-tab: ntp := Rectangle {
-                    background: Theme.page;
+                    clip: true;
+                    property <bool> minimal: root.settings.minimal-new-tab;
+                    property <bool> light: Theme.page.red * 0.3 + Theme.page.green * 0.59 + Theme.page.blue * 0.11 > 140;
                     // Rows of up to five; eight tiles split evenly into 4 + 4.
                     property <int> cols: root.top-sites.length <= 5 ? root.top-sites.length : Math.ceil(root.top-sites.length / 2);
-                    property <length> top: max(24px, (self.height - 300px) * 0.4);
+                    // Reserve space before playback. Shrink the mark first on short windows.
+                    property <length> space: !root.settings.home-animation ? 0px
+                        : self.minimal ? self.height : self.height < 416px ? 0px : min(self.height - 336px, 194px);
+                    property <length> top: self.minimal ? 0px : max(24px, (self.height - 300px - self.space) * 0.4);
 
-                    fakebox := Rectangle {
-                        x: (parent.width - self.width) / 2;
+                    if ntp.space >= 80px: Horizon {
+                        width: ntp.width;
+                        height: ntp.space;
                         y: ntp.top;
-                        width: min(584px, parent.width - 64px);
-                        height: 46px;
-                        border-radius: 23px;
-                        background: fake-touch.has-hover ? Theme.field-hover : Theme.field;
-                        fake-touch := TouchArea {
-                            mouse-cursor: text;
-                            clicked => {
-                                root.focus-address();
-                            }
-                        }
+                        size: ntp.minimal ? min(308px, self.height * 0.58, self.width * 0.48) : self.height * 0.85;
+                        lettering: ntp.minimal;
+                        ink: Theme.text;
+                        halo: root.home-halo(Theme.page, ntp.light);
+                        light: ntp.light;
+                        reduced-motion: root.reduced-motion;
+                        tab: root.active-tab;
+                        render-frame(ms, light) => { root.home-frame(ms, light) }
+                    }
 
-                        HorizontalLayout {
-                            padding-left: 16px;
-                            padding-right: 16px;
-                            spacing: 12px;
-                            VerticalLayout {
-                                alignment: center;
-                                Path {
-                                    width: 20px;
-                                    height: 20px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: Icons.search;
-                                    stroke: Theme.icon;
-                                    stroke-width: 1.75px;
-                                    stroke-line-cap: round;
+                    if !ntp.minimal: Rectangle {
+                        fakebox := Rectangle {
+                            x: (parent.width - self.width) / 2;
+                            y: ntp.top + ntp.space;
+                            width: min(584px, parent.width - 64px);
+                            height: 46px;
+                            border-radius: 23px;
+                            background: fake-touch.has-hover ? Theme.field-hover : Theme.field;
+                            fake-touch := TouchArea {
+                                mouse-cursor: text;
+                                clicked => {
+                                    root.focus-address();
                                 }
                             }
 
-                            Text {
-                                text: root.search-hint;
-                                font-size: 15px;
-                                color: Theme.dim;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Path {
+                                        width: 20px;
+                                        height: 20px;
+                                        viewbox-width: 24;
+                                        viewbox-height: 24;
+                                        commands: Icons.search;
+                                        stroke: Theme.icon;
+                                        stroke-width: 1.75px;
+                                        stroke-line-cap: round;
+                                    }
+                                }
+
+                                Text {
+                                    text: root.search-hint;
+                                    font-size: 15px;
+                                    color: Theme.dim;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
                             }
                         }
-                    }
 
-                    for t[i] in root.top-sites: NtpTile {
-                        x: (ntp.width - ntp.cols * 112px) / 2 + Math.mod(i, ntp.cols) * 112px;
-                        y: fakebox.y + fakebox.height + 32px + Math.floor(i / ntp.cols) * 112px;
-                        link: t;
-                        clicked => {
-                            root.open-url(t.url);
+                        for t[i] in root.top-sites: NtpTile {
+                            x: (ntp.width - ntp.cols * 112px) / 2 + Math.mod(i, ntp.cols) * 112px;
+                            y: fakebox.y + fakebox.height + 32px + Math.floor(i / ntp.cols) * 112px;
+                            link: t;
+                            clicked => {
+                                root.open-url(t.url);
+                            }
+                            middle-clicked => {
+                                root.open-url-new-tab(t.url);
+                            }
                         }
-                        middle-clicked => {
-                            root.open-url-new-tab(t.url);
-                        }
-                    }
 
-                    if root.top-sites.length == 0: EmptyText {
-                        y: fakebox.y + fakebox.height + 40px;
-                        width: parent.width;
-                        text: "Frequently visited sites will appear here.";
+                        if root.top-sites.length == 0: EmptyText {
+                            y: fakebox.y + fakebox.height + 40px;
+                            width: parent.width;
+                            text: "Frequently visited sites will appear here.";
+                        }
                     }
                 }
 
@@ -2830,6 +2852,7 @@ export component AppWindow inherits Window {
                             show-bookmarks-bar: bar.checked,
                             show-status-bar: status-bar.checked,
                             minimal-new-tab: minimal-ntp.checked,
+                            home-animation: home-anim.checked,
                             search-url: search.text,
                             devtools-dock: settings-page.devtools-dock,
                             auto-update: auto-update.checked,
@@ -2906,12 +2929,23 @@ export component AppWindow inherits Window {
 
                                     SettingRow {
                                         label: "Minimal New Tab";
-                                        sub: "Show a completely blank canvas on new tabs (no widgets, search box, or tiles)";
+                                        sub: "Hide the search box and frequently visited sites";
                                         minimal-ntp := Toggle {
                                             checked: root.settings.minimal-new-tab;
                                             toggled => {
                                                 settings-page.save();
                                             }
+                                        }
+                                    }
+
+                                    Divider { }
+
+                                    SettingRow {
+                                        label: "Home animation";
+                                        sub: "Play the Horizon logo once on new tabs. Click the logo to replay.";
+                                        home-anim := Toggle {
+                                            checked: root.settings.home-animation;
+                                            toggled => { settings-page.save(); }
                                         }
                                     }
 
