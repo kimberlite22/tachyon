@@ -33,7 +33,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The run number makes each build's version newer than the last ("0.1.0.57"), so
+      # Tachyon's updater (and its Restart button) can find the newest build of main.
+      - name: Version
+        id: version
+        run: |
+          $base = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "version=$base.${{ github.run_number }}" >> $env:GITHUB_OUTPUT
+
       - name: Build release binary
+        env:
+          TACHYON_BUILD: ${{ github.run_number }}
         run: cargo build --release
 
       - name: Package release
@@ -55,6 +65,22 @@ jobs:
             dist/
             tachyon-windows-x64.zip
           retention-days: 14
+
+      # Every build of main is a release, the newest marked latest. Branch builds (dispatched
+      # by tools\build-cloud.ps1) are never published.
+      - name: Publish main build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Tachyon ${{ steps.version.outputs.version }}
+          make_latest: true
+          files: |
+            tachyon-windows-x64.zip
+            dist/tachyon.exe
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

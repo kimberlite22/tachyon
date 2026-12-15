@@ -1709,6 +1709,8 @@ export component AppWindow inherits Window {
     in property <bool> update-checking;
     // The version downloaded and waiting for a restart, or "".
     in property <string> update-downloaded;
+    // Restart was clicked: Tachyon is fetching the newest build and closes once it has it.
+    in property <bool> restarting;
     // The toolbar's download button: there once a page downloaded something this session.
     in property <bool> downloads-visible;
     in property <bool> downloading;
@@ -1799,8 +1801,10 @@ export component AppWindow inherits Window {
     callback edit-user-css();
     callback reload-theme();
     callback make-default-browser();
-    // The update notice's and the settings page's "restart now".
+    // The update notice's "restart now".
     callback restart-to-update();
+    // The settings page's Restart: reopens on the newest build of main.
+    callback restart-app();
     // The settings page's Check for Updates button.
     callback check-update();
     callback save-settings(SettingsData);
@@ -3320,6 +3324,16 @@ export component AppWindow inherits Window {
                                     }
 
                                     TextButton {
+                                        text: root.restarting ? "Restarting" : "Restart";
+                                        font-size: 11px;
+                                        height: 20px;
+                                        enabled: !root.restarting;
+                                        clicked => {
+                                            root.restart-app();
+                                        }
+                                    }
+
+                                    TextButton {
                                         text: "Open data folder";
                                         font-size: 11px;
                                         height: 20px;
@@ -3767,18 +3781,24 @@ export component AppWindow inherits Window {
                                             SettingRow {
                                                 label: "Version " + root.app-version;
                                                 status: root.update-status;
-                                                if root.update-downloaded == "": Button {
-                                                    text: root.update-checking ? "Checking" : "Check now";
-                                                    enabled: !root.update-checking;
-                                                    clicked => {
-                                                        root.check-update();
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    if root.update-downloaded == "": Button {
+                                                        text: root.update-checking && !root.restarting ? "Checking" : "Check now";
+                                                        enabled: !root.update-checking && !root.restarting;
+                                                        clicked => {
+                                                            root.check-update();
+                                                        }
                                                     }
-                                                }
-                                                if root.update-downloaded != "": Button {
-                                                    text: "Restart now";
-                                                    primary: true;
-                                                    clicked => {
-                                                        root.restart-to-update();
+
+                                                    // Reopens on the newest build: the one downloaded, or one fetched first.
+                                                    Button {
+                                                        text: root.restarting ? "Restarting" : "Restart";
+                                                        primary: root.update-downloaded != "";
+                                                        enabled: !root.restarting;
+                                                        clicked => {
+                                                            root.restart-app();
+                                                        }
                                                     }
                                                 }
                                             }
