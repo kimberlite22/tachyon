@@ -163,19 +163,39 @@ impl Screen {
 }
 
 #[test]
-fn plays_once_replays_and_stops_when_hidden() {
+fn orbits_after_the_opening_replays_and_stops_when_hidden() {
     let mut screen = Screen::new(true);
     let opening = Duration::from_millis(1600);
     let painted = screen.run(opening, Some(("open", 2)));
-    screen.save_log("frames.txt");
     assert!(painted > 65, "opening repainted {painted} frames");
     assert!(screen.ink() > 1500);
-    assert!(screen.is_at_rest());
+    let sky = &screen.pixels[PAGE_TOP * WIDTH..];
+    assert!(
+        sky.iter()
+            .filter(|p| p.r == 0 && p.g == 0 && p.b == 0)
+            .count()
+            > sky.len() / 2
+    );
     let landed = screen.pixels[PAGE_TOP * WIDTH..].to_vec();
+    let orbit = Duration::from_millis(960);
+    let frames = screen.run(orbit, Some(("orbit", 2)));
+    assert!(
+        (25..=32).contains(&frames),
+        "orbit repainted {frames} frames"
+    );
+    assert!(screen.pixels[PAGE_TOP * WIDTH..] != landed);
+    screen.save_log("frames.txt");
+    screen.ui.set_home_paused(true);
+    screen.run(Duration::from_millis(64), None);
+    assert!(screen.is_at_rest());
+    screen.ui.set_home_paused(false);
+    assert!(screen.run(Duration::from_millis(160), None) >= 4);
     screen.click(WIDTH / 2, HEIGHT / 2);
     assert!(screen.run(opening, None) > 65);
-    assert_eq!(&screen.pixels[PAGE_TOP * WIDTH..], landed);
-    assert!(screen.is_at_rest());
+    // Include a full six-second crossbar sweep in the preview.
+    if screen.dump.is_some() {
+        screen.run(Duration::from_secs(6), Some(("live", 2)));
+    }
 
     // The chrome is always black, so a light page only comes from a theme.toml palette.
     {
@@ -186,7 +206,7 @@ fn plays_once_replays_and_stops_when_hidden() {
     }
     screen.ui.set_active_tab(1);
     assert!(screen.run(opening, Some(("light", 12))) > 65);
-    assert!(screen.is_at_rest());
+    assert!(screen.run(orbit, Some(("day", 12))) > 20);
 
     screen.ui.global::<Theme>().set_use_custom(false);
     screen.ui.set_settings(SettingsData {
@@ -196,10 +216,8 @@ fn plays_once_replays_and_stops_when_hidden() {
     });
     screen.ui.set_active_tab(2);
     assert!(screen.run(opening, Some(("search", 12))) > 55);
-    assert!(screen.is_at_rest());
+    assert!(screen.run(orbit, Some(("compact", 12))) > 20);
 
-    screen.ui.set_active_tab(3);
-    screen.run(Duration::from_millis(192), None);
     screen.ui.set_page(Page::Web);
     screen.run(Duration::from_millis(64), None);
     assert!(screen.is_at_rest());

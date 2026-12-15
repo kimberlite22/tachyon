@@ -272,6 +272,10 @@ unsafe extern "system" fn subclass_proc(
         // child window, so repaint everything.
         WM_SIZE => {
             const SIZE_MINIMIZED: usize = 1;
+            crate::app::post(crate::app::Event::HomePaused(
+                hwnd,
+                wparam.0 == SIZE_MINIMIZED,
+            ));
             if wparam.0 != SIZE_MINIMIZED {
                 repaint_all(hwnd);
             }
