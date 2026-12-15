@@ -4,10 +4,13 @@
 //! the returned actions.
 //!
 //! ```text
-//!   Live ──(background ≥ suspend_after)──▶ Suspended ──(background ≥ discard_after)──▶ Discarded
+//!   Live ──(background ≥ suspend_after)──▶ Suspended ──(background ≥ unload_after)──▶ Discarded
 //!     ▲                                                                                  │
 //!     └───────────────────────── user switches back: WebView is recreated ◀──────────────┘
 //! ```
+//! The unload timer is a setting ("Unload inactive tabs", on by default); without it a tab stays
+//! frozen until one of the limits below needs its memory.
+//!
 //! On top of the timers:
 //! - at most `max_live` tabs keep a WebView (the least recently used go first), and while the
 //!   browser uses more than the budget the largest background tab is discarded. The
@@ -64,7 +67,8 @@ impl TabSnapshot {
 pub struct Policy {
     pub max_live: usize,
     pub suspend_after_ms: u64,
-    pub discard_after_ms: u64,
+    /// Idle time after which a background tab is discarded; `None` when the user turned it off.
+    pub unload_after_ms: Option<u64>,
     pub budget_bytes: u64,
     /// Cap and budget spare the [`GRACE_TABS`] most recently used background tabs for this long.
     pub grace_ms: u64,
@@ -77,7 +81,9 @@ impl Policy {
         Self {
             max_live: cfg.max_live_tabs.max(1),
             suspend_after_ms: cfg.suspend_after_secs * 1000,
-            discard_after_ms: cfg.discard_after_mins * 60 * 1000,
+            unload_after_ms: cfg
+                .unload_idle_tabs
+                .then_some(cfg.unload_after_mins * 60 * 1000),
             budget_bytes: cfg.memory_budget_mb * 1024 * 1024,
             grace_ms: cfg.discard_grace_mins * 60 * 1000,
             low_free_bytes: cfg.low_memory_free_mb * 1024 * 1024,
@@ -133,7 +139,7 @@ pub fn plan(
 
     // 1. Timers.
     for t in &background {
-        if !t.keep_loaded() && idle(t) >= policy.discard_after_ms {
+        if !t.keep_loaded() && policy.unload_after_ms.is_some_and(|ms| idle(t) >= ms) {
             discard(t, &mut actions, &mut discarded);
         } else if t.residency == Residency::Live
             && !t.audible
@@ -209,7 +215,7 @@ mod tests {
         Policy {
             max_live: 2,
             suspend_after_ms: 30 * SEC,
-            discard_after_ms: 15 * MIN,
+            unload_after_ms: Some(15 * MIN),
             budget_bytes: 500 * MB,
             grace_ms: 5 * MIN,
             low_free_bytes: 250 * MB,
@@ -273,6 +279,40 @@ mod tests {
             tab(2, Suspended, false, now - 16 * MIN),
         ];
         assert_eq!(plan(&tabs, now, None, &policy()), vec![Action::Discard(2)]);
+    }
+
+    #[test]
+    fn unloading_turned_off_keeps_idle_tabs_frozen() {
+        let now = 100 * MIN;
+        let off = Policy {
+            unload_after_ms: None,
+            max_live: 5,
+            ..policy()
+        };
+        let tabs = [
+            tab(1, Live, true, now),
+            tab(2, Suspended, false, now - 60 * MIN),
+            tab(3, Live, false, now - 60 * MIN),
+        ];
+        assert_eq!(plan(&tabs, now, None, &off), vec![Action::Suspend(3)]);
+
+        // The limits still apply: low free memory unloads the tab anyway.
+        assert_eq!(
+            plan(&tabs, now, system_free(MB), &off),
+            vec![Action::Suspend(3), Action::Discard(2)]
+        );
+    }
+
+    #[test]
+    fn default_settings_unload_after_five_minutes() {
+        let now = 100 * MIN;
+        let policy = Policy::from_config(&crate::config::Config::default());
+        let tabs = [
+            tab(1, Live, true, now),
+            tab(2, Suspended, false, now - 4 * MIN),
+            tab(3, Suspended, false, now - 5 * MIN),
+        ];
+        assert_eq!(plan(&tabs, now, None, &policy), vec![Action::Discard(3)]);
     }
 
     #[test]
