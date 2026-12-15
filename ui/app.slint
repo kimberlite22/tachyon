@@ -378,6 +378,9 @@ component TabItem inherits Rectangle {
     in property <bool> closable: true;
     // The divider at the right end of the slot (hidden next to the active or hovered tab).
     in property <bool> separator;
+    // How far above the body the tab still takes the mouse. The strip passes its top gap while the
+    // window is maximized, so a click at the very top of the screen selects the tab, as in Chrome.
+    in property <length> reach-up;
     out property <bool> hovered: touch.has-hover;
     // The left button went down / moved / came up; (x, y) is the pointer, in window coordinates, so
     // it does not shift while the tab itself is being dragged along.
@@ -450,6 +453,8 @@ component TabItem inherits Rectangle {
     // Like Chrome, a tab is selected as the button goes down, so it can be dragged right away.
     // The contents sit inside the touch area, so the tab stays hovered over its close button too.
     touch := TouchArea {
+        y: -root.reach-up;
+        height: root.height + root.reach-up;
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                 root.pressed(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -470,6 +475,8 @@ component TabItem inherits Rectangle {
         }
 
         HorizontalLayout {
+            y: root.reach-up;
+            height: root.height;
             padding-left: root.compact ? 0px : 10px;
             padding-right: root.compact ? 0px : 6px;
             // Chrome centers tab contents a little above the middle of the body.
@@ -2261,6 +2268,7 @@ export component AppWindow inherits Window {
                     y: 4px;
                     width: tab-strip.tab-w(i) - 6px;
                     height: parent.height - 4px;
+                    reach-up: root.window-maximized ? self.y : 0px;
                     tab: t;
                     active: i == root.active-tab;
                     compact: t.pinned || (tab-strip.normal-w < 56px && i != root.active-tab);
