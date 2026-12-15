@@ -57,8 +57,8 @@ thread_local! {
     static PAGE_PRESS: Cell<Option<(bool, Instant)>> = const { Cell::new(None) };
     /// Owner for the windows Slint creates (dialogs); see `own_later_windows`.
     static DIALOG_OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
-    /// Browser windows shown but not created yet: they get no owner.
-    static UNOWNED_PENDING: Cell<u32> = const { Cell::new(0) };
+    /// Set while a browser window is being made: it gets no owner.
+    static MAKING_UNOWNED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Picks Slint's winit backend with a hook that lets `own_later_windows` hand windows their owner.
@@ -66,9 +66,7 @@ pub fn select_backend() -> Result<(), slint::PlatformError> {
     use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
     slint::BackendSelector::new()
         .with_winit_window_attributes_hook(|attributes| {
-            let unowned = UNOWNED_PENDING.get();
-            if unowned > 0 {
-                UNOWNED_PENDING.set(unowned - 1);
+            if MAKING_UNOWNED.get() {
                 return attributes;
             }
             match DIALOG_OWNER.get() {
@@ -93,12 +91,14 @@ pub fn dialog_owner() -> Option<HWND> {
     DIALOG_OWNER.get()
 }
 
-/// The next window Slint creates is another browser window, which belongs to no other. Call
-/// with its first `show()`: Slint makes the native window on its next turn, when this is used up.
-/// A dialog shown for the first time in that same turn could take its place; the browser never
-/// does both at once (dialogs and new windows come from separate user actions).
-pub fn leave_next_window_unowned() {
-    UNOWNED_PENDING.set(UNOWNED_PENDING.get() + 1);
+/// Makes another browser window with `make` (its `AppWindow::new()`), belonging to no other
+/// window: it gets a taskbar button of its own and stays open when the window it came from
+/// closes. Slint settles a window's owner when the window is made, not when it is first shown.
+pub fn make_unowned<T>(make: impl FnOnce() -> T) -> T {
+    MAKING_UNOWNED.set(true);
+    let made = make();
+    MAKING_UNOWNED.set(false);
+    made
 }
 
 /// Records the tab `hwnd` shows, whose page must hear when that window moves.

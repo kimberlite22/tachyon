@@ -1489,7 +1489,7 @@ impl App {
     /// its top-left corner there (screen pixels), else Windows places it. Its native window
     /// comes a moment later (`on_window_native`); until then its pages stay hidden.
     fn new_window(&mut self, state: Option<WindowState>, at: Option<(i32, i32)>) -> Option<WinId> {
-        let ui = match AppWindow::new() {
+        let ui = match win::make_unowned(AppWindow::new) {
             Ok(ui) => ui,
             Err(e) => {
                 log!("cannot create another window: {e}");
@@ -1517,7 +1517,6 @@ impl App {
             self.parked.retain(|s| s.id != id);
             return None;
         }
-        win::leave_next_window_unowned();
         self.ui
             .set_window_maximized(self.ui.window().is_maximized());
         slint::Timer::single_shot(Duration::ZERO, move || post(Event::WindowNative(id)));
