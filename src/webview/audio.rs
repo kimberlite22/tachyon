@@ -41,6 +41,10 @@ impl Tap {
         Ok(true)
     }
 
+    pub(super) fn cancel(&mut self) {
+        self.samples = None;
+    }
+
     pub(super) fn finish(&mut self) -> Result<Vec<i16>, String> {
         let samples = self
             .samples

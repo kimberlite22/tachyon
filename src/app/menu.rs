@@ -58,7 +58,7 @@ actions! {
     /// A tab's right-click menu.
     TabAction {
         Pin, Duplicate, NewPrivateTab, Reload, Mute, Discard, MoveLeft, MoveRight, MoveToNewWindow,
-        Close, CloseOthers, CloseToRight, ReopenClosed, CloseAgentTabs,
+        Close, CloseOthers, CloseToRight, ReopenClosed, CloseAgentTabs, KeepTab, StopAgent,
     }
 }
 
@@ -268,6 +268,8 @@ pub(super) struct TabMenu {
     pub others: bool,
     pub can_reopen: bool,
     pub agent_tabs: usize,
+    pub can_keep: bool,
+    pub agent_busy: bool,
 }
 
 pub(super) fn tab_menu_entries(t: &TabMenu) -> Vec<MenuEntry> {
@@ -296,6 +298,15 @@ pub(super) fn tab_menu_entries(t: &TabMenu) -> Vec<MenuEntry> {
             t.can_reopen,
         ),
     ];
+    if t.can_keep || t.agent_busy {
+        entries.push(gap());
+        if t.can_keep {
+            entries.push(item(A::KeepTab, "Keep this tab", ""));
+        }
+        if t.agent_busy {
+            entries.push(item(A::StopAgent, "Stop current agent task", ""));
+        }
+    }
     if t.agent_tabs > 0 {
         entries.push(gap());
         entries.push(item(
@@ -1202,9 +1213,12 @@ mod tests {
             others: true,
             can_reopen: true,
             agent_tabs: 3,
+            can_keep: true,
+            agent_busy: true,
         });
         assert!(busy.iter().all(|e| e.enabled || e.separator));
         let labels: Vec<&str> = busy.iter().map(|e| e.label.as_str()).collect();
+        assert!(labels.contains(&"Keep this tab") && labels.contains(&"Stop current agent task"));
         assert!(labels.contains(&"Unpin tab") && labels.contains(&"Unmute tab"));
         assert_eq!(labels.last(), Some(&"Close all agent tabs (3)"));
     }

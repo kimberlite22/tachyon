@@ -1608,6 +1608,13 @@ impl WebView {
         );
     }
 
+    pub fn cancel_capture(&self) {
+        if let Ok(mut tap) = self.cdp.borrow().audio.lock() {
+            tap.cancel();
+        }
+        self.execute_script("window[Symbol.for('tachyon.media.v1')]?.finish()", |_| {});
+    }
+
     pub fn audio_clip(&self, start: bool) -> Result<serde_json::Value, String> {
         let cdp = self.cdp.borrow();
         let mut tap = cdp.audio.lock().map_err(|_| "Audio capture unavailable")?;

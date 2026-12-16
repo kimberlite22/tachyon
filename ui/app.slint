@@ -39,6 +39,8 @@ export struct TabData {
     private: bool,
     // Opened by an AI agent (MCP / CDP): tinted purple and never auto-discarded.
     agent: bool,
+    agent-summary: string,
+    agent-detail: string,
     // Unpinned agent tabs sit together per agent at the end of the strip, behind a chip with the
     // agent's label (see the tab strip). `grouped` is set on every tab of a group.
     grouped: bool,
@@ -4385,6 +4387,39 @@ export component AppWindow inherits Window {
                     middle-clicked => {
                         root.open-url-new-tab(s.url);
                     }
+                }
+            }
+        }
+
+        // A hover card stays within the toolbar so it never needs to hide or
+        // focus the page. A different shape keeps it distinct from the URL.
+        if tab-strip.hover-index >= 0 && tab-strip.hover-index < root.tabs.length
+            && root.tabs[tab-strip.hover-index].agent-summary != "" && !root.fullscreen
+            && !root.suggestions-open && !address-input.has-focus && tab-strip.drag-index < 0: Rectangle {
+            x: omnibox.x + omnibox.width - self.width;
+            y: Theme.tab-height + 2px;
+            width: min(384px, omnibox.width);
+            height: Theme.toolbar-height - 4px;
+            border-radius: 9px;
+            background: Theme.agent-bg;
+            border-width: 1px;
+            border-color: Theme.agent-accent;
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: center;
+                Text {
+                    text: root.tabs[tab-strip.hover-index].agent-summary;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Theme.agent-badge-fg;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.tabs[tab-strip.hover-index].agent-detail;
+                    font-size: 11px;
+                    color: Theme.icon;
+                    overflow: elide;
                 }
             }
         }
