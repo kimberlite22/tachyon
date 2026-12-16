@@ -4,7 +4,7 @@
 //!   * **Bookmarks** and **History** are read directly — they are plaintext/unencrypted.
 //!   * **Passwords** are imported from a CSV the user exports from the source browser (every major
 //!     browser has a built-in, OS-authenticated "Export passwords"). Tachyon writes them into
-//!     its *own* WebView2 store (see `login_db`). It never reads another browser's password store;
+//!     its *own* Chromium store (see `login_db`). It never reads another browser's password store;
 //!     that also avoids Chrome's app-bound encryption, which blocks direct reads anyway.
 //!
 //! Readers are plain functions over files, so they are unit tested on any platform.
@@ -142,18 +142,70 @@ pub fn read_profile(profile: &Profile, what: Selection, scratch: &Path) -> Impor
     }
 }
 
-/// Finds browser profiles under `%LOCALAPPDATA%` and `%APPDATA%`.
-pub fn detect_profiles(local_appdata: &Path, roaming_appdata: &Path) -> Vec<Profile> {
-    let mut out = Vec::new();
-    for (kind, rel) in [
-        (BrowserKind::Chrome, "Google/Chrome/User Data"),
-        (BrowserKind::Vivaldi, "Vivaldi/User Data"),
-        (BrowserKind::Edge, "Microsoft/Edge/User Data"),
-        (BrowserKind::Brave, "BraveSoftware/Brave-Browser/User Data"),
-    ] {
-        out.extend(chromium::profiles(kind, &local_appdata.join(rel)));
+/// Discover only the profile directories needed for bookmark and history import.
+pub fn detect_profiles() -> Vec<Profile> {
+    let directory = |var| std::env::var_os(var).map(PathBuf::from);
+    #[cfg(windows)]
+    if let (Some(local), Some(roaming)) = (directory("LOCALAPPDATA"), directory("APPDATA")) {
+        return windows_profiles(&local, &roaming);
     }
-    out.extend(firefox::profiles(&roaming_appdata.join("Mozilla/Firefox")));
+    #[cfg(target_os = "linux")]
+    if let Some(home) = directory("HOME") {
+        let config = directory("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+        return profiles_at(
+            &config,
+            &home.join(".mozilla/firefox"),
+            [
+                "google-chrome",
+                "vivaldi",
+                "microsoft-edge",
+                "BraveSoftware/Brave-Browser",
+            ],
+        );
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = directory("HOME") {
+        let support = home.join("Library/Application Support");
+        return profiles_at(
+            &support,
+            &support.join("Firefox"),
+            [
+                "Google/Chrome",
+                "Vivaldi",
+                "Microsoft Edge",
+                "BraveSoftware/Brave-Browser",
+            ],
+        );
+    }
+    Vec::new()
+}
+
+#[cfg(any(windows, test))]
+fn windows_profiles(local: &Path, roaming: &Path) -> Vec<Profile> {
+    profiles_at(
+        local,
+        &roaming.join("Mozilla/Firefox"),
+        [
+            "Google/Chrome/User Data",
+            "Vivaldi/User Data",
+            "Microsoft/Edge/User Data",
+            "BraveSoftware/Brave-Browser/User Data",
+        ],
+    )
+}
+
+fn profiles_at(base: &Path, firefox_root: &Path, folders: [&str; 4]) -> Vec<Profile> {
+    let mut out = Vec::new();
+    let browsers = [
+        BrowserKind::Chrome,
+        BrowserKind::Vivaldi,
+        BrowserKind::Edge,
+        BrowserKind::Brave,
+    ];
+    for (kind, rel) in browsers.into_iter().zip(folders) {
+        out.extend(chromium::profiles(kind, &base.join(rel)));
+    }
+    out.extend(firefox::profiles(firefox_root));
     out
 }
 
@@ -186,7 +238,7 @@ pub(crate) fn open_db(path: &Path) -> Result<rusqlite::Connection, String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Pending password imports (applied at startup, before WebView2 locks its own Login Data)
+// Pending password imports (applied at startup, before Chromium locks its own Login Data)
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingImport {
@@ -287,7 +339,7 @@ mod tests {
         )
         .unwrap();
 
-        let labels: Vec<String> = detect_profiles(&local, &roaming)
+        let labels: Vec<String> = windows_profiles(&local, &roaming)
             .iter()
             .map(Profile::label)
             .collect();

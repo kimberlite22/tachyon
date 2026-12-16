@@ -56,6 +56,7 @@ function Get-OriginRepo {
 
 function Remove-RemoteBranch([string]$Branch) {
     if ([string]::IsNullOrWhiteSpace($Branch)) { return }
+    if (-not $Branch.StartsWith($branchPrefix)) { throw "Unexpected snapshot branch: $Branch" }
     Invoke-Native git @('-C', $repoRoot, 'push', 'origin', '--delete', $Branch) | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Could not delete the throwaway branch $Branch : $script:NativeStderr" -ForegroundColor Yellow

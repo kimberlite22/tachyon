@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-Installs the cloud-built release tachyon.exe to %LOCALAPPDATA%\Tachyon\bin\tachyon.exe and
-creates Desktop and Start Menu shortcuts.
+Installs the cloud-built release tachyon.exe and its stripped CEF runtime files to
+%LOCALAPPDATA%\Tachyon\bin\ and updates Desktop and Start Menu shortcuts.
 #>
 [CmdletBinding()]
 param(
@@ -19,6 +19,7 @@ if (-not $SourceExe) {
     $SourceExe = $found.FullName
 }
 
+$sourceDir = Split-Path -Parent $SourceExe
 $binDir = Join-Path $env:LOCALAPPDATA 'Tachyon\bin'
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $destExe = Join-Path $binDir 'tachyon.exe'
@@ -30,7 +31,13 @@ if ($running) {
     exit 1
 }
 
-Copy-Item -LiteralPath $SourceExe -Destination $destExe -Force
+& (Join-Path $PSScriptRoot 'verify-bundle.ps1') -Directory $sourceDir
+$files = Get-Content -LiteralPath (Join-Path $repoRoot 'assets\windows-runtime.txt')
+New-Item -ItemType Directory -Force -Path (Join-Path $binDir 'locales') | Out-Null
+foreach ($file in ($files + 'SHA256SUMS.txt')) {
+    Copy-Item -LiteralPath (Join-Path $sourceDir $file) -Destination (Join-Path $binDir $file) -Force
+}
+& (Join-Path $PSScriptRoot 'verify-bundle.ps1') -Directory $binDir
 
 $shell = New-Object -ComObject WScript.Shell
 $iconPath = Join-Path $repoRoot 'assets\icon.ico'
@@ -50,5 +57,6 @@ foreach ($lnkPath in $targets) {
 }
 
 $mb = (Get-Item -LiteralPath $destExe).Length / 1MB
-Write-Host ("Installed Tachyon ({0:N2} MB) -> {1}" -f $mb, $destExe) -ForegroundColor Green
+$bundleMb = ((Get-ChildItem -LiteralPath $binDir -Recurse -File | Measure-Object -Property Length -Sum).Sum) / 1MB
+Write-Host ("Installed Tachyon ({0:N2} MB exe, {1:N1} MB stripped CEF runtime) -> {2}" -f $mb, $bundleMb, $binDir) -ForegroundColor Green
 Write-Host 'Updated Desktop and Start Menu shortcuts.'

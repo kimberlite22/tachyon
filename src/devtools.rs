@@ -1,65 +1,18 @@
-//! Docked DevTools.
+//! Docked DevTools use a second CEF child view pointed at Chromium's local debug server.
 //!
-//! WebView2's own `OpenDevToolsWindow` only opens a separate window. To dock DevTools inside our
-//! window we instead run Chromium's remote-debugging server (enabled with a browser switch) and
-//! load its DevTools frontend into a second WebView placed beside the page.
-//!
-//! The port is chosen by Chromium (switch value 0) and written to `DevToolsActivePort` in the
-//! user-data folder. For a page we fetch `/json/list` over plain localhost HTTP and point the
-//! frontend the runtime serves itself at that target's WebSocket.
-
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
 use std::time::Duration;
 
-/// Reads the actual remote-debugging port Chromium chose.
-pub fn read_active_port(user_data: &Path) -> Option<u16> {
-    let text = std::fs::read_to_string(user_data.join("DevToolsActivePort")).ok()?;
-    text.lines().next()?.trim().parse().ok()
+pub fn browser_ws_url(port: u16) -> Option<String> {
+    parse_browser_ws_url(&http_get(port, "/json/version").ok()?, port)
 }
 
-/// Reads the full browser WebSocket URL from `DevToolsActivePort` (`ws://127.0.0.1:<port><path>`).
-pub fn read_active_ws_url(user_data: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(user_data.join("DevToolsActivePort")).ok()?;
-    let mut lines = text.lines();
-    let port: u16 = lines.next()?.trim().parse().ok()?;
-    let path = lines.next()?.trim();
-    if path.is_empty() {
-        return None;
-    }
-    Some(format!("ws://127.0.0.1:{port}{path}"))
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Target {
-    pub kind: String,
-    pub url: String,
-    pub ws_debugger_url: String,
-}
-
-/// Fetches and parses the list of debuggable targets. On failure the error carries a snippet of
-/// what the server actually said, so the log explains why DevTools could not be docked.
-pub fn fetch_targets(port: u16) -> Result<Vec<Target>, String> {
-    let mut last_err = String::new();
-    // Older/newer Chromium builds expose one or the other.
-    for path in ["/json/list", "/json"] {
-        match http_get(port, path) {
-            Ok(body) => match parse_targets(&body) {
-                Some(targets) => return Ok(targets),
-                None => {
-                    last_err = format!("{path} did not return a target list: {}", snippet(&body))
-                }
-            },
-            Err(e) => last_err = format!("{path}: {e}"),
-        }
-    }
-    Err(last_err)
-}
-
-fn snippet(body: &str) -> String {
-    let text: String = body.trim().chars().take(200).collect();
-    text.replace('\n', " ")
+fn parse_browser_ws_url(body: &str, port: u16) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let ws = v["webSocketDebuggerUrl"].as_str()?;
+    ws.starts_with(&format!("ws://127.0.0.1:{port}/devtools/browser/"))
+        .then(|| ws.to_owned())
 }
 
 fn http_get(port: u16, path: &str) -> Result<String, String> {
@@ -148,62 +101,21 @@ fn dechunk(body: &str) -> String {
     }
 }
 
-pub fn parse_targets(body: &str) -> Option<Vec<Target>> {
-    let json: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    let arr = json.as_array()?;
-    Some(
-        arr.iter()
-            .map(|t| {
-                let field = |name: &str| {
-                    t.get(name)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                Target {
-                    kind: field("type"),
-                    url: field("url"),
-                    ws_debugger_url: field("webSocketDebuggerUrl"),
-                }
-            })
-            .collect(),
-    )
-}
-
-/// Picks the page target to inspect: the first `page` whose URL matches, else the first page.
-pub fn pick_target<'a>(targets: &'a [Target], page_url: &str) -> Option<&'a Target> {
-    let pages = || {
-        targets
-            .iter()
-            .filter(|t| t.kind == "page" && !t.ws_debugger_url.is_empty())
-    };
-    pages()
-        .find(|t| t.url == page_url)
-        .or_else(|| pages().next())
-}
-
-/// The URL to load in the docked DevTools WebView.
-///
-/// Always the runtime's own bundled `devtools_app.html`, never the server's `devtoolsFrontendUrl`:
-/// newer runtimes point that at a hosted aka.ms copy, which redirects to a web search, and older
-/// ones at `inspector.html`, the remote-debugging variant that splits off half the pane for a
-/// screencast of the page we are already showing.
-pub fn frontend_url(port: u16, target: &Target) -> Option<String> {
-    // "ws://127.0.0.1:PORT/devtools/page/ID" -> "127.0.0.1:PORT/devtools/page/ID"
-    let ws = target.ws_debugger_url.strip_prefix("ws://")?;
+/// Target.getTargetInfo is sent to the inspected browser itself. Multiple tabs
+/// can have identical URLs, and the inspector must never attach to a different one.
+pub fn frontend_url(port: u16, result: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(result).ok()?;
+    let info = &v["targetInfo"];
+    let id = info["targetId"].as_str()?;
+    if info["type"] != "page" || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     Some(format!(
-        "http://127.0.0.1:{port}/devtools/devtools_app.html?ws={ws}"
+        "http://127.0.0.1:{port}/devtools/devtools_app.html?ws=127.0.0.1:{port}/devtools/page/{id}"
     ))
 }
 
-/// Runs in the DevTools frontend before its own code and seeds the settings it hasn't stored yet.
-///
-/// Served over plain http, the frontend keeps its settings in the origin's localStorage, and the
-/// origin carries the debugging port Chromium picks afresh at every start: whatever the user set
-/// last time is gone, and the frontend comes up as on a first run, on Edge's Welcome tab. Closing
-/// that tab is itself one of those settings (`closeable-tabs`), so it came back at every start.
-/// So the defaults the user wants are written in every time, unless they already changed them in
-/// this run. Keys as in Edge's frontend (runtime 155); values are JSON, as the frontend stores them.
+/// Seed only missing settings for the bundled DevTools frontend.
 pub const FRONTEND_DEFAULTS_SCRIPT: &str = r#"(() => {
   const defaults = {
     'panel-selected-tab': '"network"',
@@ -215,13 +127,6 @@ pub const FRONTEND_DEFAULTS_SCRIPT: &str = r#"(() => {
     if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
   }
 })();"#;
-
-/// The browser switches that enable the remote-debugging server without marking `navigator.webdriver`.
-pub fn browser_switches(cdp_port: u16) -> String {
-    format!(
-        "--remote-debugging-port={cdp_port} --remote-allow-origins=* --disable-blink-features=AutomationControlled"
-    )
-}
 
 /// The DevTools protocol events [`page_error`] reads.
 pub const PAGE_ERROR_EVENTS: [&str; 3] = [
@@ -335,50 +240,21 @@ mod tests {
         );
     }
 
-    const BODY: &str = r#"[
-        {"type":"page","url":"https://github.com/","webSocketDebuggerUrl":"ws://127.0.0.1:51234/devtools/page/AAA",
-         "devtoolsFrontendUrl":"/devtools/inspector.html?ws=127.0.0.1:51234/devtools/page/AAA"},
-        {"type":"page","url":"https://app.clickup.com/","webSocketDebuggerUrl":"ws://127.0.0.1:51234/devtools/page/BBB"},
-        {"type":"service_worker","url":"https://x/sw.js","webSocketDebuggerUrl":"ws://127.0.0.1:51234/devtools/page/CCC"}
-    ]"#;
-
     #[test]
-    fn parses_and_picks() {
-        let targets = parse_targets(BODY).unwrap();
-        assert_eq!(targets.len(), 3);
-        assert_eq!(
-            pick_target(&targets, "https://app.clickup.com/")
-                .unwrap()
-                .url,
-            "https://app.clickup.com/"
-        );
-        // An unknown URL falls back to the first page, never a service worker.
-        let t = pick_target(&targets, "https://unknown/").unwrap();
-        assert_eq!(t.kind, "page");
-        assert_eq!(t.url, "https://github.com/");
+    fn inspector_uses_the_selected_page_id_and_local_frontend() {
+        let reply = r#"{"targetInfo":{"targetId":"AB12","type":"page","url":"https://example.com","devtoolsFrontendUrl":"https://example.org"}}"#;
+        assert_eq!(frontend_url(51234, reply).unwrap(),
+            "http://127.0.0.1:51234/devtools/devtools_app.html?ws=127.0.0.1:51234/devtools/page/AB12");
+        assert!(frontend_url(51234, &reply.replace("AB12", "../other")).is_none());
+        assert!(frontend_url(51234, &reply.replace("page", "service_worker")).is_none());
     }
 
     #[test]
-    fn frontend_is_the_local_devtools_app() {
-        let targets = parse_targets(BODY).unwrap();
-        // With a root-relative inspector.html (screencast) devtoolsFrontendUrl, and without one.
-        for (target, id) in targets.iter().zip(["AAA", "BBB"]) {
-            assert_eq!(
-                frontend_url(51234, target).unwrap(),
-                format!("http://127.0.0.1:51234/devtools/devtools_app.html?ws=127.0.0.1:51234/devtools/page/{id}")
-            );
-        }
-    }
-
-    #[test]
-    fn hosted_frontend_url_is_ignored() {
-        // What runtime 154 reports; loading it lands on a Bing search page, not DevTools.
-        let body = r#"[{"type":"page","url":"https://a/","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/A",
-                        "devtoolsFrontendUrl":"https://aka.ms/docs-landing-page/serve_rev/@49f7/inspector.html?ws=127.0.0.1:1/devtools/page/A"}]"#;
-        let targets = parse_targets(body).unwrap();
-        assert_eq!(
-            frontend_url(1, &targets[0]).unwrap(),
-            "http://127.0.0.1:1/devtools/devtools_app.html?ws=127.0.0.1:1/devtools/page/A"
+    fn duplicate_urls_do_not_alias_targets() {
+        let reply = r#"{"targetInfo":{"targetId":"AAA","type":"page","url":"about:blank"}}"#;
+        assert_ne!(
+            frontend_url(9222, reply),
+            frontend_url(9222, &reply.replace("AAA", "BBB"))
         );
     }
 
@@ -404,21 +280,14 @@ mod tests {
 
     #[test]
     fn non_json_is_reported_not_silently_dropped() {
-        assert!(
-            parse_targets("Host header is specified and is not an IP address or localhost.")
-                .is_none()
-        );
+        assert!(frontend_url(9222, "Invalid target").is_none());
     }
 
     #[test]
-    fn port_file() {
-        let dir = std::env::temp_dir().join(format!("lb-devtools-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("DevToolsActivePort"),
-            "51899\n/devtools/browser/abc\n",
-        )
-        .unwrap();
-        assert_eq!(read_active_port(&dir), Some(51899));
+    fn cdp_endpoint_must_be_local_to_the_running_browser() {
+        let body = r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:51899/devtools/browser/abc"}"#;
+        assert!(parse_browser_ws_url(body, 51899).is_some());
+        assert!(parse_browser_ws_url(body, 9222).is_none());
+        assert!(parse_browser_ws_url(&body.replace("127.0.0.1", "example.com"), 51899).is_none());
     }
 }

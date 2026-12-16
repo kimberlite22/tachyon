@@ -7,6 +7,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      desktop:
+        description: 'Also package and smoke-test Linux and macOS'
+        type: boolean
+        default: false
       run_key:
         description: 'Caller run key for matching this run'
         required: false
@@ -31,7 +35,21 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Ensure Ninja is installed
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+
+      - name: Cache CEF binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\cef-cache
+          key: cef-158.1.1-win-x64
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       # The run number makes each build's version newer than the last ("0.1.0.57"), so
       # Tachyon's updater (and its Restart button) can find the newest build of main.
@@ -44,28 +62,63 @@ jobs:
       - name: Build release binary
         env:
           TACHYON_BUILD: ${{ github.run_number }}
-        run: cargo build --release
+          CEF_PATH: ${{ runner.temp }}\cef-cache
+        run: cargo build --locked --release --lib
 
-      - name: Package release
+      - name: Package stripped CEF release
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/tachyon.exe dist/tachyon.exe
-          if (Test-Path README.md) { Copy-Item README.md dist/README.md }
-          Copy-Item LICENSE dist/LICENSE
-          $hash = (Get-FileHash -Algorithm SHA256 dist/tachyon.exe).Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), "$hash  tachyon.exe`n", [Text.UTF8Encoding]::new($false))
-          Compress-Archive -Path dist/* -DestinationPath tachyon-windows-x64.zip -Force
-          $mb = (Get-Item dist/tachyon.exe).Length / 1MB
-          Write-Host ("Built tachyon.exe ({0:N2} MB) sha256={1}" -f $mb, $hash)
+          New-Item -ItemType Directory -Force dist\locales | Out-Null
+          # Cargo can reuse cef-dll-sys without copying runtime files into target again.
+          $bootstrap = @(Get-Item -Path (Join-Path $env:RUNNER_TEMP 'cef-cache/*/*/bootstrap.exe'))
+          if ($bootstrap.Count -ne 1) { throw 'Expected a single Windows CEF distribution' }
+          $cefDir = $bootstrap[0].DirectoryName
+          # CEF's sandboxed Windows executable loads the matching app DLL.
+          foreach ($name in Get-Content assets/windows-runtime.txt) {
+            $source = switch ($name) {
+              'tachyon.exe' { $bootstrap[0].FullName }
+              'tachyon.dll' { 'target/release/tachyon.dll' }
+              'LICENSE' { 'LICENSE' }
+              'CEF-LICENSE.txt' { 'assets/CEF-LICENSE.txt' }
+              'OFL-Inter.txt' { 'assets/fonts/OFL-Inter.txt' }
+              default { Join-Path $cefDir $name }
+            }
+            Copy-Item -LiteralPath $source -Destination (Join-Path dist $name)
+          }
+          python tools/brand-bootstrap.py dist
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $lines = foreach ($f in Get-ChildItem dist -Recurse -File) {
+            $name = [IO.Path]::GetRelativePath("$PWD\dist", $f.FullName).Replace('\', '/')
+            $hash = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines | Set-Content dist\SHA256SUMS.txt -Encoding utf8NoBOM
+          ./tools/verify-bundle.ps1 -Directory dist
+          if (($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/main') -or $env:GITHUB_REF -like 'refs/tags/v*') {
+            Compress-Archive -Path dist\* -DestinationPath tachyon-windows-x64.zip -Force
+          }
+          $exeMb = (Get-Item dist\tachyon.exe).Length / 1MB
+          $totalMb = ((Get-ChildItem -Recurse -File dist | Measure-Object -Property Length -Sum).Sum) / 1MB
+          Write-Host ("Built tachyon.exe ({0:N2} MB), stripped bundle {1:N1} MB" -f $exeMb, $totalMb)
 
       - uses: actions/upload-artifact@v4
         with:
           name: tachyon-windows-x64
-          path: |
-            dist/
-            tachyon-windows-x64.zip
+          path: dist/
           retention-days: 14
 
+      - name: Exercise packaged browser and measure process-tree memory
+        timeout-minutes: 4
+        run: python tools/smoke-browser.py dist/tachyon.exe
+
+      - name: Capture the isolated settings and extensions pages
+        run: ./tools/capture-shell.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tachyon-shell
+          path: previews/
+          retention-days: 7
+
+      # Publish the full ZIP only. A standalone bootstrap would break users of the old EXE updater.
       # Every build of main is a release, the newest marked latest. Branch builds (dispatched
       # by tools\build-cloud.ps1) are never published.
       - name: Publish main build
@@ -78,7 +131,6 @@ jobs:
           make_latest: true
           files: |
             tachyon-windows-x64.zip
-            dist/tachyon.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true
 
@@ -88,6 +140,87 @@ jobs:
         with:
           files: |
             tachyon-windows-x64.zip
-            dist/tachyon.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true
+
+  desktop:
+    if: inputs.desktop || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            bundle: tachyon-linux-x64
+            package: tachyon-linux-x64.deb
+          - os: macos-latest
+            bundle: tachyon-macos-arm64
+            package: tachyon-macos-arm64.tar.gz
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cef-cache
+          key: cef-158.1.1-${{ runner.os }}-${{ runner.arch }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Native Rust dependencies built on a newer Ubuntu can require a newer glibc.
+          prefix-key: desktop-${{ matrix.os }}-v1
+          cache-on-failure: true
+      - name: Install native build tools
+        run: |
+          if [ "$(uname)" = Darwin ]; then
+            command -v ninja || brew install ninja
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libx11-dev libgtk-3-dev libgtk-3-0t64 libnss3 libasound2t64 xvfb xauth openbox dbus-x11 x11-utils xdotool desktop-file-utils
+          fi
+      - name: Build and package
+        env:
+          CEF_PATH: ${{ runner.temp }}/cef-cache
+        run: |
+          if [ "$(uname)" = Darwin ]; then
+            cargo build --locked --release --bins --features mac-helper
+          else
+            cargo build --locked --release --bin tachyon
+          fi
+          python tools/package-desktop.py
+          if [ "$(uname)" = Darwin ]; then
+            tar -czf ${{ matrix.package }} -C dist .
+          else
+            desktop-file-validate dist/usr/share/applications/tachyon.desktop
+            dpkg-deb --root-owner-group -Zxz -z6 --threads-max=2 --build dist ${{ matrix.package }}
+          fi
+          du -sh dist ${{ matrix.package }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.bundle }}
+          path: ${{ matrix.package }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Exercise packaged browser
+        timeout-minutes: 4
+        run: |
+          if [ "$(uname)" = Darwin ]; then
+            mkdir extracted
+            tar -xzf ${{ matrix.package }} -C extracted
+            codesign --verify --deep --strict extracted/Tachyon.app
+            python tools/smoke-browser.py extracted/Tachyon.app/Contents/MacOS/Tachyon
+          else
+            sudo apt-get install -y ./${{ matrix.package }}
+            test "$(stat -c '%u:%g:%a' /opt/tachyon/chrome-sandbox)" = 0:0:4755
+            xvfb-run -a dbus-run-session -- bash -ec '
+              openbox > /dev/null 2>&1 &
+              python tools/smoke-browser.py /usr/bin/tachyon
+            '
+          fi
+      - name: Publish desktop archive
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.package }}

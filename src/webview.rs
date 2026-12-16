@@ -1,47 +1,65 @@
-//! Thin wrapper over the WebView2 COM API.
+//! Stripped, low-RAM cross-platform CEF (Alloy style) engine wrapper.
 //!
-//! Every WebView2 event handler only posts an [`EngineEvent`] to the app's queue; all state
+//! Every CEF callback posts an [`EngineEvent`] (or app `Event`) to the app's queue; all state
 //! changes happen later in `App::handle`, so handlers never re-enter app state.
 
-use std::cell::Cell;
-use std::path::Path;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
-    BrowserExtensionRemoveCompletedHandler, CapturePreviewCompletedHandler,
-    ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
-    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
-    GetFaviconCompletedHandler, GetProcessExtendedInfosCompletedHandler,
-    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
-    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
-    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
-};
-use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::Com::IStream;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use base64::Engine as _;
+use cef::rc::Rc as _;
+use cef::*;
 
 use crate::adblock::Blocklist;
 use crate::app::{post, Event};
+use crate::crx;
 use crate::devtools;
 use crate::logging::{debug, log};
 use crate::shortcuts::{self, Modifiers, Shortcut};
 use crate::tabs::TabId;
+use crate::win::{self, Bounds, NativeWindow};
+
+mod profiles;
+pub use profiles::{purge_removed_profiles, Profile};
+
+const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
+const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
+const EVENTFLAG_ALT_DOWN: u32 = 1 << 3;
+const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
+const EVENTFLAG_IS_REPEAT: u32 = 1 << 13;
+
+static NEXT_CDP_ID: AtomicI32 = AtomicI32::new(1);
+static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
+
+// CEF checks requests on its IO thread, while the UI reads the count.
+static BLOCKED_REQUESTS: AtomicU64 = AtomicU64::new(0);
+type ReadyCallback = Box<dyn FnOnce(Result<CefEnvironment, String>)>;
+type RetiredWindow = (NativeWindow, Box<dyn FnOnce()>);
 
 thread_local! {
-    static BLOCKED_REQUESTS: Cell<u64> = const { Cell::new(0) };
-    /// True while the *browser* is full screen (F11), which is the only time Esc is taken from
-    /// the page. A page's own full screen is left alone: it exits on Esc by itself.
+    #[cfg(any(windows, target_os = "macos"))]
+    static CLOSING_VIEWS: RefCell<Vec<Browser>> = const { RefCell::new(Vec::new()) };
+    // Include pending creations. The native parent must outlive the CEF child
+    // until OnBeforeClose, even if its tab already left the strip.
+    static BROWSERS: RefCell<Vec<Rc<RefCell<CdpState>>>> = const { RefCell::new(Vec::new()) };
+    static RETIRED_WINDOWS: RefCell<Vec<RetiredWindow>> = const { RefCell::new(Vec::new()) };
+    static SANDBOX: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) };
     static BROWSER_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
+    static ENGINE_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+    static PUMP_RUNNING: Cell<bool> = const { Cell::new(false) };
+    static PUMP_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PUMP_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+    static ENV_READY_CB: RefCell<Option<ReadyCallback>> =
+        const { RefCell::new(None) };
+    static EARLY_ARGS: RefCell<Option<cef::args::Args>> = const { RefCell::new(None) };
+    #[cfg(target_os = "macos")]
+    static CEF_LIBRARY: RefCell<Option<cef::library_loader::LibraryLoader>> =
+        const { RefCell::new(None) };
 }
 
 pub fn set_browser_fullscreen(on: bool) {
@@ -49,7 +67,26 @@ pub fn set_browser_fullscreen(on: bool) {
 }
 
 pub fn blocked_requests() -> u64 {
-    BLOCKED_REQUESTS.with(Cell::get)
+    BLOCKED_REQUESTS.load(Ordering::Relaxed)
+}
+
+/// Token proving CEF has been initialized.
+#[derive(Clone)]
+pub struct CefEnvironment {
+    pub cdp_port: u16,
+    tasks: Option<TaskManager>,
+}
+
+impl CefEnvironment {
+    // Every GetTaskManager creates a sampling observer. Keep one long enough
+    // for a refresh, and release it when there is no discard choice to make.
+    pub fn track_tasks(&mut self, enabled: bool) {
+        if enabled && self.tasks.is_none() {
+            self.tasks = task_manager_get();
+        } else if !enabled {
+            self.tasks = None;
+        }
+    }
 }
 
 pub enum EngineEvent {
@@ -58,7 +95,7 @@ pub enum EngineEvent {
     NavigationStarting,
     /// Why the page did not load; None when it did, or when the navigation was superseded.
     NavigationCompleted(Option<String>),
-    /// A WebView2 process this tab used went away: what, why, and the hosts of the frames it ran.
+    /// A renderer or helper process for this tab terminated abnormally.
     ProcessFailed {
         detail: String,
         frame_hosts: Vec<String>,
@@ -70,1205 +107,1520 @@ pub enum EngineEvent {
     NewWindow(NewWindowRequest),
     CloseRequested,
     RendererGone,
-    BrowserGone,
     Shortcut(Shortcut),
     SuspendFinished(bool),
     /// PNG bytes of the page's favicon; empty when the page has none.
     Favicon(Vec<u8>),
-    /// The page entered or left HTML5 full screen (a video player, a slide deck).
+    /// The page entered or left HTML5 full screen.
     FullScreen(bool),
-    /// Sent as the page goes to the background: whether it holds text the user has not sent.
+    /// Whether this page has pending user input.
     UnsavedInput(bool),
-    /// The page started or stopped playing sound (true even while muted).
+    /// The page started or stopped playing sound.
     Audible(bool),
-    /// The page's zoom changed by Ctrl+±/wheel, or WebView2 dropped such a zoom on the next page.
-    /// Never for `set_zoom`.
+    /// The page's zoom changed.
     Zoom(f64),
 }
 
-/// Reports, each time the page is hidden, whether a field the user typed into since it loaded
-/// still has text. Checking then — a page is only discarded while in the background — instead of
-/// on every keystroke also catches editors that empty themselves after sending (Claude, ClickUp
-/// comments), which fire no input event when they do.
-// ponytail: main frame only (a frame's messages need a handler per frame), so typing into an
-// editor inside an iframe goes unseen; add ICoreWebView2Frame handlers if one matters.
-const UNSAVED_INPUT_SCRIPT: &str = r#"(() => {
-  if (window !== window.top || !window.chrome || !window.chrome.webview) return;
+/// Send changes to residency guards before a tab switch can trigger eviction.
+const RESIDENCY_SCRIPT: &str = r#"(() => {
+  if (window !== window.top) return;
+  if (window.__tachyonWatching) { window.__tachyonWatching(); return; }
+  window.__tachyonWatching = report;
+  const playing = new Set();
+  let audible = false;
+  function mediaChanged(event) {
+    const media = event.target;
+    if (!(media instanceof HTMLMediaElement)) return;
+    if (media.paused || media.ended || media.muted || !media.volume) playing.delete(media);
+    else playing.add(media);
+    if (audible !== (playing.size > 0)) {
+      audible = !audible;
+      window.__tachyonAudible?.(audible ? '1' : '0');
+    }
+  }
+  for (const event of ['playing','pause','ended','volumechange','emptied'])
+    document.addEventListener(event, mediaChanged, true);
   const typed = new Set();
-  // Leftover text in these is not the user's work.
   const skip = /^(search|password|hidden|checkbox|radio|file|range|color|button|submit|reset|image)$/;
   addEventListener('input', (e) => {
     const el = e.composedPath()[0];
     if (!e.isTrusted || !(el instanceof HTMLElement) || /^(combobox|searchbox)$/.test(el.getAttribute('role') || '')) return;
     if (el.isContentEditable || el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !skip.test(el.type))) typed.add(el);
   }, true);
-  addEventListener('submit', () => typed.clear(), true);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'hidden') return;
+  let dirty = false;
+  function report() {
     for (const el of typed) if (!el.isConnected) typed.delete(el);
     const unsaved = [...typed].some((el) => ('value' in el ? el.value : el.innerText).trim() !== '');
-    chrome.webview.postMessage(unsaved ? 'lb:unsaved' : 'lb:saved');
-  });
+    if (unsaved !== dirty && typeof window.__tachyonUnsaved === "function") {
+      dirty = unsaved;
+      window.__tachyonUnsaved?.(dirty ? '1' : '0');
+    }
+  }
+  addEventListener('input', report, true);
+  addEventListener('submit', () => { typed.clear(); report(); }, true);
+  document.addEventListener('visibilitychange', report);
 })();"#;
 
-/// `window.open()` / target=_blank / "open in new window" from a page.
+/// `window.open()` / target=_blank / middle-click from a page.
 pub struct NewWindowRequest {
     pub uri: String,
-    pub args: ICoreWebView2NewWindowRequestedEventArgs,
-    pub deferral: ICoreWebView2Deferral,
     /// Ctrl/middle click: open in a background tab without loading it yet.
     pub background: bool,
 }
 
-impl NewWindowRequest {
-    /// Tells WebView2 we handled the request without creating a window.
-    pub fn complete_handled(&self) {
-        unsafe {
-            let _ = self.args.SetHandled(true);
-            let _ = self.deferral.Complete();
-        }
-    }
-}
-
-const MIN_RUNTIME_VERSION: &str = "100.0.1185.36";
-
-/// Where a download stands. Downloads belong to the browser, not to the tab that started them:
-/// they go on when that tab closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadState {
     InProgress,
     Completed,
-    /// The user canceled it in the download list.
     Canceled,
-    /// Failed (network, disk, blocked); a resumed download reports InProgress again.
     Interrupted,
 }
 
-/// Tells downloads apart.
-static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
-
-/// Posts where download `id` stands.
-fn report_download(
-    id: u64,
-    download: &ICoreWebView2DownloadOperation,
-) -> windows::core::Result<()> {
-    let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
-    let mut path = PWSTR::null();
-    unsafe {
-        download.State(&mut state)?;
-        download.ResultFilePath(&mut path)?;
+/// Runs CEF's early startup hook at the very beginning of `main()`.
+///
+/// For renderer/GPU/utility child processes, this executes the subprocess and returns
+/// `Some(exit_code)` so the caller exits immediately without touching Slint or app state.
+pub fn early_init(args: cef::args::Args, sandbox: *mut u8) -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().expect("Cannot locate the Tachyon app bundle");
+        let loader = cef::library_loader::LibraryLoader::new(&exe, false);
+        if !loader.load() {
+            return Some(1);
+        }
+        CEF_LIBRARY.with(|c| *c.borrow_mut() = Some(loader));
     }
-    let state = match state {
-        COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS => DownloadState::InProgress,
-        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => DownloadState::Completed,
-        _ => {
-            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
-            let _ = unsafe { download.InterruptReason(&mut reason) };
-            if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
-                DownloadState::Canceled
-            } else {
-                DownloadState::Interrupted
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    let ret = execute_process(Some(args.as_main_args()), None, sandbox);
+    if ret >= 0 {
+        return Some(ret);
+    }
+
+    SANDBOX.set(sandbox);
+    EARLY_ARGS.with(|cell| *cell.borrow_mut() = Some(args));
+    None
+}
+
+// CEF can post from any thread. Keep one deadline on the UI thread, bounded
+// like CEF's external-pump sample: not all native/IPC work schedules a wake.
+const MAX_PUMP_DELAY: Duration = Duration::from_millis(1000 / 30);
+
+fn schedule_pump(delay_ms: i64) {
+    let delay = Duration::from_millis(delay_ms.max(0) as u64).min(MAX_PUMP_DELAY);
+    let deadline = Instant::now() + delay;
+    let _ = slint::invoke_from_event_loop(move || arm_pump(deadline));
+}
+
+fn arm_pump(deadline: Instant) {
+    if !ENGINE_INITIALIZED.get() || PUMP_DEADLINE.get().is_some_and(|next| next <= deadline) {
+        return;
+    }
+    PUMP_DEADLINE.set(Some(deadline));
+    PUMP_TIMER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let timer = slot.get_or_insert_with(slint::Timer::default);
+        timer.start(
+            slint::TimerMode::SingleShot,
+            deadline.saturating_duration_since(Instant::now()),
+            pump_once,
+        );
+    });
+}
+
+fn pump_once() {
+    PUMP_DEADLINE.set(None);
+    if !ENGINE_INITIALIZED.get() {
+        return;
+    }
+    if PUMP_RUNNING.replace(true) {
+        schedule_pump(0);
+        return;
+    }
+    drain_cef();
+    PUMP_RUNNING.set(false);
+    arm_pump(Instant::now() + MAX_PUMP_DELAY);
+}
+
+fn drain_cef() {
+    #[cfg(target_os = "linux")]
+    {
+        // Winit handles its own X connection, not Chromium's GLib sources.
+        // Drain ready X11 and compositor events without blocking Slint.
+        extern "C" {
+            fn g_main_context_iteration(context: *mut libc::c_void, may_block: i32) -> i32;
+        }
+        for _ in 0..16 {
+            if unsafe { g_main_context_iteration(std::ptr::null_mut(), 0) } == 0 {
+                break;
             }
         }
-    };
-    post(Event::Download {
-        id,
-        state,
-        path: take_pwstr(path),
+    }
+    do_message_loop_work();
+    // Returning true from DoClose cancels the top-level close. CEF expects us
+    // to tear down the child once the callback stack has unwound.
+    #[cfg(any(windows, target_os = "macos"))]
+    for browser in CLOSING_VIEWS.take() {
+        if browser.is_valid() != 0 {
+            if let Some(host) = browser.host() {
+                win::destroy_browser_child(host.window_handle());
+            }
+        }
+    }
+    // Drop Slint windows outside CEF callbacks. Closing one can synchronously
+    // focus another window, so do not hold a RefCell borrow while doing it.
+    RETIRED_WINDOWS.with(|windows| {
+        if windows.borrow().is_empty() {
+            return;
+        }
+        let ready: Vec<_> = windows
+            .borrow_mut()
+            .extract_if(.., |(parent, _)| !has_children(*parent))
+            .collect();
+        for (_, done) in ready {
+            done();
+        }
     });
+}
+
+fn has_children(parent: NativeWindow) -> bool {
+    BROWSERS.with_borrow(|views| views.iter().any(|view| view.borrow().parent == parent))
+}
+
+pub fn after_children_close(parent: NativeWindow, done: impl FnOnce() + 'static) {
+    if has_children(parent) {
+        RETIRED_WINDOWS.with_borrow_mut(|windows| windows.push((parent, Box::new(done))));
+        arm_pump(Instant::now());
+    } else {
+        done();
+    }
+}
+
+/// Parses Tachyon's space-separated Chromium command-line switches into CEF's `CommandLine`.
+fn apply_switches(command_line: &mut CommandLine, args: &str) {
+    for token in args.split_whitespace() {
+        let trimmed = token.trim_start_matches('-');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, val)) = trimmed.split_once('=') {
+            command_line.append_switch_with_value(
+                Some(&CefString::from(name)),
+                Some(&CefString::from(val)),
+            );
+        } else {
+            command_line.append_switch(Some(&CefString::from(trimmed)));
+        }
+    }
+}
+
+wrap_app! {
+    struct TachyonApp {
+        switches: String,
+        extensions_arg: String,
+        cdp_port: u16,
+    }
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let Some(cmd) = command_line else { return };
+            apply_switches(cmd, &self.switches);
+            #[cfg(target_os = "linux")]
+            cmd.append_switch_with_value(Some(&CefString::from("ozone-platform")), Some(&CefString::from("x11")));
+            cmd.append_switch_with_value(
+                Some(&CefString::from("remote-allow-origins")),
+                Some(&CefString::from(format!("http://127.0.0.1:{}",self.cdp_port).as_str())),
+            );
+            // Suppress Chromium's crash/restore UI and Chrome sign-in/keychain prompts.
+            cmd.append_switch(Some(&CefString::from("noerrdialogs")));
+            cmd.append_switch(Some(&CefString::from("hide-crash-restore-bubble")));
+            cmd.append_switch(Some(&CefString::from("disable-session-crashed-bubble")));
+            if !self.extensions_arg.is_empty() {
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("load-extension")),
+                    Some(&CefString::from(self.extensions_arg.as_str())),
+                );
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(TachyonBrowserProcessHandler::new(self.cdp_port))
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct TachyonBrowserProcessHandler { cdp_port: u16, }
+
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            let cb = ENV_READY_CB.with(|cell| cell.borrow_mut().take());
+            if let Some(done) = cb {
+                done(Ok(CefEnvironment { cdp_port: self.cdp_port, tasks: None }));
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
+            let Some(cmd) = command_line else { return };
+            let kind = CefString::from(&cmd.switch_value(Some(&CefString::from("type")))).to_string();
+            let role = match kind.as_str() {
+                "renderer" => " (Renderer)",
+                "gpu-process" => " (GPU)",
+                _ => "",
+            };
+            let Ok(bundle) = mac_bundle() else { return };
+            let helper = mac_helper(&bundle, role);
+            if helper.is_file() {
+                cmd.set_program(Some(&CefString::from(helper.to_string_lossy().as_ref())));
+                debug!("Launching Tachyon helper for {kind}");
+            } else {
+                log!("Missing Tachyon helper for {kind}");
+            }
+        }
+
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            schedule_pump(delay_ms);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_bundle() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    exe.ancestors()
+        .nth(3)
+        .map(Path::to_owned)
+        .ok_or_else(|| "Cannot locate Tachyon.app".into())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_helper(bundle: &Path, role: &str) -> PathBuf {
+    let name = format!("Tachyon Helper{role}");
+    bundle
+        .join("Contents/Frameworks")
+        .join(format!("{name}.app"))
+        .join("Contents/MacOS")
+        .join(name)
+}
+
+/// Initializes the shared CEF engine (Alloy style, external message pump, stripped switches).
+pub fn create_environment(
+    user_data: &Path,
+    browser_args: String,
+    cdp_port: u16,
+    dark: bool,
+    extensions_dir: &Path,
+    done: impl FnOnce(Result<CefEnvironment, String>) + 'static,
+) -> Result<(), String> {
+    if ENGINE_INITIALIZED.with(Cell::get) {
+        return Err("CEF has already started".into());
+    }
+    std::fs::create_dir_all(user_data).map_err(|e| format!("Cannot create CEF profile: {e}"))?;
+    let user_data = profiles::profile_root(user_data)?;
+    #[cfg(target_os = "macos")]
+    let bundle = mac_bundle()?;
+    // In CefSettings zero disables CDP. Resolve an ephemeral loopback port for
+    // automatic mode so the docked frontend can be restricted to its own origin.
+    let cdp_port = std::net::TcpListener::bind(("127.0.0.1", cdp_port))
+        .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
+        .and_then(|socket| socket.local_addr())
+        .map_err(|e| format!("Cannot select a local debugging port: {e}"))?
+        .port();
+
+    let enabled_exts = enabled_extension_paths(extensions_dir);
+    let extensions_arg = enabled_exts
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let mut app = TachyonApp::new(browser_args, extensions_arg, cdp_port);
+    let cache_str = user_data.to_string_lossy().into_owned();
+    let bg = if dark { 0xFF111317 } else { 0xFFF3F6FB };
+
+    let settings = Settings {
+        #[cfg(target_os = "macos")]
+        main_bundle_path: CefString::from(bundle.to_string_lossy().as_ref()),
+        #[cfg(target_os = "macos")]
+        framework_dir_path: CefString::from(
+            bundle
+                .join("Contents/Frameworks/Chromium Embedded Framework.framework")
+                .to_string_lossy()
+                .as_ref(),
+        ),
+        #[cfg(target_os = "macos")]
+        browser_subprocess_path: CefString::from(
+            mac_helper(&bundle, "").to_string_lossy().as_ref(),
+        ),
+        no_sandbox: 0,
+        external_message_pump: 1,
+        root_cache_path: CefString::from(cache_str.as_str()),
+        cache_path: CefString::from(user_data.join("Default").to_string_lossy().as_ref()),
+        persist_session_cookies: 1,
+        remote_debugging_port: i32::from(cdp_port),
+        locale: CefString::from("en-US"),
+        log_file: CefString::from(user_data.join("cef.log").to_string_lossy().as_ref()),
+        log_severity: LogSeverity::ERROR,
+        background_color: bg,
+        ..Default::default()
+    };
+
+    ENV_READY_CB.with(|cell| *cell.borrow_mut() = Some(Box::new(done)));
+
+    let args = EARLY_ARGS
+        .with(|cell| cell.borrow_mut().take())
+        .ok_or("Missing CEF startup arguments")?;
+
+    let ok = initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut app),
+        SANDBOX.get(),
+    );
+    if ok == 0 {
+        ENV_READY_CB.with(|cell| cell.borrow_mut().take());
+        return Err(
+            "CEF initialization failed (check that CEF runtime files sit next to tachyon)".into(),
+        );
+    }
+
+    ENGINE_INITIALIZED.with(|f| f.set(true));
+
+    // Keep the Unix argv storage alive until cef_shutdown.
+    EARLY_ARGS.with(|cell| *cell.borrow_mut() = Some(args));
+    arm_pump(Instant::now());
     Ok(())
 }
+
+/// Cleanly shuts down CEF after all tabs have been closed.
+pub fn shutdown_engine(root: &Path) {
+    PUMP_TIMER.with(|cell| {
+        if let Some(t) = cell.borrow_mut().take() {
+            t.stop();
+        }
+    });
+    if ENGINE_INITIALIZED.with(|f| f.replace(false)) {
+        // Browser destruction is asynchronous. Let OnBeforeClose release each
+        // browser before cef_shutdown, including views still being created.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !BROWSERS.with_borrow(Vec::is_empty) {
+            if Instant::now() >= deadline {
+                log!(
+                    "CEF did not finish closing {} browsers before exit",
+                    BROWSERS.with_borrow(Vec::len)
+                );
+                return;
+            }
+            drain_cef();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        shutdown();
+        purge_removed_profiles(root);
+        EARLY_ARGS.with(|cell| cell.borrow_mut().take());
+    }
+}
+
+/// The embedded Chromium/CEF runtime version label.
+pub fn browser_version(_env: &CefEnvironment) -> String {
+    "CEF 158 (Chromium Alloy)".into()
+}
+
+// ---------------------------------------------------------------------------------------------
+// In-process CDP helper (shared between WebView and DevToolsMessageObserver)
+
+type CdpCallback = Box<dyn FnOnce(Result<String, String>)>;
+
+struct CdpState {
+    tab: TabId,
+    parent: NativeWindow,
+    pending: HashMap<i32, CdpCallback>,
+    page_log: bool,
+    closing: bool,
+}
+
+impl CdpState {
+    fn new(tab: TabId, parent: NativeWindow) -> Self {
+        Self {
+            tab,
+            parent,
+            pending: HashMap::new(),
+            page_log: false,
+            closing: false,
+        }
+    }
+}
+
+wrap_dev_tools_message_observer! {
+    struct TachyonDevToolsObserver {
+        state: Rc<RefCell<CdpState>>,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_id: ::std::os::raw::c_int,
+            success: ::std::os::raw::c_int,
+            result: Option<&[u8]>,
+        ) {
+            let cb = self.state.borrow_mut().pending.remove(&message_id);
+            let Some(cb) = cb else {
+                if success == 0 { debug!("CEF rejected CDP request {message_id}"); }
+                return;
+            };
+            let text = result
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if success != 0 {
+                cb(Ok(text));
+            } else {
+                cb(Err(if text.is_empty() {
+                    "CDP command failed".into()
+                } else {
+                    text
+                }));
+            }
+        }
+
+        fn on_dev_tools_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            method: Option<&CefString>,
+            params: Option<&[u8]>,
+        ) {
+            let Some(method) = method else { return };
+            let method = method.to_string();
+            if method != "Runtime.bindingCalled" && !self.state.borrow().page_log {
+                return;
+            }
+            let params_str = String::from_utf8_lossy(params.unwrap_or_default());
+
+            if method == "Runtime.bindingCalled" {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&params_str) {
+                    let on = v.get("payload").and_then(|p| p.as_str()) == Some("1");
+                    let tab = self.state.borrow().tab;
+                    match v["name"].as_str() {
+                        Some("__tachyonUnsaved") => post_engine(tab, EngineEvent::UnsavedInput(on)),
+                        Some("__tachyonAudible") => post_engine(tab, EngineEvent::Audible(on)),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+
+            let (tab, page_log) = {
+                let s = self.state.borrow();
+                (s.tab, s.page_log)
+            };
+            if page_log && devtools::PAGE_ERROR_EVENTS.contains(&method.as_str()) {
+                if let Some(line) = devtools::page_error(&method, &params_str) {
+                    debug!("tab {tab}: page {line}");
+                }
+            }
+        }
+    }
+}
+
+fn send_cdp(
+    host: &BrowserHost,
+    state: &Rc<RefCell<CdpState>>,
+    method: &str,
+    params: serde_json::Value,
+    done: Option<CdpCallback>,
+) {
+    let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
+    if let Some(cb) = done {
+        state.borrow_mut().pending.insert(id, cb);
+    }
+    let msg = serde_json::json!({
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    if host.send_dev_tools_message(Some(msg.as_bytes())) == 0 {
+        let callback = state.borrow_mut().pending.remove(&id);
+        if let Some(cb) = callback {
+            cb(Err("Could not send CDP message to CEF browser".into()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CEF Handlers (LifeSpan, Display, Load, Request/Adblock, Download, Keyboard, Favicon)
 
 fn post_engine(tab: TabId, event: EngineEvent) {
     post(Event::Engine(tab, event));
 }
 
-/// Reads an `IStream` (e.g. a favicon PNG) fully into memory.
-fn read_stream(stream: &IStream) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let mut read = 0u32;
-        let hr = unsafe {
-            stream.Read(
-                chunk.as_mut_ptr() as *mut _,
-                chunk.len() as u32,
-                Some(&mut read),
-            )
-        };
-        if read > 0 {
-            out.extend_from_slice(&chunk[..read as usize]);
-        }
-        // Stop at end of stream (0 bytes) or on a hard error; a favicon is never this large.
-        if read == 0 || hr.is_err() || out.len() > 2 * 1024 * 1024 {
-            break;
-        }
+wrap_download_image_callback! {
+    struct FaviconDownloadCallback {
+        tab: TabId,
     }
-    out
-}
 
-fn key_down(vk: u16) -> bool {
-    unsafe { GetKeyState(vk as i32) < 0 }
-}
-
-fn modifiers() -> Modifiers {
-    Modifiers {
-        ctrl: key_down(VK_CONTROL.0),
-        shift: key_down(VK_SHIFT.0),
-        alt: key_down(VK_MENU.0),
-    }
-}
-
-fn hresult_message(e: &windows::core::Error) -> String {
-    format!("{} (0x{:08X})", e.message(), e.code().0)
-}
-
-/// Why a navigation failed, for the log. None when it loaded, or when it was cancelled (the user
-/// went elsewhere first), which is not a failure.
-fn navigation_error(args: &ICoreWebView2NavigationCompletedEventArgs) -> Option<String> {
-    let (mut ok, mut status) = (BOOL(0), COREWEBVIEW2_WEB_ERROR_STATUS::default());
-    unsafe {
-        args.IsSuccess(&mut ok).ok()?;
-        args.WebErrorStatus(&mut status).ok()?;
-    }
-    if ok.as_bool() || status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-        return None;
-    }
-    let name = match status {
-        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT => {
-            "certificate name mismatch"
-        }
-        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED => "certificate expired",
-        COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => {
-            "client certificate error"
-        }
-        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED => "certificate revoked",
-        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => "certificate invalid",
-        COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE => "server unreachable",
-        COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => "timeout",
-        COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE => {
-            "invalid server response"
-        }
-        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED => "connection aborted",
-        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET => "connection reset",
-        COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => "disconnected",
-        COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT => "cannot connect",
-        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => "host name not resolved",
-        COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED => "redirect failed",
-        COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR => "unexpected error",
-        COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED => "login required",
-        COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED => "proxy login required",
-        _ => "unknown error",
-    };
-    let mut http = 0;
-    if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
-        let _ = unsafe { args2.HttpStatusCode(&mut http) };
-    }
-    Some(if http > 0 {
-        format!("{name} (status {}, HTTP {http})", status.0)
-    } else {
-        format!("{name} (status {})", status.0)
-    })
-}
-
-/// What failed and why, plus the hosts of the frames the process ran (an iframe's renderer can
-/// die while the page lives on, leaving a blank box), for the log.
-fn process_failure(
-    kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
-    args: &ICoreWebView2ProcessFailedEventArgs,
-) -> (String, Vec<String>) {
-    let kind_name = match kind {
-        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => "browser process exited",
-        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => "page renderer exited",
-        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
-            "page renderer unresponsive"
-        }
-        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => "iframe renderer exited",
-        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED => "GPU process exited",
-        COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => "utility process exited",
-        _ => "process exited",
-    };
-    let mut detail = format!("{kind_name} (kind {})", kind.0);
-    let mut hosts = Vec::new();
-    // ICoreWebView2ProcessFailedEventArgs2: runtime 95+, so always there on our minimum.
-    let Ok(args2) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() else {
-        return (detail, hosts);
-    };
-    unsafe {
-        let (mut reason, mut exit, mut desc) = (
-            COREWEBVIEW2_PROCESS_FAILED_REASON::default(),
-            0,
-            PWSTR::null(),
-        );
-        let _ = args2.Reason(&mut reason);
-        let _ = args2.ExitCode(&mut exit);
-        let _ = args2.ProcessDescription(&mut desc);
-        let reason_name = match reason {
-            COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE => "unresponsive",
-            COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED => "terminated",
-            COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED => "crashed",
-            COREWEBVIEW2_PROCESS_FAILED_REASON_LAUNCH_FAILED => "launch failed",
-            COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY => "out of memory",
-            COREWEBVIEW2_PROCESS_FAILED_REASON_PROFILE_DELETED => "profile deleted",
-            _ => "unexpected",
-        };
-        detail.push_str(&format!(", reason {reason_name}, exit code {exit:#x}"));
-        let desc = take_pwstr(desc);
-        if !desc.is_empty() {
-            detail.push_str(&format!(", {desc}"));
-        }
-        // Held while iterating, as in `read_renderers`: the iterator doesn't keep it alive.
-        let frames = args2.FrameInfosForFailedProcess().ok();
-        if let Some(iter) = frames.as_ref().and_then(|c| c.GetIterator().ok()) {
-            let mut has = BOOL(0);
-            while iter.HasCurrent(&mut has).is_ok() && has.as_bool() {
-                if let Ok(frame) = iter.GetCurrent() {
-                    let mut src = PWSTR::null();
-                    if frame.Source(&mut src).is_ok() {
-                        hosts.extend(crate::url_input::host_of(&take_pwstr(src)));
-                    }
-                }
-                if iter.MoveNext(&mut has).is_err() {
-                    break;
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            _http_status_code: ::std::os::raw::c_int,
+            image: Option<&mut Image>,
+        ) {
+            let Some(image) = image else { return };
+            let mut w = 0;
+            let mut h = 0;
+            let Some(bin) = image.as_png(1.0, 1, Some(&mut w), Some(&mut h)) else {
+                return;
+            };
+            let size = bin.size();
+            let raw = bin.raw_data();
+            if size > 0 && !raw.is_null() {
+                let bytes = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), size) }.to_vec();
+                if !bytes.is_empty() {
+                    post_engine(self.tab, EngineEvent::Favicon(bytes));
                 }
             }
         }
     }
-    (detail, hosts)
 }
 
-/// Starts creating the shared WebView2 environment (browser process). `done` runs on the UI
-/// thread once it is ready. An immediate error usually means the WebView2 Runtime is missing.
-pub fn create_environment(
-    user_data: &Path,
-    browser_args: String,
-    done: impl FnOnce(Result<ICoreWebView2Environment, String>) + 'static,
-) -> Result<(), String> {
-    let options = CoreWebView2EnvironmentOptions::default();
-    unsafe {
-        // The crate defaults to the SDK version (Edge 145+). Company VDIs often lag behind, so
-        // accept any runtime from 100 on; newer features are detected with `cast()` at use.
-        options.set_target_compatible_browser_version(MIN_RUNTIME_VERSION.to_string());
-        options.set_additional_browser_arguments(browser_args);
-        options.set_are_browser_extensions_enabled(true);
+type CreatedCb = Rc<RefCell<Option<Box<dyn FnOnce(Result<WebView, String>)>>>>;
+
+wrap_life_span_handler! {
+    struct TachyonLifeSpanHandler {
+        tab: TabId,
+        cdp: Rc<RefCell<CdpState>>,
+        on_created: CreatedCb,
     }
-    let options = ICoreWebView2EnvironmentOptions::from(options);
-    let handler =
-        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
-            done(match (result, env) {
-                (Ok(()), Some(env)) => Ok(env),
-                (Err(e), _) => Err(hresult_message(&e)),
-                (Ok(()), None) => Err("WebView2 did not return an environment".into()),
-            });
-            Ok(())
-        }));
-    let folder = HSTRING::from(user_data.as_os_str());
-    unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &options, &handler) }
-        .map_err(|e| hresult_message(&e))
-}
 
-/// The WebView2 Runtime's version, e.g. "141.0.3537.71".
-pub fn browser_version(env: &ICoreWebView2Environment) -> String {
-    let mut version = PWSTR::null();
-    match unsafe { env.BrowserVersionString(&mut version) } {
-        Ok(()) => take_pwstr(version),
-        Err(e) => hresult_message(&e),
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            let Some(browser) = browser.cloned() else { return };
+            if !ENGINE_INITIALIZED.get() {
+                if let Some(host) = browser.host() {
+                    host.close_browser(1);
+                }
+                return;
+            }
+            let mut registration = None;
+            if let Some(host) = browser.host() {
+                let mut observer = TachyonDevToolsObserver::new(self.cdp.clone());
+                registration = host.add_dev_tools_message_observer(Some(&mut observer));
+            }
+            let view = WebView {
+                browser,
+                cdp: self.cdp.clone(),
+                _cdp_reg: registration,
+                bounds: Cell::new(Bounds::default()),
+                visible: Cell::new(None),
+            };
+            if let Some(cb) = self.on_created.borrow_mut().take() {
+                cb(Ok(view));
+            }
+        }
+
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let uri = target_url.map(|u| u.to_string()).unwrap_or_default();
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
+                || win::page_background_click();
+            post_engine(
+                self.tab,
+                EngineEvent::NewWindow(NewWindowRequest { uri, background }),
+            );
+            // Cancel CEF's native popup window; Tachyon opens it as a managed tab instead.
+            1
+        }
+
+        fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            // The Windows and macOS default asks the root window to close.
+            // X11 sends WM_DELETE_WINDOW to the CEF child itself.
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                if let Some(browser) = browser {
+                    CLOSING_VIEWS.with_borrow_mut(|views| views.push(browser.clone()));
+                    arm_pump(Instant::now());
+                }
+                1
+            }
+            #[cfg(target_os = "linux")]
+            { let _ = browser; 0 }
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            BROWSERS.with_borrow_mut(|views| views.retain(|v| !Rc::ptr_eq(v, &self.cdp)));
+            let mut state = self.cdp.borrow_mut();
+            if !state.closing {
+                state.closing = true;
+                post_engine(self.tab, EngineEvent::CloseRequested);
+            }
+        }
     }
 }
 
-/// Starts creating a WebView2 controller as a child of `parent`.
-pub fn create_controller(
-    env: &ICoreWebView2Environment,
-    parent: HWND,
-    private: bool,
-    account: u64,
-    done: impl FnOnce(Result<ICoreWebView2Controller, String>) + 'static,
-) -> Result<(), String> {
-    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-        move |result, controller| {
-            done(match (result, controller) {
-                (Ok(()), Some(c)) => Ok(c),
-                (Err(e), _) => Err(hresult_message(&e)),
-                (Ok(()), None) => Err("WebView2 did not return a controller".into()),
-            });
-            Ok(())
-        },
-    ));
-    unsafe {
-        // Never fall back to the default login if the requested profile is unavailable.
-        if private || account != 0 {
-            if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
-                let options = env10
-                    .CreateCoreWebView2ControllerOptions()
-                    .map_err(|e| hresult_message(&e))?;
-                if private {
-                    options.SetIsInPrivateModeEnabled(true)
+wrap_display_handler! {
+    struct TachyonDisplayHandler {
+        tab: TabId,
+    }
+
+    impl DisplayHandler {
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let title = title.map(|t| t.to_string()).unwrap_or_default();
+            post_engine(self.tab, EngineEvent::TitleChanged(title));
+        }
+
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if frame.is_some_and(|f| f.is_main() != 0) {
+                let url = url.map(|u| u.to_string()).unwrap_or_default();
+                post_engine(self.tab, EngineEvent::SourceChanged(url));
+            }
+        }
+
+        fn on_favicon_urlchange(
+            &self,
+            browser: Option<&mut Browser>,
+            icon_urls: Option<&mut CefStringList>,
+        ) {
+            let Some(list) = icon_urls else { return };
+            let raw: *mut sys::_cef_string_list_t = list.into();
+            if raw.is_null() {
+                return;
+            }
+            let first_url = unsafe {
+                let count = sys::cef_string_list_size(raw);
+                if count == 0 {
+                    None
                 } else {
-                    options.SetProfileName(&HSTRING::from(account_profile_name(account)))
+                    let mut val = std::mem::zeroed();
+                    let url = (sys::cef_string_list_value(raw, 0, &mut val) > 0)
+                        .then(|| CefString::from(std::ptr::from_ref(&val)).to_string());
+                    sys::cef_string_utf16_clear(&mut val);
+                    url
                 }
-                .map_err(|e| hresult_message(&e))?;
-                return env10
-                    .CreateCoreWebView2ControllerWithOptions(parent, &options, &handler)
-                    .map_err(|e| hresult_message(&e));
+            };
+            let Some(url) = first_url.filter(|u| !u.is_empty()) else {
+                post_engine(self.tab, EngineEvent::Favicon(Vec::new()));
+                return;
+            };
+            if let Some(host) = browser.and_then(|b| b.host()) {
+                let mut cb = FaviconDownloadCallback::new(self.tab);
+                host.download_image(Some(&CefString::from(url.as_str())), 1, 64, 0, Some(&mut cb));
             }
-            return Err("This WebView2 Runtime does not support separate profiles".into());
         }
-        env.CreateCoreWebView2Controller(parent, &handler)
-            .map_err(|e| hresult_message(&e))
+
+        fn on_fullscreen_mode_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            fullscreen: ::std::os::raw::c_int,
+        ) {
+            post_engine(self.tab, EngineEvent::FullScreen(fullscreen != 0));
+        }
     }
 }
 
-fn account_profile_name(id: u64) -> String {
-    format!("TachyonRoblox{id:016x}")
+wrap_load_handler! {
+    struct TachyonLoadHandler {
+        tab: TabId,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            can_go_back: ::std::os::raw::c_int,
+            can_go_forward: ::std::os::raw::c_int,
+        ) {
+            post_engine(
+                self.tab,
+                EngineEvent::HistoryChanged {
+                    can_back: can_go_back != 0,
+                    can_forward: can_go_forward != 0,
+                },
+            );
+            if is_loading == 0 {
+                post_engine(self.tab, EngineEvent::NavigationCompleted(None));
+            }
+        }
+
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            if frame.is_some_and(|f| f.is_main() != 0) {
+                post_engine(self.tab, EngineEvent::NavigationStarting);
+            }
+        }
+
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            _failed_url: Option<&CefString>,
+        ) {
+            if frame.is_some_and(|f| f.is_main() != 0) && error_code != Errorcode::ABORTED {
+                let msg = error_text
+                    .map(|t| t.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "load error".into());
+                post_engine(
+                    self.tab,
+                    EngineEvent::NavigationCompleted(Some(format!(
+                        "{msg} ({})",
+                        error_code.get_raw()
+                    ))),
+                );
+            }
+        }
+    }
 }
 
-#[test]
-fn account_controllers_reopen_their_own_persistent_profile() {
-    use std::sync::mpsc::channel;
-    use webview2_com::wait_with_pump;
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+wrap_resource_request_handler! {
+    struct AdblockResourceHandler {
+        tab: TabId,
+        blocklist: Arc<Blocklist>,
+    }
 
-    // Exercise the runtime with a hidden parent and empty browser data. No network or Roblox login.
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-        let hwnd = CreateWindowExW(
-            Default::default(),
-            windows::core::w!("STATIC"),
-            PCWSTR::null(),
-            WS_POPUP,
-            0,
-            0,
-            320,
-            240,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let dir = std::env::temp_dir().join(format!("tachyon-webview-{}", std::process::id()));
-        let (tx, rx) = channel();
-        create_environment(&dir, String::new(), move |env| tx.send(env).unwrap()).unwrap();
-        let env = wait_with_pump(rx).unwrap().unwrap();
-        let open = |id| {
-            let (tx, rx) = channel();
-            create_controller(&env, hwnd, false, id, move |v| tx.send(v).unwrap()).unwrap();
-            let controller = wait_with_pump(rx).unwrap().unwrap();
-            let core = controller.CoreWebView2().unwrap();
-            let view = WebView { controller, core };
-            let profile = view.profile().unwrap();
-            let mut path = PWSTR::null();
-            let mut private = BOOL::default();
-            profile.ProfilePath(&mut path).unwrap();
-            profile.IsInPrivateModeEnabled(&mut private).unwrap();
-            assert!(!private.as_bool());
-            (view, take_pwstr(path))
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            let Some(req) = request else {
+                return ReturnValue::CONTINUE;
+            };
+            let url = CefString::from(&req.url()).to_string();
+            if self.blocklist.is_blocked_url(&url) {
+                BLOCKED_REQUESTS.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    "tab {}: blocked a request to {}",
+                    self.tab,
+                    crate::url_input::host_of(&url).unwrap_or_default()
+                );
+                return ReturnValue::CANCEL;
+            }
+            ReturnValue::CONTINUE
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct TachyonRequestHandler {
+        tab: TabId,
+        blocker: Option<ResourceRequestHandler>,
+    }
+
+    impl RequestHandler {
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            self.blocker.clone()
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            let reason = match status {
+                TerminationStatus::PROCESS_CRASHED => "crashed",
+                TerminationStatus::PROCESS_OOM => "out of memory",
+                TerminationStatus::PROCESS_WAS_KILLED => "killed",
+                TerminationStatus::EVICTED_FOR_MEMORY => "evicted for memory",
+                TerminationStatus::LAUNCH_FAILED => "launch failed",
+                _ => "exited abnormally",
+            };
+            let extra = error_string.map(|s| s.to_string()).unwrap_or_default();
+            let detail = if extra.is_empty() {
+                format!("renderer {reason} (code {error_code})")
+            } else {
+                format!("renderer {reason} (code {error_code}, {extra})")
+            };
+            post_engine(
+                self.tab,
+                EngineEvent::ProcessFailed {
+                    detail,
+                    frame_hosts: Vec::new(),
+                },
+            );
+            post_engine(self.tab, EngineEvent::RendererGone);
+        }
+    }
+}
+
+pub fn default_downloads_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join("Downloads");
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Downloads");
+    }
+    std::env::temp_dir()
+}
+
+wrap_download_handler! {
+    struct TachyonDownloadHandler {
+        ids: Arc<Mutex<HashMap<u32, u64>>>,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(item) = download_item else { return 0 };
+            let name = suggested_name
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "download".into());
+            let dir = default_downloads_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let Some(name) = Path::new(&name).file_name() else { return 0 };
+            let target = dir.join(name);
+            let target_str = target.to_string_lossy().into_owned();
+
+            let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut map) = self.ids.lock() {
+                map.insert(item.id(), id);
+            }
+            debug!("download {id} starting: {target_str}");
+            post(Event::Download {
+                id,
+                state: DownloadState::InProgress,
+                path: target_str.clone(),
+            });
+            if let Some(cb) = callback {
+                cb.cont(Some(&CefString::from(target_str.as_str())), 1);
+            }
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            _callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else { return };
+            let id = self
+                .ids
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&item.id()).copied());
+            let Some(id) = id else { return };
+            let state = if item.is_complete() != 0 {
+                DownloadState::Completed
+            } else if item.is_canceled() != 0 {
+                DownloadState::Canceled
+            } else if item.is_interrupted() != 0 {
+                DownloadState::Interrupted
+            } else {
+                DownloadState::InProgress
+            };
+            if state != DownloadState::InProgress {
+                if let Ok(mut ids) = self.ids.lock() {
+                    ids.remove(&item.id());
+                }
+            }
+            let path = CefString::from(&item.full_path()).to_string();
+            post(Event::Download { id, state, path });
+        }
+    }
+}
+
+fn handle_pre_key_event(tab: TabId, event: Option<&KeyEvent>) -> ::std::os::raw::c_int {
+    let Some(ev) = event else { return 0 };
+    if ev.type_ != KeyEventType::RAWKEYDOWN {
+        return 0;
+    }
+    let ctrl = (ev.modifiers & EVENTFLAG_CONTROL_DOWN) != 0
+        || (cfg!(target_os = "macos") && (ev.modifiers & EVENTFLAG_COMMAND_DOWN) != 0);
+    let mods = Modifiers {
+        ctrl,
+        shift: (ev.modifiers & EVENTFLAG_SHIFT_DOWN) != 0,
+        alt: (ev.modifiers & EVENTFLAG_ALT_DOWN) != 0,
+    };
+    let vk = ev.windows_key_code as u32;
+    if ctrl && !mods.alt && matches!(vk, 0xBB | 0x6B | 0xBD | 0x6D) {
+        let ratio = if matches!(vk, 0xBB | 0x6B) {
+            1.2
+        } else {
+            1.0 / 1.2
         };
-        let (default, ordinary) = open(0);
-        assert!(default.remove_account_profile(7).is_err());
-        let (first, original) = open(7);
-        assert_ne!(original, ordinary);
-        drop(first);
-        let (second, other) = open(8);
-        assert_ne!(other, original);
-        assert_ne!(other, ordinary);
-        let (again, restored) = open(7);
-        assert_eq!(restored, original);
-        assert!(second.remove_account_profile(7).is_err());
-        again.remove_account_profile(7).unwrap();
-        drop((again, second, default, env));
-        DestroyWindow(hwnd).unwrap();
-        CoUninitialize();
+        post_engine(tab, EngineEvent::Zoom(ratio));
+        return 1;
+    }
+    let shortcut = if BROWSER_FULLSCREEN.with(Cell::get) {
+        shortcuts::from_virtual_key_in_fullscreen(vk, mods)
+    } else {
+        shortcuts::from_virtual_key(vk, mods)
+    };
+    let Some(shortcut) = shortcut else { return 0 };
+    let repeat = (ev.modifiers & EVENTFLAG_IS_REPEAT) != 0;
+    if !repeat || matches!(shortcut, Shortcut::NextTab | Shortcut::PrevTab) {
+        post_engine(tab, EngineEvent::Shortcut(shortcut));
+    }
+    1
+}
+
+#[cfg(target_os = "windows")]
+wrap_keyboard_handler! {
+    struct TachyonKeyboardHandler {
+        tab: TabId,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::MSG>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            handle_pre_key_event(self.tab, event)
+        }
     }
 }
+
+#[cfg(target_os = "linux")]
+wrap_keyboard_handler! {
+    struct TachyonKeyboardHandler {
+        tab: TabId,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::XEvent>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            handle_pre_key_event(self.tab, event)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+wrap_keyboard_handler! {
+    struct TachyonKeyboardHandler {
+        tab: TabId,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: *mut u8,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            handle_pre_key_event(self.tab, event)
+        }
+    }
+}
+
+wrap_client! {
+    struct TachyonClient {
+        life_span: LifeSpanHandler,
+        display: DisplayHandler,
+        load: LoadHandler,
+        request: RequestHandler,
+        download: DownloadHandler,
+        keyboard: KeyboardHandler,
+    }
+
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life_span.clone())
+        }
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(self.display.clone())
+        }
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load.clone())
+        }
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.request.clone())
+        }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.download.clone())
+        }
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(self.keyboard.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WebView handle (one per live tab or docked DevTools pane)
 
 pub struct WebView {
-    pub controller: ICoreWebView2Controller,
-    pub core: ICoreWebView2,
+    browser: Browser,
+    cdp: Rc<RefCell<CdpState>>,
+    _cdp_reg: Option<Registration>,
+    bounds: Cell<Bounds>,
+    visible: Cell<Option<bool>>,
 }
 
 impl Drop for WebView {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.controller.Close();
+        self._cdp_reg = None;
+        let mut state = self.cdp.borrow_mut();
+        if state.closing {
+            return;
+        }
+        state.closing = true;
+        drop(state);
+        if let Some(host) = self.browser.host() {
+            host.close_browser(1);
         }
     }
 }
 
+/// Starts creating an Alloy-style CEF child browser inside `parent`.
+pub fn create_view(
+    initial_url: &str,
+    parent: NativeWindow,
+    bounds: Bounds,
+    profile: Profile,
+    tab: TabId,
+    blocklist: Option<Arc<Blocklist>>,
+    done: impl FnOnce(Result<WebView, String>) + 'static,
+) -> Result<(), String> {
+    let cdp = Rc::new(RefCell::new(CdpState::new(tab, parent)));
+    let on_created: CreatedCb = Rc::new(RefCell::new(Some(Box::new(done))));
+
+    let mut client = TachyonClient::new(
+        TachyonLifeSpanHandler::new(tab, cdp.clone(), on_created),
+        TachyonDisplayHandler::new(tab),
+        TachyonLoadHandler::new(tab),
+        TachyonRequestHandler::new(
+            tab,
+            blocklist.map(|list| AdblockResourceHandler::new(tab, list)),
+        ),
+        TachyonDownloadHandler::new(Arc::new(Mutex::new(HashMap::new()))),
+        TachyonKeyboardHandler::new(tab),
+    );
+
+    let rect = bounds.to_cef_rect();
+    let window_info = WindowInfo {
+        runtime_style: RuntimeStyle::ALLOY,
+        ..Default::default()
+    }
+    .set_as_child(parent.as_cef_handle(), &rect);
+
+    let settings = BrowserSettings {
+        background_color: 0xFF111317,
+        ..Default::default()
+    };
+
+    let mut context = profile.context()?;
+    let url = CefString::from(initial_url);
+    let ok = browser_host_create_browser(
+        Some(&window_info),
+        Some(&mut client),
+        Some(&url),
+        Some(&settings),
+        None,
+        context.as_mut(),
+    );
+    if ok == 0 {
+        return Err("browser_host_create_browser returned false".into());
+    }
+    BROWSERS.with_borrow_mut(|views| views.push(cdp));
+    schedule_pump(0);
+    Ok(())
+}
+
+/// Converts a zoom factor (1.0 = 100%, 1.2 = 120%) to CEF's logarithmic zoom level.
+pub fn factor_to_zoom_level(factor: f64) -> f64 {
+    if factor <= 0.0 {
+        0.0
+    } else {
+        factor.ln() / 1.2_f64.ln()
+    }
+}
+
+/// Converts CEF's logarithmic zoom level back to a linear zoom factor (1.0 = 100%).
+pub fn zoom_level_to_factor(level: f64) -> f64 {
+    1.2_f64.powf(level)
+}
+
 impl WebView {
-    /// Configures a freshly created controller and hooks up all events for tab `tab`.
-    pub fn attach(
-        controller: ICoreWebView2Controller,
-        env: &ICoreWebView2Environment,
-        tab: TabId,
-        blocklist: Option<Rc<Blocklist>>,
-    ) -> windows::core::Result<Self> {
-        unsafe {
-            controller.SetIsVisible(false)?;
-            let core = controller.CoreWebView2()?;
-            // From here on, an early `?` return drops `view`, which closes the controller.
-            let view = Self { controller, core };
-            let (controller, core) = (&view.controller, &view.core);
+    pub fn host(&self) -> Option<BrowserHost> {
+        self.browser.host()
+    }
 
-            let settings = core.Settings()?;
-            settings.SetIsStatusBarEnabled(true)?;
-            settings.SetAreDevToolsEnabled(true)?;
-            settings.SetAreDefaultContextMenusEnabled(true)?;
-            settings.SetIsZoomControlEnabled(true)?;
-            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
-                let _ = s4.SetIsPasswordAutosaveEnabled(true);
-                let _ = s4.SetIsGeneralAutofillEnabled(true);
-            }
-
-            let mut token = 0i64;
-
-            core.add_DocumentTitleChanged(
-                &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
-                    if let Some(wv) = sender {
-                        let mut title = PWSTR::null();
-                        wv.DocumentTitle(&mut title)?;
-                        post_engine(tab, EngineEvent::TitleChanged(take_pwstr(title)));
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            core.add_SourceChanged(
-                &SourceChangedEventHandler::create(Box::new(move |sender, _| {
-                    if let Some(wv) = sender {
-                        let mut uri = PWSTR::null();
-                        wv.Source(&mut uri)?;
-                        post_engine(tab, EngineEvent::SourceChanged(take_pwstr(uri)));
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            core.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
-                    post_engine(tab, EngineEvent::NavigationStarting);
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            core.add_NavigationCompleted(
-                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                    let error = args.as_ref().and_then(navigation_error);
-                    post_engine(tab, EngineEvent::NavigationCompleted(error));
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            core.add_HistoryChanged(
-                &HistoryChangedEventHandler::create(Box::new(move |sender, _| {
-                    if let Some(wv) = sender {
-                        let (mut back, mut fwd) = (BOOL(0), BOOL(0));
-                        wv.CanGoBack(&mut back)?;
-                        wv.CanGoForward(&mut fwd)?;
-                        post_engine(
-                            tab,
-                            EngineEvent::HistoryChanged {
-                                can_back: back.as_bool(),
-                                can_forward: fwd.as_bool(),
-                            },
-                        );
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            core.add_NewWindowRequested(
-                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    let mut uri = PWSTR::null();
-                    let (mut has_size, mut has_pos) = (BOOL(0), BOOL(0));
-                    args.Uri(&mut uri)?;
-                    if let Ok(features) = args.WindowFeatures() {
-                        let _ = features.HasSize(&mut has_size);
-                        let _ = features.HasPosition(&mut has_pos);
-                    }
-                    let deferral = args.GetDeferral()?;
-                    // A sized/positioned window is a popup (e.g. a login dialog) that needs window.opener,
-                    // so it always gets a live WebView. Ctrl/middle clicks become lazy background tabs.
-                    let popup = has_size.as_bool() || has_pos.as_bool();
-                    let background =
-                        !popup && (modifiers().ctrl || crate::win::page_background_click());
-                    post_engine(
-                        tab,
-                        EngineEvent::NewWindow(NewWindowRequest {
-                            uri: take_pwstr(uri),
-                            args,
-                            deferral,
-                            background,
-                        }),
-                    );
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            core.add_ContainsFullScreenElementChanged(
-                &ContainsFullScreenElementChangedEventHandler::create(Box::new(
-                    move |sender, _| {
-                        if let Some(wv) = sender {
-                            let mut full = BOOL::from(false);
-                            wv.ContainsFullScreenElement(&mut full)?;
-                            post_engine(tab, EngineEvent::FullScreen(full.as_bool()));
-                        }
-                        Ok(())
-                    },
-                )),
-                &mut token,
-            )?;
-
-            // Any page could send these, but all it gains is being frozen instead of discarded.
-            core.add_WebMessageReceived(
-                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    let mut message = PWSTR::null();
-                    if args.TryGetWebMessageAsString(&mut message).is_ok() {
-                        match take_pwstr(message).as_str() {
-                            "lb:unsaved" => post_engine(tab, EngineEvent::UnsavedInput(true)),
-                            "lb:saved" => post_engine(tab, EngineEvent::UnsavedInput(false)),
-                            _ => {}
-                        }
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-            // Optional: without it a tab can lose typed text when discarded, as before.
-            let _ = core.AddScriptToExecuteOnDocumentCreated(
-                &HSTRING::from(UNSAVED_INPUT_SCRIPT),
-                None::<&ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>,
+    pub fn add_startup_script(&self, script: &str) {
+        if let Some(host) = self.browser.host() {
+            send_cdp(&host, &self.cdp, "Page.enable", serde_json::json!({}), None);
+            send_cdp(
+                &host,
+                &self.cdp,
+                "Page.addScriptToEvaluateOnNewDocument",
+                serde_json::json!({ "source": script }),
+                None,
             );
-
-            core.add_WindowCloseRequested(
-                &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-                    post_engine(tab, EngineEvent::CloseRequested);
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            core.add_ProcessFailed(
-                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
-                    args.ProcessFailedKind(&mut kind)?;
-                    let (detail, frame_hosts) = process_failure(kind, &args);
-                    post_engine(
-                        tab,
-                        EngineEvent::ProcessFailed {
-                            detail,
-                            frame_hosts,
-                        },
-                    );
-                    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-                        post_engine(tab, EngineEvent::BrowserGone);
-                    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
-                        post_engine(tab, EngineEvent::RendererGone);
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            controller.add_AcceleratorKeyPressed(
-                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
-                    let mut vk = 0u32;
-                    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
-                    args.KeyEventKind(&mut kind)?;
-                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                    {
-                        return Ok(());
-                    }
-                    args.VirtualKey(&mut vk)?;
-                    args.PhysicalKeyStatus(&mut status)?;
-                    let shortcut = if BROWSER_FULLSCREEN.with(Cell::get) {
-                        shortcuts::from_virtual_key_in_fullscreen(vk, modifiers())
-                    } else {
-                        shortcuts::from_virtual_key(vk, modifiers())
-                    };
-                    if let Some(shortcut) = shortcut {
-                        args.SetHandled(true)?;
-                        let repeat = status.WasKeyDown.as_bool();
-                        if !repeat || matches!(shortcut, Shortcut::NextTab | Shortcut::PrevTab) {
-                            post_engine(tab, EngineEvent::Shortcut(shortcut));
-                        }
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            controller.add_ZoomFactorChanged(
-                &ZoomFactorChangedEventHandler::create(Box::new(move |sender, _| {
-                    if let Some(controller) = sender {
-                        let mut factor = 1.0;
-                        controller.ZoomFactor(&mut factor)?;
-                        post_engine(tab, EngineEvent::Zoom(factor));
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-
-            // Favicons: ICoreWebView2_15 (newer runtimes). Ignored on older ones.
-            if let Ok(wv15) = core.cast::<ICoreWebView2_15>() {
-                wv15.add_FaviconChanged(
-                    &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
-                        // The view comes from `sender`: the view holds this handler, so capturing
-                        // the view would be a reference cycle it can never be freed from.
-                        let Some(wv15) = sender.and_then(|s| s.cast::<ICoreWebView2_15>().ok())
-                        else {
-                            return Ok(());
-                        };
-                        // A page without an icon has an empty FaviconUri; GetFavicon would still
-                        // hand back WebView2's generic globe, which would then be cached as the
-                        // site's icon and shadow one imported from another browser.
-                        let mut uri = PWSTR::null();
-                        wv15.FaviconUri(&mut uri)?;
-                        if take_pwstr(uri).is_empty() {
-                            post_engine(tab, EngineEvent::Favicon(Vec::new()));
-                            return Ok(());
-                        }
-                        let handler =
-                            GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
-                                if result.is_ok() {
-                                    if let Some(stream) = stream {
-                                        let bytes = read_stream(&stream);
-                                        if !bytes.is_empty() {
-                                            post_engine(tab, EngineEvent::Favicon(bytes));
-                                        }
-                                    }
-                                }
-                                Ok(())
-                            }));
-                        let _ = wv15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler);
-                        Ok(())
-                    })),
-                    &mut token,
-                )?;
-            }
-
-            // Sound: ICoreWebView2_8 (runtime 100 has it).
-            if let Ok(wv8) = core.cast::<ICoreWebView2_8>() {
-                wv8.add_IsDocumentPlayingAudioChanged(
-                    &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
-                        move |sender, _| {
-                            if let Some(wv8) = sender.and_then(|s| s.cast::<ICoreWebView2_8>().ok())
-                            {
-                                let mut playing = BOOL(0);
-                                wv8.IsDocumentPlayingAudio(&mut playing)?;
-                                post_engine(tab, EngineEvent::Audible(playing.as_bool()));
-                            }
-                            Ok(())
-                        },
-                    )),
-                    &mut token,
-                )?;
-            }
-
-            // Downloads: watched for the toolbar's download button, but left to WebView2's own list.
-            // Hiding that list (Handled = true) also hides SmartScreen's "keep this file?" prompt for
-            // an .exe and the like: such a download then never finishes and keeps its file name
-            // taken, so the next one is saved as "name (1)" even after the file is deleted.
-            // ICoreWebView2_4 (runtime 92).
-            if let Ok(wv4) = core.cast::<ICoreWebView2_4>() {
-                wv4.add_DownloadStarting(
-                    &DownloadStartingEventHandler::create(Box::new(move |_, args| {
-                        let Some(args) = args else { return Ok(()) };
-                        let download = args.DownloadOperation()?;
-                        let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
-                        let mut path = PWSTR::null();
-                        args.ResultFilePath(&mut path)?;
-                        debug!("download {id} starting: {}", take_pwstr(path));
-                        // Always running first: the app lets only a running download finish, which
-                        // is how it drops the repeats StateChanged sends.
-                        post(Event::Download {
-                            id,
-                            state: DownloadState::InProgress,
-                            path: String::new(),
-                        });
-                        let mut token = 0i64;
-                        download.add_StateChanged(
-                            &StateChangedEventHandler::create(Box::new(
-                                move |sender, _| match sender {
-                                    Some(download) => report_download(id, &download),
-                                    None => Ok(()),
-                                },
-                            )),
-                            &mut token,
-                        )?;
-                        // DownloadStarting can come when the file is nearly or fully done
-                        // (WebView2Feedback#2890), and then no StateChanged ever follows; read where
-                        // it stands now as well.
-                        report_download(id, &download)
-                    })),
-                    &mut token,
-                )?;
-            }
-
-            if let Some(blocklist) = blocklist {
-                install_blocker(core, env, tab, blocklist)?;
-            }
-
-            Ok(view)
         }
     }
 
-    /// Runs `script` at the start of every document this view loads from now on.
-    pub fn add_startup_script(&self, script: &str) {
-        unsafe {
-            let _ = self.core.AddScriptToExecuteOnDocumentCreated(
-                &HSTRING::from(script),
-                None::<&ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>,
-            );
+    pub fn apply_page_hooks(&self, css: Option<&str>) {
+        // OnAfterCreated runs before the first renderer has a JS context.
+        // Register with the committed document, including renderer swaps.
+        if let Some(host) = self.browser.host() {
+            for name in ["__tachyonUnsaved", "__tachyonAudible"] {
+                send_cdp(
+                    &host,
+                    &self.cdp,
+                    "Runtime.addBinding",
+                    serde_json::json!({ "name": name }),
+                    Some(Box::new(move |result| {
+                        if let Err(e) = result {
+                            log!("Could not watch page state ({name}): {e}");
+                        }
+                    })),
+                );
+            }
+        }
+        if let Some(frame) = self.browser.main_frame() {
+            frame.execute_java_script(Some(&CefString::from(RESIDENCY_SCRIPT)), None, 0);
+            if let Some(script) = css {
+                frame.execute_java_script(Some(&CefString::from(script)), None, 0);
+            }
         }
     }
 
     pub fn navigate(&self, url: &str) {
-        if let Err(e) = unsafe { self.core.Navigate(&HSTRING::from(url)) } {
-            // No URL in the log: it may be a private tab's.
-            log!("navigate failed: {}", hresult_message(&e));
+        if let Some(frame) = self.browser.main_frame() {
+            frame.load_url(Some(&CefString::from(url)));
+            arm_pump(Instant::now());
+        } else {
+            log!("Cannot navigate: CEF has no main frame");
         }
     }
 
     pub fn go_back(&self) {
-        unsafe {
-            let _ = self.core.GoBack();
-        }
+        self.browser.go_back();
     }
 
     pub fn go_forward(&self) {
-        unsafe {
-            let _ = self.core.GoForward();
-        }
+        self.browser.go_forward();
     }
 
     pub fn reload(&self) {
-        unsafe {
-            let _ = self.core.Reload();
-        }
+        self.browser.reload();
     }
 
     pub fn stop(&self) {
-        unsafe {
-            let _ = self.core.Stop();
-        }
+        self.browser.stop_load();
     }
 
-    pub fn set_bounds(&self, bounds: RECT) {
-        unsafe {
-            let _ = self.controller.SetBounds(bounds);
+    pub fn set_bounds(&self, bounds: Bounds) {
+        if self.bounds.replace(bounds) != bounds && self.visible.get() == Some(true) {
+            if let Some(host) = self.browser.host() {
+                win::position_child_window(host.window_handle(), bounds, true);
+            }
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
-        unsafe {
-            let _ = self.controller.SetIsVisible(visible);
+        if self.visible.replace(Some(visible)) != Some(visible) {
+            if let Some(host) = self.browser.host() {
+                win::position_child_window(host.window_handle(), self.bounds.get(), visible);
+            }
         }
     }
 
     /// Moves the page into another browser window, live: nothing reloads.
-    pub fn set_parent(&self, hwnd: HWND) -> windows::core::Result<()> {
-        unsafe { self.controller.SetParentWindow(hwnd) }
+    pub fn set_parent(&self, window: NativeWindow) -> Result<(), String> {
+        if self.cdp.borrow().parent == window {
+            return Ok(());
+        }
+        let host = self.host().ok_or("The Chromium view has already closed")?;
+        win::reparent_child(host.window_handle(), window)?;
+        self.cdp.borrow_mut().parent = window;
+        host.notify_move_or_resize_started();
+        Ok(())
     }
 
     pub fn focus(&self) {
-        unsafe {
-            let _ = self
-                .controller
-                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        if let Some(host) = self.browser.host() {
+            host.set_focus(1);
         }
     }
 
-    /// Freezes the page (must already be hidden). Falls back to the low memory target if the
-    /// page refuses to suspend (e.g. it plays audio).
     pub fn try_suspend(&self, tab: TabId) {
-        let Ok(wv3) = self.core.cast::<ICoreWebView2_3>() else {
+        let Some(host) = self.browser.host() else {
+            post_engine(tab, EngineEvent::SuspendFinished(false));
             return;
         };
-        let handler = TrySuspendCompletedHandler::create(Box::new(move |result, ok| {
-            post_engine(tab, EngineEvent::SuspendFinished(result.is_ok() && ok));
-            Ok(())
-        }));
-        unsafe {
-            if wv3.TrySuspend(&handler).is_err() {
-                post_engine(tab, EngineEvent::SuspendFinished(false));
-            }
-        }
+        send_cdp(
+            &host,
+            &self.cdp,
+            "Page.setWebLifecycleState",
+            serde_json::json!({ "state": "frozen" }),
+            Some(Box::new(move |result| {
+                if let Err(e) = &result {
+                    debug!("tab {tab}: freeze failed: {e}");
+                }
+                post_engine(tab, EngineEvent::SuspendFinished(result.is_ok()));
+            })),
+        );
     }
 
     pub fn resume(&self) {
-        if let Ok(wv3) = self.core.cast::<ICoreWebView2_3>() {
-            unsafe {
-                let _ = wv3.Resume();
-            }
+        if let Some(host) = self.browser.host() {
+            send_cdp(
+                &host,
+                &self.cdp,
+                "Page.setWebLifecycleState",
+                serde_json::json!({ "state": "active" }),
+                Some(Box::new(|result| {
+                    if let Err(e) = result {
+                        log!("CEF could not resume a page: {e}");
+                    }
+                })),
+            );
         }
     }
 
-    pub fn set_low_memory(&self, low: bool) {
-        if let Ok(wv19) = self.core.cast::<ICoreWebView2_19>() {
-            let level = if low {
-                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-            } else {
-                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-            };
-            unsafe {
-                let _ = wv19.SetMemoryUsageTargetLevel(level);
-            }
+    pub fn trim_memory(&self) {
+        if let Some(host) = self.browser.host() {
+            send_cdp(
+                &host,
+                &self.cdp,
+                // A forced purge destroys the execution context and all live state.
+                // Collect unreachable objects only, including after minimize.
+                "HeapProfiler.collectGarbage",
+                serde_json::json!({}),
+                None,
+            );
         }
     }
 
     pub fn zoom(&self) -> f64 {
-        let mut factor = 1.0;
-        unsafe {
-            let _ = self.controller.ZoomFactor(&mut factor);
-        }
-        factor
+        self.browser
+            .host()
+            .map_or(1.0, |h| zoom_level_to_factor(h.zoom_level()))
     }
 
     pub fn set_zoom(&self, factor: f64) {
-        unsafe {
-            let _ = self.controller.SetZoomFactor(factor);
+        if let Some(host) = self.browser.host() {
+            host.set_zoom_level(factor_to_zoom_level(factor));
         }
     }
 
     pub fn set_muted(&self, muted: bool) {
-        if let Ok(wv8) = self.core.cast::<ICoreWebView2_8>() {
-            unsafe {
-                let _ = wv8.SetIsMuted(muted);
-            }
+        if let Some(host) = self.browser.host() {
+            host.set_audio_muted(i32::from(muted));
         }
     }
 
-    /// Runs JavaScript in the page. The result is the script's value encoded as JSON
-    /// ("null" when it has none), matching WebView2's own ExecuteScript contract.
+    /// Evaluates JavaScript in the page via in-process CDP and returns its JSON-encoded value.
     pub fn execute_script(
         &self,
         script: &str,
         done: impl FnOnce(Result<String, String>) + 'static,
     ) {
-        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
-            done(match result {
-                Ok(()) => Ok(json),
-                Err(e) => Err(hresult_message(&e)),
-            });
-            Ok(())
-        }));
-        if let Err(e) = unsafe { self.core.ExecuteScript(&HSTRING::from(script), &handler) } {
-            log!("ExecuteScript failed: {}", hresult_message(&e));
-        }
-    }
-
-    /// Captures the page as a PNG.
-    pub fn capture_png(&self, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
-        let Some(stream) = (unsafe { windows::Win32::UI::Shell::SHCreateMemStream(None) }) else {
-            done(Err("Could not create image buffer".into()));
+        let Some(host) = self.browser.host() else {
+            done(Err("Browser host unavailable".into()));
             return;
         };
-        let for_read = stream.clone();
-        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
-            done(match result {
-                Ok(()) => {
-                    // Rewind before reading: CapturePreview leaves the stream at the end.
-                    unsafe {
-                        let _ =
-                            for_read.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None);
+        send_cdp(
+            &host,
+            &self.cdp,
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": script,
+                "returnByValue": true,
+            }),
+            Some(Box::new(move |res| {
+                done(res.and_then(|body| {
+                    let parsed: serde_json::Value = serde_json::from_str(&body)
+                        .map_err(|e| format!("Invalid CDP JSON: {e}"))?;
+                    if let Some(exc) = parsed.get("exceptionDetails") {
+                        let text = exc
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("JavaScript exception");
+                        return Err(text.to_string());
                     }
-                    Ok(read_stream(&for_read))
-                }
-                Err(e) => Err(hresult_message(&e)),
-            });
-            Ok(())
-        }));
-        let started = unsafe {
-            self.core.CapturePreview(
-                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-                &stream,
-                &handler,
-            )
-        };
-        if let Err(e) = started {
-            log!("CapturePreview failed: {}", hresult_message(&e));
-        }
-    }
-
-    /// Opens WebView2's own DevTools window (fallback when docked DevTools can't be built).
-    pub fn open_devtools_window(&self) {
-        unsafe {
-            let _ = self.core.OpenDevToolsWindow();
-        }
-    }
-
-    pub fn open_downloads(&self) -> bool {
-        match self.core.cast::<ICoreWebView2_9>() {
-            Ok(wv9) => unsafe { wv9.OpenDefaultDownloadDialog().is_ok() },
-            Err(_) => false,
-        }
-    }
-
-    /// Dark asks pages for their dark look (prefers-color-scheme); off leaves it to Windows. The
-    /// setting belongs to the tab's profile, which every normal tab shares.
-    pub fn set_dark(&self, dark: bool) {
-        let scheme = if dark {
-            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
-        } else {
-            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO
-        };
-        if let Ok(wv13) = self.core.cast::<ICoreWebView2_13>() {
-            unsafe {
-                if let Ok(profile) = wv13.Profile() {
-                    let _ = profile.SetPreferredColorScheme(scheme);
-                }
-            }
-        }
-    }
-
-    pub fn profile(&self) -> Option<ICoreWebView2Profile7> {
-        let wv13 = self.core.cast::<ICoreWebView2_13>().ok()?;
-        unsafe { wv13.Profile().ok()?.cast::<ICoreWebView2Profile7>().ok() }
-    }
-
-    pub fn remove_account_profile(&self, id: u64) -> Result<(), String> {
-        let profile = self
-            .profile()
-            .ok_or("Profile unavailable")?
-            .cast::<ICoreWebView2Profile8>()
-            .map_err(|e| hresult_message(&e))?;
-        unsafe {
-            let mut name = PWSTR::null();
-            profile
-                .ProfileName(&mut name)
-                .map_err(|e| hresult_message(&e))?;
-            if id == 0 || !take_pwstr(name).eq_ignore_ascii_case(&account_profile_name(id)) {
-                return Err("The active profile does not match this account".into());
-            }
-            profile.Delete().map_err(|e| hresult_message(&e))
-        }
-    }
-
-    /// Logs what the page reports about itself (see [`devtools::page_error`]) at debug level.
-    /// This only listens; [`WebView::set_page_log`] makes the page report.
-    pub fn watch_page_errors(&self, tab: TabId) {
-        for event in devtools::PAGE_ERROR_EVENTS {
-            let Ok(receiver) = (unsafe {
-                self.core
-                    .GetDevToolsProtocolEventReceiver(&HSTRING::from(event))
-            }) else {
-                continue;
-            };
-            let handler =
-                DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    let mut json = PWSTR::null();
-                    unsafe { args.ParameterObjectAsJson(&mut json)? };
-                    if let Some(line) = devtools::page_error(event, &take_pwstr(json)) {
-                        debug!("tab {tab}: page {line}");
-                    }
-                    Ok(())
+                    let val = parsed
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    Ok(val.to_string())
                 }));
-            let mut token = 0i64;
-            unsafe {
-                let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
-            }
-        }
-    }
-
-    /// Starts or stops the page's error reports. Off unless the log is at debug level: with the
-    /// Runtime domain on, every console call crosses to us and what it logged stays alive.
-    pub fn set_page_log(&self, on: bool) {
-        for domain in ["Runtime", "Log"] {
-            let method = format!("{domain}.{}", if on { "enable" } else { "disable" });
-            unsafe {
-                let _ = self.core.CallDevToolsProtocolMethod(
-                    &HSTRING::from(method),
-                    &HSTRING::from("{}"),
-                    None::<&ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>,
-                );
-            }
-        }
-    }
-
-    /// The main frame's id, the same kind of id [`renderer_frames`] reports. Needs ICoreWebView2_20.
-    pub fn frame_id(&self) -> Option<u32> {
-        let wv20 = self.core.cast::<ICoreWebView2_20>().ok()?;
-        let mut id = 0;
-        unsafe { wv20.FrameId(&mut id) }.ok()?;
-        Some(id)
-    }
-}
-
-/// One WebView2 process. For a renderer, `pages` holds the main-frame id of every page it runs a
-/// frame of: a cross-site iframe in a renderer of its own (ads, embeds, Polymarket's widgets)
-/// counts toward the page that embeds it, which is what goes when that page is discarded.
-pub struct EngineProcess {
-    pub pid: u32,
-    pub kind: &'static str,
-    pub pages: Vec<u32>,
-}
-
-/// Every WebView2 process but crashpad, for per-tab memory and the trace log's breakdown. Needs
-/// ICoreWebView2Environment13; older runtimes never call `done`.
-pub fn engine_processes(
-    env: &ICoreWebView2Environment,
-    done: impl FnOnce(Vec<EngineProcess>) + 'static,
-) {
-    let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
-        return;
-    };
-    let handler =
-        GetProcessExtendedInfosCompletedHandler::create(Box::new(move |result, infos| {
-            if let (Ok(()), Some(infos)) = (result, infos) {
-                done(unsafe { read_processes(&infos) });
-            }
-            Ok(())
-        }));
-    unsafe {
-        let _ = env13.GetProcessExtendedInfos(&handler);
-    }
-}
-
-unsafe fn read_processes(infos: &ICoreWebView2ProcessExtendedInfoCollection) -> Vec<EngineProcess> {
-    let mut out = Vec::new();
-    let mut count = 0;
-    let _ = infos.Count(&mut count);
-    for i in 0..count {
-        let Ok(info) = infos.GetValueAtIndex(i) else {
-            continue;
-        };
-        let Ok(process) = info.ProcessInfo() else {
-            continue;
-        };
-        let (mut kind, mut pid) = (COREWEBVIEW2_PROCESS_KIND::default(), 0);
-        if process.Kind(&mut kind).is_err() || process.ProcessId(&mut pid).is_err() {
-            continue;
-        }
-        let kind = match kind {
-            COREWEBVIEW2_PROCESS_KIND_BROWSER => "browser",
-            COREWEBVIEW2_PROCESS_KIND_RENDERER => "renderer",
-            COREWEBVIEW2_PROCESS_KIND_GPU => "gpu",
-            COREWEBVIEW2_PROCESS_KIND_UTILITY => "utility",
-            _ => "other",
-        };
-        let mut pages = Vec::new();
-        // Keep the collection alive while iterating: WebView2 154's iterator doesn't hold a
-        // reference to it, and iterating after dropping it crashed in EmbeddedBrowserWebView.dll.
-        let collection = if kind == "renderer" {
-            info.AssociatedFrameInfos().ok()
-        } else {
-            None
-        };
-        if let Some(iter) = collection.as_ref().and_then(|c| c.GetIterator().ok()) {
-            let mut has = BOOL(0);
-            while iter.HasCurrent(&mut has).is_ok() && has.as_bool() {
-                if let Some(page) = iter.GetCurrent().ok().and_then(|f| main_frame_id(f)) {
-                    if !pages.contains(&page) {
-                        pages.push(page);
-                    }
-                }
-                if iter.MoveNext(&mut has).is_err() {
-                    break;
-                }
-            }
-        }
-        out.push(EngineProcess {
-            pid: pid as u32,
-            kind,
-            pages,
-        });
-    }
-    out
-}
-
-/// The id of the main frame above `frame` (itself if it is one); None if a link has no id. The
-/// parents are a snapshot taken with the process list, so they agree with it.
-unsafe fn main_frame_id(frame: ICoreWebView2FrameInfo) -> Option<u32> {
-    let mut frame = frame.cast::<ICoreWebView2FrameInfo2>().ok()?;
-    // A depth cap, so a malformed chain can't spin the UI thread.
-    for _ in 0..32 {
-        match frame
-            .ParentFrameInfo()
-            .ok()
-            .and_then(|p| p.cast::<ICoreWebView2FrameInfo2>().ok())
-        {
-            Some(parent) => frame = parent,
-            None => break,
-        }
-    }
-    let mut id = 0;
-    (frame.FrameId(&mut id).is_ok() && id != 0).then_some(id)
-}
-
-/// Answers requests to blocked domains with an empty 403 instead of letting them out.
-fn install_blocker(
-    core: &ICoreWebView2,
-    env: &ICoreWebView2Environment,
-    tab: TabId,
-    blocklist: Rc<Blocklist>,
-) -> windows::core::Result<()> {
-    unsafe {
-        let wv22 = core.cast::<ICoreWebView2_22>().ok();
-        for pattern in blocklist.filter_patterns().iter().take(8000) {
-            let pattern = HSTRING::from(pattern.as_str());
-            match &wv22 {
-                // Also covers service workers, which the legacy filter misses.
-                Some(wv22) => wv22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                    &pattern,
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-                )?,
-                None => core.AddWebResourceRequestedFilter(
-                    &pattern,
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                )?,
-            }
-        }
-        let env = env.clone();
-        let mut token = 0i64;
-        core.add_WebResourceRequested(
-            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else { return Ok(()) };
-                let mut uri = PWSTR::null();
-                args.Request()?.Uri(&mut uri)?;
-                let uri = take_pwstr(uri);
-                // The filter patterns are a coarse wildcard match; confirm the host really is listed.
-                if blocklist.is_blocked_url(&uri) {
-                    let response = env.CreateWebResourceResponse(
-                        None::<&IStream>,
-                        403,
-                        &HSTRING::from("Blocked"),
-                        &HSTRING::new(),
-                    )?;
-                    args.SetResponse(&response)?;
-                    BLOCKED_REQUESTS.with(|c| c.set(c.get() + 1));
-                    // A site that half works often needs something the list blocks.
-                    debug!(
-                        "tab {tab}: blocked a request to {}",
-                        crate::url_input::host_of(&uri).unwrap_or_default()
-                    );
-                }
-                Ok(())
             })),
-            &mut token,
-        )?;
+        );
     }
-    Ok(())
+
+    /// Captures the page as a PNG via in-process CDP `Page.captureScreenshot`.
+    pub fn capture_png(&self, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+        let Some(host) = self.browser.host() else {
+            done(Err("Browser host unavailable".into()));
+            return;
+        };
+        send_cdp(
+            &host,
+            &self.cdp,
+            "Page.captureScreenshot",
+            serde_json::json!({ "format": "png" }),
+            Some(Box::new(move |res| {
+                done(res.and_then(|body| {
+                    let parsed: serde_json::Value = serde_json::from_str(&body)
+                        .map_err(|e| format!("Invalid CDP JSON: {e}"))?;
+                    let b64 = parsed
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "Screenshot response missing data".to_string())?;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| format!("Screenshot base64 decode failed: {e}"))
+                }));
+            })),
+        );
+    }
+
+    pub fn inspector_url(&self, port: u16, done: impl FnOnce(Result<String, String>) + 'static) {
+        let Some(host) = self.browser.host() else {
+            done(Err("Browser host unavailable".into()));
+            return;
+        };
+        send_cdp(
+            &host,
+            &self.cdp,
+            "Target.getTargetInfo",
+            serde_json::json!({}),
+            Some(Box::new(move |result| {
+                done(result.and_then(|body| {
+                    devtools::frontend_url(port, &body)
+                        .ok_or_else(|| "No inspectable page target".into())
+                }));
+            })),
+        );
+    }
+
+    /// Opens CEF's standalone DevTools window as fallback when docked DevTools isn't used.
+    pub fn open_devtools_window(&self) {
+        if let Some(host) = self.browser.host() {
+            let window_info = WindowInfo {
+                runtime_style: RuntimeStyle::ALLOY,
+                ..Default::default()
+            };
+            #[cfg(target_os = "windows")]
+            let window_info = window_info.set_as_popup(Default::default(), "Tachyon DevTools");
+            let settings = BrowserSettings::default();
+            host.show_dev_tools(Some(&window_info), None, Some(&settings), None);
+        }
+    }
+
+    /// Emulates `prefers-color-scheme: dark` (or clears the override when off).
+    pub fn set_dark(&self, dark: bool) {
+        if let Some(host) = self.browser.host() {
+            let features = if dark {
+                serde_json::json!([{ "name": "prefers-color-scheme", "value": "dark" }])
+            } else {
+                serde_json::json!([])
+            };
+            send_cdp(
+                &host,
+                &self.cdp,
+                "Emulation.setEmulatedMedia",
+                serde_json::json!({ "features": features }),
+                None,
+            );
+        }
+    }
+
+    pub fn set_page_log(&self, on: bool) {
+        self.cdp.borrow_mut().page_log = on;
+        if let Some(host) = self.browser.host() {
+            for domain in ["Runtime", "Log"] {
+                let method = format!("{domain}.{}", if on { "enable" } else { "disable" });
+                send_cdp(&host, &self.cdp, &method, serde_json::json!({}), None);
+            }
+        }
+    }
+
+    pub fn task_memory(&self, env: &CefEnvironment) -> Option<u64> {
+        let manager = env.tasks.as_ref()?;
+        let id = manager.task_id_for_browser_id(self.browser.identifier());
+        if id < 0 {
+            return None;
+        }
+        // cef-rs 158.1.1 passes a cloned output struct to get_task_info and
+        // discards it. Use the C API so the caller receives the footprint
+        // and can release the returned title on every sample.
+        let mut info: sys::cef_task_info_t = TaskInfo::default().into();
+        let raw = ImplTaskManager::get_raw(manager);
+        // SAFETY: the live manager owns this interface for the duration of
+        // this UI-thread call. TaskInfo::default sets the required ABI size.
+        let ok = unsafe {
+            let get = (*raw).get_task_info?;
+            let result = get(raw, id, &mut info);
+            sys::cef_string_utf16_clear(&mut info.title);
+            result != 0
+        };
+        (ok && info.memory > 0).then_some(info.memory as u64)
+    }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Extensions
+// Extensions (directory-backed unpacked Chrome extensions loaded via `--load-extension`)
 
 #[derive(Clone, Debug)]
 pub struct ExtensionInfo {
@@ -1277,121 +1629,140 @@ pub struct ExtensionInfo {
     pub enabled: bool,
 }
 
-fn extension_info(ext: &ICoreWebView2BrowserExtension) -> windows::core::Result<ExtensionInfo> {
-    let (mut id, mut name, mut enabled) = (PWSTR::null(), PWSTR::null(), BOOL(0));
-    unsafe {
-        ext.Id(&mut id)?;
-        ext.Name(&mut name)?;
-        ext.IsEnabled(&mut enabled)?;
-    }
-    Ok(ExtensionInfo {
-        id: take_pwstr(id),
-        name: take_pwstr(name),
-        enabled: enabled.as_bool(),
-    })
-}
-
-fn with_extension_list(
-    profile: &ICoreWebView2Profile7,
-    done: impl FnOnce(Result<Vec<ICoreWebView2BrowserExtension>, String>) + 'static,
-) {
-    let handler =
-        ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
-            let extensions = (|| -> windows::core::Result<Vec<ICoreWebView2BrowserExtension>> {
-                result?;
-                let mut out = Vec::new();
-                if let Some(list) = list {
-                    let mut count = 0u32;
-                    unsafe {
-                        list.Count(&mut count)?;
-                        for i in 0..count {
-                            out.push(list.GetValueAtIndex(i)?);
-                        }
-                    }
-                }
-                Ok(out)
-            })();
-            done(extensions.map_err(|e| hresult_message(&e)));
-            Ok(())
-        }));
-    if let Err(e) = unsafe { profile.GetBrowserExtensions(&handler) } {
-        log!("GetBrowserExtensions failed: {}", hresult_message(&e));
-    }
-}
-
-pub fn list_extensions(
-    profile: &ICoreWebView2Profile7,
-    done: impl FnOnce(Result<Vec<ExtensionInfo>, String>) + 'static,
-) {
-    with_extension_list(profile, move |result| {
-        done(result.map(|list| list.iter().filter_map(|e| extension_info(e).ok()).collect()));
-    });
-}
-
-/// Installs an unpacked extension folder; returns its id and name.
-pub fn add_extension(
-    profile: &ICoreWebView2Profile7,
-    folder: &Path,
-    done: impl FnOnce(Result<ExtensionInfo, String>) + 'static,
-) {
-    let handler =
-        ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, ext| {
-            done(match (result, ext) {
-                (Ok(()), Some(ext)) => extension_info(&ext).map_err(|e| hresult_message(&e)),
-                (Err(e), _) => Err(hresult_message(&e)),
-                (Ok(()), None) => Err("No extension returned".into()),
-            });
-            Ok(())
-        }));
-    let path = HSTRING::from(folder.as_os_str());
-    if let Err(e) = unsafe { profile.AddBrowserExtension(&path, &handler) } {
-        log!("AddBrowserExtension failed: {}", hresult_message(&e));
-    }
-}
-
 pub enum ExtensionChange {
     Enable(bool),
     Remove,
 }
 
+fn state_file(extensions_dir: &Path) -> PathBuf {
+    extensions_dir.join(".tachyon-extensions.json")
+}
+
+fn load_enabled_set(dir: &Path) -> Result<HashMap<String, bool>, String> {
+    match std::fs::read(state_file(dir)) {
+        Ok(data) => {
+            serde_json::from_slice(&data).map_err(|e| format!("Invalid extension settings: {e}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(format!("Cannot read extension settings: {e}")),
+    }
+}
+
+/// The directory name is the stable key, even when the manifest is nested
+/// in a versioned subdirectory. Reading the list never changes a user's switches.
+fn extension_folders(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
+    let enabled = load_enabled_set(dir)?;
+    let mut folders = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Some(path) = crx::manifest_dir(&entry.path()) {
+            let on = enabled.get(&id).copied().unwrap_or(true);
+            folders.push((id, path, on));
+        }
+    }
+    folders.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(folders)
+}
+
+fn enabled_extension_paths(dir: &Path) -> Vec<PathBuf> {
+    match extension_folders(dir) {
+        Ok(entries) => entries
+            .into_iter()
+            .filter(|item| item.2)
+            .map(|item| item.1)
+            .collect(),
+        Err(e) => {
+            log!("Starting without extensions: {e}");
+            Vec::new()
+        }
+    }
+}
+
+pub fn list_extensions(
+    dir: &Path,
+    done: impl FnOnce(Result<Vec<ExtensionInfo>, String>) + 'static,
+) {
+    done(extension_folders(dir).map(|entries| {
+        let mut list: Vec<_> = entries
+            .into_iter()
+            .map(|(id, path, enabled)| {
+                let name = crx::manifest_name(&path).unwrap_or_else(|| id.clone());
+                ExtensionInfo { id, name, enabled }
+            })
+            .collect();
+        list.sort_by_cached_key(|a| a.name.to_lowercase());
+        list
+    }));
+}
+
 pub fn change_extension(
-    profile: &ICoreWebView2Profile7,
+    dir: &Path,
     id: String,
     change: ExtensionChange,
     done: impl FnOnce(Result<(), String>) + 'static,
 ) {
-    with_extension_list(profile, move |result| {
-        let ext = match result {
-            Ok(list) => list
-                .into_iter()
-                .find(|e| extension_info(e).is_ok_and(|i| i.id == id)),
-            Err(e) => return done(Err(e)),
-        };
-        let Some(ext) = ext else {
-            return done(Err("Extension not found".into()));
-        };
-        let outcome = unsafe {
-            match change {
-                ExtensionChange::Enable(enabled) => {
-                    let handler =
-                        BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
-                            done(result.map_err(|e| hresult_message(&e)));
-                            Ok(())
-                        }));
-                    ext.Enable(enabled, &handler)
-                }
-                ExtensionChange::Remove => {
-                    let handler =
-                        BrowserExtensionRemoveCompletedHandler::create(Box::new(move |result| {
-                            done(result.map_err(|e| hresult_message(&e)));
-                            Ok(())
-                        }));
-                    ext.Remove(&handler)
-                }
-            }
-        };
-        if let Err(e) = outcome {
-            log!("extension change failed: {}", hresult_message(&e));
+    done(update_extension(dir, id, change));
+}
+
+fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Result<(), String> {
+    if !extension_folders(dir)?.iter().any(|entry| entry.0 == id) {
+        return Err("Unknown extension folder".into());
+    }
+    let mut map = load_enabled_set(dir)?;
+    match change {
+        ExtensionChange::Enable(enabled) => {
+            map.insert(id, enabled);
         }
-    });
+        ExtensionChange::Remove => {
+            std::fs::remove_dir_all(dir.join(&id))
+                .map_err(|e| format!("Could not remove extension folder: {e}"))?;
+            map.remove(&id);
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
+    crate::paths::write_atomic(&state_file(dir), &bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reloading_nested_extensions_preserves_disabled_state() {
+        let root = crate::import::test_dir("extension-folders");
+        let nested = root.join("example/1.0");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("manifest.json"), r#"{"name":"Sample"}"#).unwrap();
+        assert_eq!(enabled_extension_paths(&root), [nested]);
+        update_extension(&root, "example".into(), ExtensionChange::Enable(false)).unwrap();
+        list_extensions(&root, |result| {
+            let items = result.unwrap();
+            assert_eq!(items[0].id, "example");
+            assert!(!items[0].enabled);
+        });
+        assert!(enabled_extension_paths(&root).is_empty());
+        assert!(update_extension(&root, "../".into(), ExtensionChange::Remove).is_err());
+    }
+
+    #[test]
+    fn invalid_extension_settings_fail_closed() {
+        let root = crate::import::test_dir("bad-extension-settings");
+        std::fs::write(state_file(&root), b"invalid").unwrap();
+        assert!(extension_folders(&root).is_err());
+    }
+
+    #[test]
+    fn zoom_factor_round_trips() {
+        for f in [0.5, 0.75, 1.0, 1.2, 1.5, 2.0] {
+            let level = factor_to_zoom_level(f);
+            let back = zoom_level_to_factor(level);
+            assert!((back - f).abs() < 1e-9, "round trip failed for {f}: {back}");
+        }
+    }
 }

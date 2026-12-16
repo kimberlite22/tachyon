@@ -19,7 +19,7 @@ pub struct Config {
     pub search_url: String,
     /// Maximum number of tabs that keep a WebView (running or frozen), including the current tab.
     pub max_live_tabs: usize,
-    /// A background tab is frozen (TrySuspend) after this many seconds.
+    /// A background tab is frozen after this many seconds.
     pub suspend_after_secs: u64,
     /// Unload (discard) background tabs that sit unused for `unload_after_mins`. They keep their
     /// place in the tab strip and reload when opened.
@@ -34,7 +34,7 @@ pub struct Config {
     pub discard_grace_mins: u64,
     /// Block requests to known ad / tracker domains.
     pub adblock: bool,
-    /// Use software rendering for the browser UI and pass `--disable-gpu` to WebView2.
+    /// Use software rendering for the browser UI and pass `--disable-gpu` to CEF.
     /// Needs a restart.
     pub disable_gpu: bool,
     /// Which side of the page DevTools dock on.
@@ -47,7 +47,7 @@ pub struct Config {
     pub mcp_host: String,
     /// Port for the MCP endpoint; 0 picks a free one.
     pub mcp_port: u16,
-    /// Remote debugging (CDP) port for WebView2 (e.g. 9222, or 0 for automatic). Needs a restart.
+    /// Remote debugging (CDP) port for CEF (e.g. 9222, or 0 for automatic). Needs a restart.
     pub cdp_port: u16,
     /// Reopen the tabs from last time (as discarded tabs, so they cost no memory until opened).
     pub restore_session: bool,
@@ -61,7 +61,7 @@ pub struct Config {
     pub home_animation: bool,
     /// Dark browser UI, and pages that have a dark look are asked for it.
     pub dark_mode: bool,
-    /// Extra Chromium command-line switches for WebView2. Needs a restart.
+    /// Extra Chromium command-line switches for CEF. Needs a restart.
     pub extra_browser_args: String,
     /// How much goes into tachyon.log: "info", "debug" or "trace".
     pub log_level: String,
@@ -90,12 +90,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             search_url: "https://www.google.com/search?q={}".into(),
-            max_live_tabs: 8,
-            suspend_after_secs: 60,
+            max_live_tabs: 3,
+            suspend_after_secs: 15,
             unload_idle_tabs: true,
             unload_after_mins: 5,
-            memory_budget_mb: 1200,
-            discard_grace_mins: 5,
+            memory_budget_mb: 600,
+            discard_grace_mins: 1,
             adblock: true,
             disable_gpu: false,
             devtools_dock: DevtoolsDock::Bottom,
@@ -157,21 +157,34 @@ impl Config {
         self
     }
 
-    /// Command line switches handed to the WebView2 browser process.
+    /// Stripped, low-RAM Chromium/CEF command-line switches.
     pub fn browser_args(&self) -> String {
-        // Strip Edge mini-menus, sidebar/shopping/collections bloat, and background telemetry/sync.
+        let renderer_cap = self.max_live_tabs.clamp(2, 8);
+        // Avoid retaining whole prior pages or starting unused Chromium services.
         let mut args = vec![
-            "--disable-features=msWebOOUI,msPdfOOUI,msEdgeSidebarV2,msHubApps,msUndersideButton,msEdgeShoppingAssistant,msEdgeCollections,Translate".to_string(),
+            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess".to_string(),
             "--disable-background-networking".into(),
-            "--disable-component-update".into(),
             "--disable-domain-reliability".into(),
             "--disable-sync".into(),
+            "--disable-default-apps".into(),
+            "--disable-breakpad".into(),
+            "--disable-crash-reporter".into(),
+            "--disable-speech-api".into(),
+            "--disable-notifications".into(),
+            "--disable-print-preview".into(),
+            "--disable-pings".into(),
             "--metrics-recording-only".into(),
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
+            // Aggressive RAM savings: share renderers per site, limit process count and caches, and favor smaller V8 heaps.
+            "--process-per-site".into(),
+            format!("--renderer-process-limit={renderer_cap}"),
+            "--js-flags=--optimize-for-size".into(),
+            "--disk-cache-size=104857600".into(),
+            "--media-cache-size=33554432".into(),
         ];
         if self.disable_gpu {
-            args.push("--disable-gpu --enable-unsafe-swiftshader".into());
+            args.push("--disable-gpu".into());
         } else {
             args.push("--enable-gpu-rasterization".into());
             args.push("--enable-zero-copy".into());
@@ -181,5 +194,35 @@ impl Config {
             args.push(extra.to_string());
         }
         args.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_args_include_low_ram_and_stripped_flags() {
+        let cfg = Config::default();
+        let args = cfg.browser_args();
+        assert!(args.contains("--process-per-site"));
+        assert!(args.contains("--renderer-process-limit=3"));
+        assert!(args.contains("--disable-background-networking"));
+        assert!(args.contains("BackForwardCache"));
+        assert!(args.contains("--js-flags=--optimize-for-size"));
+        assert!(!args.contains("--no-sandbox"));
+        assert!(!args.contains("remote-allow-origins=*"));
+        assert!(!args.contains("disable-client-side-phishing-detection"));
+    }
+
+    #[test]
+    fn keeps_existing_limits_and_gpu_preference() {
+        let config: Config =
+            toml::from_str("max_live_tabs = 6\nmemory_budget_mb = 900\ndisable_gpu = true\n")
+                .unwrap();
+        assert_eq!(config.memory_budget_mb, 900);
+        assert!(config.browser_args().contains("--renderer-process-limit=6"));
+        assert!(config.browser_args().contains("--disable-gpu"));
+        assert!(!config.browser_args().contains("--enable-gpu-rasterization"));
     }
 }

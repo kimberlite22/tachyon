@@ -2,7 +2,7 @@
 //!
 //! Editing `theme.toml` and pressing Reload in Settings (or Ctrl+Alt+R) applies every color
 //! and bar height immediately with zero restart. `user.css` is injected into every web page loaded
-//! in WebView2.
+//! in Chromium.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -200,12 +200,12 @@ pub fn load_user_css_script(path: &Path) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    // Skip comment-only starter file so we don't inject empty style tags.
-    let has_rule = trimmed.lines().any(|l| {
-        let t = l.trim();
-        !t.is_empty() && !t.starts_with("/*") && !t.starts_with('*') && !t.starts_with("*/")
-    });
-    if !has_rule {
+    // A universal selector is a real rule. Skip only a comment-only file.
+    if trimmed
+        .strip_prefix("/*")
+        .and_then(|s| s.split_once("*/"))
+        .is_some_and(|(_, rest)| rest.trim().is_empty())
+    {
         return None;
     }
     let json_css = serde_json::to_string(&css).ok()?;
@@ -213,7 +213,7 @@ pub fn load_user_css_script(path: &Path) -> Option<String> {
         "(() => {{\
             const css = {json_css};\
             const apply = () => {{\
-                if (document.getElementById('tachyon-user-css')) return;\
+                const old = document.getElementById('tachyon-user-css'); if (old) {{ if (old.textContent !== css) old.textContent = css; return; }}\
                 const s = document.createElement('style');\
                 s.id = 'tachyon-user-css';\
                 s.textContent = css;\

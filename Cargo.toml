@@ -2,9 +2,20 @@
 name = "tachyon"
 version = "0.1.0"
 edition = "2021"
-description = "Tachyon: fast, lightweight, customizable Rust browser shell for Windows (Slint + WebView2)"
+description = "Tachyon: fast, lightweight, customizable cross-platform Rust browser (Slint + stripped CEF)"
 license = "GPL-3.0-only"
 publish = false
+
+[features]
+mac-helper = []
+
+[[bin]]
+name = "tachyon-helper"
+path = "src/mac_helper.rs"
+required-features = ["mac-helper"]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -18,25 +29,27 @@ base64 = "0.22"
 getrandom = "0.2"
 # A Chrome Web Store .crx is a small header followed by a plain zip.
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-
-[target.'cfg(windows)'.dependencies]
+# Windowed Alloy. The Windows bootstrap loads tachyon.dll and supplies the sandbox.
+cef = { version = "=158.1.1", default-features = false, features = ["sandbox"] }
 slint = { version = "1.18", default-features = false, features = [
     "std",
     "compat-1-2",
     "backend-winit",
-    "renderer-femtovg-wgpu",
-    "unstable-wgpu-30",
     "renderer-software",
     "raw-window-handle-06",
-    # For the window attributes hook, the one way to create a window owned by another (win.rs).
+    # For the window attributes hook (owned dialogs on Windows).
     "unstable-winit-030",
 ] }
+raw-window-handle = "0.6"
+png = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+# Share the Windows shell's Direct3D device without pulling it into Unix builds.
+slint = { version = "1.18", default-features = false, features = ["renderer-femtovg-wgpu", "unstable-wgpu-30"] }
 bytemuck = "1"
 spin_on = "0.1"
-raw-window-handle = "0.6"
-webview2-com = "0.39"
-windows-core = "0.62"
-png = "0.17"
+sha2 = "0.10"
+tempfile = "3"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -58,11 +71,16 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Reads the bundled UI font in a test (theme.rs). Slint already builds this version.
 ttf-parser = "0.25"
 
 [build-dependencies]
+pkg-config = "0.3"
+cc = "1"
 slint-build = "1.18"
 embed-resource = "3"
 

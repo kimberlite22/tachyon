@@ -1,13 +1,6 @@
-//! Tachyon's *own* WebView2 password store: encrypting imported passwords into it, and
-//! decrypting its entries for the passwords page.
-//!
-//! WebView2 stores each saved password in its "Login Data" SQLite file, with the value encoded
-//! in Chromium's `os_crypt` format: `v10` + 12-byte nonce + AES-256-GCM ciphertext. The AES key
-//! lives DPAPI-protected in WebView2's own `Local State`.
-//!
-//! This module only ever reads Tachyon's own WebView2 key, and only ever encrypts into or
-//! decrypts from Tachyon's own store. It does not read any other browser's credentials — imported passwords come from a CSV
-//! the user exported themselves (see `csv.rs`).
+//! Windows compatibility with Tachyon's own Chromium v10 login format.
+//! Unsupported formats and unavailable profile keys are left untouched.
+//! Only credentials exported by the user as CSV are considered for import.
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -18,7 +11,7 @@ use super::Unprotect;
 
 pub type Key = [u8; 32];
 
-/// Reads and unwraps the AES key from Tachyon's own WebView2 `Local State` file.
+/// Reads and unwraps the AES key from Tachyon's own Chromium `Local State` file.
 pub fn key_from_local_state(local_state: &Path, unprotect: Unprotect) -> Option<Key> {
     let text = std::fs::read_to_string(local_state).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -30,7 +23,7 @@ pub fn key_from_local_state(local_state: &Path, unprotect: Unprotect) -> Option<
     unprotect(blob)?.try_into().ok()
 }
 
-/// Encodes a password the way WebView2 expects (`v10` + nonce + AES-GCM) so it autofills.
+/// Encodes a password the way Chromium expects (`v10` + nonce + AES-GCM) so it autofills.
 pub fn encrypt_v10(key: &Key, plaintext: &[u8]) -> Option<Vec<u8>> {
     let mut nonce = [0u8; 12];
     getrandom::getrandom(&mut nonce).ok()?;
@@ -44,7 +37,7 @@ pub fn encrypt_v10(key: &Key, plaintext: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decodes a WebView2 password value; `None` when it is not `v10`/`v11` or the key does not fit.
+/// Decodes a Chromium password value; `None` when it is not `v10`/`v11` or the key does not fit.
 pub fn decrypt_v10(key: &Key, value: &[u8]) -> Option<Vec<u8>> {
     let rest = value
         .strip_prefix(b"v10")
@@ -76,7 +69,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_own_webview2_key() {
+    fn reads_own_chromium_key() {
         let dir = super::super::test_dir("localstate");
         let path = dir.join("Local State");
         let mut blob = b"DPAPI".to_vec();

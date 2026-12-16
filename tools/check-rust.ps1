@@ -77,7 +77,7 @@ function Invoke-CargoStep {
     $code = $proc.ExitCode
     $status = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
     $color = if ($code -eq 0) { 'Green' } else { 'Red' }
-    $secs = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.1}s', $sw.Elapsed.TotalSeconds)
+    $secs = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:F1}s', $sw.Elapsed.TotalSeconds)
     Write-Host "$Name $status ($secs)" -ForegroundColor $color
     return $code
 }

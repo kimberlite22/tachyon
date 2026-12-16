@@ -16,6 +16,7 @@ powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -RunId 1234567890
 param(
     [string]$Ref = 'main',
     [string]$RunId = '',
+    [switch]$Desktop,
     [switch]$NoWait
 )
 
@@ -64,18 +65,9 @@ function Receive-CloudBuild([string]$Id) {
         exit 1
     }
 
-    $sumFile = Get-ChildItem -LiteralPath $outDir -Recurse -Filter 'SHA256SUMS.txt' | Select-Object -First 1
-    if ($sumFile) {
-        $expected = (([IO.File]::ReadAllText($sumFile.FullName)).Trim() -split '\s+')[0].ToLowerInvariant()
-        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash.ToLowerInvariant()
-        if ($expected -ne $actual) {
-            Write-Host "SHA-256 mismatch! expected=$expected actual=$actual" -ForegroundColor Red
-            exit 1
-        }
-    }
-
-    $mb = $exe.Length / 1MB
-    Write-Host ("Cloud release build ready: {0} ({1:N2} MB, SHA-256 verified)" -f $exe.FullName, $mb) -ForegroundColor Green
+    & (Join-Path $PSScriptRoot 'verify-bundle.ps1') -Directory $exe.DirectoryName
+    $mb = ((Get-ChildItem -LiteralPath $exe.DirectoryName -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+    Write-Host ("Cloud release ready: {0} ({1:N1} MiB including Chromium)" -f $exe.FullName, $mb) -ForegroundColor Green
     exit 0
 }
 
@@ -84,7 +76,9 @@ if ($RunId) {
 }
 
 $runKey = "build-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-" + ([Guid]::NewGuid().ToString('N').Substring(0, 6))
-& gh workflow run $workflow --repo $repo --ref $Ref -f "run_key=$runKey"
+$dispatch = @('workflow', 'run', $workflow, '--repo', $repo, '--ref', $Ref, '-f', "run_key=$runKey")
+if ($Desktop) { $dispatch += @('-f', 'desktop=true') }
+& gh @dispatch
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Failed to dispatch $workflow on ref $Ref." -ForegroundColor Red
     exit 1

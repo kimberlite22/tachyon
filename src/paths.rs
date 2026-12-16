@@ -16,7 +16,14 @@ pub struct Paths {
 impl Paths {
     pub fn detect() -> Self {
         let root = data_root();
-        let _ = std::fs::create_dir_all(&root);
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        let _ = builder.create(&root);
         let paths = Self { root };
         let _ = std::fs::create_dir_all(paths.extensions_dir());
         paths
@@ -60,9 +67,9 @@ impl Paths {
     pub fn extensions_dir(&self) -> PathBuf {
         self.root.join("extensions")
     }
-    /// WebView2 user data folder (cookies, cache, saved passwords).
+    /// CEF user data / root cache folder (cookies, cache, saved passwords, DevToolsActivePort).
     pub fn webview_data(&self) -> PathBuf {
-        self.root.join("webview2")
+        self.root.join("cef")
     }
 }
 
@@ -79,8 +86,28 @@ fn data_root() -> PathBuf {
             return data;
         }
     }
+    #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(local).join("Tachyon");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("Tachyon");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("tachyon");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("tachyon");
+        }
     }
     PathBuf::from("TachyonData")
 }
@@ -88,6 +115,19 @@ fn data_root() -> PathBuf {
 /// Writes `contents` to `path` via a temp file + rename so a crash never leaves a half-written file.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
+    #[cfg(unix)]
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(contents)?;
+    }
+    #[cfg(windows)]
     std::fs::write(&tmp, contents)?;
     std::fs::rename(&tmp, path)
 }

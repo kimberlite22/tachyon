@@ -10,20 +10,28 @@ thread_local! {
 }
 
 struct Drag {
-    source: HWND,
+    source: NativeWindow,
+    #[cfg(unix)]
+    source_ui: slint::Weak<AppWindow>,
+    // The native hit test needs contiguous handles on each pointer update.
+    #[cfg(unix)]
+    target_windows: Vec<NativeWindow>,
     tab: TabId,
     data: TabData,
-    targets: Vec<(HWND, slint::Weak<AppWindow>)>,
-    preview: Option<(HWND, usize)>,
+    targets: Vec<(NativeWindow, slint::Weak<AppWindow>)>,
+    preview: Option<(NativeWindow, usize)>,
 }
 
 impl Drag {
-    fn target(&self) -> Option<(HWND, usize)> {
+    fn target(&self) -> Option<(NativeWindow, usize)> {
         if self.targets.is_empty() {
             return None;
         }
         let pt = win::cursor_pos();
+        #[cfg(windows)]
         let hwnd = win::window_below(pt, self.source)?;
+        #[cfg(unix)]
+        let hwnd = win::our_window_at(pt, self.source, &self.target_windows)?;
         let ui = self.window(hwnd)?;
         let ((left, top), _) = win::client_origin_and_width(hwnd);
         let scale = ui.window().scale_factor();
@@ -35,11 +43,11 @@ impl Drag {
         Some((hwnd, usize::try_from(at).ok()?))
     }
 
-    fn window(&self, hwnd: HWND) -> Option<AppWindow> {
+    fn window(&self, hwnd: NativeWindow) -> Option<AppWindow> {
         self.targets.iter().find(|(h, _)| *h == hwnd)?.1.upgrade()
     }
 
-    fn show(&mut self, next: Option<(HWND, usize)>) {
+    fn show(&mut self, next: Option<(NativeWindow, usize)>) {
         if self.preview == next {
             return;
         }
@@ -62,8 +70,15 @@ impl Drag {
             }
         }
         if old.is_some() != self.preview.is_some() {
+            #[cfg(windows)]
             if let Err(e) = win::cloak_drag(self.source, self.preview.is_some()) {
                 log!("cannot change window visibility during tab drag: {e}");
+            }
+            // On Unix we track the pointer independently of the original window.
+            #[cfg(unix)]
+            if let Some(ui) = self.source_ui.upgrade() {
+                ui.window()
+                    .with_winit_window(|w| w.set_visible(self.preview.is_none()));
             }
         }
     }
@@ -81,7 +96,7 @@ impl Drop for Drag {
     }
 }
 
-pub(crate) fn moving(hwnd: HWND) {
+pub(crate) fn moving(hwnd: NativeWindow) {
     DRAG.with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return;
@@ -92,18 +107,42 @@ pub(crate) fn moving(hwnd: HWND) {
     });
 }
 
-fn take(hwnd: HWND) -> Option<Drag> {
+// X11 and Cocoa need the original button-down event for native dragging.
+// A newly detached window only exists later, so track it through release.
+#[cfg(unix)]
+fn follow(source: NativeWindow, offset: (i32, i32)) {
+    if !win::primary_button_down() {
+        ended(source);
+        return;
+    }
+    let ui = DRAG.with(|state| {
+        let state = state.borrow();
+        state
+            .as_ref()
+            .filter(|d| d.source == source)?
+            .source_ui
+            .upgrade()
+    });
+    let Some(ui) = ui else { return };
+    let (x, y) = win::cursor_pos();
+    ui.window()
+        .set_position(slint::PhysicalPosition::new(x - offset.0, y - offset.1));
+    moving(source);
+    slint::Timer::single_shot(Duration::from_millis(16), move || follow(source, offset));
+}
+
+fn take(hwnd: NativeWindow) -> Option<Drag> {
     DRAG.with(|cell| {
         let mut state = cell.try_borrow_mut().ok()?;
         state.take_if(|d| d.source == hwnd)
     })
 }
 
-pub(crate) fn cancel(hwnd: HWND) {
+pub(crate) fn cancel(hwnd: NativeWindow) {
     drop(take(hwnd));
 }
 
-pub(crate) fn ended(hwnd: HWND) {
+pub(crate) fn ended(hwnd: NativeWindow) {
     if let Some(drag) = take(hwnd) {
         // Escape or losing capture can end a move before the release.
         if !win::primary_button_down() {
@@ -123,6 +162,10 @@ impl App {
         };
         let drag = Drag {
             source,
+            #[cfg(unix)]
+            source_ui: self.ui.as_weak(),
+            #[cfg(unix)]
+            target_windows: self.parked.iter().filter_map(|s| s.hwnd).collect(),
             tab: tab.id,
             data,
             targets: self
@@ -133,19 +176,28 @@ impl App {
             preview: None,
         };
         if !win::primary_button_down() {
-            // A fast drop can beat creation of the torn-off HWND.
+            // A fast drop can beat creation of the torn-off window.
             drag.commit();
             return;
         }
         DRAG.replace(Some(drag));
-        let started = self.ui.window().with_winit_window(|w| w.drag_window());
-        if !matches!(started, Some(Ok(()))) {
-            cancel(source);
-            log!("cannot start tab drag: {started:?}");
+        #[cfg(windows)]
+        {
+            let started = self.ui.window().with_winit_window(|w| w.drag_window());
+            if !matches!(started, Some(Ok(()))) {
+                cancel(source);
+                log!("cannot start tab drag: {started:?}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            let (x, y) = win::cursor_pos();
+            let origin = self.ui.window().position();
+            follow(source, (x - origin.x, y - origin.y));
         }
     }
 
-    pub(super) fn drop_tab(&mut self, tab: TabId, hwnd: HWND, at: usize) {
+    pub(super) fn drop_tab(&mut self, tab: TabId, hwnd: NativeWindow, at: usize) {
         let [held] = self.tabs.as_slice() else { return };
         let Some(target) = self.parked.iter().find(|s| s.hwnd == Some(hwnd)) else {
             return;

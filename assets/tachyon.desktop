@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tachyon
+GenericName=Web Browser
+Exec=/usr/bin/tachyon %u
+Icon=tachyon
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;

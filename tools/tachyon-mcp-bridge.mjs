@@ -1,4 +1,4 @@
-// MCP stdio launcher for Tachyon: bridges chrome-devtools-mcp to Tachyon's native WebView2 CDP
+// MCP stdio launcher for Tachyon: bridges chrome-devtools-mcp to Tachyon's native CEF CDP
 // port while routing new_page and close_all_pages through Tachyon's local HTTP API so every
 // agent-opened tab appears visibly in the background with Tachyon's native purple AGENT badge.
 import { spawn } from 'node:child_process';
@@ -6,9 +6,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const LOCAL_APP = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-const TACHYON_DATA = process.env.TACHYON_DATA || path.join(LOCAL_APP, 'Tachyon');
-const TACHYON_EXE = process.env.TACHYON_EXE || path.join(TACHYON_DATA, 'bin', 'tachyon.exe');
+const defaultData = process.platform === 'win32'
+  ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Tachyon')
+  : process.platform === 'darwin'
+    ? path.join(os.homedir(), 'Library', 'Application Support', 'Tachyon')
+    : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'tachyon');
+const TACHYON_DATA = process.env.TACHYON_DATA || defaultData;
+const TACHYON_EXE = process.env.TACHYON_EXE || (process.platform === 'win32'
+  ? path.join(TACHYON_DATA, 'bin', 'tachyon.exe')
+  : process.platform === 'darwin' ? '/Applications/Tachyon.app/Contents/MacOS/Tachyon' : 'tachyon');
 const MCP_BIN =
   process.env.CHROME_DEVTOOLS_MCP ||
   path.join(process.env.APPDATA || '', 'npm', 'node_modules', 'chrome-devtools-mcp', 'out', 'Default', 'gen', 'src', 'bin', 'chrome-devtools-mcp.js');
@@ -42,18 +48,13 @@ function readCdpPort() {
     const port = Number(txt);
     if (port > 0 && port <= 65535) return port;
   } catch {}
-  try {
-    const raw = fs.readFileSync(path.join(TACHYON_DATA, 'webview2', 'EBWebView', 'DevToolsActivePort'), 'utf8');
-    const port = Number(raw.split(/\r?\n/)[0]?.trim());
-    if (port > 0 && port <= 65535) return port;
-  } catch {}
   return 9222;
 }
 
 async function tachyonHealth(origin) {
   try {
     const r = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(1000) });
-    return r.ok;
+    return r.ok && (await r.json()).browser === 'tachyon';
   } catch {
     return false;
   }
@@ -70,30 +71,35 @@ async function cdpReady(port) {
 
 async function ensureTachyon() {
   let ep = readTachyonEndpoint();
-  if (ep && (await tachyonHealth(ep.origin))) {
-    const port = readCdpPort();
-    return { ...ep, cdpPort: port };
+  if (!ep || !(await tachyonHealth(ep.origin))) {
+    if (path.isAbsolute(TACHYON_EXE) && !fs.existsSync(TACHYON_EXE)) {
+      throw new Error("Tachyon executable not found at " + TACHYON_EXE);
+    }
+    const windows = process.platform === 'win32';
+    const browser = spawn(windows ? 'explorer.exe' : TACHYON_EXE, windows ? [TACHYON_EXE] : [], {
+      windowsHide: true, detached: true, stdio: 'ignore',
+    });
+    browser.on('error', (err) => warn('Could not launch Tachyon: ' + err.message));
+    browser.unref();
   }
-  if (!fs.existsSync(TACHYON_EXE)) {
-    throw new Error(`Tachyon executable not found at ${TACHYON_EXE}`);
-  }
-  warn('Tachyon is not running; launching at standard user integrity via explorer.exe');
-  spawn('explorer.exe', [TACHYON_EXE], {
-    windowsHide: true,
-    detached: true,
-    stdio: 'ignore',
-  }).unref();
 
+  // An empty Tachyon window runs without Chromium. Ask the authenticated API
+  // to start it before connecting, including when a different port was selected.
   const until = Date.now() + 20_000;
   while (Date.now() < until) {
-    await new Promise((r) => setTimeout(r, 250));
     ep = readTachyonEndpoint();
-    if (ep && (await tachyonHealth(ep.origin))) {
-      const port = readCdpPort();
-      if (await cdpReady(port)) {
-        return { ...ep, cdpPort: port };
-      }
+    if (ep) {
+      try {
+        const response = await fetch(ep.origin + '/api/' + ep.token + '/cdp', {
+          signal: AbortSignal.timeout(3000),
+        });
+        const { cdp_port: port } = await response.json();
+        if (Number.isInteger(port) && port > 0 && await cdpReady(port)) {
+          return { ...ep, cdpPort: port };
+        }
+      } catch { /* The process may still be starting. */ }
     }
+    await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error('Timed out waiting for Tachyon MCP/CDP to become ready.');
 }
@@ -110,7 +116,7 @@ async function openAgentTab(url, background) {
   if (!r.ok || body.error) {
     throw new Error(body.error || `status ${r.status}`);
   }
-  // Wait briefly for WebView2 to expose the new page target over CDP.
+  // Wait briefly for CEF to expose the new page target over CDP.
   const until = Date.now() + 4000;
   while (Date.now() < until) {
     try {
@@ -170,15 +176,25 @@ function lines(stream, onLine) {
   });
 }
 
-async function ensureChild() {
-  if (child && !child.killed) return child;
-  const info = await ensureTachyon();
-  const cdpUrl = `http://127.0.0.1:${info.cdpPort}`;
+let childPort;
+let initialize;
+let initialized;
+
+// Initialize the protocol immediately, then switch to the actual debug port if
+// a later browser launch selected a different one. Handshakes never start CEF.
+function startChild(port) {
+  const previous = child;
+  childPort = port;
+  const cdpUrl = 'http://127.0.0.1:' + port;
   child = spawn(process.execPath, [MCP_BIN, '--browserUrl', cdpUrl, '--no-usage-statistics', '--no-performance-crux'], {
     stdio: ['pipe', 'pipe', 'inherit'],
     windowsHide: true,
   });
-  child.on('exit', (code) => process.exit(code ?? 0));
+  const server = child;
+  let replay = previous && initialize;
+  child.on('exit', (code) => {
+    if (server === child) process.exit(code ?? 0);
+  });
   child.on('error', (e) => {
     warn(`chrome-devtools-mcp error: ${e.message}`);
     process.exit(1);
@@ -191,6 +207,10 @@ async function ensureChild() {
       process.stdout.write(line + '\n');
       return;
     }
+    if (replay && msg.id === initialize.id) {
+      replay = false;
+      return;
+    }
     if (msg.id !== undefined && listIds.has(msg.id)) {
       listIds.delete(msg.id);
       if (Array.isArray(msg.result?.tools) && !msg.result.tools.some((t) => t.name === CLOSE_TOOL.name)) {
@@ -199,36 +219,14 @@ async function ensureChild() {
     }
     toClient(msg);
   });
-  return child;
+  if (previous) {
+    previous.stdin.end();
+    if (initialize) server.stdin.write(JSON.stringify(initialize) + '\n');
+    if (initialized) server.stdin.write(JSON.stringify(initialized) + '\n');
+  }
 }
 
-// Start child right away using current or default CDP port so MCP initialize is instant.
-const initialPort = readCdpPort();
-child = spawn(process.execPath, [MCP_BIN, '--browserUrl', `http://127.0.0.1:${initialPort}`, '--no-usage-statistics', '--no-performance-crux'], {
-  stdio: ['pipe', 'pipe', 'inherit'],
-  windowsHide: true,
-});
-child.on('exit', (code) => process.exit(code ?? 0));
-child.on('error', (e) => {
-  warn(`chrome-devtools-mcp error: ${e.message}`);
-  process.exit(1);
-});
-lines(child.stdout, (line) => {
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    process.stdout.write(line + '\n');
-    return;
-  }
-  if (msg.id !== undefined && listIds.has(msg.id)) {
-    listIds.delete(msg.id);
-    if (Array.isArray(msg.result?.tools) && !msg.result.tools.some((t) => t.name === CLOSE_TOOL.name)) {
-      msg.result.tools.push(CLOSE_TOOL);
-    }
-  }
-  toClient(msg);
-});
+startChild(readCdpPort());
 
 let queue = Promise.resolve();
 lines(process.stdin, (line) => {
@@ -251,6 +249,8 @@ async function fromClient(line) {
     child.stdin.write(line + '\n');
     return;
   }
+  if (msg.method === 'initialize') initialize = msg;
+  if (msg.method === 'notifications/initialized') initialized = msg;
   if (msg.method === 'tools/list' && msg.id !== undefined) listIds.add(msg.id);
   if (msg.method === 'tools/call' && msg.id !== undefined) {
     const name = msg.params?.name;
@@ -284,11 +284,12 @@ async function fromClient(line) {
       return;
     }
     try {
-      await ensureTachyon();
+      const info = await ensureTachyon();
+      if (info.cdpPort !== childPort) startChild(info.cdpPort);
     } catch (e) {
       toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } });
       return;
     }
   }
-  (await ensureChild()).stdin.write(JSON.stringify(msg) + '\n');
+  child.stdin.write(JSON.stringify(msg) + '\n');
 }

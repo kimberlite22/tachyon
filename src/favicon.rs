@@ -1,4 +1,4 @@
-//! Site icons: decode the PNG that WebView2 hands us, cache it per host in memory and on disk,
+//! Site icons: decode the PNG that Chromium hands us, cache it per host in memory and on disk,
 //! and expose it as a `slint::Image` for the tab strip, bookmarks and history.
 
 use std::collections::{HashMap, HashSet};

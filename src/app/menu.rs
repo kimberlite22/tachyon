@@ -119,7 +119,7 @@ impl Line {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Anchor {
     /// Below a button: left edges lined up, or right edges (the ⋮ and » buttons).
-    Below { button: RECT, right_aligned: bool },
+    Below { button: Bounds, right_aligned: bool },
     /// From the pointer, for a right-click.
     Pointer((i32, i32)),
 }
@@ -404,7 +404,7 @@ pub(super) fn row_top(entries: &[MenuEntry], row: usize) -> f32 {
 /// Where a menu `size` big goes for `anchor`, kept inside `area` (the monitor less the taskbar).
 /// Below a button it hangs `gap` under it, or above it when there is no room below; from the
 /// pointer it opens down and right, or up and left where the screen ends.
-pub(super) fn place(anchor: Anchor, (w, h): (i32, i32), area: RECT, gap: i32) -> (i32, i32) {
+pub(super) fn place(anchor: Anchor, (w, h): (i32, i32), area: Bounds, gap: i32) -> (i32, i32) {
     let (x, y) = match anchor {
         Anchor::Below {
             button,
@@ -438,10 +438,10 @@ pub(super) fn place(anchor: Anchor, (w, h): (i32, i32), area: RECT, gap: i32) ->
 /// the folder's line at `line_top`: to the right, overlapping `overlap`, or to the left when the
 /// screen ends. `pad` is the space above the first line.
 pub(super) fn place_beside(
-    parent: RECT,
+    parent: Bounds,
     line_top: i32,
     (w, h): (i32, i32),
-    area: RECT,
+    area: Bounds,
     overlap: i32,
     pad: i32,
 ) -> (i32, i32) {
@@ -466,7 +466,7 @@ pub(super) fn rgb(color: Color) -> (u8, u8, u8) {
 struct Spot {
     at: At,
     /// The monitor less the taskbar, in screen pixels.
-    area: RECT,
+    area: Bounds,
     scale: f32,
 }
 
@@ -475,11 +475,11 @@ enum At {
     /// The first level: a button or the pointer.
     Anchor(Anchor),
     /// A folder's level: beside the menu at `parent`, level with the folder's line at `line_top`.
-    Beside { parent: RECT, line_top: i32 },
+    Beside { parent: Bounds, line_top: i32 },
 }
 
 /// Puts `window` at `spot`, at the size its lines need now. Where it went, in screen pixels.
-fn locate(window: &MenuWindow, spot: Spot) -> RECT {
+fn locate(window: &MenuWindow, spot: Spot) -> Bounds {
     let px = |v: f32| (v * spot.scale).round() as i32;
     let limit = (spot.area.bottom - spot.area.top) as f32 / spot.scale;
     let (w, h) = (
@@ -495,7 +495,7 @@ fn locate(window: &MenuWindow, spot: Spot) -> RECT {
     window
         .window()
         .set_position(slint::PhysicalPosition::new(x, y));
-    RECT {
+    Bounds {
         left: x,
         top: y,
         right: x + w,
@@ -508,11 +508,11 @@ struct Level {
     window: MenuWindow,
     entries: Rc<VecModel<MenuEntry>>,
     /// Its native window, once winit has made it.
-    hwnd: Rc<Cell<Option<HWND>>>,
+    hwnd: Rc<Cell<Option<NativeWindow>>>,
     /// What it hangs from while it shows.
     spot: Rc<Cell<Option<Spot>>>,
     /// Where it shows, in screen pixels.
-    rect: Rc<Cell<RECT>>,
+    rect: Rc<Cell<Bounds>>,
 }
 
 #[derive(Default)]
@@ -521,7 +521,7 @@ pub(super) struct Menu {
     levels: Vec<Level>,
     /// The browser window that owns them. Windows keeps an owned window above its own owner
     /// only, so they are made again for another window.
-    owner: Option<HWND>,
+    owner: Option<NativeWindow>,
     /// The open menu's lines.
     lines: Vec<Line>,
     /// For each folder menu open beside another, the line it opened from: level k + 1 lists the
@@ -533,7 +533,7 @@ pub(super) struct Menu {
     pub(super) over: WinId,
     pub(super) kind: MenuKind,
     /// The button the menu hangs from, in screen pixels (empty for a right-click menu).
-    button: RECT,
+    button: Bounds,
     open: bool,
     /// When a press outside closed the menu, what that menu was, and where the press was.
     closed_by_press: Option<(Instant, WinId, MenuKind, (i32, i32))>,
@@ -549,7 +549,7 @@ impl Menu {
 
     /// Whether a click on `button` opening a `kind` menu over `over` comes from the press that
     /// just closed that same menu.
-    pub(super) fn press_closed_it(&self, over: WinId, kind: &MenuKind, button: RECT) -> bool {
+    pub(super) fn press_closed_it(&self, over: WinId, kind: &MenuKind, button: Bounds) -> bool {
         self.closed_by_press
             .as_ref()
             .is_some_and(|(at, win, closed, (x, y))| {
@@ -565,7 +565,7 @@ impl Menu {
     /// from `anchor`. Any menu still open goes first. False if it could not be shown.
     pub(super) fn open(
         &mut self,
-        owner: HWND,
+        owner: NativeWindow,
         over: WinId,
         kind: MenuKind,
         anchor: Anchor,
@@ -587,7 +587,7 @@ impl Menu {
         self.over = over;
         self.button = match anchor {
             Anchor::Below { button, .. } => button,
-            Anchor::Pointer(_) => RECT::default(),
+            Anchor::Pointer(_) => Bounds::default(),
         };
         let at = match anchor {
             Anchor::Below { button, .. } => (button.left, button.bottom),
@@ -664,7 +664,7 @@ impl Menu {
     }
 
     /// Windows destroys a window's owned windows with it: let Slint close the menus first.
-    pub(super) fn forget_owner(&mut self, hwnd: HWND) {
+    pub(super) fn forget_owner(&mut self, hwnd: NativeWindow) {
         if self.owner == Some(hwnd) {
             self.open = false;
             self.path.clear();
@@ -738,7 +738,7 @@ impl Menu {
             // empty. Their real size comes in here, still before the window is seen: placed by
             // the first size, a menu would grow past its button or off the screen.
             let spot = Rc::new(Cell::new(None::<Spot>));
-            let rect = Rc::new(Cell::new(RECT::default()));
+            let rect = Rc::new(Cell::new(Bounds::default()));
             window.on_size_changed({
                 let (menu, spot, rect) = (window.as_weak(), spot.clone(), rect.clone());
                 move || {
@@ -751,8 +751,12 @@ impl Menu {
             let known = hwnd.clone();
             window.window().on_winit_window_event(move |window, event| {
                 if known.get().is_none() {
-                    if let Some(made) = win::hwnd_of(window) {
+                    if let Some(made) = win::window_of(window) {
                         known.set(Some(made));
+                        // Slint may create the X11 window only on first show.
+                        #[cfg(target_os = "linux")]
+                        win::set_menu_owner(made, owner);
+                        #[cfg(windows)]
                         if k > 0 {
                             win::never_activate(made);
                         }
@@ -779,7 +783,7 @@ impl Menu {
     }
 
     /// Puts the lines of `level` in its window, styled and fit to `area`.
-    fn fill(&mut self, level: usize, area: RECT) -> bool {
+    fn fill(&mut self, level: usize, area: Bounds) -> bool {
         if !self.make_level(level) {
             return false;
         }
@@ -790,6 +794,7 @@ impl Menu {
         let scale = self.scale;
         let l = &self.levels[level];
         super::theme_globals(&self.theme, &l.window.global::<Theme>());
+        #[cfg(windows)]
         win::set_menu_border(l.window.window(), self.border);
         l.entries.set_vec(entries);
         l.window.set_icons(icons);
@@ -1043,8 +1048,8 @@ mod tests {
         assert_eq!(row_top(&e, 99), PAD + 5.0 * LINE + 2.0 * SEPARATOR);
     }
 
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-        RECT {
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
+        Bounds {
             left,
             top,
             right,

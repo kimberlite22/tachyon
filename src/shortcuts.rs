@@ -22,7 +22,7 @@ pub enum Shortcut {
     ToggleFullScreen,
     ExitFullScreen,
     ToggleDevtools,
-    /// Ctrl+0: WebView2 zooms on Ctrl+± and the wheel by itself, but has no key back to 100 %.
+    /// Reset site zoom to 100%.
     ResetZoom,
     /// Ctrl+Alt+R: hot-reload theme.toml and user.css.
     ReloadTheme,
@@ -45,8 +45,7 @@ const VK_F12: u32 = 0x7B;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_NUMPAD0: u32 = 0x60;
 
-/// Shortcuts we take away from the web page. Everything else (F5, Ctrl+F, Alt+Left, Ctrl+±…)
-/// is left to WebView2's built-in handling.
+/// Commands consumed by the browser before the web page receives them.
 pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
     let key = char::from_u32(vk).filter(|c| c.is_ascii_alphanumeric());
     match (m.ctrl, m.shift, m.alt) {
@@ -54,6 +53,7 @@ pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
             (_, Some('T')) | (_, Some('N')) => Some(Shortcut::NewTab),
             (_, Some('W')) | (VK_F4, _) => Some(Shortcut::CloseTab),
             (_, Some('L')) => Some(Shortcut::FocusAddress),
+            (_, Some('R')) => Some(Shortcut::Reload),
             (_, Some('D')) => Some(Shortcut::ToggleBookmark),
             (_, Some('H')) => Some(Shortcut::ShowHistory),
             (_, Some('J')) => Some(Shortcut::ShowDownloads),
@@ -74,9 +74,9 @@ pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
         },
         (true, false, true) if key == Some('R') => Some(Shortcut::ReloadTheme),
         (false, false, true) if key == Some('D') => Some(Shortcut::FocusAddress),
+        (false, false, false) if vk == 0x74 => Some(Shortcut::Reload),
         (false, false, false) if vk == VK_F6 => Some(Shortcut::FocusAddress),
         (false, false, false) if vk == VK_F11 => Some(Shortcut::ToggleFullScreen),
-        // Left to the page, WebView2 would open its own floating DevTools window instead.
         (false, false, false) if vk == VK_F12 => Some(Shortcut::ToggleDevtools),
         _ => None,
     }
@@ -134,6 +134,11 @@ mod tests {
 
     #[test]
     fn virtual_keys() {
+        assert_eq!(from_virtual_key('R' as u32, CTRL), Some(Shortcut::Reload));
+        assert_eq!(
+            from_virtual_key(0x74, Modifiers::default()),
+            Some(Shortcut::Reload)
+        );
         assert_eq!(from_virtual_key('T' as u32, CTRL), Some(Shortcut::NewTab));
         assert_eq!(
             from_virtual_key('T' as u32, CTRL_SHIFT),
@@ -172,7 +177,6 @@ mod tests {
 
     #[test]
     fn devtools_keys_are_taken_from_the_page() {
-        // Otherwise WebView2 opens its own floating window instead of the docked one.
         assert_eq!(
             from_virtual_key(VK_F12, Modifiers::default()),
             Some(Shortcut::ToggleDevtools)
@@ -217,7 +221,6 @@ mod tests {
 
     #[test]
     fn ctrl_0_resets_zoom() {
-        // WebView2 ignores Ctrl+0, which would leave a site's remembered zoom with no quick way back.
         assert_eq!(
             from_virtual_key('0' as u32, CTRL),
             Some(Shortcut::ResetZoom)
@@ -229,7 +232,7 @@ mod tests {
         assert_eq!(
             from_virtual_key(0xBB, CTRL),
             None,
-            "Ctrl+= stays with WebView2"
+            "Ctrl+= is handled by the CEF zoom handler"
         );
     }
 
