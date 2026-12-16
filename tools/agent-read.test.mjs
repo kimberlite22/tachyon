@@ -7,6 +7,39 @@ import {runInNewContext} from 'node:vm';
 const source = name => readFileSync(new URL('../src/mcp/agent/' + name, import.meta.url), 'utf8');
 const page = source('page.js');
 const search = source('find.js');
+const ready = source('ready.js');
+
+test('a panel and selection must be ready together even before load completes', () => {
+  let scrolled = false;
+  const panel = {
+    checkVisibility:()=>true, getClientRects:()=>[{}], scrollIntoView:()=>{scrolled=true;},
+    getAttribute:key=>key==='aria-label'?'Last 28 days':null,
+    matches:()=>false, innerText:'Loading'
+  };
+  const document = {title:'Report', documentElement:{lang:'de'}, readyState:'interactive',
+    querySelector:key=>key==='#missing'?null:panel};
+  const check = runInNewContext('(' + ready + ')', {
+    document, location:{href:'https://example.com/usage'}, performance:{timeOrigin:1}
+  });
+  const args = {selector:'main', selected:'#tab', url:'/usage', absent:'Loading',
+    scroll:true, min_chars:3, stable_ms:100, label:'Last 28 days'};
+  assert.equal(check(args).reason, 'control not selected');
+  panel.matches = () => true;
+  assert.equal(check(args).reason, 'old text still visible');
+  assert.ok(scrolled);
+  panel.innerText = '';
+  assert.equal(check(args).reason, 'element empty');
+  panel.innerText = '42 visits';
+  const first = check(args);
+  assert.equal(first.matched, true);
+  assert.equal(first.language, 'de');
+  assert.equal(first.rendered, '42 visits');
+  assert.equal(first.label, 'Last 28 days');
+  panel.innerText = '43 visits';
+  assert.notDeepEqual(first.marker, check(args).marker);
+  assert.equal(check({...args,selector:'#missing'}).reason, 'element missing');
+  assert.equal(check({...args,url:'/other'}).matched, false);
+});
 
 async function read(text, args, section) {
   const document = {
