@@ -12,9 +12,9 @@ function mount(url, toolbar, colors) {
   const el = id => document.getElementById(id);
   const frame = document.querySelector('iframe');
   const pause = el('pause'), save = el('save');
-  let {shown, pending, paused = false, revision = 0, cursor = 0} = history.state || {};
+  let {shown, pending, paused = false, revision = 0, cursor = 0, events = []} = history.state || {};
   let port, busy = false, problem = '';
-  const events = [], listeners = new Set();
+  const listeners = new Set();
 
   // Runs inside an opaque-origin, scripts-only sandbox. Only explicitly marked
   // controls send feedback. Never report arbitrary typing or form contents.
@@ -78,7 +78,7 @@ function mount(url, toolbar, colors) {
   function render() {
     el('state').textContent = pending ? 'Pending' : paused ? 'Paused' : 'Live';
     el('status').toggleAttribute('data-paused', paused);
-    el('status').querySelector('svg').hidden = paused;
+    el('status').querySelector('svg').toggleAttribute('hidden', paused);
     el('action').textContent = paused ? 'Resume' : 'Pause';
     el('icon').setAttribute('d', paused ? 'M7 4l12 8-12 8z' : 'M8 5v14M16 5v14');
     pause.title = (paused ? 'Resume' : 'Pause') + ' updates';
@@ -96,7 +96,7 @@ function mount(url, toolbar, colors) {
 
   function remember() {
     // The native tab has an in-memory profile and is excluded from session restore.
-    history.replaceState({shown, pending, paused, revision, cursor}, '');
+    history.replaceState({shown, pending, paused, revision, cursor, events}, '');
     render();
   }
 
@@ -106,6 +106,7 @@ function mount(url, toolbar, colors) {
     events.push({id: ++cursor, revision, name: data.name.slice(0, 100),
       value: typeof data.value === 'boolean' ? data.value : data.value.slice(0, 512)});
     if (events.length > 64) events.shift();
+    remember();
     for (const wake of listeners) wake();
   }
 
@@ -184,7 +185,8 @@ function mount(url, toolbar, colors) {
     const copy = frame.cloneNode(false);
     copy.srcdoc = source(shown, false);
     const link = document.createElement('a');
-    link.download = (shown.title.replace(/[^\p{L}\d _-]/gu, '').trim() || 'Tachyon Canvas') + '.html';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    link.download = (shown.title.replace(/[^\p{L}\d _-]/gu, '').trim() || 'Tachyon Canvas') + ' ' + stamp + '.html';
     const html = '<!doctype html><meta charset="utf-8">' + policy.outerHTML +
       '<meta name="viewport" content="width=device-width, initial-scale=1">' +
       '<style>body{margin:0}iframe{display:block;width:100%;height:100vh;border:0}</style>' + copy.outerHTML;

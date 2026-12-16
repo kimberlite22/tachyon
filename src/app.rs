@@ -4668,6 +4668,10 @@ impl App {
     /// Closes the agent tabs of every window, or only the tabs of one agent's group; a window left
     /// with nothing closes too.
     fn close_agent_tabs(&mut self, group: Option<&str>) -> usize {
+        self.close_agent_tabs_matching(group, true)
+    }
+
+    fn close_agent_tabs_matching(&mut self, group: Option<&str>, include_canvases: bool) -> usize {
         let home = self.win;
         let mut closed = 0;
         for win in self.window_ids() {
@@ -4679,7 +4683,7 @@ impl App {
                 .iter()
                 .filter(|t| {
                     t.agent
-                        && !t.work.canvas
+                        && (include_canvases || !t.work.canvas)
                         && group.is_none_or(|key| t.lane() == Lane::Group(key))
                 })
                 .map(|t| t.id)
@@ -5439,7 +5443,7 @@ impl App {
                 Err(e) => reply(&answer, Err(e)),
             },
             Call::CloseAgentTabs { group } => {
-                let closed = self.close_agent_tabs(group.as_deref());
+                let closed = self.close_agent_tabs_matching(group.as_deref(), false);
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));
             }
             Call::CdpInfo => {

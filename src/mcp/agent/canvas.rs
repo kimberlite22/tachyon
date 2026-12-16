@@ -4,7 +4,9 @@ use super::{Job, Op, ResultValue};
 use crate::theme::ThemeConfig;
 use serde_json::{json, Value};
 
-pub(crate) const URL: &str = "about:blank#tachyon-canvas";
+// An initial about:blank can lack a SiteInstance site when Chromium creates
+// the sandboxed srcdoc frame. Commit a real, local document before mounting.
+pub(crate) const URL: &str = "data:text/html,%3C!doctype%20html%3E#tachyon-canvas";
 
 pub(crate) fn shell(theme: &ThemeConfig) -> String {
     format!(
