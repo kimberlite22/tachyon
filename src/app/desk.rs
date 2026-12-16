@@ -18,6 +18,7 @@ struct Reply {
     error: String,
     #[serde(default)]
     pixels: usize,
+    stamp: Option<String>,
 }
 
 const FRAME: usize = 1280 * 720 * 4;
@@ -89,6 +90,7 @@ pub(super) fn connect(ui: &AppWindow) {
     use std::cell::RefCell;
     let weak = ui.as_weak();
     let pending = Arc::new(AtomicBool::new(false));
+    let epoch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let queue = RefCell::new(None::<mpsc::SyncSender<(String, bool)>>);
     ui.on_desk_action(move |verb, x, y, key| {
         let view = verb == "view";
@@ -102,27 +104,51 @@ pub(super) fn connect(ui: &AppWindow) {
             ui.set_desk_name(label.into());
             return;
         }
-        if view && (ui.window().is_minimized() || pending.swap(true, Ordering::Relaxed)) {
+        if view
+            && ((!ui.get_desk_mode().is_empty() && ui.window().is_minimized())
+                || pending.swap(true, Ordering::Relaxed))
+        {
             return;
         }
         let mut channel = queue.borrow_mut();
-        if verb == "leave" && ui.get_desk_mode() != "human" {
-            channel.take();
-            return;
+        if verb == "leave" {
+            epoch.fetch_add(1, Ordering::Relaxed);
+            pending.store(false, Ordering::Relaxed);
+            if ui.get_desk_mode() != "human" {
+                channel.take();
+                return;
+            }
         }
         let tx = channel.get_or_insert_with(|| {
             let (tx, rx) = mpsc::sync_channel::<(String, bool)>(48);
             let weak = weak.clone();
             let pending = pending.clone();
+            let epoch = epoch.clone();
+            let generation = epoch.load(Ordering::Relaxed);
             std::thread::spawn(move || {
+                let mut stamp = None::<String>;
                 for (request, view) in rx {
-                    let result = call(&request);
+                    let result = if view {
+                        call(&serde_json::json!({"viewer":"view","stamp":stamp}).to_string())
+                    } else {
+                        call(&request)
+                    };
+                    if generation != epoch.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     if view {
+                        stamp = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|(state, _)| state.stamp.clone());
                         pending.store(false, Ordering::Relaxed);
                     }
+                    let epoch = epoch.clone();
                     if weak
                         .upgrade_in_event_loop(move |ui| {
-                            if ui.get_page() != Page::Desk {
+                            if ui.get_page() != Page::Desk
+                                || generation != epoch.load(Ordering::Relaxed)
+                            {
                                 return;
                             }
                             match result {
