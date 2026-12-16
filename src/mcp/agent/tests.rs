@@ -64,3 +64,52 @@ fn request_summaries_do_not_include_headers_or_bodies() {
     assert_eq!(v["id"], "5");
     assert!(!v.to_string().contains("secret"));
 }
+
+#[test]
+fn routine_reads_keep_ids_and_content_with_optional_full_details() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Cdp(_, _) => {
+                Ok(json!({"result":{"value":{"text":"sample","total":6,"next":null}}}))
+            }
+            Op::Begin(_) | Op::End => Ok(json!({
+                "tab":842788125,"generation":1,"owner":"Codex","mine":true,"session":"session-1",
+                "action":"read","actor":"Codex","title":"Sample","loaded":true,
+                "url":"about:blank","loading":false,"playing":false,"muted":true,
+                "working": matches!(cmd.op,Op::Begin(_)), "important":false,
+                "popups":[],"error":null,"dialog":null,"opener":null,
+            })),
+            _ => panic!(),
+        }
+    });
+    let args = json!({"tab":842788125,"session":"session-1"});
+    let brief = call("read", &args, &Value::Null, &dispatch).unwrap();
+    let mut args = args;
+    args["verbose"] = json!(true);
+    let full = call("read", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(brief["content"][0]["text"], r#"{"tab":842788125}"#);
+    assert_eq!(brief["content"][1], full["content"][1]);
+    assert!(full["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("about:blank"));
+    args["verbose"] = json!("true");
+    assert!(call("read", &args, &Value::Null, &dispatch).is_err());
+}
+
+#[test]
+fn navigation_ownership_dialogs_and_user_activity_survive_compaction() {
+    let before =
+        json!({"tab":7,"url":"https://example.com","mine":false,"owner":"Tim","muted":true});
+    let mut after = before.clone();
+    after["url"] = json!("https://example.com/next");
+    after["popups"] = json!([8]);
+    after["dialog"] = json!({"message":"Continue?"});
+    after["tabs_used_by_tim"] = json!([4, 5]);
+    after["user_interacted_ms_ago"] = json!(0);
+    after["speaker_muted"] = json!(false);
+    let expected = after.clone();
+    compact_status("click", &before, &mut after);
+    assert_eq!(after, expected);
+}

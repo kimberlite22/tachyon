@@ -86,6 +86,39 @@ fn result(v: Value) -> Value {
     json!({"content":[text(v)]})
 }
 
+/// Keep the leading JSON block and every content block in its original
+/// position. Routine reads of an unchanged, owned page need only its ID.
+fn compact_status(name: &str, before: &Value, after: &mut Value) {
+    let own = after["mine"] == true;
+    let important = after["important"] == true;
+    let busy = after["working"] == true;
+    let opening = name == "open";
+    let navigating = opening || name == "go" || after["url"] != before["url"];
+    let show_mute = opening
+        || name == "mute"
+        || after["muted"] != before["muted"]
+        || (!after["speaker_muted"].is_null() && after["muted"] != after["speaker_muted"]);
+    if let Some(fields) = after.as_object_mut() {
+        fields.retain(|key, value| match key.as_str() {
+            "tab" => true,
+            "generation" | "opened_seconds_ago" => false,
+            "owner" | "mine" | "session" | "task" => opening || !own || before[key] != *value,
+            "title" | "url" => navigating || before[key] != *value,
+            "muted" | "speaker_muted" => show_mute,
+            "important" | "notice" => important,
+            "user_interacted_ms_ago" => important || (!own && !value.is_null()),
+            "working" => busy,
+            "loading" | "playing" => opening || *value == true || before[key] != *value,
+            "loaded" => opening || *value == false || before[key] != *value,
+            "actor" | "action" => busy || before[key] != *value,
+            "popups" | "tabs_used_by_tim" => {
+                value.as_array().is_some_and(|ids| !ids.is_empty()) || before[key] != *value
+            }
+            _ => !value.is_null(),
+        });
+    }
+}
+
 pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> ResultValue {
     catalog::validate(name, args)?;
     let session = meta["tachyon/session"]
@@ -139,7 +172,12 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         errors.push(e);
     }
     let mut info = match status {
-        Ok(v) => v,
+        Ok(mut v) => {
+            if args["verbose"] != true && errors.is_empty() && v["error"].is_null() {
+                compact_status(name, &start, &mut v);
+            }
+            v
+        }
         Err(e) => {
             errors.push(e);
             start
@@ -300,11 +338,13 @@ impl Job<'_> {
         {
             if name != "open" {
                 std::thread::sleep(Duration::from_millis(100));
-                if self.send(Op::Status)?["loading"] == true {
-                    self.ready(args)?;
-                }
             }
-            if self.send(Op::Status)?["dialog"].is_object() {
+            let mut state = self.send(Op::Status)?;
+            if name != "open" && state["loading"] == true {
+                self.ready(args)?;
+                state = self.send(Op::Status)?;
+            }
+            if state["dialog"].is_object() {
                 return Ok(());
             }
             out.push(text(
@@ -334,7 +374,11 @@ impl Job<'_> {
                 Ok((v["matched"] == true).then_some(v))
             }),
             "evaluate" => self.eval(string(args, "script")?),
-            "mute" => self.send(Op::Mute(args["muted"].as_bool().ok_or("Provide muted")?)),
+            "mute" => {
+                let muted=args["muted"].as_bool().ok_or("Provide muted")?;
+                self.send(Op::Mute(muted))?;
+                Ok(json!({"muted":muted}))
+            }
             "capture" => self.capture(args),
             "click" | "hover" => {
                 let point = self.page("point", args)?;

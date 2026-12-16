@@ -63,6 +63,9 @@ fn kind(field: &str) -> &'static str {
 
 fn describe(tool: &Tool) -> Value {
     let mut properties = json!({"session":{"type":"string","description":"Stable thread identity for direct HTTP clients. Automatically supplied by the stdio launcher."}});
+    if reports_status(tool) {
+        properties["verbose"] = json!({"type":"boolean","description":"Include full tab metadata even when unchanged."});
+    }
     let mut required = Vec::new();
     for field in tool.fields.split_whitespace() {
         let key = field.trim_end_matches('?');
@@ -101,6 +104,10 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
 pub fn validate_step(name: &str, args: &Value) -> Result<(), String> {
     check(name, args, true)
 }
+fn reports_status(tool: &Tool) -> bool {
+    tool.name == "open" || tool.fields.split_whitespace().any(|key| key == "tab")
+}
+
 fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     let tool = TOOLS
         .iter()
@@ -113,6 +120,9 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         }
     }
     for (key, v) in args.as_object().ok_or("Expected arguments")? {
+        if !step && key == "verbose" && reports_status(tool) && v.is_boolean() {
+            continue;
+        }
         if (step && key == "action") || (!step && key == "session" && v.is_string()) {
             continue;
         }

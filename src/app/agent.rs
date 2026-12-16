@@ -310,7 +310,15 @@ impl App {
             Op::Mute(muted) => {
                 self.set_tab_muted(idx, muted)?;
             }
-            Op::Status => {}
+            // Wait loops and media sampling only need the live page state.
+            // Avoid walking every window or serializing the full tab each tick.
+            Op::Status => {
+                return Ok(Some(json!({
+                    "loaded":t.view.is_some(), "loading":t.loading || t.creating,
+                    "dialog":t.view.as_ref().and_then(WebView::dialog),
+                    "error":t.work.load_error,"url":t.url,
+                })))
+            }
             Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),
             Op::Events(enabled, clear) => {
                 return Ok(Some(self.mcp_live_view(idx)?.events(enabled, clear)))
