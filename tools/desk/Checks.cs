@@ -64,6 +64,40 @@ static class Checks
         Require(next != stamp && changed != null && changed.AsSpan()[^4..].SequenceEqual(new byte[] { 12, 34, 56, 255 }));
     }
 
+    static void CheckClaims(Pair pair)
+    {
+        Refuses(() => Pool.ChooseOffline([pair], true));
+        Require(Pool.ChooseOffline([pair], false) == pair);
+        var claim = JsonNode.Parse("""{"method":"tools/call","params":{"name":"desk_claim","arguments":{"label":"Example","show_viewer":false,"running_only":true}}}""")!.AsObject();
+        var response = Mcp.Invoke(claim, "caller", op => {
+            var args = JsonSerializer.SerializeToNode(op)!["args"]!;
+            Require(args["running_only"]!.GetValue<bool>());
+            return new JsonObject { ["acquired"] = true, ["desktop"] = 1 };
+        });
+        var text = JsonSerializer.SerializeToNode(response)!["content"]![0]!["text"]!.ToString();
+        Require(text == """{"acquired":true,"desktop":1}""");
+        var directory = Directory.CreateTempSubdirectory("desk-history-");
+        try
+        {
+            string path = Path.Combine(directory.FullName, "claims.jsonl");
+            string session = Mcp.BrowserSession("private-caller");
+            var history = new ClaimLog(session, directory.FullName);
+            history.Write("requested", null);
+            history.Write("acquired", 2);
+            var lines = File.ReadAllLines(path);
+            Require(!history.Failed && lines.Length == 2 && !lines[0].Contains("private-caller"));
+            var first = JsonNode.Parse(lines[0])!;
+            var next = JsonNode.Parse(lines[1])!;
+            Require(first["session"]!.ToString() == session && first["desktop"] == null);
+            Require(first["claim"]!.ToString() == next["claim"]!.ToString());
+            Require(next["desktop"]!.GetValue<int>() == 2 && next["stage"]!.ToString() == "acquired");
+            File.WriteAllBytes(path, new byte[256 * 1024]);
+            history.Write("failed", 2);
+            Require(File.Exists(path + ".previous") && File.ReadAllLines(path).Length == 1);
+        }
+        finally { directory.Delete(true); }
+    }
+
     internal static int Run()
     {
         CheckFrames();
@@ -89,6 +123,7 @@ static class Checks
         Require(!Desktop.MatchesEdit("a", "a \r", "RICHEDIT50W"));
         Require(!Desktop.MatchesEdit("a", "b\r", "RICHEDIT50W"));
         var p = new Pair("user", "user", Guid.NewGuid().ToString("N"), 1, "Desk1");
+        CheckClaims(p);
         Require(Desktop.ValidSession(p, 2, 1, true, "DESK1"));
         Require(!Desktop.ValidSession(p, 1, 1, true, "Desk1"));
         Require(!Desktop.ValidSession(p, 2, 1, false, "Desk1"));

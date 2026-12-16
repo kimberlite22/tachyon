@@ -53,6 +53,28 @@ sealed class Pool
         var message = JsonSerializer.SerializeToNode(request)!.AsObject();
         string op = message["tool"]!.ToString();
         int? number = message["args"]?["desktop"]?.GetValue<int>();
+        if (op != "claim") return Dispatch(request, message, op, number, null);
+        string session = Mcp.BrowserSession(Mcp.ThreadKey(message["client"]!.ToString()));
+        var claim = new ClaimLog(session);
+        claim.Write("requested", number ?? held?.slot);
+        try
+        {
+            var result = Dispatch(request, message, op, number, claim);
+            claim.Write(result["acquired"]?.GetValue<bool>() == true ? "acquired" : "declined",
+                result["desktop"]?.GetValue<int>() ?? number);
+            result["claimSession"] = session;
+            if (claim.Failed) result["claimLogWarning"] = "Could not record the complete claim history.";
+            return result;
+        }
+        catch
+        {
+            claim.Write("failed", number ?? held?.slot);
+            throw;
+        }
+    }
+
+    JsonObject Dispatch(object request, JsonObject message, string op, int? number, ClaimLog? claim)
+    {
         if (held != null && number != null && number != held.slot && op != "desktops")
             throw new InvalidOperationException("Release your current desktop before switching.");
         if (op == "desktops" || (op == "status" && held == null))
@@ -79,7 +101,7 @@ sealed class Pool
             using var guard = new Mutex(false, @"Local\TachyonDesk-allocate-" + entries[0].operatorSid);
             try { if (!guard.WaitOne(TimeSpan.FromSeconds(65))) throw new TimeoutException("Another desktop is starting."); }
             catch (AbandonedMutexException) { }
-            try { return Allocate(entries, request); }
+            try { return Allocate(entries, request, message["args"]?["running_only"]?.GetValue<bool>() ?? false, claim!); }
             finally { guard.ReleaseMutex(); }
         }
         if (held == null) throw new InvalidOperationException("Claim a desktop first.");
@@ -94,7 +116,14 @@ sealed class Pool
         finally { if (op == "release") held = null; }
     }
 
-    JsonObject Allocate(Pair[] entries, object request)
+    internal static Pair ChooseOffline(List<Pair> cold, bool runningOnly)
+    {
+        if (cold.Count == 0) throw new DeskBusy();
+        if (runningOnly) throw new InvalidOperationException("No available running desktop. No connection was started.");
+        return cold[0];
+    }
+
+    JsonObject Allocate(Pair[] entries, object request, bool runningOnly, ClaimLog claim)
     {
         var cold = new List<Pair>();
         JsonObject Claim(Pair p)
@@ -112,9 +141,10 @@ sealed class Pool
             if (state["mode"]?.ToString() != "agent" || state["occupied"]?.GetValue<bool>() == true) continue;
             try { return Claim(p); } catch (DeskBusy) { }
         }
-        if (cold.Count == 0) throw new DeskBusy();
-        var chosen = cold[0];
+        var chosen = ChooseOffline(cold, runningOnly);
+        claim.Write("start_requested", chosen.slot);
         Start(chosen);
+        claim.Write("ready", chosen.slot);
         return Claim(chosen);
     }
 }
