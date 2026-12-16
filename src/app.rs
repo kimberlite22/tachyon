@@ -2369,7 +2369,7 @@ impl App {
             Shortcut::ToggleDevtools => self.toggle_devtools(),
             Shortcut::ResetZoom => self.set_site_zoom(self.active, 1.0),
             Shortcut::ReloadTheme => self.reload_theme(),
-            Shortcut::NewWindow => self.open_window(String::new()),
+            Shortcut::NewWindow => self.open_window(String::new(), false),
             Shortcut::CloseWindow => self.close_window("Ctrl+Shift+W"),
             // move_tab() keeps a tab on its side of the pinned ones and inside the strip.
             Shortcut::MoveTabLeft => {
@@ -2436,7 +2436,7 @@ impl App {
 
     /// Ctrl+N: a new window the size of this one, with one tab on `url` (the new tab page when
     /// empty). Its tabs open, close and move like any window's.
-    fn open_window(&mut self, url: String) {
+    fn open_window(&mut self, url: String, private: bool) {
         let (width, height) = self.restored_size();
         let state = WindowState {
             width,
@@ -2447,6 +2447,7 @@ impl App {
             return;
         };
         let idx = self.push_tab(url, String::new());
+        self.tabs[idx].private = private;
         self.focused = id;
         self.activate(idx);
     }
@@ -2472,7 +2473,8 @@ impl App {
         self.set_suggestions_open(false);
         self.sync_address();
         if shift {
-            self.open_window(url);
+            let private = self.tabs[self.active].private;
+            self.open_window(url, private);
         } else {
             let opener = self.tabs[self.active].id;
             let idx = self.insert_tab(self.active + 1, url, String::new(), Some(opener));
@@ -3453,6 +3455,13 @@ impl App {
         } else {
             req.uri
         };
+        // Shift+click opens a window of its own, private if the opener is. An agent's popups
+        // stay among its tabs.
+        if req.new_window && !agent {
+            let private = self.tabs[opener_idx].private;
+            self.open_window(url, private);
+            return;
+        }
         // insert_tab keeps it in the opener's private or agent session.
         let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(id));
         if req.background || agent {

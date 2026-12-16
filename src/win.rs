@@ -140,7 +140,7 @@ mod imp {
     use windows::Win32::Graphics::Gdi::GetUpdateRect;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
-        VK_CAPITAL, VK_CONTROL, VK_MENU,
+        VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -629,8 +629,11 @@ mod imp {
                 ) {
                     // The physical key, read now: Ctrl goes to the page's window in CEF's process,
                     // so this thread's own key state need not have seen it.
-                    let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
-                    let background = event == WM_MBUTTONDOWN || (event == WM_LBUTTONDOWN && ctrl);
+                    let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+                    // With Shift as well, Chrome opens the link in front instead.
+                    let background = !down(VK_SHIFT.0)
+                        && (event == WM_MBUTTONDOWN
+                            || (event == WM_LBUTTONDOWN && down(VK_CONTROL.0)));
                     PAGE_PRESS.set(Some((background, Instant::now())));
                 }
             }

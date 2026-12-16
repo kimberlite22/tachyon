@@ -190,6 +190,8 @@ pub struct NewWindowRequest {
     pub uri: String,
     /// Ctrl/middle click: open in a background tab without loading it yet.
     pub background: bool,
+    /// Shift+click: open in a new window, as Chrome does.
+    pub new_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -829,9 +831,14 @@ wrap_life_span_handler! {
             let uri = target_url.map(|u| u.to_string()).unwrap_or_default();
             let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
                 || win::page_background_click();
+            let new_window = target_disposition == WindowOpenDisposition::NEW_WINDOW;
             post_engine(
                 self.tab,
-                EngineEvent::NewWindow(NewWindowRequest { uri, background }),
+                EngineEvent::NewWindow(NewWindowRequest {
+                    uri,
+                    background,
+                    new_window,
+                }),
             );
             // Cancel CEF's native popup window; Tachyon opens it as a managed tab instead.
             1
