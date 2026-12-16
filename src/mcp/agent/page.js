@@ -106,12 +106,21 @@ async ({op, args: a, session}, search, view) => {
     }
     return {x,y};
   }
-  if (op === 'clip') {
+  if (op === 'clip' || op === 'measure') {
     const r = target?.getBoundingClientRect();
     const {x,y,width,height} = r ? {x:r.x+scrollX,y:r.y+scrollY,width:r.width,height:r.height} : a.region;
-    if (![x,y,width,height].every(Number.isFinite) || width<=0 || height<=0 || width*height>16000000)
+    if (![x,y,width,height].every(Number.isFinite) || width<=0 || height<=0)
+      throw Error('Invalid capture region');
+    const pad = a.padding ?? 0;
+    const left = pad ? Math.max(0,x-pad) : x, top = pad ? Math.max(0,y-pad) : y;
+    const clip = {x:left,y:top,width:pad?x+width+pad-left:width,height:pad?y+height+pad-top:height,scale:1};
+    if (clip.width<=0 || clip.height<=0 || clip.width*clip.height>16000000)
       throw Error('Invalid capture region or over 16 megapixels');
-    return {x,y,width,height,scale:1};
+    if (op === 'clip') return clip;
+    const viewport = {x:scrollX,y:scrollY,width:innerWidth,height:innerHeight,dpr:window.devicePixelRatio};
+    if (left<scrollX || top<scrollY || left+clip.width>scrollX+innerWidth || top+clip.height>scrollY+innerHeight)
+      throw Error('Stable capture needs the entire target and padding in view');
+    return {viewport,clip,marker:target ? id(target) : state.prefix};
   }
   if (op === 'scroll') {
     (target ?? window).scrollBy({left:a.x??0,top:a.y??innerHeight*0.8,behavior:'instant'});

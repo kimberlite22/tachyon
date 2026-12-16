@@ -27,6 +27,40 @@ fn catalog_matches_dispatch_and_validates_every_step_before_input() {
 }
 
 #[test]
+fn stable_capture_rejects_moving_targets_without_returning_the_frame() {
+    for bad in [
+        json!({"padding":4}),
+        json!({"selector":"div","padding":129}),
+        json!({"element":"id","stable_ms":5001}),
+    ] {
+        assert!(catalog::validate_step("capture", &bad).is_err());
+    }
+    let captured = Mutex::new(false);
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Cdp(method, _) if method == "Runtime.evaluate" => {
+                let x = if *captured.lock().unwrap() { 272 } else { 104 };
+                Ok(json!({"result":{"value":{"clip":{"x":x}}}}))
+            }
+            Op::Cdp(method, params) => {
+                assert_eq!(method, "Page.captureScreenshot");
+                assert_eq!(params["captureBeyondViewport"], false);
+                assert!(params.get("clip").is_none());
+                *captured.lock().unwrap() = true;
+                Ok(json!({"data":"stale image"}))
+            }
+            _ => Ok(json!({"generation":0})),
+        }
+    });
+    let args = json!({"tab":1,"session":"test","selector":"main","stable_ms":1,"padding":4});
+    let result = call("capture", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(result["isError"], true);
+    assert!(result.to_string().contains("Layout changed"));
+    assert!(!result.to_string().contains("stale image"));
+}
+
+#[test]
 fn read_views_require_explicit_table_context_for_hidden_rows() {
     let table = json!({"tab":4, "view":"tables", "collapsed":true,"mask":true});
     assert!(catalog::validate("read", &table).is_ok());

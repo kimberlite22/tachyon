@@ -4,6 +4,7 @@ use super::{Call, Dispatcher};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 pub(crate) mod canvas;
+mod capture;
 mod catalog;
 mod media;
 #[cfg(test)]
@@ -666,6 +667,9 @@ impl Job<'_> {
     }
 
     fn capture(&self, args: &Value) -> ResultValue {
+        if let Some(ms) = args["stable_ms"].as_u64().filter(|n| *n > 0) {
+            return self.stable_capture(args, Duration::from_millis(ms));
+        }
         let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":true});
         if args.get("selector").is_some()
             || args.get("element").is_some()
