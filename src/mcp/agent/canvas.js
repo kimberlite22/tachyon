@@ -1,4 +1,4 @@
-function mount(url, toolbar, colors) {
+function mount(url, toolbar, colors, content, token) {
   if (location.href !== url || window.__tachyonCanvas) return;
 
   // This policy is inherited by srcdoc. Keep it on exported copies too.
@@ -10,88 +10,29 @@ function mount(url, toolbar, colors) {
   document.body.innerHTML = toolbar;
   for (const [key, value] of Object.entries(colors)) document.documentElement.style.setProperty('--' + key, value);
   const el = id => document.getElementById(id);
-  const frame = document.querySelector('iframe');
+  let frame = document.querySelector('iframe'), health;
   const pause = el('pause'), save = el('save');
   let shown, pending, paused = false, revision = 0, cursor = 0;
   let port, busy = false, problem = '';
   const events = [], listeners = new Set();
 
-  // Runs inside an opaque-origin, scripts-only sandbox. Only explicitly marked
-  // controls send feedback. Never report arbitrary typing or form contents.
-  function content(replay, live) {
-    function apply(patch) {
-      const changes = Object.entries(patch).map(([id, html]) => {
-        const node = document.getElementById(id);
-        if (!node) throw Error('Missing canvas element #' + id);
-        return [node, html];
-      });
-      for (const [node] of changes) {
-        if (changes.some(([other]) => other !== node && other.contains(node))) {
-          throw Error('Use separate, non-nested patch targets');
-        }
-      }
-      for (const [node, html] of changes) node.innerHTML = html;
-    }
-    const channel = live && new MessageChannel();
-    if (live) {
-      channel.port1.onmessage = ({data}) => {
-        try {
-          apply(data);
-          channel.port1.postMessage({applied: true});
-        } catch (e) {
-          channel.port1.postMessage({error: e.message});
-        }
-      };
-      function send(e) {
-        if (!e.isTrusted) return;
-        const node = e.target.closest('[data-send]');
-        if (!node || !node.dataset.send) return;
-        const choice = node.matches('select,input[type=range],input[type=checkbox],input[type=radio]');
-        if (choice !== (e.type === 'change')) return;
-        if (!choice && !node.matches('button,[role=button]')) return;
-        const value = node.type === 'checkbox' ? node.checked :
-          (node.value || (choice ? '' : node.textContent.trim())).slice(0, 512);
-        channel.port1.postMessage({name: node.dataset.send.slice(0, 100), value});
-      }
-      addEventListener('click', send, true);
-      addEventListener('change', send, true);
-    }
-    addEventListener('DOMContentLoaded', () => {
-      try {
-        apply(replay);
-        if (!live) return;
-        // A visible replacement can parse before Chromium has committed its
-        // new hit targets. Give it a paint before an agent can click. Hidden
-        // tabs have no frame clock, and incremental patches never wait here.
-        let connected = false;
-        function ready() {
-          if (connected) return;
-          connected = true;
-          removeEventListener('visibilitychange', ready);
-          parent.postMessage('canvas-ready', '*', [channel.port2]);
-        }
-        if (document.hidden) ready();
-        else {
-          addEventListener('visibilitychange', ready, {once:true});
-          requestAnimationFrame(() => requestAnimationFrame(ready));
-        }
-      } catch (e) {
-        if (live) parent.postMessage({error: e.message}, '*');
-        else throw e;
-      }
-    }, {once: true});
-  }
-
   function source(doc, live) {
     // The agent document is only ever parsed inside the sandbox. Never splice
     // untrusted text into the host page, even in the downloaded HTML.
     const replay = JSON.stringify(JSON.stringify(doc.patch)).replaceAll('<', '\\u003c');
+    const saved = JSON.stringify(doc.controls || null).replaceAll('<', '\\u003c');
     return '<!doctype html><meta charset="utf-8"><script>(' + content + ')(JSON.parse(' +
-      replay + '),' + live + ')</script>' + doc.html;
+      replay + '),' + live + ',' + saved + ')</script>' + doc.html;
   }
 
   function render() {
-    el('state').textContent = pending ? 'Pending' : paused ? 'Paused' : 'Live';
+    const issue=saveIssue || problem || firstIssue(health);
+    const state=issue?'Check':pending?'Pending':paused?'Paused':busy || !health?.ready?'Loading':
+      listeners.size?'Listening':'Live';
+    el('state').textContent=state;
+    el('status').toggleAttribute('data-issue',!!issue);
+    el('status').title=listeners.size?'An agent connection is waiting for input':'The agent can read your changes';
+    keep.disabled=busy || !shown;
     el('status').toggleAttribute('data-paused', paused);
     el('status').querySelector('svg').toggleAttribute('hidden', paused);
     el('action').textContent = paused ? 'Resume' : 'Pause';
@@ -101,8 +42,8 @@ function mount(url, toolbar, colors) {
     pause.setAttribute('aria-pressed', String(paused));
     pause.disabled = busy;
     save.disabled = busy || !shown;
-    el('error').hidden = !problem;
-    el('error').textContent = problem;
+    el('error').hidden = !issue;
+    el('error').textContent = issue;
     if (shown) {
       el('title').textContent = el('title').title = shown.title;
       document.title = shown.title + ' - Tachyon Canvas';
@@ -113,6 +54,7 @@ function mount(url, toolbar, colors) {
     events.push({id: ++cursor, revision, ...event});
     if (events.length > 64) events.shift();
     for (const wake of listeners) wake();
+    changed();
   }
 
   function feedback(data) {
@@ -160,14 +102,70 @@ function mount(url, toolbar, colors) {
     points.forEach(append);
     return {group, points, append};
   }
-  function drawing(on) {
-    ink.classList.toggle('drawing', on);
-    pen.setAttribute('aria-pressed', String(on));
+  const pick = el('pick'), focus = el('focus'), hint = el('hint');
+  let selecting=false, drag, selection;
+  function mode(draw,select=false) {
+    selecting=select;
+    ink.classList.toggle('drawing',draw || select);
+    pen.setAttribute('aria-pressed',String(draw));
+    pick.setAttribute('aria-pressed',String(select));
+    hint.textContent = 'Click to point or drag a box. Esc clears the selection.';
+    hint.hidden = !select;
   }
-  pen.onclick = () => drawing(!ink.classList.contains('drawing'));
+  function clearSelection() {
+    drag = selection = null;
+    focus.replaceChildren();
+    mode(false);
+  }
+  function showBox(p,q) {
+    const [x,y] = p, [u,v] = q;
+    focus.replaceChildren();
+    if (Math.abs(x-u)<.5 && Math.abs(y-v)<.5) {
+      svg(focus,'circle',{cx:x+'%',cy:y+'%',r:13});
+    } else {
+      svg(focus,'rect',{x:Math.min(x,u)+'%',y:Math.min(y,v)+'%',
+        width:Math.max(.4,Math.abs(x-u))+'%',height:Math.max(.4,Math.abs(y-v))+'%',rx:5});
+    }
+  }
+  function selectedArea() {
+    if (!selection) return;
+    const {p,q,revision:at,target} = selection, b=frame.getBoundingClientRect();
+    const x = (p[0]+q[0])*b.width/200, y = (p[1]+q[1])*b.height/200;
+    const w = Math.max(24,Math.abs(q[0]-p[0])*b.width/200);
+    const h = Math.max(24,Math.abs(q[1]-p[1])*b.height/200);
+    const left=Math.max(0,x-w), top=Math.max(0,y-h);
+    return {revision:at,points:[p,q],target,
+      region:{x:Math.floor(b.left+left),y:Math.floor(b.top+top),
+        width:Math.ceil(Math.min(x+w,b.width)-left),height:Math.ceil(Math.min(y+h,b.height)-top)}};
+  }
+  function select(e) {
+    const {p,box,revision:at} = drag, q=point(e,box);
+    drag=null;
+    showBox(p,q);
+    mode(false);
+    const current = selection = {p,q,revision:at};
+    const xy=[(p[0]+q[0])*box.width/200,(p[1]+q[1])*box.height/200];
+    // Selection belongs to the revision under the pointer, never to its replacement.
+    function send(target) {
+      if (current!==selection) return;
+      current.target=target;
+      record({name:'selection',...selectedArea()});
+    }
+    if (revision===at) query({at:xy}).then(send,()=>send(null));
+    else send(null);
+  }
+  pick.onclick=()=>selecting?clearSelection():mode(false,true);
+  pen.onclick=()=>mode(pen.getAttribute('aria-pressed')!=='true');
+  addEventListener('keydown',e=>{
+    if(e.key==='Escape' && (selecting || selection)) {
+      clearSelection();
+      record({name:'selection-cleared'});
+    }
+  });
   undo.onclick = () => {
     if (stroke || !mine.lastChild) return;
     const id = Number(mine.lastChild.dataset.id);
+    strokes.delete(id);
     mine.lastChild.remove();
     undo.disabled = !mine.lastChild;
     record({name:'undo', value:id});
@@ -180,10 +178,16 @@ function mount(url, toolbar, colors) {
     if (!e.isTrusted || stroke || e.button !== 0 || !e.isPrimary || !shown) return;
     ink.setPointerCapture(e.pointerId);
     const box = ink.getBoundingClientRect();
+    if (selecting) {
+      drag={p:point(e,box),box,pointer:e.pointerId,revision};
+      showBox(drag.p,drag.p);
+      return;
+    }
     stroke = {...mark(mine, {points:[point(e,box)]}, '#ffda73'), box, pointer:e.pointerId, revision};
     undo.disabled = true;
   };
   ink.onpointermove = e => {
+    if (drag?.pointer===e.pointerId) return showBox(drag.p,point(e,drag.box));
     if (!e.isTrusted || stroke?.pointer !== e.pointerId) return;
     const {points,box} = stroke;
     const p = point(e,box), prev = points.at(-1);
@@ -192,11 +196,13 @@ function mount(url, toolbar, colors) {
     stroke.append(p);
   };
   ink.onpointerup = e => {
+    if (drag?.pointer===e.pointerId) return select(e);
     if (!e.isTrusted || stroke?.pointer !== e.pointerId) return;
     ink.onpointermove(e);
     const done = stroke;
     stroke = null;
     done.group.dataset.id = cursor + 1;
+    strokes.set(cursor+1,{id:cursor+1,points:done.points});
     undo.disabled = false;
     // Bound the wire payload only. The original drawing stays intact and
     // undoable even when older feedback has rolled out of the event queue.
@@ -206,52 +212,161 @@ function mount(url, toolbar, colors) {
     record({name:'ink',revision:done.revision,points});
   };
   ink.onlostpointercapture = e => {
+    if (drag?.pointer===e.pointerId) clearSelection();
     if (stroke?.pointer !== e.pointerId) return;
     stroke.group.remove();
     stroke = null;
     undo.disabled = !mine.lastChild;
   };
 
+  // Paint replacements in a second sandbox. Keep the current frame and its
+  // channel alive until the candidate reports decoded images and a first paint.
   function load(doc) {
-    port?.close();
-    port = null;
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve,reject)=>{
+      const candidate = frame.cloneNode(false);
+      candidate.style.cssText = 'opacity:0;pointer-events:none';
+      candidate.setAttribute('inert','');
       function finish(error) {
         clearTimeout(timer);
-        removeEventListener('message', ready);
-        if (error) reject(Error(error));
-        else resolve();
+        removeEventListener('message',ready);
+        if (error) {
+          candidate.remove();
+          reject(Error(error));
+        } else resolve();
       }
       function ready(event) {
-        if (event.source !== frame.contentWindow) return;
-        if (event.data?.error) return finish(String(event.data.error).slice(0, 250));
-        if (event.data !== 'canvas-ready' || !event.ports[0]) return;
-        port = event.ports[0];
-        port.onmessage = e => feedback(e.data);
+        if (event.source !== candidate.contentWindow) return;
+        if (event.data?.error) return finish(String(event.data.error).slice(0,250));
+        const report = event.data?.canvasReady, next = event.ports[0];
+        if (!report || !next) return;
+        const issue = firstIssue(report);
+        if (issue && shown) {
+          next.close();
+          return finish('Previous version kept. ' + issue);
+        }
+        port?.close();
+        port = next;
+        port.onmessage = ({data})=>{
+          if (port!==next) return;
+          if (data?.issue) {
+            problem = String(data.issue).slice(0,240);
+            render();
+          } else feedback(data);
+        };
+        frame.remove();
+        frame = candidate;
+        frame.removeAttribute('style');
+        frame.removeAttribute('inert');
+        health = report;
         finish();
       }
-      const timer = setTimeout(() => finish('Canvas content did not load'), 5000);
-      addEventListener('message', ready);
-      frame.srcdoc = source(doc, true);
+      const timer = setTimeout(()=>finish('Canvas content did not load'),5500);
+      addEventListener('message',ready);
+      candidate.srcdoc = source(doc,true);
+      frame.after(candidate);
     });
   }
 
-  function patch(changes) {
-    if (!port) throw Error('Send a fresh HTML document to reconnect this canvas');
-    return new Promise((resolve, reject) => {
-      function finish(error) {
+  let sequence = 0;
+  function query(payload = {}) {
+    const link = port, id = ++sequence;
+    if (!link) return Promise.reject(Error('Canvas content unavailable'));
+    return new Promise((resolve,reject)=>{
+      function finish(error,result) {
         clearTimeout(timer);
-        port.removeEventListener('message', applied);
+        link.removeEventListener('message',receive);
         if (error) reject(Error(error));
-        else resolve();
+        else resolve(result);
       }
-      function applied({data}) {
-        if (data?.applied || data?.error) finish(data.error);
+      function receive({data}) {
+        if (data?.id === id) finish(data.error,data.result);
       }
-      const timer = setTimeout(() => finish('Canvas patch timed out'), 3000);
-      port.addEventListener('message', applied);
-      port.postMessage(changes);
+      const timer = setTimeout(()=>finish('Canvas content stopped responding'),payload.patch?4000:1500);
+      link.addEventListener('message',receive);
+      link.postMessage({id,...payload});
     });
+  }
+
+  function firstIssue(report) {
+    if (report?.errors?.length) return String(report.errors[0]).slice(0,240);
+    const failed = report?.images?.failed;
+    if (failed) return failed+' image'+(failed===1?'':'s')+' failed to load';
+    return '';
+  }
+
+  async function inspect() {
+    const active = port;
+    if (!active) return;
+    const report = await query();
+    if (port===active) health = report;
+  }
+
+  // Convert content-relative rectangles to coordinates for click and capture.
+  function review() {
+    const b = frame.getBoundingClientRect();
+    const controls = health?.controls?.map(({rect,...item})=>{
+      if (!rect) return {...item,visible:false};
+      const [x,y,width,height] = rect;
+      return {...item,bounds:{x:b.left+x,y:b.top+y,width,height},
+        visible:x+width>0 && y+height>0 && x<b.width && y<b.height};
+    });
+    return {...health,controls,ready:!!health?.ready && !problem && !busy};
+  }
+
+  // Private by default. Persist the replayable document, opted-in controls
+  // and explicit markup only. Never serialize the entire live DOM.
+  const keep=el('keep'), strokes=new Map();
+  let kept=false, version=0, saveTimer, saveIssue='';
+  function savedLabel(text) {
+    keep.querySelector('span').textContent=text;
+    keep.setAttribute('aria-pressed',String(kept));
+    keep.title=kept?'Remove this saved Canvas from this device':'Keep on this device and reopen with your session';
+    keep.setAttribute('aria-label',keep.title);
+  }
+  window.__tachyonSaved=(n,message)=>{
+    if (n && version!==n) return;
+    saveIssue=message;
+    if (message && !kept) kept=true;
+    savedLabel(message?'Retry':kept?'Saved':'Keep');
+    render();
+  };
+  async function saveCopy() {
+    clearTimeout(saveTimer);
+    const n=++version;
+    savedLabel('Saving');
+    try {
+      if (kept) await inspect();
+      if (n!==version) return;
+      const snapshot=kept?{doc:{...shown,controls:health?.controls},ink:[...strokes.values()],
+        cursor,revision,selection}:null;
+      window.__tachyonCanvasStore(token+JSON.stringify({n,snapshot}));
+    } catch (e) { window.__tachyonSaved(n,'Could not save this Canvas. '+e.message); }
+  }
+  function changed() {
+    if (!kept) return;
+    clearTimeout(saveTimer);
+    saveTimer=setTimeout(saveCopy,180);
+  }
+  keep.onclick=()=>{
+    if (!saveIssue) kept=!kept;
+    saveIssue='';
+    saveCopy();
+  };
+  addEventListener('resize',changed);
+  window.__tachyonMoved=changed;
+  function recover(saved) {
+    kept=true;
+    savedLabel('Saved');
+    cursor=saved.cursor;
+    revision=saved.revision;
+    for (const {id,points} of saved.ink) {
+      const item=mark(mine,{points},'#ffda73');
+      item.group.dataset.id=id;
+      strokes.set(id,{id,points});
+    }
+    undo.disabled=!mine.lastChild;
+    selection=saved.selection;
+    if (selection) showBox(selection.p,selection.q);
   }
 
   async function display(doc, replace, changes) {
@@ -260,14 +375,15 @@ function mount(url, toolbar, colors) {
     render();
     try {
       if (replace) await load(doc);
-      else if (changes) await patch(changes);
-      if (!shown || (replace && shown.blank)) drawing(doc.blank);
+      else if (changes) health=await query({patch:changes});
+      if (!shown || (replace && shown.blank)) mode(doc.blank);
       if (shown?.marks !== doc.marks) {
         el('agent').replaceChildren();
         for (const item of doc.marks) mark(el('agent'), item, '#86f2ff');
       }
       shown = doc;
       revision++;
+      changed();
       pending = null;
     } catch (error) {
       problem = error.message;
@@ -288,9 +404,14 @@ function mount(url, toolbar, colors) {
     } else render();
   };
 
-  save.onclick = () => {
+  save.onclick = async () => {
+    const current=shown;
+    try {
+      await inspect();
+      if (shown!==current) throw Error('Canvas changed while saving. Try again.');
+    } catch (e) {problem=e.message;render();return}
     const copy = frame.cloneNode(false);
-    copy.srcdoc = source(shown, false);
+    copy.srcdoc = source({...current,controls:health?.controls}, false);
     const link = document.createElement('a');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     link.download = (shown.title.replace(/[^\p{L}\d _-]/gu, '').trim() || 'Tachyon Canvas') + ' ' + stamp + '.html';
@@ -309,9 +430,11 @@ function mount(url, toolbar, colors) {
       function done() {
         clearTimeout(timer);
         listeners.delete(done);
+        render();
         resolve();
       }
       listeners.add(done);
+      render();
     });
   }
 
@@ -326,9 +449,12 @@ function mount(url, toolbar, colors) {
       .finally(() => { busy = false; render(); });
   };
   render();
-  window.__tachyonCanvas = async ({title, html, patch: changes, after, wait, marks}) => {
+  window.__tachyonCanvas = async ({title, html, patch: changes, after, wait, marks, saved}) => {
     await restored;
-    if (title || html || changes || marks) {
+    if (saved && !shown) {
+      await display(saved.doc,true);
+      recover(saved);
+    } else if (title || html || changes || marks) {
       if (busy) throw Error('Another canvas update is in progress. Retry this update.');
       const base = pending?.doc || shown;
       const blank = !base && !html;
@@ -350,9 +476,18 @@ function mount(url, toolbar, colors) {
       if (listeners.size >= 8) throw Error('Too many Canvas listeners');
       await nextEvent(wait);
     }
+    // A stroke in the shell does not change the document. Return it without
+    // sending another message through the renderer's content frame.
+    const last=events.at(-1);
+    const inkOnly=wait && last?.id===after+1 && (last.points || last.name==='undo');
+    if (!busy && !html && !changes && !saved && !inkOnly) {
+      try { await inspect(); } catch(e) {problem=e.message}
+    }
+    render();
     return {revision, paused, pending: Boolean(pending), cursor,
+      kept,selection:selectedArea(),health:review(),
       viewport: [frame.clientWidth, frame.clientHeight],
       missed: Math.max(0, cursor - events.length - after),
-      events: events.filter(e => e.id > after), error: problem || undefined};
+      events: events.filter(e => e.id > after), error: problem || firstIssue(health) || saveIssue || undefined};
   };
 }

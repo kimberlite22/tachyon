@@ -260,9 +260,9 @@ def check_canvas(call, state, wait_for, pid):
         result = canvas(tab=tab, after=i, wait_ms=2500)
         assert result["cursor"] == i + 1 and len(result["events"]) == 1, result
         assert result["events"][0]["value"] == str(i), result
-    js("document.querySelector('iframe').addEventListener('load', () => window.reloaded = true, {once:true})")
+    js("window.previousFrame=document.querySelector('iframe'); true")
     call("reload", tab_id=tab)
-    wait_for("Canvas content reload", lambda: js("window.reloaded === true") == "true")
+    wait_for("Canvas content reload", lambda: js("window.previousFrame !== document.querySelector('iframe')") == "true")
     assert canvas(tab=tab, patch={"item": "still here"})["revision"] == 7
     assert len(canvas(tab=tab)["events"]) == 2 and canvas(tab=tab, after=2)["events"] == []
     if sys.platform == "win32":
@@ -373,6 +373,88 @@ def check_canvas(call, state, wait_for, pid):
     call("activate_tab", tab_id=original)
     call("close_tab", tab_id=tab)
     print("Canvas background open, routing, pause, feedback, reload and sketch passed", flush=True)
+    # A visual review starts with a real selection before anyone has clicked.
+    review = Path(__file__).with_name("canvas-review.html").read_text(encoding="utf-8")
+    start = canvas(title="Cover review", html=review, activate=True)
+    tab = start["tab"]
+    assert start["health"]["ready"] and start["cursor"] == 0, start
+    assert start["health"]["layout"]["surfaces"] == 2, start
+    assert [c["selected"] for c in start["health"]["controls"]] == [True, False], start
+    assert canvas(tab=tab, activate=False)["revision"] == 1
+    assert not canvas(recent=True)["recent"]
+    assert js("document.querySelector('iframe').contentDocument === null") == "true"
+    box = start["health"]["controls"][1]["bounds"]
+    call("click", tab=tab, session="display", x=box["x"]+9, y=box["y"]+9, snapshot=False)
+    state_after = canvas(tab=tab, after=0, wait_ms=2500)
+    assert state_after["events"][0]["value"] == "Moonlight", state_after
+    assert state_after["health"]["controls"][1]["selected"], state_after
+    top = float(js("document.querySelector('main').getBoundingClientRect().top"))
+    width, height = state_after["viewport"]
+    click("#pick")
+    # Give the compositor a frame to hand input from the embedded document
+    # to the drawing layer before dispatching the very first pointer event.
+    assert js("document.querySelector('#pick').getAttribute('aria-pressed')") == "true"
+    js("requestAnimationFrame(()=>requestAnimationFrame(()=>window.selectionPainted=true));true")
+    wait_for("the selection overlay to paint",lambda: js("window.selectionPainted === true") == "true",4)
+    assert js(f"document.elementFromPoint({width*.6},{top+height*.25}).id") == "ink"
+    mouse("mousePressed", 60, 25)
+    mouse("mouseMoved", 88, 48)
+    mouse("mouseReleased", 88, 48)
+    picked = canvas(tab=tab, after=1, wait_ms=2500)
+    assert picked.get("selection", {}).get("target", {}).get("id") == "Moonlight", picked
+    assert picked["selection"]["revision"] == 1 and picked["selection"]["region"]["width"] > 10
+    assert js("document.querySelector('#focus rect') !== null") == "true"
+    blocks = call("canvas",session="display",tab=tab,crop=True,all_blocks=True)
+    assert blocks[1]["type"] == "image" and blocks[1]["mimeType"] == "image/png"
+    crop = base64.b64decode(blocks[1]["data"])
+    assert 0 < int.from_bytes(crop[16:20], "big") < width
+    snapshot = call("snapshot",session="display",tab=tab,all_blocks=True)
+    assert json.loads(snapshot[-1]["text"])["canvas"]["controls"][1]["selected"]
+    click("#keep")
+    wait_for("the review to be saved", lambda: js("document.querySelector('#keep span').textContent") == "Saved", 5)
+    item, = canvas(recent=True)["recent"]
+    assert item["title"] == "Cover review"
+    assert not json.loads(call("canvas",session="other",recent=True)["text"])["recent"]
+    if sys.platform == "win32":
+        js("""for (const selector of ['#pick','#keep','#status','#ink']) {
+          const s = document.querySelector(selector).style;
+          s.outline = '2px solid #ff615f';
+          s.outlineOffset = selector === '#ink' ? '-3px' : '2px';
+        }""")
+        (previews / "canvas-review.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
+    # The old frame must still be usable after a failed replacement.
+    js("window.goodFrame=document.querySelector('iframe');true")
+    for broken, reason in [("<script>throw Error('Missing cover')</script>", "Missing cover"),
+                           ("<img src='data:image/png;base64,AA=='>", "image")]:
+        try:
+            canvas(tab=tab,html=broken)
+            raise AssertionError("Broken replacement was committed")
+        except RuntimeError as err:
+            assert reason in str(err), err
+        assert js("window.goodFrame === document.querySelector('iframe')") == "true"
+        assert js("document.querySelector('#state').textContent") == "Check"
+    assert canvas(tab=tab)["revision"] == 1
+    call("close_tab",tab_id=tab)
+    resumed = canvas(restore=item["id"],activate=True)
+    tab = resumed["tab"]
+    assert tab != item["previous_tab"] and resumed["kept"], resumed
+    assert resumed["health"]["controls"][1]["selected"] and resumed["selection"], resumed
+    assert canvas(restore=item["id"])["tab"] == tab
+    click("#keep")
+    wait_for("forget saved review",lambda: not canvas(recent=True)["recent"],5)
+    # A late failure must change status even when a page never sends a click.
+    late = canvas(tab=tab, html="""<button data-send="draft" aria-pressed="true">A</button>
+        <input type="password" data-send="secret" value="not-for-agents">
+        <span data-canvas-state="mode">phone</span>
+        <script>setTimeout(()=>{throw Error('Late error')},800)</script>""")
+    assert late["health"]["controlCount"] == 1 and "not-for-agents" not in str(late)
+    assert late["health"]["state"]["mode"] == "phone"
+    wait_for("the late exception",lambda: js("document.querySelector('#state').textContent") == "Check",5)
+    assert not canvas(tab=tab)["health"]["ready"]
+    call("activate_tab",tab_id=original)
+    call("close_tab",tab_id=tab)
+    print("Canvas default selections, control bounds, crop, last good frame and recovery passed",flush=True)
+
 
 
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0):
@@ -401,8 +483,14 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         (root / "roblox-accounts.json").write_text(json.dumps(accounts), encoding="utf-8")
         for tab, account in zip(tabs[2:], accounts):
             tab["roblox_profile"] = account["id"]
-    (root / "session.json").write_text(json.dumps({"tabs": tabs, "active": 0}), encoding="utf-8")
     resume = profile_case and restored
+    session_file = root / "session.json"
+    startup = {"tabs": tabs, "active": 0}
+    if resume and sys.platform == "win32":
+        prior_session = json.loads(session_file.read_text(encoding="utf-8"))
+        startup["canvases"] = prior_session["canvases"]
+        assert len(startup["canvases"]) == 1 and "Restart review" not in str(prior_session)
+    session_file.write_text(json.dumps(startup), encoding="utf-8")
     process = subprocess.Popen([executable, *(["--resume-agent-tabs"] if resume else [])],
                                cwd=executable.parent, stdin=subprocess.PIPE if resume else None,
                                env={**os.environ, "TACHYON_DATA": str(root)})
@@ -433,7 +521,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 print("CDP did not respond")
         raise RuntimeError(f"Timeout waiting for {description}")
 
-    def call(name, **args):
+    def call(name, *, all_blocks=False, **args):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                            "params": {"name": name, "arguments": args}}).encode()
         try:
@@ -446,7 +534,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             raise RuntimeError(f"{name} request failed ({type(error).__name__})") from None
         if result.get("isError"):
             raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
-        return result["content"][0]
+        return result["content"] if all_blocks else result["content"][0]
 
     def background_frames(tab):
         # A native evaluate would wake the page we're trying to measure.
@@ -682,7 +770,17 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             bound = urlsplit(endpoint)
             assert bound.hostname == "127.0.0.1" and bound.port and bound.port != mcp_port
             print("Authenticated MCP call succeeded on a replacement port", flush=True)
-        if not benchmark:
+        if startup.get("canvases"):
+            def reopened():
+                listing = json.loads(call("tabs", session="automatic")["text"])
+                return next((t for t in listing["tabs"] if t["mine"] and t.get("canvas") and
+                             t["loaded"] and "Sticky draft" in t["title"]), None)
+            saved_tab = wait_for("automatic Canvas recovery", reopened)
+            resumed = json.loads(call("canvas",session="automatic", tab=saved_tab["tab"])["text"])
+            assert resumed["health"]["ready"] and resumed["kept"], resumed
+            call("close_tab", tab_id=saved_tab["tab"])
+            print("Kept open review automatically restored at startup",flush=True)
+        elif not benchmark:
             assert info["processes"] == 1 and not any(t["loaded"] for t in info["tabs"])
         if resume:
             listing = json.loads(call("tabs", session="first")["text"])
@@ -719,6 +817,30 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert prior == (tag if restored else "empty"), (index, tag, prior)
                 call("execute_js", script=f"localStorage.setItem('scope', '{tag}')")
             print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
+            if sys.platform == "win32":
+                def board(**args):
+                    return json.loads(call("canvas", session="keep", **args)["text"])
+                if not restored:
+                    kept = board(title="Restart review", display="primary",
+                                 html="<button data-send='choice' aria-pressed='true'>Draft</button>")
+                    ident = kept["tab"]
+                    assert kept["window"]["separate"] and kept["window"]["display"], kept
+                    call("click",session="keep",tab=ident,selector="#keep",snapshot=False)
+                    wait_for("persist across restart",lambda: board(recent=True)["recent"],5)
+                else:
+                    saved, = board(recent=True)["recent"]
+                    kept = board(restore=saved["id"])
+                    assert kept["tab"] != saved["previous_tab"], kept
+                    assert kept["window"]["display"] == saved["window"]["display"], kept
+                    assert kept["health"]["controls"][0]["selected"], kept
+                    print("Kept Canvas restored on its display after real restart", flush=True)
+                call("close_tab",tab_id=kept["tab"])
+                if not restored:
+                    sticky=json.loads(call("canvas", session="automatic",title="Sticky draft",
+                                           activate=True)["text"])["tab"]
+                    call("click",session="automatic",tab=sticky,selector="#keep",snapshot=False)
+                    wait_for("sticky review saved",lambda: call("execute_js",tab_id=sticky,
+                             script="document.querySelector('#keep span').textContent")["text"]=="Saved",5)
         elif defaults:
             for index in range(len(pages)):
                 activate(index)

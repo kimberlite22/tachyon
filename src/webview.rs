@@ -114,6 +114,8 @@ pub enum EngineEvent {
     },
     NewWindow(NewWindowRequest),
     HumanInput,
+    CanvasStore(String),
+    CanvasSaved(u64, String, bool),
     CloseRequested,
     RendererGone,
     Shortcut(Shortcut),
@@ -702,6 +704,11 @@ wrap_dev_tools_message_observer! {
                     let tab = self.state.borrow().tab;
                     match v["name"].as_str() {
                         Some("__tachyonInteraction") => post_engine(tab, EngineEvent::HumanInput),
+                        Some("__tachyonCanvasStore") => {
+                            if let Some(payload)=v["payload"].as_str(){
+                                post_engine(tab,EngineEvent::CanvasStore(payload.to_owned()));
+                            }
+                        }
                         Some("__tachyonUnsaved") => post_engine(tab, EngineEvent::UnsavedInput(on)),
                         Some("__tachyonAudible") => post_engine(tab, EngineEvent::Audible(on)),
                         _ => {}

@@ -21,15 +21,30 @@
   iframe, #ink { position: absolute; inset: 0; width: 100%; height: 100%; border: 0 }
   iframe { background: white }
   #ink { pointer-events: none; touch-action: none; user-select: none }
-  #ink.drawing { pointer-events: auto; cursor: crosshair }
-  #undo { padding: 0 9px }
-  @media (max-width: 760px) {
+  #ink.drawing { pointer-events: all; cursor: crosshair }
+  main:has(#ink.drawing) iframe { pointer-events: none }
+  #undo, #pick, #keep { padding: 0 10px }
+  #pick, #pen, #undo { border-radius: 9px }
+  #tools { display: flex; padding: 3px; border-radius: 12px; background: var(--field); gap: 2px }
+  #tools button { height: 30px }
+  #pick[aria-pressed=true], #pen[aria-pressed=true], #keep[aria-pressed=true] { background:var(--badge);color:var(--badgeText) }
+  #status[data-issue] { color: var(--danger) }
+  #keep[aria-pressed=true] svg { fill: currentColor }
+  #error { position:absolute; z-index:2; left:12px; top:12px; max-width:min(580px,85%); background:var(--surface);
+    border:1px solid var(--danger); border-radius:10px; white-space:pre-wrap; font-size:13px }
+  #hint { position:absolute; bottom:16px; left:50%; transform:translateX(-50%); pointer-events:none; padding:8px 14px;
+    background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:20px; font-size:12px }
+  #focus rect, #focus circle { stroke:#ffdc81; stroke-width:2; fill:#ffe4a51e; vector-effect:non-scaling-stroke }
+  #focus { filter: drop-shadow(0 1px 2px #12152090) }
+  @media (max-width: 900px) {
     header { gap: 8px; padding: 8px }
     strong, #title::before { display: none }
   }
-  @media (max-width: 575px) {
+  @media (max-width: 690px) {
     button { padding: 0 9px }
     button span, #status svg { display: none }
+  }
+  @media(max-width:460px){#mark,#title{display:none}header{gap:4px}#status{margin-right:auto}button,#tools button,#keep{padding:0 6px}
   }
 </style>
 <header>
@@ -40,12 +55,22 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4m8.4 0a6 6 0 0 0 0-8.4M5 5a10 10 0 0 0 0 14m14 0a10 10 0 0 0 0-14"/></svg>
     <span id="state">Live</span>
   </span>
+  <div id="tools" role="group" aria-label="Markup">
+  <button id="pick" aria-label="Select an area" title="Point or select an area for the agent" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H4a1 1 0 0 0-1 1v4m13-5h4a1 1 0 0 1 1 1v4M3 16v4a1 1 0 0 0 1 1h4m4-10 9 4-4 1.5-1.5 4z"/></svg>
+    <span>Select</span>
+  </button>
   <button id="pen" aria-label="Draw" title="Tap to point or drag to draw" aria-pressed="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 4 4M4 20l5-1L21 7a2 2 0 0 0 0-3l-1-1a2 2 0 0 0-3 0L5 15z"/></svg>
     <span>Draw</span>
   </button>
   <button id="undo" aria-label="Undo my last mark" title="Undo my last mark" disabled>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 4-6 6 6 6M3 10h11a5 5 0 0 1 0 10h-2"/></svg>
+  </button>
+  </div>
+  <button id="keep" aria-label="Remember on this device" title="Keep on this device and reopen with your session" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4q0-1 1-1h10q1 0 1 1v17l-6-4-6 4Z"/></svg>
+    <span>Keep</span>
   </button>
   <button id="pause" aria-label="Pause updates" title="Pause updates" aria-pressed="false">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path id="icon" stroke-width="2.6" d="M8 5v14M16 5v14"/></svg>
@@ -56,10 +81,11 @@
     <span>Save HTML</span>
   </button>
 </header>
-<div id="error" role="alert" hidden></div>
 <main>
   <iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="Canvas content"></iframe>
   <svg id="ink" aria-hidden="true">
-    <g id="agent"></g><g id="mine"></g>
+    <g id="agent"></g><g id="mine"></g><g id="focus"></g>
   </svg>
+  <div id="error" role="alert" hidden></div>
+  <div id="hint" role="status" hidden></div>
 </main>

@@ -33,6 +33,9 @@ export function catalog(tools) {
       inputSchema.properties = {tab:{type:'integer',description:'Tab ID from open or tabs'}};
       inputSchema.required = ['tab'];
     }
+    if (name==='canvas' && inputSchema.properties.recent) {
+      inputSchema.properties.follow={type:'boolean',description:'Keep listening after a minute of silence while working together. False stops renewing. Selections arrive in canvas_feedback on your next tool result.'};
+    }
     if (inputSchema.properties.session) {
       inputSchema.properties.session.description =
         'Usually omit. Supply a previous session ID from tabs to resume after reconnecting.';
@@ -57,6 +60,7 @@ export function translate(message, who) {
   const {name,arguments: args = {}} = message.params;
   const command = Object.hasOwn(aliases,name) ? aliases[name] : name;
   const parameters = {...args};
+  if (name === 'canvas') delete parameters.follow;
   if (name === 'new_page') {
     parameters.activate = args.background === false;
     delete parameters.background;
@@ -207,42 +211,59 @@ export function nativeHandler(link, cache, output, clientName) {
   const who = identity(process.env, clientName);
   let last, pending, notice;
   // One outstanding read per live sketch. A gesture wakes it immediately.
-  // Stop on the first unread change or after a quiet minute. No idle polling.
+  // New shells stay connected through successive gestures. The normal lease
+  // ends on a quiet minute. Only an explicit follow renews it when idle.
   const listening = new Map(), unread = new Map();
-  function trackCanvas(endpoint, request, result) {
+  function trackCanvas(endpoint, request, result, follow) {
     if (result?.isError || link.signal.aborted || !sameEndpoint(link.read(),endpoint)) return;
     let state;
     try { state = JSON.parse(result.content[0].text); } catch { return; }
     // Older browsers have neither viewport coordinates nor minute-long waits.
     if (!state?.viewport || !Number.isSafeInteger(state.cursor)) return;
     const {tab,cursor} = state;
-    if (unread.get(tab)?.cursor <= cursor) unread.delete(tab);
+    const owner=request.params._meta['tachyon/session'];
+    if (unread.get(tab)?.hint.cursor <= cursor) unread.delete(tab);
     const active = listening.get(tab);
-    if (active && sameEndpoint(active.endpoint,endpoint)) {
+    if (active && sameEndpoint(active.endpoint,endpoint) && active.owner===owner) {
+      if (follow!==undefined) active.follow=follow===true;
       active.cursor = Math.max(active.cursor,cursor);
       active.until = Date.now()+60000;
       return;
     }
-    const watch = {endpoint,cursor,until:Date.now()+60000};
+    const watch = {endpoint,owner,cursor,follow:follow===true && !!state.health,until:Date.now()+60000};
     listening.set(tab,watch);
     const {session} = request.params.arguments;
+    const template={jsonrpc:'2.0',id:1,method:'tools/call',
+      params:{name:'canvas',_meta:request.params._meta}};
     async function listen() {
       while (watch.until > Date.now() && !link.signal.aborted) {
         const {cursor:after,until} = watch;
         const args = {tab,session,after,wait_ms:Math.max(1,Math.min(60000,until-Date.now()))};
-        const reply = await post(endpoint,{...request,params:{...request.params,arguments:args}},75000,link.signal);
+        const reply = await post(endpoint,{...template,params:{...template.params,arguments:args}},75000,link.signal);
         if (link.signal.aborted || listening.get(tab)!==watch || !sameEndpoint(link.read(),endpoint)) return;
         if (reply.error || reply.result?.isError) return; // closed or navigated away
         const update = JSON.parse(reply.result.content[0].text);
         if (update.cursor > watch.cursor) {
-          // No page text or drawings in log messages. The owner reads the actual
-          // events from the tab; hosts hiding logs also get a hint on next use.
-          const hint = {tab,after:watch.cursor,cursor:update.cursor};
-          unread.set(tab,hint);
+          // Log notifications never contain control values, labels or drawings.
+          // Detailed feedback goes only to the same owner's next tool result.
+          const prior=unread.get(tab);
+          const hint = {tab,after:prior?.hint.after ?? watch.cursor,cursor:update.cursor};
+          const next={owner,hint};
+          if (update.health) {
+            const events=(update.events || []).filter(e=>e.id>watch.cursor);
+            next.events=[...(prior?.events || []),...events].slice(-8);
+            next.revision=update.revision;
+            next.selection=update.selection;
+          }
+          unread.set(tab,next);
           link.canvasNotice(hint);
-          return;
+          if (!update.health) return;
+          watch.cursor=update.cursor;
+          watch.until=Date.now()+60000;
+        } else if (watch.until===until && update.cursor===after) {
+          if (!watch.follow || Date.now()+1000<until) return;
+          watch.until=Date.now()+60000;
         }
-        if (watch.until === until && update.cursor === after) return;
       }
     }
     listen().catch(error=>{
@@ -305,10 +326,17 @@ export function nativeHandler(link, cache, output, clientName) {
         const browser_restart = link.notice(endpoint);
         const tool_changes = sameEndpoint(last?.endpoint,endpoint) ? notice : undefined;
         if (browser_restart) unread.clear();
-        const canvas_feedback = unread.size ? [...unread.values()] : undefined;
+        const owner=message.params.arguments?.session || who['tachyon/session'];
+        let canvas_feedback;
+        for (const [tab,entry] of unread) {
+          if (entry.owner!==owner) continue;
+          canvas_feedback ??= [];
+          const {hint,events,revision,selection}=entry;
+          canvas_feedback.push(events?{...hint,revision,selection,events,untrusted:true}:hint);
+          unread.delete(tab);
+        }
         if (browser_restart || tool_changes || canvas_feedback) {
           reportChanges(result.content,{browser_restart,tool_changes,canvas_feedback});
-          unread.clear();
         }
         if (tool_changes) notice = undefined;
       }
@@ -357,7 +385,7 @@ export function nativeHandler(link, cache, output, clientName) {
       reply.result.capabilities.logging = {};
     }
     if (reply.error) return output(reply);
-    if (call && request.params.name === 'canvas') trackCanvas(endpoint, request, reply.result);
+    if (call && request.params.name === 'canvas') trackCanvas(endpoint, request, reply.result,message.params.arguments?.follow);
     respond(reply.result);
   }
   return message => handle(message).catch(error => {

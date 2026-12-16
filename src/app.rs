@@ -47,6 +47,7 @@ const TICK_MS: u64 = 2_000;
 
 mod agent;
 mod agent_groups;
+mod canvas;
 #[cfg(test)]
 mod chrome_tests;
 mod desk;
@@ -1132,6 +1133,8 @@ struct App {
     devtools_tabs: HashSet<TabId>,
     /// Agent tab groups by their agent session's key, shared by every window.
     agent_groups: HashMap<String, AgentGroup>,
+    canvas_archive: Option<canvas::Archive>,
+    pending_canvases: Vec<(String, String)>,
     /// Group chips' slot widths by label, each measured once.
     chip_widths: RefCell<HashMap<String, f32>>,
     /// The bookmark editor window, made on first use and kept, hidden, for the next one.
@@ -1280,6 +1283,8 @@ impl App {
             devtools_tab: 0,
             devtools_tabs: HashSet::new(),
             agent_groups: HashMap::new(),
+            canvas_archive: None,
+            pending_canvases: Vec::new(),
             chip_widths: RefCell::new(HashMap::new()),
             bookmark_editor: None,
             editor_owner: None,
@@ -1314,6 +1319,8 @@ impl App {
         if !app.cfg.restore_session {
             session.tabs.clear();
             session.windows.clear();
+        } else if app.cfg.mcp_enabled {
+            app.pending_canvases = std::mem::take(&mut session.canvases);
         }
         for t in &session.tabs {
             let idx = app.push_tab(t.url.clone(), t.title.clone());
@@ -1898,6 +1905,7 @@ impl App {
         win::watch_window(self.ui.window(), hwnd);
         if self.win == FIRST_WINDOW {
             win::own_later_windows(hwnd);
+            self.restore_canvases();
         }
         // The pages that came along with a torn-off tab go on in this window, as they were.
         for view in self
@@ -2100,6 +2108,15 @@ impl App {
         };
         Session {
             tabs: first.tabs,
+            canvases: self
+                .all_tabs()
+                .filter_map(|tab| {
+                    let board = tab.work.board.as_ref()?;
+                    let owner = tab.work.owner.as_ref()?;
+                    (board.kept && tab.work.canvas && !self.forget_session)
+                        .then(|| (owner.session.clone(), board.id.clone()))
+                })
+                .collect(),
             active: first.active,
             window: first.window,
             windows: kept,
@@ -3594,6 +3611,8 @@ impl App {
                     self.refresh_toolbar();
                 }
             }
+            EngineEvent::CanvasStore(message) => self.keep_canvas(idx, message),
+            EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(idx, n, error, kept),
             EngineEvent::HumanInput => {
                 if is_active && self.focused == self.win && !self.tabs[idx].work.injecting() {
                     self.user_touch(idx);
@@ -3636,9 +3655,23 @@ impl App {
                     ),
                     None => {
                         if let Some(view) = &self.tabs[idx].view {
-                            if self.tabs[idx].work.canvas {
+                            if let Some(board) = self.tabs[idx]
+                                .work
+                                .board
+                                .as_ref()
+                                .filter(|_| self.tabs[idx].work.canvas)
+                            {
+                                view.agent_cdp(
+                                    "Runtime.addBinding",
+                                    serde_json::json!({"name":"__tachyonCanvasStore"}),
+                                    |result| {
+                                        if let Err(e) = result {
+                                            log!("Canvas storage unavailable: {e}");
+                                        }
+                                    },
+                                );
                                 view.execute_script(
-                                    &mcp::agent::canvas::shell(&self.theme),
+                                    &mcp::agent::canvas::shell(&self.theme, &board.token),
                                     |result| {
                                         if let Err(e) = result {
                                             log!("Canvas initialization failed: {e}");
@@ -4355,6 +4388,15 @@ impl App {
             if state != self.logged_window_state {
                 log!("window {}: {state}", self.win);
                 self.logged_window_state = state;
+                // Reuse the existing window change check. A move between
+                // equal-DPI displays doesn't fire a resize in the renderer.
+                if self.canvas_archive.is_some() && !self.ui.window().is_minimized() {
+                    for tab in self.tabs.iter().filter(|tab| tab.work.canvas) {
+                        if let Some(view) = &tab.view {
+                            view.execute_script("window.__tachyonMoved?.()", |_| {});
+                        }
+                    }
+                }
             }
         }
 
