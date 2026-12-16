@@ -353,6 +353,7 @@ function mount(url, toolbar, colors, content, token) {
     saveCopy();
   };
   addEventListener('resize',changed);
+  window.__tachyonMoved=changed;
   function recover(saved) {
     kept=true;
     savedLabel('Saved');

@@ -391,6 +391,11 @@ impl App {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
                 let view = t.view.as_ref().ok_or("Canvas unavailable")?;
+                if t.suspended || t.suspending {
+                    view.resume();
+                    t.suspended = false;
+                    t.suspending = false;
+                }
                 let tx = answer.clone();
                 view.agent_cdp(
                     "Runtime.evaluate",

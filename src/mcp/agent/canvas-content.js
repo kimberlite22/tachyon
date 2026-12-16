@@ -19,7 +19,7 @@ function content(replay, live, saved) {
   const errors = [];
   const short = (s,n=120) => String(s ?? '').trim().slice(0,n);
   const choices = 'select,input[type=range],input[type=checkbox],input[type=radio]';
-  const allowed = 'button,[role=button]:not(input),' + choices;
+  const allowed = 'button,[role=button]:not(input,textarea),' + choices;
   const nodes = () => [...document.querySelectorAll('[data-send]')]
     .filter(n => n.matches(allowed) && !n.isContentEditable);
   const value = n => n.type === 'checkbox' ? n.checked :

@@ -152,8 +152,11 @@ impl Job<'_> {
         }
         let start = self.send(Op::Begin("canvas".into()))?;
         self.generation = start["generation"].as_u64();
-        let reply = self.update_canvas(args, Some(&start), &saved["snapshot"]);
-        self.send(Op::End)?;
+        let mut reply = self.update_canvas(args, Some(&start), &saved["snapshot"]);
+        let end = self.send(Op::End)?;
+        if let (Ok(state), Some(window)) = (&mut reply, end.get("window")) {
+            state["window"] = window.clone();
+        }
         reply.map_err(|e| format!("Canvas tab {}: {e}", start["tab"]))
     }
 
@@ -179,9 +182,6 @@ impl Job<'_> {
         };
         if !value.is_object() {
             return Err("Canvas unavailable. Open a new one with title and html.".into());
-        }
-        if let Some(geometry) = start.and_then(|s| s.get("window")) {
-            value["window"] = geometry.clone();
         }
         value["tab"] = json!(self.tab);
         Ok(value)

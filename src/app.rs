@@ -4374,6 +4374,15 @@ impl App {
             if state != self.logged_window_state {
                 log!("window {}: {state}", self.win);
                 self.logged_window_state = state;
+                // Reuse the existing window change check. A move between
+                // equal-DPI displays doesn't fire a resize in the renderer.
+                if self.canvas_archive.is_some() && !self.ui.window().is_minimized() {
+                    for tab in self.tabs.iter().filter(|tab| tab.work.canvas) {
+                        if let Some(view) = &tab.view {
+                            view.execute_script("window.__tachyonMoved?.()", |_| {});
+                        }
+                    }
+                }
             }
         }
 

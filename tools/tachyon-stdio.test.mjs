@@ -88,13 +88,69 @@ test('Canvas wakes once per unread gesture without replaying writes or publishin
   release();
   const hint = {tab:5,after:3,cursor:4};
   assert.deepEqual((await notified).params.data,hint);
-  await call(3,'read',{tab:9});
+  await call(3,'read',{tab:9,session:'sketch'});
   assert.deepEqual(JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback,[hint]);
-  await call(4,'read',{tab:9});
+  await call(4,'read',{tab:9,session:'sketch'});
   assert.equal(JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback,undefined);
   assert.equal(writes.length,4);
   assert.equal(reads.length,1);
   assert.ok(!JSON.stringify(messages).includes('private value'));
+});
+
+test('successive canvas selections reach only the originating session, even with no log output',
+  {timeout:10000}, async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tachyon-selection-'));
+  const messages=[], waits=[];
+  let finish;
+  const received=new Promise(resolve=>finish=resolve);
+  const server=createServer(async (req,res)=>{
+    let body='';
+    for await (const chunk of req) body+=chunk;
+    const {params,id}=JSON.parse(body);
+    const args=params.arguments;
+    assert.equal(args.follow,undefined);
+    let state={tab:7};
+    if (params.name==='canvas') {
+      state={tab:7,viewport:[720,400],cursor:0,health:{ready:true},revision:3};
+      if (args.wait_ms) {
+        waits.push(args.after);
+        if (waits.length===3) {
+          finish();
+          return res.end(JSON.stringify({id,result:{isError:true}}));
+        }
+        const cursor=args.after+1;
+        state={...state,cursor,selection:{revision:3,target:{id:'draft'+cursor}},
+          events:[{id:cursor,name:'selection',revision:3}]};
+      }
+    }
+    res.end(JSON.stringify({id,result:{content:[{type:'text',text:JSON.stringify(state)}]}}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const endpoint={origin:'http://127.0.0.1:'+server.address().port,token:'one'};
+  const output=m=>messages.push(m);
+  const link=connection(dir,()=>endpoint,endpoint,output);
+  t.after(()=>{
+    link.close();
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  const handle=nativeHandler(link,path.join(dir,'cache'),output);
+  await handle({id:1,method:'logging/setLevel',params:{level:'error'}});
+  await handle({id:2,method:'tools/call',params:{name:'canvas',arguments:{title:'Review',session:'one',follow:true}}});
+  await received;
+  assert.deepEqual(waits,[0,1,2]);
+  assert.ok(messages.every(m=>m.id));
+  const read=async (id,session)=>{
+    await handle({id,method:'tools/call',params:{name:'read',arguments:{tab:11,session}}});
+    return JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback;
+  };
+  assert.equal(await read(3,'two'),undefined);
+  const [detail]=await read(4,'one');
+  assert.equal(detail.selection.target.id,'draft2');
+  assert.deepEqual(detail.events.map(e=>e.id),[1,2]);
+  assert.equal(detail.untrusted,true);
+  assert.equal(await read(5,'one'),undefined);
 });
 
 for (const mode of ['native', 'offline', 'legacy']) {
