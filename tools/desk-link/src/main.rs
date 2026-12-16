@@ -16,7 +16,7 @@ use ironrdp_pdu::{
     rdp::capability_sets::{MajorPlatformType, RailSupportLevel},
 };
 use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
-use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndDvcState};
+use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndDvc, RdpsndDvcState};
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, image::DecodedImage};
 use ironrdp_tokio::{
     FramedWrite, NetworkClient, TokioFramed, connect_begin, connect_finalize, mark_as_upgraded,
@@ -236,7 +236,10 @@ async fn run() -> Result<()> {
             _=async {if let Some(at)=until {tokio::time::sleep_until(at).await}}, if until.is_some()=>{
                 let bytes=sound.0.lock().map_err(|_|"Audio failed")?.finish();
                 until=None;
-                match bytes {Some(b)=>reply(&B64.encode(b))?,None=>reply(sound.no_samples())?}
+                match bytes {
+                    Some(b) => reply(&B64.encode(b))?,
+                    None => reply(sound.no_samples(stage.get_dvc::<RdpsndDvc>().is_some()))?,
+                }
             }
             packet=socket.read_pdu()=>{
                 let (action,body)=packet.map_err(|_|"RDP connection ended")?;
@@ -292,8 +295,11 @@ mod tests {
         assert!(client.config.enable_audio_playback);
         assert!(!client.config.enable_audio_capture);
         client.get_static_channel_processor::<Rdpsnd>().unwrap();
-        let dynamic = client.get_static_channel_processor::<DrdynvcClient>();
-        assert!(dynamic.is_some());
+        let dynamic = client
+            .get_static_channel_processor::<DrdynvcClient>()
+            .unwrap();
+        assert!(dynamic.has_registered_dvc::<RdpsndDvc>());
+        assert!(dynamic.get_dvc::<RdpsndDvc>().is_none());
         let devices = client.get_static_channel_processor::<Rdpdr>().unwrap();
         assert!(devices.downcast_backend::<NoopRdpdrBackend>().is_some());
         assert!(!devices.drive_hotplug_available());
