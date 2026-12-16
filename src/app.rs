@@ -2877,8 +2877,11 @@ impl App {
             .collect();
         if memory.is_some() {
             if let Some(env) = &mut self.env {
-                let track =
-                    now < self.sample_tasks_until_ms || tabs::needs_task_sizes(&snapshots, now);
+                // list_tabs reports process-tree usage even with a single
+                // page. Don't start a second Chromium sampler for that case.
+                let track = snapshots.len() > 1
+                    && (now < self.sample_tasks_until_ms
+                        || tabs::needs_task_sizes(&snapshots, now));
                 env.track_tasks(track);
                 if track {
                     let pages = self
