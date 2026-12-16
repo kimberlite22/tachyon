@@ -77,7 +77,9 @@ impl Job<'_> {
                         .ok_or("Missing video frame")?;
                     size += data.len();
                     if size > 12_000_000 {
-                        return Err("Frame budget exceeded. Reduce frames or use a selector.".into());
+                        return Err(
+                            "Frame budget exceeded. Reduce frames or use a selector.".into()
+                        );
                     }
                     out.push(text(json!({"frame_ms":elapsed.as_millis()})));
                     out.push(json!({"type":"image","mimeType":"image/jpeg","data":data}));
