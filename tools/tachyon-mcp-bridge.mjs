@@ -4,6 +4,7 @@
 // share one purple tab group in Tachyon, named by the label the agent gives new_page.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { nativeHandler, nativeServer, toolsChanged, watchEndpoint } from './tachyon-stdio.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -191,15 +192,17 @@ async function closeAgentTabs() {
 // catalog for agents that connect before the user launches the browser.
 const endpoint = readTachyonEndpoint();
 const cache = path.join(TACHYON_DATA, 'mcp-tools.json');
-const health = endpoint && process.env.TACHYON_MCP !== 'devtools'
-  ? await fetch(endpoint.origin + '/health', {
-      signal: AbortSignal.timeout(1500), redirect: 'error'
-    }).then(r => r.json()).catch(() => null)
-  : null;
-if (process.env.TACHYON_MCP !== 'devtools' &&
-    (health?.agent_mcp >= 1 || (!health && fs.existsSync(cache)))) {
-  const { nativeServer } = await import('./tachyon-stdio.mjs');
-  await nativeServer(readTachyonEndpoint, cache);
+const automatic = process.env.TACHYON_MCP !== 'devtools';
+async function healthOf(ep) {
+  if (!ep) return null;
+  return fetch(ep.origin + '/health', {
+    signal: AbortSignal.timeout(1500), redirect: 'error'
+  }).then(r => r.json()).catch(() => null);
+}
+const health = automatic && await healthOf(endpoint);
+if (automatic && (health?.agent_mcp >= 1 ||
+    (!health && (fs.existsSync(cache) || process.env.TACHYON_MCP === 'native' || !fs.existsSync(MCP_BIN))))) {
+  await nativeServer(readTachyonEndpoint, cache, TACHYON_DATA, endpoint);
 } else if (process.env.TACHYON_MCP === 'native') {
   throw Error('This Tachyon version does not expose native agent tools.');
 } else {
@@ -213,6 +216,8 @@ if (!fs.existsSync(MCP_BIN)) {
 }
 
 let child = null;
+let upgraded = null;
+let watcher;
 const listIds = new Set();
 
 function toClient(msg) {
@@ -268,6 +273,9 @@ function startChild(port) {
       replay = false;
       return;
     }
+    if (automatic && msg.id === initialize?.id && msg.result?.capabilities?.tools) {
+      msg.result.capabilities.tools.listChanged = true;
+    }
     if (msg.id !== undefined && listIds.has(msg.id)) {
       listIds.delete(msg.id);
       if (Array.isArray(msg.result?.tools)) {
@@ -292,6 +300,7 @@ lines(process.stdin, (line) => {
 });
 process.stdin.on('end', () => {
   queue.then(() => {
+    watcher?.close();
     if (child) {
       child.stdin.end();
       setTimeout(() => child.kill(), 3000).unref();
@@ -304,8 +313,27 @@ async function fromClient(line) {
   try {
     msg = JSON.parse(line);
   } catch {
-    child.stdin.write(line + '\n');
+    if (child) child.stdin.write(line + '\n');
+    else toClient({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Invalid JSON'}});
     return;
+  }
+  if (upgraded) {
+    void upgraded(msg);
+    return;
+  }
+  if (automatic && msg.method === 'tools/list' && msg.id !== undefined) {
+    watcher ??= watchEndpoint(TACHYON_DATA,readTachyonEndpoint,endpoint,()=>toClient(toolsChanged));
+    // Switch only when the client asks for fresh tools. A client ignoring
+    // notifications can keep using its existing page IDs and DevTools schema.
+    const current = readTachyonEndpoint();
+    if (current && (await healthOf(current))?.agent_mcp >= 1) {
+      const previous = child;
+      child = null;
+      previous.stdin.end();
+      upgraded = nativeHandler(readTachyonEndpoint,cache,toClient,initialize?.params?.clientInfo?.name);
+      void upgraded(msg);
+      return;
+    }
   }
   if (msg.method === 'initialize') initialize = msg;
   if (msg.method === 'notifications/initialized') initialized = msg;

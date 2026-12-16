@@ -135,6 +135,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: inputs.no_cache != 'true'
 
+      - name: Check MCP discovery across browser restarts
+        run: node --test tools/tachyon-stdio.test.mjs
+
       - name: Run cargo test
         id: run
         env:
