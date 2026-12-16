@@ -21,10 +21,13 @@ const MCP_BIN =
 
 const CLOSE_TOOL = {
   name: 'close_all_pages',
-  description: 'Closes every AGENT tab opened in Tachyon without closing your personal tabs.',
+  description: 'Closes every AGENT tab you opened in Tachyon. Tim\'s tabs and other agents\' tabs stay open.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   annotations: { readOnlyHint: false, destructiveHint: true },
 };
+
+/** Tachyon tab ids this bridge opened with new_page. */
+const ownTabs = new Set();
 
 function warn(msg) {
   process.stderr.write(`[tachyon-mcp] ${msg}\n`);
@@ -116,6 +119,7 @@ async function openAgentTab(url, background) {
   if (!r.ok || body.error) {
     throw new Error(body.error || `status ${r.status}`);
   }
+  if (body.tab_id != null) ownTabs.add(body.tab_id);
   // Wait briefly for CEF to expose the new page target over CDP.
   const until = Date.now() + 4000;
   while (Date.now() < until) {
@@ -134,19 +138,32 @@ async function openAgentTab(url, background) {
   return body;
 }
 
+// Several agents can share Tachyon at once, so each bridge closes only the tabs it opened. It
+// never starts Tachyon just to close tabs: if Tachyon is not running, they are already gone.
 async function closeAgentTabs() {
-  const { origin, token } = await ensureTachyon();
-  const r = await fetch(`${origin}/api/${token}/close-agent`, {
-    method: 'POST',
-    signal: AbortSignal.timeout(15_000),
-  });
-  const body = await r.json();
-  if (!r.ok || body.error) {
-    throw new Error(body.error || `status ${r.status}`);
+  const ep = readTachyonEndpoint();
+  if (!ownTabs.size || !ep || !(await tachyonHealth(ep.origin))) {
+    ownTabs.clear();
+    return { content: [{ type: 'text', text: 'You had no open AGENT tabs.' }] };
   }
-  const n = Number(body.closed || 0);
+  let closed = 0;
+  for (const tab_id of [...ownTabs]) {
+    const r = await fetch(`${ep.origin}/mcp/${ep.token}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'close_tab', arguments: { tab_id } } }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const body = await r.json();
+    if (!r.ok || body.error) {
+      throw new Error(body.error?.message || `status ${r.status}`);
+    }
+    // An error here means Tim already closed that tab.
+    if (!body.result?.isError) closed += 1;
+    ownTabs.delete(tab_id);
+  }
   return {
-    content: [{ type: 'text', text: n ? `Closed ${n} Tachyon AGENT tab${n === 1 ? '' : 's'}.` : 'No AGENT tabs were open.' }],
+    content: [{ type: 'text', text: closed ? `Closed ${closed} Tachyon AGENT tab${closed === 1 ? '' : 's'}.` : 'Your AGENT tabs were already closed.' }],
   };
 }
 
