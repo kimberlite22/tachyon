@@ -264,8 +264,15 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         assert output_muted() is True
         second = first("second", "new_page", url=pages[0], label="Test B")["tab"]
         assert second != tab
-        # Groups can insert a newer tab before another group. Use browser IDs
-        # on both sides, including after each launcher has been restarted.
+        # Reopening A1, B1, A2, A3 should leave A1, A2, A3, B1. Reconnecting
+        # to a session must not prepend the new tab or move the whole group.
+        third = first("first", "open", url=pages[0], label="Test A")["tab"]
+        fourth = first("first", "new_page", url=pages[0], label="Test A")["tab"]
+        assert [row["tab"] for row in first("first", "tabs")["tabs"]] == [*ids, tab, third, fourth, second]
+        request("first", "close_tab", tab=third)
+        request("first", "close_tab", tab=fourth)
+        assert [row["tab_id"] for row in state()["tabs"]] == [*ids, tab, second]
+        # Check both sides by ID, including after each launcher has restarted.
         for session, mine, other in [("first", tab, second), ("second", second, tab)]:
             listing = first(session, "tabs")
             by_id = {row["tab"]: row for row in listing["tabs"]}
