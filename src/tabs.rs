@@ -32,6 +32,19 @@ const GRACE_TABS: usize = 2;
 /// ad break or a stall while buffering would otherwise be enough to freeze or unload it.
 const SOUND_GRACE_MS: u64 = 60 * 1000;
 
+/// Native tools can wake their pages. Allow delayed actions and redirects
+/// to finish between commands without keeping scripts running indefinitely.
+const AGENT_IDLE_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentState {
+    None,
+    /// Keep a live execution context, including for direct CDP clients.
+    Running,
+    /// Keep the document but let Chromium pause its tasks.
+    Idle,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Residency {
     /// WebView exists and runs (or is being created).
@@ -55,9 +68,8 @@ pub struct TabSnapshot {
     /// When the page last stopped playing sound that was not muted; `None` if it has not since
     /// it loaded.
     pub sound_stopped_ms: Option<u64>,
-    /// Opened by an AI agent via MCP/CDP; kept loaded while active.
-    pub agent: bool,
-    /// Last time (ms) this tab was the active tab.
+    pub agent: AgentState,
+    /// Last active time, including the end of work on an agent page.
     pub last_active_ms: u64,
     /// Memory of the renderer processes running this tab; 0 when unknown.
     pub bytes: u64,
@@ -75,7 +87,7 @@ impl TabSnapshot {
     /// Discarding would lose something the user can't get back by reloading — a half-written
     /// comment, the music, or a live agent session — so these tabs are not auto-discarded.
     fn keep_loaded(&self, now_ms: u64) -> bool {
-        self.pinned || self.unsaved || self.agent || self.playing(now_ms)
+        self.pinned || self.unsaved || self.agent != AgentState::None || self.playing(now_ms)
     }
 
     fn discardable(&self, now_ms: u64) -> bool {
@@ -188,8 +200,11 @@ pub fn plan(
             discard(t, &mut actions, &mut discarded);
         } else if t.residency == Residency::Live
             && !t.playing(now_ms)
-            && !t.agent
-            && idle(t) >= policy.suspend_after_ms
+            && match t.agent {
+                AgentState::None => idle(t) >= policy.suspend_after_ms,
+                AgentState::Idle => idle(t) >= AGENT_IDLE_MS,
+                AgentState::Running => false,
+            }
         {
             actions.push(Action::Suspend(t.id));
         }
@@ -264,7 +279,7 @@ mod tests {
             unsaved: false,
             audible: false,
             sound_stopped_ms: None,
-            agent: false,
+            agent: AgentState::None,
             last_active_ms,
             bytes: 0,
         }
@@ -334,7 +349,7 @@ mod tests {
         assert!(!track(&tabs, 1000, 550_u64));
         assert!(!track(&tabs, SOUND_GRACE_MS, 374));
         assert!(track(&tabs, SOUND_GRACE_MS, 375));
-        tabs[5].agent = true;
+        tabs[5].agent = AgentState::Running;
         assert!(!track(&tabs, SOUND_GRACE_MS, 550));
     }
 
@@ -571,10 +586,10 @@ mod tests {
     }
 
     #[test]
-    fn agent_tabs_stay_live_in_background() {
+    fn running_agent_tabs_stay_live_in_background() {
         let now = 100 * MIN;
         let agent = TabSnapshot {
-            agent: true,
+            agent: AgentState::Running,
             bytes: 900 * MB,
             ..tab(2, Live, false, now - 60 * MIN)
         };
@@ -587,6 +602,25 @@ mod tests {
             plan(&tabs, now, browser(u64::MAX), &policy()),
             vec![Action::Discard(3)]
         );
+    }
+
+    #[test]
+    fn idle_agent_pages_pause_without_ever_losing_the_document() {
+        let mut tabs = [tab(1, Live, true, 0), tab(2, Live, false, 0)];
+        for t in &mut tabs {
+            t.agent = AgentState::Idle;
+        }
+        let policy = Policy {
+            max_live: 1,
+            ..policy()
+        };
+        let plan_at = |tabs: &[TabSnapshot], now| plan(tabs, now, browser(u64::MAX), &policy);
+        assert!(plan_at(&tabs, AGENT_IDLE_MS - 1).is_empty());
+        assert_eq!(plan_at(&tabs, AGENT_IDLE_MS), [Action::Suspend(2)]);
+        assert_eq!(plan_at(&tabs, 100 * MIN), [Action::Suspend(2)]);
+        assert!(!needs_budget(&tabs, 100 * MIN, &policy, 2 * SEC));
+        tabs[1].residency = Suspended;
+        assert!(plan_at(&tabs, 100 * MIN).is_empty());
     }
 
     #[test]
@@ -614,7 +648,7 @@ mod tests {
         let mut tabs = (1..=7)
             .map(|id| tab(id, Live, id == 7, id * SEC))
             .collect::<Vec<_>>();
-        tabs[0].agent = true;
+        tabs[0].agent = AgentState::Running;
         tabs[1].audible = true;
         tabs[2].unsaved = true;
         let actions = plan(&tabs, 8 * SEC - 1, None, &policy);

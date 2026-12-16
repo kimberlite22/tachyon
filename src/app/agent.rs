@@ -26,6 +26,7 @@ pub(super) struct Activity {
     action: String,
     generation: u64,
     running: usize,
+    needs_frames: bool,
 }
 
 impl Activity {
@@ -56,6 +57,10 @@ impl Activity {
 
     pub fn busy(&self) -> bool {
         self.running > 0
+    }
+
+    pub fn needs_frames(&self) -> bool {
+        self.needs_frames
     }
 
     /// The hover card's first line: who is doing what, then the group's current `label`.
@@ -125,6 +130,7 @@ impl Activity {
     pub(super) fn interrupt(&mut self) {
         self.generation += 1;
         self.running = 0;
+        self.needs_frames = false;
         self.input = None;
         self.action.clear();
     }
@@ -135,6 +141,12 @@ impl Activity {
     }
 
     fn begin(&mut self, who: Identity, action: String) {
+        // Reading the DOM works while hidden. Never hide a concurrent capture
+        // just because a read began or finished on the same tab.
+        self.needs_frames |= !matches!(
+            action.as_str(),
+            "read" | "snapshot" | "diagnostics" | "mute"
+        );
         self.running += 1;
         self.actor = Some(who);
         self.action = action;
@@ -142,6 +154,9 @@ impl Activity {
 
     fn end(&mut self) {
         self.running = self.running.saturating_sub(1);
+        if !self.busy() {
+            self.needs_frames = false;
+        }
     }
 
     fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
@@ -235,6 +250,7 @@ impl App {
                     for (i, t) in list.iter().enumerate() {
                         let mut v = t.work.status(t, &who, &self.task_of(t));
                         v["active"] = json!(i == selected);
+                        v["suspended"] = json!(t.suspended);
                         if let Some(old) = t.work.previous_tab {
                             v["previous_tab"] = json!(old);
                         }
@@ -354,12 +370,11 @@ impl App {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
                 t.work.begin(who.clone(), action);
+                t.resume();
                 if let Some(view) = &t.view {
-                    view.observe_dialogs();
-                    if t.suspended || t.suspending {
-                        view.resume();
-                        t.suspended = false;
-                        t.suspending = false;
+                    // Agent views already subscribe at creation.
+                    if !t.agent {
+                        view.observe_dialogs();
                     }
                 } else if page_of(&t.url) == Page::Web {
                     self.ensure_view(idx);
@@ -368,6 +383,9 @@ impl App {
             }
             Op::End => {
                 t.work.end();
+                if t.agent && !t.work.busy() {
+                    self.tabs[idx].last_active_ms = self.now_ms();
+                }
                 self.refresh_agent_activity(idx);
             }
             Op::Mute(muted) => {
@@ -459,6 +477,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_muted_idle_native_pages_can_sleep() {
+        let mut tab = Tab::new(1, String::new(), String::new());
+        let who = Identity::new("one", "Codex", "Research");
+        assert_eq!(tab.agent_state(), AgentState::None);
+        tab.work.begin(who.clone(), "read".into());
+        assert_eq!(tab.agent_state(), AgentState::Running);
+        tab.work.end();
+        tab.agent = true;
+        tab.muted = true;
+        assert_eq!(tab.agent_state(), AgentState::Running);
+        tab.work.owner = Some(who.clone());
+        tab.work.important = true;
+        assert_eq!(tab.agent_state(), AgentState::Idle);
+        tab.loading = true;
+        assert_eq!(tab.agent_state(), AgentState::Running);
+        tab.loading = false;
+        tab.work.canvas = true;
+        assert_eq!(tab.agent_state(), AgentState::Running);
+        tab.work.canvas = false;
+        tab.muted = false;
+        assert_eq!(tab.agent_state(), AgentState::Running);
+        tab.muted = true;
+        for action in ["read", "snapshot", "diagnostics", "mute"] {
+            tab.work.begin(who.clone(), action.into());
+            assert_eq!(tab.agent_state(), AgentState::Running);
+            assert!(tab.background_visibility() == PageVisibility::Background);
+            tab.work.end();
+        }
+        tab.work.begin(who.clone(), "read".into());
+        tab.work.begin(who, "capture".into());
+        tab.work.end();
+        assert!(tab.background_visibility() == PageVisibility::Covered);
+        assert_eq!(tab.agent_state(), AgentState::Running);
+        tab.work.interrupt();
+        assert_eq!(tab.agent_state(), AgentState::Idle);
+        assert!(tab.background_visibility() == PageVisibility::Background);
+    }
 
     #[test]
     fn background_agent_draws_until_the_last_command_ends_or_is_stopped() {
