@@ -263,12 +263,14 @@ impl App {
             .with_winit_window(|w| {
                 let primary = w.primary_monitor();
                 w.available_monitors()
-                    .enumerate()
-                    .map(|(i, m)| {
+                    .map(|m| {
                         let p = m.position();
                         let size = m.size();
                         Display {
-                            name: m.name().unwrap_or_else(|| format!("screen-{}", i + 1)),
+                            name: m
+                                .name()
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| format!("screen-{}-{}", p.x, p.y)),
                             primary: primary.as_ref() == Some(&m),
                             x: p.x,
                             y: p.y,
@@ -288,8 +290,26 @@ impl App {
         let pos = w.position();
         let size = self.restored_size();
         let display = w
-            .with_winit_window(|w| w.current_monitor().and_then(|m| m.name()))
-            .flatten();
+            .with_winit_window(|w| {
+                w.current_monitor().map(|m| {
+                    let p = m.position();
+                    m.name()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| format!("screen-{}-{}", p.x, p.y))
+                })
+            })
+            .flatten()
+            .or_else(|| {
+                let cx = pos.x + w.size().width as i32 / 2;
+                let cy = pos.y + w.size().height as i32 / 2;
+                self.canvas_displays()
+                    .into_iter()
+                    .find(|s| {
+                        (s.x..s.x + s.w as i32).contains(&cx)
+                            && (s.y..s.y + s.h as i32).contains(&cy)
+                    })
+                    .map(|s| s.name)
+            });
         json!({"display":display,"id":self.win,"x":pos.x,"y":pos.y,
             "width":size.0,"height":size.1,"maximized":w.is_maximized(),"separate":self.tabs.len()==1})
     }

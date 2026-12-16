@@ -398,6 +398,12 @@ def check_canvas(call, state, wait_for, pid):
     assert picked["selection"]["target"]["id"] == "Moonlight", picked
     assert picked["selection"]["revision"] == 1 and picked["selection"]["region"]["width"] > 10
     assert js("document.querySelector('#focus rect') !== null") == "true"
+    blocks = call("canvas",session="display",tab=tab,crop=True,all_blocks=True)
+    assert blocks[1]["type"] == "image" and blocks[1]["mimeType"] == "image/png"
+    crop = base64.b64decode(blocks[1]["data"])
+    assert 0 < int.from_bytes(crop[16:20], "big") < width
+    snapshot = call("snapshot",session="display",tab=tab,all_blocks=True)
+    assert json.loads(snapshot[-1]["text"])["canvas"]["controls"][1]["selected"]
     click("#keep")
     wait_for("the review to be saved", lambda: js("document.querySelector('#keep span').textContent") == "Saved", 5)
     item, = canvas(recent=True)["recent"]
@@ -430,9 +436,18 @@ def check_canvas(call, state, wait_for, pid):
     assert canvas(restore=item["id"])["tab"] == tab
     click("#keep")
     wait_for("forget saved review",lambda: not canvas(recent=True)["recent"],5)
+    # A late failure must change status even when a page never sends a click.
+    late = canvas(tab=tab, html="""<button data-send="draft" aria-pressed="true">A</button>
+        <input type="password" data-send="secret" value="not-for-agents">
+        <span data-canvas-state="mode">phone</span>
+        <script>setTimeout(()=>{throw Error('Late error')},800)</script>""")
+    assert late["health"]["controlCount"] == 1 and "not-for-agents" not in str(late)
+    assert late["health"]["state"]["mode"] == "phone"
+    wait_for("the late exception",lambda: js("document.querySelector('#state').textContent") == "Check",5)
+    assert not canvas(tab=tab)["health"]["ready"]
     call("activate_tab",tab_id=original)
     call("close_tab",tab_id=tab)
-    print("Canvas default selections, control bounds, region, last good frame and recovery passed",flush=True)
+    print("Canvas default selections, control bounds, crop, last good frame and recovery passed",flush=True)
 
 
 
@@ -494,7 +509,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 print("CDP did not respond")
         raise RuntimeError(f"Timeout waiting for {description}")
 
-    def call(name, **args):
+    def call(name, *, all_blocks=False, **args):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                            "params": {"name": name, "arguments": args}}).encode()
         try:
@@ -507,7 +522,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             raise RuntimeError(f"{name} request failed ({type(error).__name__})") from None
         if result.get("isError"):
             raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
-        return result["content"][0]
+        return result["content"] if all_blocks else result["content"][0]
 
     def background_frames(tab):
         # A native evaluate would wake the page we're trying to measure.

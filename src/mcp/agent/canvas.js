@@ -471,7 +471,11 @@ function mount(url, toolbar, colors, content, token) {
       if (listeners.size >= 8) throw Error('Too many Canvas listeners');
       await nextEvent(wait);
     }
-    if (!busy && !html && !changes && !saved) {
+    // A stroke in the shell does not change the document. Return it without
+    // sending another message through the renderer's content frame.
+    const last=events.at(-1);
+    const inkOnly=wait && last?.id===after+1 && (last.points || last.name==='undo');
+    if (!busy && !html && !changes && !saved && !inkOnly) {
       try { await inspect(); } catch(e) {problem=e.message}
     }
     render();
