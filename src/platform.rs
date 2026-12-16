@@ -124,7 +124,7 @@ mod imp {
             (
                 &caps,
                 "ApplicationDescription",
-                "Fast, lightweight, customizable Rust browser",
+                "Tachyon",
             ),
             (&caps, "ApplicationIcon", &icon),
             (&format!(r"{caps}\URLAssociations"), "http", URL_PROGID),

@@ -49,7 +49,7 @@ foreach ($lnkPath in $targets) {
     $sc = $shell.CreateShortcut($lnkPath)
     $sc.TargetPath = $destExe
     $sc.WorkingDirectory = $binDir
-    $sc.Description = 'Tachyon Browser (by Paramythion)'
+    $sc.Description = 'Tachyon'
     if (Test-Path -LiteralPath $iconPath) {
         $sc.IconLocation = "$destExe,0"
     }
