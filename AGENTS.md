@@ -6,6 +6,16 @@ Ship working fixes cleanly; fix root causes; never hide errors, skipped checks, 
 **Never use AI image generation.** This applies to every agent and covers built-in tools,
 external services, and local models. Manually drawn SVG/vector graphics in code are fine : ).
 
+**Lightweight above all.** Tachyon's standing goal is to use as little as possible of everything:
+RAM, CPU, GPU, disk (install size, cache, and profile data), processes, threads, wakeups, network,
+and startup time. Every feature and integration must cost nothing while unused and as little as
+possible while used: start it lazily, free it when idle, wait on events instead of polling or
+timers, and add a crate, asset, or Chromium switch only after weighing it against a lighter option.
+When costs trade off, favor idle CPU and RAM, then active CPU and RAM, then disk. Never give up
+correctness, security, or sites working for it, and ask Tim before removing a feature. Code PRs
+state what they add or save, measured when you can. When you spot waste outside your task, fix it
+in its own small PR if safe; otherwise tell Tim.
+
 ## Machine safety and CI
 
 - **Check before opening windows on Tim's PC:** Prefer headless tools first. Before opening a
