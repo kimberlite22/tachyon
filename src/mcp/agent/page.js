@@ -126,6 +126,7 @@ async ({op, args: a, session}, search, view) => {
     (target ?? window).scrollBy({left:a.x??0,top:a.y??innerHeight*0.8,behavior:'instant'});
     return {x:target?.scrollLeft??scrollX,y:target?.scrollTop??scrollY};
   }
+  if (op === 'video_frames') return view(target ?? document.querySelector('video'),a);
   if (op === 'media') {
     const el = target ?? document.querySelector('video,audio');
     if (!(el instanceof HTMLMediaElement)) throw Error('No matching video or audio element');
@@ -138,7 +139,7 @@ async ({op, args: a, session}, search, view) => {
     if (a.playing === true) await el.play();
     if (a.playing === false) el.pause();
     return {time:el.currentTime, duration:el.duration, playing:!el.paused, playerMuted:el.muted, rate:el.playbackRate,
-      error:el.error?.message,tracks:Array.from(el.textTracks,t=>({label:t.label,language:t.language,mode:t.mode,
+      ...await view(el, {}),tracks:Array.from(el.textTracks,t=>({label:t.label,language:t.language,mode:t.mode,
         cues:Array.from(t.activeCues??[],c=>c.text)}))};
   }
   if (!target) throw Error('Specify element or selector');

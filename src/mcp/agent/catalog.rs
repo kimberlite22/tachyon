@@ -31,7 +31,8 @@ const TOOLS:&[Tool]=&[
     Tool{name:"mute",desc:"Set the tab's speaker mute without changing player volume.",fields:"tab muted"},
     Tool{name:"listen",desc:"Return real tab sound as a WAV clip during playback, even when tab speakers are muted. Optional media selector for player-only capture. 1-30 seconds.",fields:"tab seconds? selector?"},
     Tool{name:"watch",desc:"Sample timestamped frames and optional WAV audio during playback. 1-30 seconds, up to 12 frames. Optional selector clips to a player.",fields:"tab seconds? frames? audio? selector?"},
-    Tool{name:"media",desc:"Inspect media, playback time and captions. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
+    Tool{name:"media",desc:"Inspect media time, captions, format support, player bounds and content ID when available. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
+    Tool{name:"video_frames",desc:"Pause and seek a finite video in your own untouched tab. Returns a labeled JPEG sheet of permitted decoded frames with actual timestamps. Leaves it paused. Retry just the missing times. Never changes autoplay settings.",fields:"tab selector? times video_id? frame_width? frame_timeout_ms?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the expression result. structuredContent separates metadata, type and result, including null.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to start collecting console, dialogs and network summaries, omit to read, false to stop. Bounded to 150 events.",fields:"tab enabled? clear?"},
     Tool{name:"dialog",desc:"Accept or dismiss the current JavaScript dialog. Optional prompt text.",fields:"tab accept text?"},
@@ -57,19 +58,21 @@ pub fn batchable(name: &str) -> bool {
                 | "downloads"
                 | "listen"
                 | "watch"
+                | "video_frames"
         )
 }
 
 fn kind(field: &str) -> &'static str {
     match field {
         "seconds" | "frames" | "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track"
-        | "after" | "wait_ms" | "context" | "padding" | "stable_ms" => "integer",
+        | "after" | "wait_ms" | "context" | "padding" | "stable_ms" | "frame_width"
+        | "frame_timeout_ms" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
         | "details" | "keep" | "collapsed" | "mask" => "boolean",
         "params" | "region" | "patch" | "ready" => "object",
-        "marks" | "actions" => "array",
+        "marks" | "actions" | "times" => "array",
         _ => "string",
     }
 }
@@ -86,6 +89,18 @@ fn describe(tool: &Tool) -> Value {
             required.push(key);
         }
         properties[key] = match key {
+            "times" => {
+                json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"number","minimum":0},"description":"Requested video timestamps in seconds, up to 8 per call."})
+            }
+            "video_id" => {
+                json!({"type":"string","description":"Require the player and page to match this public YouTube video ID. Stops before capture on a mismatch."})
+            }
+            "frame_width" => {
+                json!({"type":"integer","minimum":120,"maximum":640,"default":320,"description":"Pixels per image in the sheet."})
+            }
+            "frame_timeout_ms" => {
+                json!({"type":"integer","minimum":100,"maximum":8000,"description":"Wait per frame, default 8000 divided by timestamp count. Combined wait must be at most 8000 ms."})
+            }
             "view" => {
                 json!({"type":"string","enum":["article","links","tables","sections"],
                 "description":"Article reads the main content. Links groups destinations by URL. Tables gives one JSON row per line with cell boundaries. Sections includes headings and section links with each paragraph."})
@@ -241,6 +256,36 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         .find(|t| t.name == name)
         .ok_or("Unknown tool")?;
     let fields = || tool.fields.split_whitespace();
+    if name == "video_frames" {
+        let times = args["times"].as_array().ok_or("Provide video times")?;
+        if !(1..=8).contains(&times.len())
+            || times.iter().any(|t| t.as_f64().is_none_or(|n| n < 0.0))
+        {
+            return Err("Use 1 to 8 non-negative timestamps in seconds".into());
+        }
+        if args
+            .get("frame_width")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| !(120..=640).contains(&n)))
+            || args.get("frame_timeout_ms").is_some_and(|v| {
+                v.as_u64()
+                    .is_none_or(|n| !(100..=8000 / times.len() as u64).contains(&n))
+            })
+        {
+            return Err(
+                "Use a width of 120 to 640 and 100 to 8000 ms per frame, at most 8000 ms total"
+                    .into(),
+            );
+        }
+        if let Some(id) = args.get("video_id").and_then(Value::as_str) {
+            if id.len() != 11
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err("Use an 11-character YouTube video ID".into());
+            }
+        }
+    }
     if name == "capture" {
         let targeted = ["selector", "element", "region"]
             .iter()
