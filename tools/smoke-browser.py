@@ -174,6 +174,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
     settings = "mcp_port = 0\ncdp_port = 0\n"
     if not defaults:
         settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
+    if not benchmark and not profile_case:
+        # Exercise sound in the first script, before any agent can interact.
+        settings += 'extra_browser_args = "--autoplay-policy=no-user-gesture-required"\n'
     settings += 'log_level = "trace"\n' if benchmark else 'log_level = "info"\n'
     (root / "config.toml").write_text(settings, encoding="utf-8")
     if not benchmark:
@@ -202,8 +205,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         while time.monotonic() < until:
             if process.poll() is not None:
                 raise RuntimeError(f"Exited during {description}: {process.returncode:#x}")
-            if check():
-                return
+            if result := check():
+                return result
             time.sleep(.2)
         print("Last tab state", state(), flush=True)
         if (root / "cdp-port.txt").exists():
@@ -262,6 +265,48 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         assert output_muted() is False
         request("first", "mute", tab=tab, muted=True)
         assert output_muted() is True
+
+        def verify_document(title, *, target=None, opener=None, muted=True):
+            # Only inspect the tab list. A page command would repair the very
+            # mismatch we want to detect, even on a broken build.
+            def loaded():
+                for row in first("first", "tabs")["tabs"]:
+                    if target is not None and row["tab"] != target:
+                        continue
+                    if opener is not None and row["opener"] != opener:
+                        continue
+                    if row["title"] == title and not row["loading"]:
+                        assert row["mine"] and row["muted"] is muted, row
+                        assert row["speaker_muted"] is muted, row
+                        return row["tab"]
+                return None
+
+            return wait_for(f"autonomous navigation to {title}", loaded, 10)
+
+        # No waiting, snapshot, read or evaluate on the new page. Check an
+        # intentional unmute also survives a script-initiated page change.
+        instant = first("first", "open", url=pages[1], wait=False, label="Test A")["tab"]
+        verify_document("Page 1", target=instant)
+        for muted, page in [(False, 2), (True, 1)]:
+            request("first", "mute", tab=instant, muted=muted)
+            request("first", "evaluate", tab=instant, script=
+                    f"setTimeout(() => location.href = {json.dumps(pages[page])}, 50); true")
+            verify_document(f"Page {page}", target=instant, muted=muted)
+        request("first", "close_tab", tab=instant)
+
+        def popup(url, title):
+            request("first", "evaluate", tab=tab, script=f"""(() => {{
+                const a = document.createElement('a');
+                a.id = 'popup'; a.href = {json.dumps(url)}; a.target = '_blank';
+                a.textContent = 'Open'; document.body.append(a); return true;
+            }})()""")
+            request("first", "click", tab=tab, selector="#popup", snapshot=False)
+            child = verify_document(title, opener=tab)
+            request("first", "close_tab", tab=child)
+            request("first", "evaluate", tab=tab, script="document.querySelector('#popup').remove(); true")
+
+        popup(pages[2], "Page 2")
+        print("Speaker state survived background open, autonomous navigation and popup", flush=True)
         second = first("second", "new_page", url=pages[0], label="Test B")["tab"]
         assert second != tab
         # Reopening A1, B1, A2, A3 should leave A1, A2, A3, B1. Reconnecting
@@ -305,6 +350,19 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                 from virtual_speaker import VirtualSpeaker
                 meter = VirtualSpeaker(request, second)
             meter.start()
+            # The monitor is running before the view even exists. Require the
+            # oscillator to finish, so blocked autoplay can't pass as silence.
+            autoplay = root / "autoplay.html"
+            autoplay.write_text("""<title>Starting</title><script>
+                const ctx = new AudioContext(), tone = ctx.createOscillator();
+                tone.connect(ctx.destination);
+                tone.onended = () => { document.title = 'Played'; ctx.close(); };
+                tone.start(); tone.stop(ctx.currentTime + 0.6); ctx.resume();
+            </script>""", encoding="utf-8")
+            popup(autoplay.as_uri(), "Played")
+            instant = first("first", "open", url=autoplay.as_uri(), label="Test A", wait=False)["tab"]
+            verify_document("Played", target=instant)
+            request("first", "close_tab", tab=instant)
             request("first", "evaluate", tab=tab, script="""(async () => {
                 const ctx = window.tone = new AudioContext();
                 const osc = ctx.createOscillator(), sink = ctx.createMediaStreamDestination();
