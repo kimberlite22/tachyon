@@ -257,6 +257,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         tab = info["tab"]
         second = first("second", "new_page", url=pages[0], label="Test B")["tab"]
         assert second != tab
+        assert first("second", "tabs")["tabs"][-1]["mine"]
+        request("first", "diagnostics", tab=tab, enabled=True)
+        request("first", "evaluate", tab=tab, script="console.log('example-log');true")
+        entries = json.loads(request("first", "diagnostics", tab=tab, enabled=False)[1]["text"])
+        assert "example-log" in json.dumps(entries)
         steps = [{"action": "fill", "selector": "input", "text": "first only"},
                  {"action": "wait", "text": "Tachyon page 0"},
                  {"action": "evaluate", "script": "document.querySelector('input').value"}]

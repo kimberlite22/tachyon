@@ -216,6 +216,9 @@ impl Job<'_> {
     fn ready(&self, args: &Value) -> ResultValue {
         self.until(args, "page load", || {
             let s = self.send(Op::Status)?;
+            if s["dialog"].is_object() {
+                return Ok(Some(s));
+            }
             if let Some(e) = s["error"].as_str() {
                 return Err(e.into());
             }
@@ -296,6 +299,9 @@ impl Job<'_> {
                     self.ready(args)?;
                 }
             }
+            if self.send(Op::Status)?["dialog"].is_object() {
+                return Ok(());
+            }
             out.push(text(
                 self.page("snapshot", &json!({"changes":name!="open"}))?,
             ));
@@ -347,7 +353,10 @@ impl Job<'_> {
                 {
                     self.page(name, args)?;
                 }
-                self.cdp("Input.insertText", json!({"text":string(args,"text")?}))
+                let text=string(args,"text")?;
+                if name=="fill" && text.is_empty(){self.press("Backspace")}else{
+                    self.cdp("Input.insertText",json!({"text":text}))
+                }
             }
             "press" => self.press(string(args, "key")?),
             "diagnostics" => {
@@ -368,6 +377,7 @@ impl Job<'_> {
                 }
                 self.send(Op::Events(enabled.filter(|x| !*x), args["clear"] == true))
             }
+            "dialog" => self.cdp("Page.handleJavaScriptDialog",json!({"accept":args["accept"],"promptText":args["text"].as_str().unwrap_or_default()})),
             "devtools" => self.cdp(
                 string(args, "method")?,
                 args.get("params").cloned().unwrap_or(json!({})),

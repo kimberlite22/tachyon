@@ -30,6 +30,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"media",desc:"Inspect media, playback time and captions. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the expression result.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to start collecting console, dialogs and network summaries, omit to read, false to stop. Bounded to 150 events.",fields:"tab enabled? clear?"},
+    Tool{name:"dialog",desc:"Accept or dismiss the current JavaScript dialog. Optional prompt text.",fields:"tab accept text?"},
     Tool{name:"devtools",desc:"Advanced Chromium DevTools Protocol call on this exact tab, e.g. Network.getResponseBody or Page.handleJavaScriptDialog.",fields:"tab method params?"},
     Tool{name:"perform",desc:"Run up to 40 actions in order. Each item takes action plus that tool's arguments, without tab. Stops on failure and returns completed steps.",fields:"tab actions snapshot?"},
 ];
@@ -46,7 +47,7 @@ fn kind(field: &str) -> &'static str {
         "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
-        | "enabled" | "clear" => "boolean",
+        | "accept" | "enabled" | "clear" => "boolean",
         "params" | "region" => "object",
         "actions" => "array",
         _ => "string",

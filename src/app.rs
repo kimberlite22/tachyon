@@ -2726,6 +2726,9 @@ impl App {
                 if !self.tabs[idx].private && logging::enabled(Level::Debug) {
                     view.set_page_log(true);
                 }
+                if self.tabs[idx].agent || self.tabs[idx].work.busy() {
+                    view.observe_dialogs();
+                }
                 if self.tabs[idx].muted {
                     view.set_muted(true);
                 }

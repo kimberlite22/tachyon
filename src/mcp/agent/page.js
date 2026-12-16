@@ -76,6 +76,7 @@ async ({op, args: a, session}) => {
   if (op === 'point') {
     if (!target && a.x != null && a.y != null) return {x:a.x,y:a.y};
     if (!target) throw Error('Specify an element, selector or x and y');
+    if (op === 'point' && target.matches(':disabled')) throw Error('Element disabled');
     target.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
     const r = target.getBoundingClientRect();
     const x = (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;

@@ -602,6 +602,7 @@ struct CdpState {
     tab: TabId,
     parent: NativeWindow,
     pending: HashMap<i32, CdpCallback>,
+    dialog: Option<serde_json::Value>,
     page_log: bool,
     events: Option<std::collections::VecDeque<serde_json::Value>>,
     closing: bool,
@@ -613,6 +614,7 @@ impl CdpState {
             tab,
             parent,
             pending: HashMap::new(),
+            dialog: None,
             page_log: false,
             events: None,
             closing: false,
@@ -660,6 +662,14 @@ wrap_dev_tools_message_observer! {
         ) {
             let Some(method) = method else { return };
             let method = method.to_string();
+            if method == "Page.javascriptDialogOpening" {
+                if let Ok(v)=serde_json::from_slice::<serde_json::Value>(params.unwrap_or_default()){
+                    let message:String=v["message"].as_str().unwrap_or_default().chars().take(500).collect();
+                    self.state.borrow_mut().dialog=Some(serde_json::json!({"type":v["type"],"message":message}));
+                }
+            } else if method == "Page.javascriptDialogClosed" {
+                self.state.borrow_mut().dialog=None;
+            }
             if let Some(events) = self.state.borrow_mut().events.as_mut() {
                 if let Some(event) = crate::mcp::agent::diagnostic(&method,params.unwrap_or_default()) {
                     if events.len() >= 150 { events.pop_front(); }
@@ -1547,6 +1557,16 @@ impl WebView {
         if let Some(host) = self.browser.host() {
             host.set_zoom_level(factor_to_zoom_level(factor));
         }
+    }
+
+    pub fn observe_dialogs(&self) {
+        if let Some(host) = self.host() {
+            send_cdp(&host, &self.cdp, "Page.enable", serde_json::json!({}), None);
+        }
+    }
+
+    pub fn dialog(&self) -> Option<serde_json::Value> {
+        self.cdp.borrow().dialog.clone()
     }
 
     pub fn events(&self, enabled: Option<bool>, clear: bool) -> serde_json::Value {

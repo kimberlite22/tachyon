@@ -78,6 +78,7 @@ impl Activity {
             "opened_seconds_ago":self.started.map(|t| t.elapsed().as_secs()),
             "opener":tab.opener, "url":tab.url, "title":tab.title, "muted":tab.muted,
             "playing":tab.audible, "loaded":tab.view.is_some(), "loading":tab.loading || tab.creating,
+            "dialog":tab.view.as_ref().and_then(WebView::dialog),
             "error":self.load_error, "generation":self.generation
         })
     }
@@ -219,6 +220,7 @@ impl App {
             Op::Begin(action) => {
                 t.work.begin(who.clone(), action);
                 if let Some(view) = &t.view {
+                    view.observe_dialogs();
                     if t.suspended || t.suspending {
                         view.resume();
                         t.suspended = false;
@@ -257,6 +259,14 @@ impl App {
         }
         let t = &self.tabs[idx];
         let mut status = t.work.status(t, &who);
+        let important: Vec<_> = self
+            .all_tabs()
+            .filter(|p| p.work.mine(&who) && p.work.important)
+            .map(|p| p.id)
+            .collect();
+        if !important.is_empty() {
+            status["tabs_used_by_tim"] = json!(important);
+        }
         status["popups"] = json!(self
             .all_tabs()
             .filter(|p| p.opener == Some(t.id))
