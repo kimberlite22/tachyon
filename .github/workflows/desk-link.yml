@@ -1,0 +1,45 @@
+name: Desk connection
+on:
+  pull_request:
+    paths:
+      - 'tools/desk-link/**'
+      - '.github/workflows/desk-link.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/desk-link/**'
+      - '.github/workflows/desk-link.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desk-link-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  desk-link:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/desk-link
+          shared-key: desk-link
+          cache-on-failure: true
+      - name: Check and build desktop transport
+        working-directory: tools/desk-link
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desk-link
+          path: tools/desk-link/target/release/tachyon-desk-link.exe
+          retention-days: 7

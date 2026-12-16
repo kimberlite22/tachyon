@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Security.Principal;
 using System.Threading.Tasks;
 using System.Text.Json;
@@ -25,18 +26,21 @@ static class Checks
     }
 
     // Test the Windows ACL, identity check, framing and Unicode over a real local pipe.
-    // Same-user pairing is for this echo only and must be rejected by the desktop worker.
+    // Same-user pairing without a matching RDP client must be rejected by the worker.
     static void CheckPipe()
     {
         string sid = WindowsIdentity.GetCurrent().User!.Value;
         var pair = new Pair(sid, sid, Guid.NewGuid().ToString("N"));
-        try {
+        try
+        {
             Desktop.CheckSession(pair);
             throw new InvalidDataException("Worker accepted the console account.");
-        } catch (UnauthorizedAccessException) { }
+        }
+        catch (UnauthorizedAccessException) { }
         using var server = NamedPipeServerStreamAcl.Create(pair.Name, PipeDirection.InOut, 1,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 65536, pair.Permissions());
-        var echo = Task.Run(() => {
+        var echo = Task.Run(() =>
+        {
             server.WaitForConnection();
             using var reader = new StreamReader(server);
             var line = reader.ReadLine()!;
@@ -64,6 +68,20 @@ static class Checks
     {
         CheckFrames();
         CheckPipe();
+        var p = new Pair("user", "user", Guid.NewGuid().ToString("N"), 1, "Desk1");
+        Require(Desktop.ValidSession(p, 2, 1, true, "DESK1"));
+        Require(!Desktop.ValidSession(p, 1, 1, true, "Desk1"));
+        Require(!Desktop.ValidSession(p, 2, 1, false, "Desk1"));
+        Require(!Desktop.ValidSession(p, 2, 1, true, "Desk2"));
+        Require(!Desktop.ValidSession(p with { client = null }, 2, 1, true, ""));
+        Pair[] entries = [p, p with { slot = 2, client = "Desk2" }];
+        Require(Pool.Candidates(entries, null).Count() == 2);
+        Require(Pool.Candidates(entries, 2).Single() == entries[1]);
+        var tabs = JsonNode.Parse("""{"tabs":[{"url":"tachyon://desk/2","tab":31},{"url":"tachyon://desk","tab":27}]}""");
+        Require(Mcp.FindViewer(tabs, 2) == 31 && Mcp.FindViewer(tabs, 1) == 27 && Mcp.FindViewer(tabs, 3) == null);
+        Refuses(() => Pool.Candidates(entries, 5).ToArray());
+        using var second = Mcp.ViewerRequest("operator", "Research", desktop: 2);
+        Require(JsonNode.Parse(second.ReadAsStringAsync().Result)!["params"]!["arguments"]!["url"]!.ToString() == "tachyon://desk/2");
         using var body = Mcp.ViewerRequest("operator", "Research");
         Require(body.Headers.ContentLength > 0);
         var rpc = JsonNode.Parse(body.ReadAsStringAsync().GetAwaiter().GetResult())!["params"]!;
@@ -115,6 +133,10 @@ static class Checks
         }
         var result = Mcp.Invoke(request, "owner", op => JsonSerializer.SerializeToNode(Mock(op))!.AsObject());
         Require(JsonSerializer.SerializeToNode(result)!["content"]![0]!["type"]!.ToString() == "image");
+        request["params"]!["name"] = "desk_listen";
+        result = Mcp.Invoke(request, "owner", _ => new JsonObject { ["wav"] = "YWJj" });
+        var audio = JsonSerializer.SerializeToNode(result)!["content"]!;
+        Require(audio[0]!["mimeType"]!.ToString() == "audio/wav" && audio[1]!["text"]!.ToString() == "{}");
         Console.WriteLine("Desktop protocol, takeover, ownership and input checks passed.");
         return 0;
     }

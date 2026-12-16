@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -22,7 +23,7 @@ sealed class Turn
     internal bool Claim(string client, string label)
     {
         if (Mode != "agent" || (Owner != null && Owner != client))
-            throw new InvalidOperationException("The desktop is busy or paused.");
+            throw new DeskBusy();
         if (string.IsNullOrWhiteSpace(client) || string.IsNullOrWhiteSpace(label) || label.Length > 48 || label.Any(char.IsControl))
             throw new ArgumentException("Supply a short task label.");
         bool acquired = Owner == null;
@@ -53,7 +54,7 @@ sealed class Turn
     }
 }
 
-sealed class Desktop(Pair pair)
+sealed partial class Desktop(Pair pair)
 {
     [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
     [DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW")]
@@ -70,12 +71,12 @@ sealed class Desktop(Pair pair)
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static Desktop() { SetProcessDPIAware(); }
 
-    static bool ActiveRdp()
+    static bool ActiveRdp(int session)
     {
         // WTSConnectState must be WTSActive and WTSClientProtocolType must be RDP.
         foreach (var info in new[] { 8, 16 })
         {
-            if (!WTSQuerySessionInformation(IntPtr.Zero, Session, info, out var data, out int size)) return false;
+            if (!WTSQuerySessionInformation(IntPtr.Zero, session, info, out var data, out int size)) return false;
             try
             {
                 if (info == 8 ? size < 4 || Marshal.ReadInt32(data) != 0 : size < 2 || Marshal.ReadInt16(data) != 2)
@@ -89,10 +90,10 @@ sealed class Desktop(Pair pair)
     internal static void CheckSession(Pair pair)
     {
         using var user = WindowsIdentity.GetCurrent();
-        if (Session == 0 || WTSGetActiveConsoleSessionId() == Session || !ActiveRdp() ||
-            pair.workerSid == pair.operatorSid || user.User?.Value != pair.workerSid ||
+        if (!ValidSession(pair, Session, WTSGetActiveConsoleSessionId(), ActiveRdp(Session), CurrentClient()) ||
+            user.User?.Value != pair.workerSid ||
             new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator))
-            throw new UnauthorizedAccessException("Only a separate standard user inside the paired RDP session can run the worker.");
+            throw new UnauthorizedAccessException("Desk input is only allowed in the paired, non-elevated background session.");
         if (GetSystemMetrics(0) != 1280 || GetSystemMetrics(1) != 720)
             throw new InvalidOperationException("A 1280 by 720 remote desktop is required.");
     }
@@ -100,10 +101,10 @@ sealed class Desktop(Pair pair)
     readonly Turn turn = new();
     readonly object gate = new();
     readonly object commands = new();
-    readonly Dictionary<string, AutomationElement> elements = new();
-    HashSet<string> previous = new();
+    Dictionary<string, AutomationElement> elements = new();
+    Dictionary<string, (string id, string fingerprint)> previous = new();
     IntPtr observed;
-    int version;
+    long nextElement;
 
     internal object View(JsonObject op, out byte[]? frame)
     {
@@ -112,6 +113,7 @@ sealed class Desktop(Pair pair)
         string? stamp = null;
         lock (gate)
         {
+            lastActivity = Environment.TickCount64;
             switch (verb)
             {
                 case "view":
@@ -149,7 +151,7 @@ sealed class Desktop(Pair pair)
         }
     }
 
-    internal object Agent(JsonObject op)
+    internal object Agent(JsonObject op, int caller)
     {
         string tool = op["tool"]!.ToString();
         string client = op["client"]?.ToString() ?? "";
@@ -159,12 +161,24 @@ sealed class Desktop(Pair pair)
             int revision;
             lock (gate)
             {
-                if (tool == "status") return new { mode = turn.Mode, task = turn.Task, mine = client == turn.Owner, width = 1280, height = 720 };
+                if (tool == "status") return new
+                {
+                    mode = turn.Mode,
+                    task = turn.Task,
+                    occupied = turn.Owner != null,
+                    mine = client == turn.Owner,
+                    width = 1280,
+                    height = 720,
+                    session = Session,
+                    mainAccount = pair.SameLogin
+                };
+                lastActivity = Environment.TickCount64;
                 if (tool == "claim")
                 {
                     bool acquired = turn.Claim(client, args["label"]?.ToString() ?? "");
                     if (acquired)
                     {
+                        ownerPid = caller;
                         observed = IntPtr.Zero;
                         elements.Clear();
                         previous.Clear();
@@ -178,8 +192,21 @@ sealed class Desktop(Pair pair)
                 }
                 revision = turn.Revision;
                 turn.Check(client, revision);
+                if (ownerPid != caller) throw new UnauthorizedAccessException("This request belongs to a different process.");
             }
-            if (tool != "perform") return Step(client, revision, tool, args);
+            if (tool == "listen")
+            {
+                var clip = LocalLink.Listen(pair, args["ms"]?.GetValue<int>() ?? 2000);
+                lock (gate) turn.Check(client, revision);
+                return clip;
+            }
+            if (tool != "perform")
+            {
+                var outcome = Step(client, revision, tool, args);
+                if (tool is "open" or "click" or "fill" or "type" or "press" or "scroll" or "drag" or "wait")
+                    return WithChanges(client, revision, outcome);
+                return outcome;
+            }
             var actions = args["actions"]?.AsArray() ?? throw new ArgumentException("Missing actions.");
             if (actions.Count is < 1 or > 20) throw new ArgumentException("Supply 1 to 20 actions.");
             var completed = new List<object>();
@@ -196,7 +223,27 @@ sealed class Desktop(Pair pair)
                 }
                 catch (Exception e) { return new { completed, failedStep = completed.Count + 1, reason = e.Message }; }
             }
-            return new { completed };
+            return WithChanges(client, revision, new { completed });
+        }
+    }
+
+    // A failed observation must never turn a completed input into a retryable input failure.
+    object WithChanges(string client, int revision, object outcome)
+    {
+        lock (gate)
+        {
+            try
+            {
+                turn.Check(client, revision);
+                CheckSession(pair);
+                var after = Snapshot(true);
+                return new { outcome, changes = after };
+            }
+            catch (Exception e)
+            {
+                observed = IntPtr.Zero;
+                return new { outcome, observationError = e.Message, retryInput = false };
+            }
         }
     }
 
@@ -249,6 +296,8 @@ sealed class Desktop(Pair pair)
                         throw new ArgumentException("Use an executable name or local absolute path.");
                     using (var process = Process.Start(new ProcessStartInfo(app) { UseShellExecute = false }))
                     {
+                        if (process != null && !process.HasExited && process.SessionId != Session)
+                            throw new InvalidOperationException("The app opened outside this desktop. No input was sent.");
                         return new { started = process?.Id, verified = false };
                     }
                 case "windows":
@@ -338,10 +387,9 @@ sealed class Desktop(Pair pair)
     object Snapshot(bool changes)
     {
         var root = Foreground();
-        elements.Clear();
-        version++;
+        var current = new Dictionary<string, AutomationElement>();
         var result = new List<object>();
-        var next = new HashSet<string>();
+        var next = new Dictionary<string, (string id, string fingerprint)>();
         foreach (var c in Controls(root))
         {
             var props = c.Current;
@@ -350,14 +398,26 @@ sealed class Desktop(Pair pair)
             if (label.Length > 240) label = label[..240];
             var role = props.LocalizedControlType;
             var bounds = props.BoundingRectangle;
-            string fingerprint = $"{role} {label} {props.IsEnabled} {bounds}";
-            next.Add(fingerprint);
-            if (changes && previous.Contains(fingerprint)) continue;
-            string id = $"{version}.{elements.Count + 1}";
-            elements.Add(id, c);
-            result.Add(new { id, role, label, enabled = props.IsEnabled });
+            string key = $"{observed}/{props.ProcessId}/{string.Join(".", c.GetRuntimeId())}";
+            if (next.ContainsKey(key)) continue;
+            string? state = null;
+            if (props.ControlType == ControlType.Edit && c.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
+            {
+                var text = ((ValuePattern)value).Current.Value;
+                state = text.Length > 240 ? text[..240] : text;
+            }
+            else if (props.ControlType == ControlType.CheckBox && c.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
+                state = ((TogglePattern)toggle).Current.ToggleState.ToString();
+            var focused = props.HasKeyboardFocus;
+            string fingerprint = $"{role} {label} {props.IsEnabled} {bounds} {state} {focused}";
+            string id = previous.TryGetValue(key, out var last) ? last.id : $"e{++nextElement}";
+            current.Add(id, c);
+            next.Add(key, (id, fingerprint));
+            if (changes && last.fingerprint == fingerprint) continue;
+            result.Add(new { id, role, label, enabled = props.IsEnabled, focused, state });
         }
-        var removed = changes ? previous.Except(next).ToArray() : Array.Empty<string>();
+        var removed = changes ? previous.Keys.Except(next.Keys).Select(key => previous[key].id).ToArray() : Array.Empty<string>();
+        elements = current;
         previous = next;
         return new { window = observed.ToInt64(), controls = result, removed };
     }
