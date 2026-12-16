@@ -89,6 +89,7 @@ pub(super) enum MenuKind {
     #[default]
     Main,
     Tab(TabId),
+    Navigation(TabId),
     /// An agent group's chip: the group's key.
     Group(String),
     /// A bookmark's index and URL as the menu opened, in case the list changes meanwhile.
@@ -186,6 +187,44 @@ pub(super) fn line(id: i32, label: &str, shortcut: &str, icon: &str) -> MenuEntr
         enabled: true,
         ..Default::default()
     }
+}
+
+/// Current page first, then nearest to farthest in the selected direction.
+/// Chromium's IDs distinguish separate visits even when their URLs match.
+pub(super) fn navigation_entries(history: &serde_json::Value, forward: bool) -> Vec<MenuEntry> {
+    let (Some(entries), Some(index)) = (
+        history["entries"].as_array(),
+        history["currentIndex"].as_u64(),
+    ) else {
+        return Vec::new();
+    };
+    let current = index as usize;
+    if current >= entries.len() {
+        return Vec::new();
+    }
+    let count = if forward {
+        entries.len() - current
+    } else {
+        current + 1
+    };
+    (0..count)
+        .filter_map(|offset| {
+            let entry = &entries[if forward {
+                current + offset
+            } else {
+                current - offset
+            }];
+            let id = i32::try_from(entry["id"].as_i64()?).ok()?;
+            let title = entry["title"].as_str().unwrap_or_default().trim();
+            let label = if title.is_empty() {
+                entry["url"].as_str()?
+            } else {
+                title
+            };
+            let hint = if offset == 0 { "Current page" } else { "" };
+            Some(enabled(line(id, label, hint, ""), offset != 0))
+        })
+        .collect()
 }
 
 /// The gap between two groups of lines.
