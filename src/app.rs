@@ -1083,7 +1083,7 @@ struct App {
     status_window: WinId,
     /// Per window.
     window_state: Option<WindowState>,
-    favicons: FaviconCache,
+    favicons: Rc<RefCell<FaviconCache>>,
     system_memory_free: u64,
     system_memory_total: u64,
     /// The browser's share of the machine's CPU over the last tick; `None` before the second.
@@ -1164,9 +1164,20 @@ impl App {
         };
         ui.set_tabs(ModelRc::from(models.tabs.clone()));
         ui.set_suggestions(ModelRc::from(models.suggestions.clone()));
-        ui.set_bookmark_items(ModelRc::from(models.bookmarks.clone()));
+        // ListView requests only the rows it displays. Keep decoded icons in
+        // the bounded cache, not pinned in every row of a large library.
+        let favicons = Rc::new(RefCell::new(FaviconCache::new(paths.root.join("favicons"))));
+        let links = |rows: &Rc<VecModel<LinkData>>| {
+            use slint::ModelExt;
+            let icons = favicons.clone();
+            ModelRc::new(rows.clone().map(move |mut row| {
+                row.favicon = icons.borrow_mut().get(&row.url).unwrap_or_default();
+                row
+            }))
+        };
+        ui.set_bookmark_items(links(&models.bookmarks));
         ui.set_bar_items(ModelRc::from(models.bar.clone()));
-        ui.set_history_items(ModelRc::from(models.history.clone()));
+        ui.set_history_items(links(&models.history));
         ui.set_top_sites(ModelRc::from(models.top_sites.clone()));
         ui.set_extensions(ModelRc::from(models.extensions.clone()));
         ui.set_import_profiles(ModelRc::from(models.import_profiles.clone()));
@@ -1175,7 +1186,6 @@ impl App {
         ui.set_app_version(update::VERSION.into());
         ui.set_search_hint(url_input::search_hint(&cfg.search_url).into());
 
-        let favicons = FaviconCache::new(paths.root.join("favicons"));
         let theme = match ThemeConfig::load(&paths.theme()) {
             Ok(t) => t,
             Err(e) => {
@@ -1302,7 +1312,7 @@ impl App {
         app.ui.set_settings(app.settings_data());
         app.apply_theme();
         app.ui.set_window_maximized(app.ui.window().is_maximized());
-        app.refresh_bookmarks();
+        app.refresh_bookmarks_bar();
         app.activate(active);
         // The other windows come back too, each with its tabs and size.
         for saved in session.windows.into_iter().filter(|w| !w.tabs.is_empty()) {
@@ -1578,9 +1588,9 @@ impl App {
     /// window's UI has them.
     fn init_window_ui(&self, ui: &AppWindow) {
         let m = &self.models;
-        ui.set_bookmark_items(ModelRc::from(m.bookmarks.clone()));
+        ui.set_bookmark_items(self.ui.get_bookmark_items());
         ui.set_bar_items(ModelRc::from(m.bar.clone()));
-        ui.set_history_items(ModelRc::from(m.history.clone()));
+        ui.set_history_items(self.ui.get_history_items());
         ui.set_top_sites(ModelRc::from(m.top_sites.clone()));
         ui.set_extensions(ModelRc::from(m.extensions.clone()));
         ui.set_import_profiles(ModelRc::from(m.import_profiles.clone()));
@@ -1791,6 +1801,7 @@ impl App {
             return;
         };
         let closing = self.win;
+        self.release_page_list();
         if let Some(hwnd) = self.hwnd {
             // Windows destroys a window's owned windows with it: let Slint close the editor first.
             if self.editor_owner == Some(hwnd) {
@@ -2773,7 +2784,7 @@ impl App {
         }
         tab.opener = opener;
         tab.last_active_ms = self.now_ms();
-        tab.favicon = self.favicons.get(&tab.url).unwrap_or_default();
+        tab.favicon = self.favicons.borrow_mut().get(&tab.url).unwrap_or_default();
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, tab);
         if at <= self.active && self.tabs.len() > 1 {
@@ -2838,14 +2849,7 @@ impl App {
         // An internal page loads its data as it comes on screen, when its fields start out empty.
         let desk_slot = desk::slot(&tab.url);
         if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
-            if self.ui.get_page() == Page::History
-                && !self
-                    .parked
-                    .iter()
-                    .any(|slot| slot.ui.get_page() == Page::History)
-            {
-                self.models.history.set_vec(Vec::new());
-            }
+            self.release_page_list();
             if self.ui.get_page() == Page::Passwords {
                 self.forget_passwords();
             }
@@ -2863,7 +2867,7 @@ impl App {
                         self.ui.invoke_desk_action("view".into(), 0., 0., "".into());
                     }
                 }
-                Page::Bookmarks => self.refresh_bookmarks(),
+                Page::Bookmarks => self.refresh_bookmarks_page(),
                 Page::History => {
                     self.history_query.clear();
                     self.refresh_history();
@@ -3678,7 +3682,8 @@ impl App {
                     }
                     return;
                 }
-                if let Some(image) = self.favicons.store(&url, &bytes) {
+                let image = self.favicons.borrow_mut().store(&url, &bytes);
+                if let Some(image) = image {
                     // Apply to every tab on the same host, in every window.
                     let host = url_input::host_of(&url);
                     for tab in self.all_tabs_mut() {
@@ -3687,18 +3692,22 @@ impl App {
                         }
                     }
                     self.for_each_window(|app| app.refresh_tabs());
-                    // The bookmarks bar is always on screen, so it cannot wait for a page switch.
-                    if self
-                        .bookmarks
-                        .items()
-                        .iter()
-                        .any(|b| url_input::host_of(&b.url) == host)
-                    {
-                        self.refresh_bookmarks();
+                    // Notify only matching rows. The list models fetch their new
+                    // icon from the cache the next time Slint reads the row.
+                    for model in [&self.models.bookmarks, &self.models.history] {
+                        for (i, row) in model.iter().enumerate() {
+                            if url_input::host_of(&row.url) == host {
+                                model.set_row_data(i, row);
+                            }
+                        }
                     }
-                    if self.page() == Page::History {
-                        self.refresh_history();
-                    } else if self.page() == Page::NewTab {
+                    for (i, mut row) in self.models.bar.iter().enumerate() {
+                        if !row.folder && url_input::host_of(&row.url) == host {
+                            row.favicon = image.clone();
+                            self.models.bar.set_row_data(i, row);
+                        }
+                    }
+                    if self.page() == Page::NewTab {
                         self.refresh_top_sites();
                     }
                 }
@@ -3950,6 +3959,9 @@ impl App {
             ui.set_settings(settings.clone());
             ui.set_search_hint(hint.clone().into());
         });
+        if old.show_bookmarks_bar != self.cfg.show_bookmarks_bar {
+            self.refresh_bookmarks_bar();
+        }
         if old.minimal_new_tab != self.cfg.minimal_new_tab {
             if self.cfg.minimal_new_tab {
                 self.models.top_sites.set_vec(Vec::new());
@@ -4436,33 +4448,66 @@ impl App {
         }
     }
 
-    fn refresh_bookmarks(&mut self) {
-        let entries: Vec<(String, String, String)> = self
+    /// The lists are shared. Keep them while another window still uses them.
+    fn release_page_list(&self) {
+        let page = self.ui.get_page();
+        let model = match page {
+            Page::Bookmarks => &self.models.bookmarks,
+            Page::History => &self.models.history,
+            _ => return,
+        };
+        if !self.parked.iter().any(|slot| slot.ui.get_page() == page) {
+            model.set_vec(Vec::new());
+        }
+    }
+
+    fn refresh_bookmarks(&self) {
+        if self.ui.get_page() == Page::Bookmarks
+            || self
+                .parked
+                .iter()
+                .any(|slot| slot.ui.get_page() == Page::Bookmarks)
+        {
+            self.refresh_bookmarks_page();
+        }
+        self.refresh_bookmarks_bar();
+    }
+
+    fn refresh_bookmarks_page(&self) {
+        let items: Vec<_> = self
             .bookmarks
             .items()
             .iter()
-            .map(|b| (b.title.clone(), b.url.clone(), b.folder.clone()))
-            .collect();
-        let items: Vec<LinkData> = entries
-            .into_iter()
-            .map(|(title, url, folder)| LinkData {
-                title: title.into(),
-                detail: folder.into(),
-                favicon: self.favicons.get(&url).unwrap_or_default(),
-                url: url.into(),
+            .map(|b| LinkData {
+                title: b.title.as_str().into(),
+                url: b.url.as_str().into(),
+                detail: b.folder.as_str().into(),
+                ..Default::default()
             })
             .collect();
-        let bar: Vec<BarItemData> = self
-            .bar_entries()
+        self.models.bookmarks.set_vec(items);
+    }
+
+    fn refresh_bookmarks_bar(&self) {
+        if !self.cfg.show_bookmarks_bar {
+            self.models.bar.set_vec(Vec::new());
+            self.set_other_folder(SharedString::new());
+            return;
+        }
+        let (entries, other) = self.bar_entries();
+        let bar: Vec<_> = entries
             .into_iter()
             .map(|entry| match entry {
-                FolderEntry::Bookmark(i) => BarItemData {
-                    title: items[i].title.clone(),
-                    url: items[i].url.clone(),
-                    favicon: items[i].favicon.clone(),
-                    index: i as i32,
-                    folder: false,
-                },
+                FolderEntry::Bookmark(i) => {
+                    let b = &self.bookmarks.items()[i];
+                    BarItemData {
+                        title: b.title.as_str().into(),
+                        url: b.url.as_str().into(),
+                        favicon: self.favicons.borrow_mut().get(&b.url).unwrap_or_default(),
+                        index: i as i32,
+                        folder: false,
+                    }
+                }
                 FolderEntry::Folder(path, name) => BarItemData {
                     title: name.into(),
                     url: path.into(),
@@ -4472,13 +4517,7 @@ impl App {
                 },
             })
             .collect();
-        self.models.bookmarks.set_vec(items);
         self.models.bar.set_vec(bar);
-        let other = self
-            .bookmarks
-            .folder_entries("")
-            .iter()
-            .any(|e| matches!(e, FolderEntry::Folder(p, _) if p == OTHER_FOLDER));
         self.set_other_folder(if other {
             OTHER_FOLDER.into()
         } else {
@@ -4488,39 +4527,30 @@ impl App {
 
     /// The bookmarks bar's chips in order: the top level, minus "Other Bookmarks", which has its
     /// own place at the bar's right end.
-    fn bar_entries(&self) -> Vec<FolderEntry> {
+    fn bar_entries(&self) -> (Vec<FolderEntry>, bool) {
         let mut entries = self.bookmarks.folder_entries("");
+        let count = entries.len();
         entries.retain(|e| !matches!(e, FolderEntry::Folder(path, _) if path == OTHER_FOLDER));
-        entries
+        let other = entries.len() < count;
+        (entries, other)
     }
 
     fn refresh_history(&mut self) {
         let now = storage::now_secs();
-        let entries: Vec<(String, String, u64)> = if self.history_query.trim().is_empty() {
-            self.history
-                .items()
-                .iter()
-                .take(300)
-                .map(|h| (h.url.clone(), h.title.clone(), h.last_visit))
-                .collect()
+        let entries: Vec<_> = if self.history_query.trim().is_empty() {
+            self.history.items().iter().take(300).collect()
         } else {
-            self.history
-                .search(&self.history_query, 300)
-                .iter()
-                .map(|h| (h.url.clone(), h.title.clone(), h.last_visit))
-                .collect()
+            self.history.search(&self.history_query, 300)
         };
-        let items: Vec<LinkData> = entries
+        let items: Vec<_> = entries
             .into_iter()
-            .map(|(url, title, last_visit)| LinkData {
-                title: if title.is_empty() {
-                    url.clone().into()
-                } else {
-                    title.into()
-                },
-                detail: storage::relative_time(last_visit, now).into(),
-                favicon: self.favicons.get(&url).unwrap_or_default(),
-                url: url.into(),
+            .map(|h| LinkData {
+                title: if h.title.is_empty() { &h.url } else { &h.title }
+                    .as_str()
+                    .into(),
+                detail: storage::relative_time(h.last_visit, now).into(),
+                url: h.url.as_str().into(),
+                ..Default::default()
             })
             .collect();
         self.models.history.set_vec(items);
@@ -4555,7 +4585,7 @@ impl App {
                     title.into()
                 },
                 detail: SharedString::new(),
-                favicon: self.favicons.get(&url).unwrap_or_default(),
+                favicon: self.favicons.borrow_mut().get(&url).unwrap_or_default(),
                 url: url.into(),
             })
             .collect();
@@ -4568,7 +4598,7 @@ impl App {
     fn set_tab_favicon_from_cache(&mut self, idx: usize) {
         if let Some(tab) = self.tabs.get(idx) {
             let url = tab.url.clone();
-            if let Some(image) = self.favicons.get(&url) {
+            if let Some(image) = self.favicons.borrow_mut().get(&url) {
                 self.tabs[idx].favicon = image;
             }
         }
@@ -4766,7 +4796,7 @@ impl App {
     /// Moves a bookmarks-bar chip into the gap `to` (0 = before the first chip). "Other Bookmarks"
     /// is not on the bar's list but keeps its own place among the top-level entries.
     fn move_bar_item(&mut self, from: usize, to: usize) {
-        let mut bar = self.bar_entries();
+        let (mut bar, _) = self.bar_entries();
         if from >= bar.len() || to > bar.len() || to == from || to == from + 1 {
             return;
         }
@@ -4922,7 +4952,7 @@ impl App {
 
     /// The » button lists the bar's chips from the first one that did not fit.
     fn bookmark_overflow_menu(&mut self, first: usize, button: [f32; 4]) {
-        let entries = self.bar_entries().into_iter().skip(first).collect();
+        let entries = self.bar_entries().0.into_iter().skip(first).collect();
         self.open_bookmark_menu(MenuKind::Bookmarks("»".into()), entries, button, true);
     }
 
@@ -4964,8 +4994,7 @@ impl App {
                     let b = &self.bookmarks.items()[i];
                     let label = if b.title.is_empty() { &b.url } else { &b.title };
                     let mut line = menu::line(i as i32, label, "", "globe");
-                    let url = b.url.clone();
-                    line.image = self.favicons.get(&url).unwrap_or_default();
+                    line.image = self.favicons.borrow_mut().get(&b.url).unwrap_or_default();
                     Line {
                         entry: line,
                         sub: Vec::new(),
@@ -5153,7 +5182,7 @@ impl App {
             )
             .filter_map(url_input::host_of)
             .collect();
-        self.favicons.import(&icons, &hosts);
+        self.favicons.borrow_mut().import(&icons, &hosts);
         self.bookmarks.save_if_dirty();
         self.history.save_if_dirty();
         self.refresh_bookmarks();
@@ -5256,7 +5285,7 @@ impl App {
                 username: l.username.as_str().into(),
                 password: SharedString::new(),
                 revealed: false,
-                favicon: self.favicons.get(&l.realm).unwrap_or_default(),
+                favicon: self.favicons.borrow_mut().get(&l.realm).unwrap_or_default(),
             })
             .collect();
         self.models.passwords.set_vec(rows);
