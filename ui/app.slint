@@ -589,10 +589,11 @@ component TabItem inherits Rectangle {
     callback context-menu;
     callback toggle-mute;
 
-    property <bool> sound: root.tab.audible || root.tab.muted;
+    // Agent tabs show no speaker: their agent sets their sound, and the tab menu still mutes them.
+    property <bool> sound: !root.tab.agent && (root.tab.audible || root.tab.muted);
     // A compact tab has no room beside its icon, so while it plays sound the speaker takes the
     // icon's place, as in Chrome. A silent tab keeps its site's icon even when muted.
-    property <bool> sound-in-icon: root.compact && root.tab.audible && !root.tab.loading;
+    property <bool> sound-in-icon: root.compact && root.sound && root.tab.audible && !root.tab.loading;
     // Internal pages show their page's glyph instead of a site icon.
     property <string> page-icon: root.tab.page == Page.settings ? Icons.tune
         : root.tab.page == Page.extensions ? Icons.puzzle

@@ -504,9 +504,10 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
                 icons_before: s.icons_before as i32,
                 lead: s.lead,
                 chip_w: s.chip_w,
-                // Agent tabs open muted; the group's last one plays sound.
+                // Agent tabs open muted; the group's last one plays sound, and so does the user's
+                // pinned tab.
                 muted: s.grouped,
-                audible: i == 5,
+                audible: i == 0 || i == 5,
                 ..Default::default()
             })
             .collect();
@@ -550,17 +551,23 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     // Folded, the group's tabs take icon slots, and a tab from another window lands before it.
     let first_icon = free_end + chip + 22.0;
     assert_eq!(folded.at((first_icon + 3.0 * 44.0) as usize, 33), frame);
-    // A muted tab that plays nothing keeps its site's icon; one playing sound shows the speaker.
-    let site = |x: f32| {
-        (12..26).any(|y| {
-            let p = folded.at(x as usize, y);
-            p.r > 200 && p.g < 60 && p.b < 100
+    // Agent tabs show their site's icon, muted or playing; the user's pinned tab, playing sound,
+    // shows the speaker in its icon's place.
+    let site = |from: f32, to: f32| {
+        (from as usize..to as usize).any(|x| {
+            (12..26).any(|y| {
+                let p = folded.at(x, y);
+                p.r > 200 && p.g < 60 && p.b < 100
+            })
         })
     };
-    assert!(site(first_icon), "a silent muted tab shows its site icon");
+    for i in 0..3 {
+        let x = first_icon + i as f32 * 44.0;
+        assert!(site(x - 2.0, x + 3.0), "agent tab {i} shows its site icon");
+    }
     assert!(
-        !site(first_icon + 2.0 * 44.0),
-        "a tab playing sound shows the speaker"
+        !site(4.0, 46.0),
+        "a user's tab playing sound shows the speaker"
     );
     assert_eq!(ui.invoke_tab_drop_index(800., 20., false), 3);
 
