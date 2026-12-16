@@ -115,7 +115,7 @@ pub enum EngineEvent {
     NewWindow(NewWindowRequest),
     HumanInput,
     CanvasStore(String),
-    CanvasSaved(u64, String),
+    CanvasSaved(u64, String, bool),
     CloseRequested,
     RendererGone,
     Shortcut(Shortcut),

@@ -477,8 +477,14 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         (root / "roblox-accounts.json").write_text(json.dumps(accounts), encoding="utf-8")
         for tab, account in zip(tabs[2:], accounts):
             tab["roblox_profile"] = account["id"]
-    (root / "session.json").write_text(json.dumps({"tabs": tabs, "active": 0}), encoding="utf-8")
     resume = profile_case and restored
+    session_file = root / "session.json"
+    startup = {"tabs": tabs, "active": 0}
+    if resume and sys.platform == "win32":
+        prior_session = json.loads(session_file.read_text(encoding="utf-8"))
+        startup["canvases"] = prior_session["canvases"]
+        assert len(startup["canvases"]) == 1 and "Restart review" not in str(prior_session)
+    session_file.write_text(json.dumps(startup), encoding="utf-8")
     process = subprocess.Popen([executable, *(["--resume-agent-tabs"] if resume else [])],
                                cwd=executable.parent, stdin=subprocess.PIPE if resume else None,
                                env={**os.environ, "TACHYON_DATA": str(root)})
@@ -758,7 +764,17 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             bound = urlsplit(endpoint)
             assert bound.hostname == "127.0.0.1" and bound.port and bound.port != mcp_port
             print("Authenticated MCP call succeeded on a replacement port", flush=True)
-        if not benchmark:
+        if startup.get("canvases"):
+            def reopened():
+                listing = json.loads(call("tabs", session="automatic")["text"])
+                return next((t for t in listing["tabs"] if t["mine"] and t.get("canvas") and
+                             t["loaded"] and "Sticky draft" in t["title"]), None)
+            saved_tab = wait_for("automatic Canvas recovery", reopened)
+            resumed = json.loads(call("canvas",session="automatic", tab=saved_tab["tab"])["text"])
+            assert resumed["health"]["ready"] and resumed["kept"], resumed
+            call("close_tab", tab_id=saved_tab["tab"])
+            print("Kept open review automatically restored at startup",flush=True)
+        elif not benchmark:
             assert info["processes"] == 1 and not any(t["loaded"] for t in info["tabs"])
         if resume:
             listing = json.loads(call("tabs", session="first")["text"])
@@ -813,6 +829,12 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     assert kept["health"]["controls"][0]["selected"], kept
                     print("Kept Canvas restored on its display after real restart", flush=True)
                 call("close_tab",tab_id=kept["tab"])
+                if not restored:
+                    sticky=json.loads(call("canvas", session="automatic",title="Sticky draft",
+                                           activate=True)["text"])["tab"]
+                    call("click",session="automatic",tab=sticky,selector="#keep",snapshot=False)
+                    wait_for("sticky review saved",lambda: call("execute_js",tab_id=sticky,
+                             script="document.querySelector('#keep span').textContent")["text"]=="Saved",5)
         elif defaults:
             for index in range(len(pages)):
                 activate(index)

@@ -10,6 +10,7 @@ const LIMIT: usize = 6 * 1024 * 1024;
 pub(super) struct Board {
     pub id: String,
     pub token: String,
+    pub kept: bool,
 }
 
 fn random_id() -> Result<String, String> {
@@ -32,6 +33,7 @@ impl Board {
         Ok(Self {
             id,
             token: random_id()?,
+            kept: key.is_some(),
         })
     }
 }
@@ -158,8 +160,12 @@ impl Archive {
                                 .unwrap_or_default()
                         };
                         let tab = job.tab;
+                        let kept = !data["snapshot"].is_null();
                         let _ = slint::invoke_from_event_loop(move || {
-                            post(Event::Engine(tab, EngineEvent::CanvasSaved(version, error)));
+                            post(Event::Engine(
+                                tab,
+                                EngineEvent::CanvasSaved(version, error, kept),
+                            ));
                         });
                     }
                 }
@@ -173,6 +179,29 @@ impl Archive {
 }
 
 impl App {
+    pub(super) fn restore_canvases(&mut self) {
+        let boards = std::mem::take(&mut self.pending_canvases);
+        if boards.is_empty() {
+            return;
+        }
+        // Use the ordinary session-checked path, which also handles another
+        // agent reconnecting while startup is still in progress.
+        std::thread::spawn(move || {
+            let dispatch: mcp::Dispatcher = Arc::new(mcp_dispatch);
+            for (session, key) in boards {
+                let result = mcp::agent::call(
+                    "canvas",
+                    &json!({"restore":key,"session":session}),
+                    &Value::Null,
+                    &dispatch,
+                );
+                if result.is_err() {
+                    log!("Could not reopen a kept Canvas. It can be retried from recent canvases.");
+                }
+            }
+        });
+    }
+
     fn queue_canvas(&mut self, task: Task) -> Result<(), String> {
         let store = self
             .canvas_archive
@@ -215,10 +244,18 @@ impl App {
             message: message.to_owned(),
         };
         if let Err(e) = self.queue_canvas(Task::Save(task)) {
-            self.canvas_saved(idx, 0, e)
+            self.canvas_saved(idx, 0, e, false)
         }
     }
-    pub(super) fn canvas_saved(&self, idx: usize, version: u64, error: String) {
+    pub(super) fn canvas_saved(&mut self, idx: usize, version: u64, error: String, kept: bool) {
+        if error.is_empty() {
+            if let Some(board) = &mut self.tabs[idx].work.board {
+                if board.kept != kept {
+                    board.kept = kept;
+                    self.session_dirty = true;
+                }
+            }
+        }
         let tab = &self.tabs[idx];
         if tab.work.canvas {
             if let Some(view) = &tab.view {

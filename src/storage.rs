@@ -583,6 +583,10 @@ pub struct WindowState {
 pub struct Session {
     pub tabs: Vec<SessionTab>,
     pub active: usize,
+    /// Only references to canvases the user explicitly chose to keep. No
+    /// source markup, input, screenshots or ordinary private tabs here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canvases: Vec<(String, String)>,
     #[serde(default)]
     pub window: Option<WindowState>,
     /// The browser windows besides the first, in the order they were opened.
@@ -926,6 +930,7 @@ mod tests {
     fn session_roundtrip() {
         let dir = temp_dir("session");
         let s = Session {
+            canvases: vec![("agent".into(), "board".into())],
             tabs: vec![SessionTab {
                 url: "https://a.com".into(),
                 title: "A".into(),

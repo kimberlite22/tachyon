@@ -320,7 +320,7 @@ function mount(url, toolbar, colors, content, token) {
   function savedLabel(text) {
     keep.querySelector('span').textContent=text;
     keep.setAttribute('aria-pressed',String(kept));
-    keep.title=kept?'Remove this saved Canvas from this device':'Remember this Canvas on this device';
+    keep.title=kept?'Remove this saved Canvas from this device':'Keep on this device and reopen with your session';
     keep.setAttribute('aria-label',keep.title);
   }
   window.__tachyonSaved=(n,message)=>{
