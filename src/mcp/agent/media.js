@@ -1,0 +1,51 @@
+// For an already-playing, normally audible tab CEF cannot attach a new
+// loopback until the next audio start. Tap the player's stream instead.
+// Don't change its output routing, volume, play state or current time.
+async ({start, seconds, selector, token}) => {
+  const key = Symbol.for('tachyon.media.v1');
+  const current = window[key];
+  if (!start) {
+    if (!current || current.token !== token) throw Error('Player capture ended or the page changed');
+    const data = current.finish();
+    if (!data.length) throw Error('No audio received. Verify playback and media access.');
+    let binary = '';
+    for (let i=0; i<data.length; i+=16384) binary += String.fromCharCode(...data.subarray(i,i+16384));
+    return btoa(binary);
+  }
+  if (current) throw Error('Player capture is already in progress');
+  const player = selector ? document.querySelector(selector) :
+    [...document.querySelectorAll('audio,video')].find(el=>!el.paused);
+  if (!player?.captureStream) throw Error('No live tab audio. Start playback, then retry listen.');
+  const stream = player.captureStream();
+  const tracks = stream.getAudioTracks();
+  const stop = () => stream.getTracks().forEach(track=>track.stop());
+  if (!tracks.length) { stop(); throw Error('Player exposes no audio track'); }
+  let ctx, node;
+  const samples = new Int16Array(seconds*16000);
+  let length = 0, timer;
+  function finish() {
+    clearTimeout(timer);
+    if (node) { node.onaudioprocess = null; node.disconnect(); }
+    stop();
+    ctx?.close().catch(()=>{});
+    if (window[key]?.token === token) delete window[key];
+    return new Uint8Array(samples.buffer,0,length*2);
+  }
+  try {
+    ctx = new AudioContext({sampleRate:16000});
+    const source = ctx.createMediaStreamSource(stream);
+    // ScriptProcessor also works for non-secure pages where worklets are unavailable.
+    node = ctx.createScriptProcessor(1024,1,1);
+    node.onaudioprocess = e => {
+      const input = e.inputBuffer.getChannelData(0);
+      for (let i=0; i<input.length && length<samples.length; ++i)
+        samples[length++] = Math.round(Math.max(-1,Math.min(1,input[i]))*32767);
+      e.outputBuffer.getChannelData(0).fill(0);
+    };
+    source.connect(node).connect(ctx.destination);
+    window[key] = {token,finish};
+    timer = setTimeout(finish, (seconds+10)*1000);
+    await ctx.resume();
+    return true;
+  } catch (e) { finish(); throw e; }
+}

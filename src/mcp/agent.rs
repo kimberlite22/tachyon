@@ -4,6 +4,7 @@ use super::{Call, Dispatcher};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 mod catalog;
+mod media;
 #[cfg(test)]
 mod tests;
 pub use catalog::{known, tools};
@@ -56,6 +57,7 @@ pub enum Op {
     Begin(String),
     End,
     Status,
+    Audio(bool),
     Mute(bool),
     Events(Option<bool>, bool),
     Cdp(String, Value),
@@ -247,6 +249,9 @@ impl Job<'_> {
     }
 
     fn run(&self, name: &str, args: &Value, out: &mut Vec<Value>) -> Result<(), String> {
+        if matches!(name, "watch" | "listen") {
+            return self.observe(name, args, out);
+        }
         if name == "open" && args["wait"] == false {
             return Ok(());
         }

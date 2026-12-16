@@ -26,6 +26,8 @@ const TOOLS:&[Tool]=&[
     Tool{name:"scroll",desc:"Scroll by pixels in the document or a scrollable element.",fields:"tab selector? element? x? y? snapshot?"},
     Tool{name:"wait",desc:"Wait for text, a visible CSS selector or a URL substring. With no condition wait for load.",fields:"tab text? selector? url? timeout?"},
     Tool{name:"mute",desc:"Set the tab's speaker mute without changing player volume.",fields:"tab muted"},
+    Tool{name:"listen",desc:"Return real tab sound as a WAV clip during playback, even when tab speakers are muted. Optional media selector for player-only capture. 1-30 seconds.",fields:"tab seconds? selector?"},
+    Tool{name:"watch",desc:"Sample timestamped frames and optional WAV audio during playback. 1-30 seconds, up to 12 frames. Optional selector clips to a player.",fields:"tab seconds? frames? audio? selector?"},
     Tool{name:"media",desc:"Inspect media, playback time and captions. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the expression result.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to start collecting console, dialogs and network summaries, omit to read, false to stop. Bounded to 150 events.",fields:"tab enabled? clear?"},
@@ -38,15 +40,21 @@ pub fn known(name: &str) -> bool {
     TOOLS.iter().any(|t| t.name == name)
 }
 pub fn batchable(name: &str) -> bool {
-    known(name) && !matches!(name, "open" | "cleanup" | "tabs" | "perform" | "downloads")
+    known(name)
+        && !matches!(
+            name,
+            "open" | "cleanup" | "tabs" | "perform" | "downloads" | "listen" | "watch"
+        )
 }
 
 fn kind(field: &str) -> &'static str {
     match field {
-        "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track" => "integer",
+        "seconds" | "frames" | "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track" => {
+            "integer"
+        }
         "x" | "y" | "seek" | "rate" => "number",
-        "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
-        | "accept" | "enabled" | "clear" => "boolean",
+        "audio" | "activate" | "muted" | "wait" | "snapshot" | "private" | "changes"
+        | "playing" | "accept" | "enabled" | "clear" => "boolean",
         "params" | "region" => "object",
         "actions" => "array",
         _ => "string",
