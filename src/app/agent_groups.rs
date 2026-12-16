@@ -1,6 +1,6 @@
 //! Agent tab groups: the unpinned tabs one agent session opened sit together at the end of the
 //! strip, behind a chip with the word or two the agent gave for what it is doing. A group starts
-//! folded, its tabs showing only their icons; clicking the chip opens it, as in Chrome.
+//! open, as in Chrome; clicking the chip folds it to its tabs' icons and opens it again.
 
 use super::menu::GroupAction;
 use super::*;
@@ -19,8 +19,8 @@ pub(super) const CHIP_EXTRA: f32 = 27.0;
 pub(super) struct AgentGroup {
     /// What the agent said it is doing, cleaned; empty until it says.
     pub label: String,
-    /// Shows its tabs at full width; folded, they show only their icons.
-    pub open: bool,
+    /// Shows only its tabs' icons; open, the default, they take full width.
+    pub folded: bool,
 }
 
 /// The run of the strip a tab belongs to. A tab moves only within its own run.
@@ -216,7 +216,7 @@ impl App {
         let lanes: Vec<Lane> = self.tabs.iter().map(Tab::lane).collect();
         slots(
             &lanes,
-            |key| self.agent_groups.get(key).is_some_and(|g| g.open),
+            |key| !self.agent_groups.get(key).is_some_and(|g| g.folded),
             |key| self.chip_width(&self.group_label(key)),
         )
     }
@@ -232,7 +232,7 @@ impl App {
     /// Folds the group `key` to its icons, or opens it, in every window it has tabs in.
     fn toggle_group_key(&mut self, key: &str) {
         let group = self.agent_groups.entry(key.to_string()).or_default();
-        group.open = !group.open;
+        group.folded = !group.folded;
         self.for_each_window(|app| app.refresh_tabs());
     }
 
@@ -248,7 +248,7 @@ impl App {
         let Some(key) = self.group_at(idx) else {
             return;
         };
-        let open = self.agent_groups.get(&key).is_some_and(|g| g.open);
+        let open = !self.agent_groups.get(&key).is_some_and(|g| g.folded);
         let tabs = self
             .all_tabs()
             .filter(|t| t.lane() == Lane::Group(&key))
