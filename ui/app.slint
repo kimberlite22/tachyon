@@ -295,6 +295,11 @@ global Icons {
     out property <string> palette: "M 12 3.5 A 8.5 8.5 0 0 0 12 20.5 A 1.75 1.75 0 0 0 13.5 17.8 A 1.75 1.75 0 0 1 15 15 L 16.5 15 A 4 4 0 0 0 20.5 11 A 7.5 7.5 0 0 0 12 3.5 Z M 7 12 A 0.5 0.5 0 1 0 8 12 A 0.5 0.5 0 1 0 7 12 M 9 7.75 A 0.5 0.5 0 1 0 10 7.75 A 0.5 0.5 0 1 0 9 7.75 M 14 7.75 A 0.5 0.5 0 1 0 15 7.75 A 0.5 0.5 0 1 0 14 7.75";
     out property <string> power: "M 12 3.5 L 12 11 M 7.2 6.4 A 7.5 7.5 0 1 0 16.8 6.4";
     out property <string> chevron-right: "M 9.5 6 L 15.5 12 L 9.5 18";
+    out property <string> chevron-up: "M 6 14.5 L 12 8.5 L 18 14.5";
+    out property <string> chevron-down: "M 6 9.5 L 12 15.5 L 18 9.5";
+    // A window with its title bar, for New window.
+    out property <string> window: "M 3.5 5 L 20.5 5 L 20.5 19 L 3.5 19 Z M 3.5 9 L 20.5 9";
+    out property <string> print: "M 7 9 L 7 4 L 17 4 L 17 9 M 7 17 L 4.5 17 L 4.5 9 L 19.5 9 L 19.5 17 L 17 17 M 7 14 L 17 14 L 17 20 L 7 20 Z";
 }
 
 // Icon button: a grey glyph that turns white under the pointer, over a faint circle.
@@ -341,6 +346,159 @@ component IconButton inherits Rectangle {
         stroke-width: 1.6px;
         stroke-line-cap: round;
         stroke-line-join: round;
+    }
+}
+
+// Find in page (Ctrl+F): a pill like the omnibox, beside it in the toolbar, so nothing has to be
+// drawn over the page (its native window would cover it) and the page never moves for it.
+component FindBar inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    // Matches found so far; -1 before anything was looked for.
+    in property <int> count: -1;
+    // The selected match, from 1.
+    in property <int> active;
+    out property <bool> typing: input.has-focus;
+    callback edited(string);
+    // The next match, or the previous one (false).
+    callback step(bool);
+    callback close();
+
+    public function focus-input() {
+        input.focus();
+        input.select-all();
+    }
+
+    height: 34px;
+    border-radius: self.height / 2;
+    clip: true;
+    background: input.has-focus || !touch.has-hover ? Theme.field : Theme.field-hover;
+    border-width: input.has-focus ? 1px : 0px;
+    border-color: Theme.outline;
+
+    touch := TouchArea {
+        // Spelled out: a bare `text` here is the bar's text.
+        mouse-cursor: MouseCursor.text;
+        clicked => {
+            input.focus();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 3px;
+        spacing: 2px;
+
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: Icons.search;
+                stroke: input.has-focus ? Theme.text : Theme.icon;
+                stroke-width: 1.6px;
+                stroke-line-cap: round;
+            }
+        }
+
+        Rectangle {
+            width: 8px;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "": Text {
+                width: 100%;
+                height: 100%;
+                text: "Find in page";
+                font-size: 14px;
+                color: Theme.inactive;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // Long text scrolls with the caret, as in the omnibox.
+            input := TextInput {
+                property <length> computed-x;
+                x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
+                width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                height: 100%;
+                single-line: true;
+                vertical-alignment: center;
+                font-size: 14px;
+                color: Theme.strong;
+                selection-background-color: self.has-focus ? Theme.selection : transparent;
+                selection-foreground-color: self.color;
+                cursor-position-changed(pos) => {
+                    if (pos.x + self.computed-x < 0px) {
+                        self.computed-x = -pos.x;
+                    } else if (pos.x + self.computed-x > parent.width - self.text-cursor-width) {
+                        self.computed-x = parent.width - pos.x - self.text-cursor-width;
+                    }
+                }
+                edited => {
+                    root.edited(self.text);
+                }
+            }
+        }
+
+        // "3/17", Chrome's count; "0/0" when the page has none.
+        if root.count >= 0 && root.text != "": Text {
+            text: "\{root.count > 0 ? max(root.active, 1) : 0}/\{root.count}";
+            font-size: 13px;
+            color: Theme.muted;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            width: 9px;
+            Rectangle {
+                width: 1px;
+                height: 18px;
+                background: Theme.outline;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                size: 28px;
+                icon-size: 16px;
+                icon: Icons.chevron-up;
+                enabled: root.count > 0;
+                clicked => {
+                    root.step(false);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                size: 28px;
+                icon-size: 16px;
+                icon: Icons.chevron-down;
+                enabled: root.count > 0;
+                clicked => {
+                    root.step(true);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                size: 28px;
+                icon-size: 15px;
+                icon: Icons.close;
+                clicked => {
+                    root.close();
+                }
+            }
+        }
     }
 }
 
@@ -1700,7 +1858,10 @@ component MenuRow inherits Rectangle {
         : root.entry.icon == "reload" ? Icons.reload
         : root.entry.icon == "power" ? Icons.power
         : root.entry.icon == "folder" ? Icons.folder
-        : root.entry.icon == "globe" ? Icons.globe : "";
+        : root.entry.icon == "globe" ? Icons.globe
+        : root.entry.icon == "window" ? Icons.window
+        : root.entry.icon == "search" ? Icons.search
+        : root.entry.icon == "print" ? Icons.print : "";
 
     height: 32px;
     border-radius: 6px;
@@ -2033,6 +2194,16 @@ export component AppWindow inherits Window {
     // here would sink under the WebView) and answers through address-action().
     callback address-menu();
     callback navigate(string);
+    // Find in page for the tab on screen: whether its bar is open, what it looks for, and what it
+    // found (count -1 before anything was looked for; active from 1).
+    in property <bool> find-open;
+    in-out property <string> find-text;
+    in property <int> find-count: -1;
+    in property <int> find-active;
+    callback find-edited(string);
+    // Next match, or previous (false).
+    callback find-step(bool);
+    callback close-find();
     // Enter in the address bar with modifiers held: what was typed, then Ctrl, Shift and Alt.
     callback navigate-with(string, bool, bool, bool);
     // A key typed here (text, Ctrl, Shift, Alt, held down): true when it was a browser shortcut,
@@ -2135,6 +2306,11 @@ export component AppWindow inherits Window {
         keys.focus();
     }
 
+    // Ctrl+F: the find bar's field, its text selected to type over.
+    public function focus-find() {
+        find-bar.focus-input();
+    }
+
     // Alt+F, Alt+E and F10: the ⋮ menu, as if its button were clicked.
     public function open-main-menu() {
         root.main-menu(more-button.absolute-position.x + more-button.width, more-button.absolute-position.y + more-button.height);
@@ -2200,6 +2376,17 @@ export component AppWindow inherits Window {
             if (root.accounts-open && e.text == Key.Escape) {
                 root.close-accounts();
                 return accept;
+            }
+            // In the find bar, Enter and Shift+Enter walk the matches, Esc closes it.
+            if (find-bar.typing) {
+                if (e.text == Key.Return) {
+                    root.find-step(!e.modifiers.shift);
+                    return accept;
+                }
+                if (e.text == Key.Escape) {
+                    root.close-find();
+                    return accept;
+                }
             }
             if (address-input.has-focus && root.suggestions-open) {
                 if (e.text == Key.DownArrow) {
@@ -2497,8 +2684,9 @@ export component AppWindow inherits Window {
             }
 
             // ---------------- toolbar ----------------
+            // In full screen it hides, unless the find bar is open: that has nowhere else to be.
             Rectangle {
-                height: root.fullscreen ? 0px : Theme.toolbar-height;
+                height: root.fullscreen && !root.find-open ? 0px : Theme.toolbar-height;
                 background: Theme.surface;
                 clip: true;
 
@@ -2552,6 +2740,34 @@ export component AppWindow inherits Window {
                     // The omnibox is drawn over this slot further down (see `omnibox`).
                     omni-slot := Rectangle {
                         horizontal-stretch: 1;
+                    }
+
+                    // Slides open beside the omnibox, which gives it the room.
+                    Rectangle {
+                        width: root.find-open ? 8px : 0px;
+                    }
+
+                    find-bar := FindBar {
+                        // A fixed width: one taken from the window's would feed back into the
+                        // layout that sizes the window.
+                        width: root.find-open ? 280px : 0px;
+                        visible: root.find-open;
+                        text <=> root.find-text;
+                        count: root.find-count;
+                        active: root.find-active;
+                        animate width {
+                            duration: 140ms;
+                            easing: ease-out;
+                        }
+                        edited(text) => {
+                            root.find-edited(text);
+                        }
+                        step(forward) => {
+                            root.find-step(forward);
+                        }
+                        close => {
+                            root.close-find();
+                        }
                     }
 
                     Rectangle {
@@ -4161,7 +4377,7 @@ export component AppWindow inherits Window {
         // one card with the list below it, as Chrome's does, and the toolbar clips its children.
         omnibox := Rectangle {
             property <bool> open: root.suggestions-open && root.suggestions.length > 0;
-            visible: !root.fullscreen;
+            visible: !root.fullscreen || root.find-open;
             x: omni-slot.absolute-position.x;
             y: omni-slot.absolute-position.y;
             width: omni-slot.width;

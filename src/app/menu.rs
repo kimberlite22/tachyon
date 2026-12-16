@@ -49,8 +49,9 @@ macro_rules! actions {
 actions! {
     /// The ⋮ menu.
     MainAction {
-        NewTab, NewPrivateTab, History, Downloads, Bookmarks, BookmarksBar, ReopenClosedTab,
-        FullScreen, DevTools, ReloadTheme, Passwords, Extensions, Import, Settings, Restart, Exit,
+        NewTab, NewWindow, NewPrivateTab, History, Downloads, Bookmarks, BookmarksBar,
+        ReopenClosedTab, Find, Print, FullScreen, DevTools, ReloadTheme, Passwords, Extensions,
+        Import, Settings, Restart, Exit,
     }
 }
 
@@ -200,14 +201,24 @@ fn enabled(mut entry: MenuEntry, on: bool) -> MenuEntry {
     entry
 }
 
-/// The ⋮ menu's lines: whether the bookmarks bar shows, a closed tab can come back, and a
-/// restart is under way.
-pub(super) fn main_menu_entries(bar: bool, can_reopen: bool, restarting: bool) -> Vec<MenuEntry> {
+/// The ⋮ menu's lines: whether the bookmarks bar shows, a closed tab can come back, a restart is
+/// under way, and the tab shows a web page (to find in and print).
+pub(super) fn main_menu_entries(
+    bar: bool,
+    can_reopen: bool,
+    restarting: bool,
+    web: bool,
+) -> Vec<MenuEntry> {
     use MainAction as A;
     let item = |action: A, label: &str, shortcut: &str, icon: &str| {
         line(action.id(), label, shortcut, icon)
     };
-    let mut bookmarks_bar = item(A::BookmarksBar, "Bookmarks bar", "", "bookmarks-bar");
+    let mut bookmarks_bar = item(
+        A::BookmarksBar,
+        "Bookmarks bar",
+        "Ctrl+Shift+B",
+        "bookmarks-bar",
+    );
     bookmarks_bar.toggle = true;
     bookmarks_bar.checked = bar;
     // Reopens on the newest build of main, as the settings page's Restart does.
@@ -218,6 +229,7 @@ pub(super) fn main_menu_entries(bar: bool, can_reopen: bool, restarting: bool) -
     };
     vec![
         item(A::NewTab, "New tab", "Ctrl+T", "tab"),
+        item(A::NewWindow, "New window", "Ctrl+N", "window"),
         item(
             A::NewPrivateTab,
             "New private tab",
@@ -238,6 +250,9 @@ pub(super) fn main_menu_entries(bar: bool, can_reopen: bool, restarting: bool) -
             ),
             can_reopen,
         ),
+        gap(),
+        enabled(item(A::Find, "Find", "Ctrl+F", "search"), web),
+        enabled(item(A::Print, "Print", "Ctrl+P", "print"), web),
         gap(),
         item(A::FullScreen, "Full screen", "F11", "fullscreen"),
         item(A::DevTools, "DevTools", "F12", "code"),

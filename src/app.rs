@@ -188,6 +188,11 @@ pub enum UiEvent {
     Stop,
     AddressEdited(String),
     AddressFocus(bool),
+    /// The find bar's text changed.
+    FindEdited(String),
+    /// Enter in the find bar or its arrows: the next match, or the previous one (false).
+    FindStep(bool),
+    CloseFind,
     CloseSuggestions,
     ShowPage(Page),
     RemoveBookmark(usize),
@@ -645,6 +650,9 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_reload(move || ui_post(UiEvent::Reload));
     ui.on_stop(move || ui_post(UiEvent::Stop));
     ui.on_address_edited(move |text| ui_post(UiEvent::AddressEdited(text.into())));
+    ui.on_find_edited(move |text| ui_post(UiEvent::FindEdited(text.into())));
+    ui.on_find_step(move |forward| ui_post(UiEvent::FindStep(forward)));
+    ui.on_close_find(move || ui_post(UiEvent::CloseFind));
     ui.on_address_focus_changed(move |focused| ui_post(UiEvent::AddressFocus(focused)));
     ui.on_close_suggestions(move || ui_post(UiEvent::CloseSuggestions));
     ui.on_show_page(move |page| ui_post(UiEvent::ShowPage(page)));
@@ -808,6 +816,11 @@ struct Tab {
     sound_stopped_ms: Option<u64>,
     /// The user muted the tab; outlives its WebView, like its URL.
     muted: bool,
+    /// Find in page: what the bar looks for, while it is open over this tab.
+    find: Option<String>,
+    /// Matches found so far (-1 before anything was looked for) and the selected one, from 1.
+    find_count: i32,
+    find_active: i32,
 }
 
 impl Tab {
@@ -838,6 +851,9 @@ impl Tab {
             audible: false,
             sound_stopped_ms: None,
             muted: false,
+            find: None,
+            find_count: -1,
+            find_active: 0,
         }
     }
 
@@ -851,6 +867,7 @@ impl Tab {
         self.unsaved = false;
         self.audible = false;
         self.sound_stopped_ms = None;
+        self.find_count = -1;
     }
 
     /// Whether the page played sound, for the log lines that say why a tab was frozen or unloaded.
@@ -1023,6 +1040,9 @@ struct App {
     address_focused: bool,
     /// Per window: the user typed into the address bar since it last showed the tab's URL.
     address_edited: bool,
+    /// What find in page last looked for, outside private tabs: a new find bar starts with it,
+    /// as in Chrome.
+    last_find: String,
     history_query: String,
     usage: memory::Usage,
     /// Keep per-page measurements warm briefly for agents polling list_tabs.
@@ -1177,6 +1197,7 @@ impl App {
             suggestions_open: false,
             address_focused: false,
             address_edited: false,
+            last_find: String::new(),
             history_query: String::new(),
             usage: memory::Usage::default(),
             sample_tasks_until_ms: 0,
@@ -2038,6 +2059,7 @@ impl App {
                 | UiEvent::OpenUrl(_)
                 | UiEvent::OpenUrlNewTab(_)
                 | UiEvent::AddressEdited(_)
+                | UiEvent::FindEdited(_)
                 | UiEvent::HistorySearch(_)
                 | UiEvent::Roblox(_)
                 | UiEvent::PasswordSearch(_)
@@ -2052,7 +2074,9 @@ impl App {
         );
         match event {
             // One per keystroke, one per resize step.
-            UiEvent::AddressEdited(_) | UiEvent::GeometryChanged => trace!("ui {text}"),
+            UiEvent::AddressEdited(_) | UiEvent::FindEdited(_) | UiEvent::GeometryChanged => {
+                trace!("ui {text}")
+            }
             _ => debug!("ui {text}"),
         }
     }
@@ -2133,6 +2157,9 @@ impl App {
             UiEvent::Reload => self.reload_active(),
             UiEvent::Stop => self.with_active_view(WebView::stop),
             UiEvent::AddressEdited(text) => self.on_address_edited(text),
+            UiEvent::FindEdited(text) => self.find_edited(text),
+            UiEvent::FindStep(forward) => self.find_step(forward),
+            UiEvent::CloseFind => self.close_find(),
             UiEvent::AddressFocus(focused) => {
                 self.address_focused = focused;
                 // No SetFocus here: clicks on the bar already take focus (win.rs), and when the
@@ -2392,11 +2419,17 @@ impl App {
                 _ => self.reload_active(),
             },
             Shortcut::Stop => self.with_active_view(WebView::stop),
+            // Chrome's Esc: the find bar closes first, then a loading page stops.
             Shortcut::Escape => {
-                if self.tabs[self.active].loading {
+                if self.tabs[self.active].find.is_some() {
+                    self.close_find();
+                } else if self.tabs[self.active].loading {
                     self.with_active_view(WebView::stop);
                 }
             }
+            Shortcut::Find => self.open_find(),
+            Shortcut::FindNext => self.find_step(true),
+            Shortcut::FindPrevious => self.find_step(false),
             Shortcut::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
             Shortcut::ClearBrowsingData => self.show_page(Page::History),
             Shortcut::OpenFile => self.open_file(),
@@ -2490,6 +2523,90 @@ impl App {
         };
         if let Some(url) = url_input::to_url(&path.to_string_lossy(), &self.cfg.search_url) {
             self.navigate_active(url);
+        }
+    }
+
+    /// Ctrl+F: the find bar over this tab, its text selected to type over. It starts with what
+    /// was looked for last, whose matches light up again, as in Chrome.
+    fn open_find(&mut self) {
+        if self.page() != Page::Web {
+            return;
+        }
+        let last = self.last_find.clone();
+        let tab = &mut self.tabs[self.active];
+        let opening = tab.find.is_none();
+        let text = tab.find.get_or_insert(last).clone();
+        if opening {
+            // Never what is looked for: that is the user's.
+            log!("tab {}: find in page opened", tab.id);
+            self.show_find_text();
+        }
+        self.refresh_toolbar();
+        if let Some(hwnd) = self.hwnd {
+            win::focus_main_window(hwnd);
+        }
+        self.ui.invoke_focus_find();
+        if opening && !text.is_empty() {
+            self.with_active_view(|view| view.find(&text, true, false));
+        }
+    }
+
+    /// F3, Ctrl+G, Enter in the find bar: the next match, or the previous one. With the bar
+    /// closed, F3 opens it as Ctrl+F does.
+    fn find_step(&mut self, forward: bool) {
+        if self.page() != Page::Web {
+            return;
+        }
+        match self.tabs[self.active].find.clone() {
+            None => self.open_find(),
+            Some(text) if !text.is_empty() => {
+                self.with_active_view(|view| view.find(&text, forward, true))
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// What the find bar looks for changed: a new search, from the top.
+    fn find_edited(&mut self, text: String) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.find.is_none() {
+            return; // closed while the keystroke was on its way
+        }
+        tab.find = Some(text.clone());
+        if !tab.private {
+            self.last_find = text.clone();
+        }
+        if text.is_empty() {
+            tab.find_count = -1;
+            self.with_active_view(|view| view.stop_finding(true));
+            self.refresh_toolbar();
+        } else {
+            self.with_active_view(|view| view.find(&text, true, false));
+        }
+    }
+
+    /// Esc or the bar's close button. The search ends the way Chrome's find bar ends it (keeping
+    /// the selection rather than clearing it), and the keys go back to the page.
+    fn close_find(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.find.take().is_none() {
+            return;
+        }
+        match tab.find_count {
+            ..0 => log!("tab {}: find in page closed, nothing looked for", tab.id),
+            n => log!("tab {}: find in page closed, {n} matches", tab.id),
+        }
+        tab.find_count = -1;
+        self.with_active_view(|view| view.stop_finding(false));
+        self.refresh_toolbar();
+        // The bar's field is gone: Slint would be left with nothing focused.
+        self.ui.invoke_focus_shortcuts();
+        if self.page() == Page::Web {
+            self.with_active_view(WebView::focus);
         }
     }
 
@@ -2711,8 +2828,17 @@ impl App {
         }
         self.reopen_devtools();
         self.session_dirty = true;
+        self.show_find_text();
         self.refresh_all();
         self.apply_policy(None);
+    }
+
+    /// Puts the active tab's find text in the bar, when it opens or another tab comes up. Never
+    /// while it is open on the same tab: the field is ahead of the keystrokes still queued here.
+    fn show_find_text(&self) {
+        if let Some(text) = self.tabs.get(self.active).and_then(|t| t.find.as_deref()) {
+            self.ui.set_find_text(text.into());
+        }
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -3268,8 +3394,15 @@ impl App {
                     self.user_touch(idx);
                 }
             }
-            EngineEvent::NavigationStarting => {
+            EngineEvent::NavigationStarting { reload } => {
                 self.tabs[idx].work.load_error = None;
+                // A new page ends the find, as Chrome closes its bar; a reload only loses the
+                // matches.
+                let tab = &mut self.tabs[idx];
+                tab.find_count = -1;
+                if !reload {
+                    tab.find = None;
+                }
                 if let Some(view) = &self.tabs[idx].view {
                     view.apply_page_hooks(self.user_css_script.as_deref());
                 }
@@ -3404,6 +3537,19 @@ impl App {
                     );
                 }
                 self.tabs[idx].unsaved = unsaved;
+            }
+            EngineEvent::FindResult { count, active } => {
+                let tab = &mut self.tabs[idx];
+                if tab.find.is_some() {
+                    tab.find_count = count;
+                    // Counting still under way reports no selected match yet: keep the last one.
+                    if active > 0 || count == 0 {
+                        tab.find_active = active.max(0);
+                    }
+                    if is_active {
+                        self.refresh_toolbar();
+                    }
+                }
             }
             EngineEvent::Audible(playing) => {
                 trace!("tab {id}: audible={playing}");
@@ -4119,6 +4265,11 @@ impl App {
         self.ui.set_show_accounts(tab.has_account_picker());
         self.ui
             .set_bookmarked(web && self.bookmarks.contains(&tab.url));
+        // The find bar belongs to the tab: it comes and goes with it. Its text is the field's
+        // own while it is open (show_find_text).
+        self.ui.set_find_open(web && tab.find.is_some());
+        self.ui.set_find_count(tab.find_count);
+        self.ui.set_find_active(tab.find_active);
     }
 
     fn refresh_title(&self) {
@@ -5494,6 +5645,7 @@ impl App {
             self.cfg.show_bookmarks_bar,
             !self.closed.is_empty(),
             self.restart_when_checked,
+            self.page() == Page::Web,
         );
         let anchor = Anchor::Below {
             button,
@@ -5505,6 +5657,9 @@ impl App {
     fn main_menu_picked(&mut self, action: MainAction) {
         match action {
             MainAction::NewTab => self.run_shortcut(Shortcut::NewTab),
+            MainAction::NewWindow => self.run_shortcut(Shortcut::NewWindow),
+            MainAction::Find => self.run_shortcut(Shortcut::Find),
+            MainAction::Print => self.run_shortcut(Shortcut::Print),
             MainAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
             MainAction::History => self.run_shortcut(Shortcut::ShowHistory),
             MainAction::Downloads => self.run_shortcut(Shortcut::ShowDownloads),

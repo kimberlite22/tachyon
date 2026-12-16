@@ -490,7 +490,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                     call("close_tab", tab_id=ids[2])
                     wait_for("closing the moved tab", lambda: len(state()["tabs"]) == 3)
                 if sys.platform == "win32":
-                    check_windows_page_input(process.pid, pages, activate, call, wait_for, state)
+                    check_windows_page_input(process.pid, pages, activate, call, wait_for, state,
+                                             root / "tachyon.log")
         if sys.platform == "win32":
             subprocess.run(["pwsh", "-NoProfile", "-Command",
                             f"if (-not (Get-Process -Id {process.pid}).CloseMainWindow()) {{ exit 1 }}"],
@@ -517,7 +518,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                     print(line)
 
 
-def check_windows_page_input(pid, pages, activate, call, wait_for, state):
+def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
     """Keys a page leaves alone, and the mouse's back and forward buttons, reach the browser."""
     import ctypes
     from ctypes import wintypes
@@ -622,6 +623,44 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state):
     x_button(2)  # XBUTTON2: forward
     wait_for("the forward button", lambda: active_title() == "Page 1", 10)
     print("Mouse back and forward buttons navigated the page", flush=True)
+
+    # Find in page, end to end: F3 in the page opens the find bar, what is typed there is looked
+    # for in the page, and Esc closes the bar and gives the keys back to the page.
+    wait_for("the page document", lambda: js("document.title") == "Page 1")
+    window = int(subprocess.check_output([
+        "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
+    ]))
+    assert window
+    key(0x72, 0x3D)  # F3
+    time.sleep(1)
+    scan = {"t": 0x14, "a": 0x1E, "c": 0x2E, "h": 0x23, "y": 0x15, "o": 0x18, "n": 0x31}
+
+    def press(vk, sc):
+        # Down, then up a moment later as a keyboard sends them: the window's own message loop
+        # turns the press into the typed character in between.
+        assert user.PostMessageW(window, 0x0100, vk, 1 | sc << 16)
+        time.sleep(.04)
+        assert user.PostMessageW(window, 0x0101, vk, 1 | sc << 16 | 3 << 30)
+        time.sleep(.04)
+
+    for letter in "tachyon":
+        press(ord(letter.upper()), scan[letter])
+    time.sleep(1)
+    press(0x1B, 0x01)  # Esc
+    def find_log():
+        text = log.read_text(encoding="utf-8", errors="replace")
+        return [line for line in text.splitlines() if "find in page" in line]
+
+    try:
+        # The heading, "Tachyon page 1", holds the one match.
+        wait_for("find in page to find the match and close",
+                 lambda: any(line.endswith("find in page closed, 1 matches") for line in find_log()), 10)
+        wait_for("the page to have the keys again", lambda: js("document.hasFocus()") == "true", 6)
+    except RuntimeError:
+        print("Find in page log", find_log(), flush=True)
+        raise
+    print("F3 opened find in page, typing found the match, Esc gave the page its keys back",
+          flush=True)
 
 
 def check_profiles(executable, root):

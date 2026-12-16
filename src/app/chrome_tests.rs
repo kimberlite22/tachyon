@@ -674,7 +674,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     let px = |v: f32| v.round() as i32;
 
     // The ⋮ menu: sized by its lines, lit under the pointer, picking by click and keys.
-    let main = open(&windows, main_menu_entries(true, true, false));
+    let main = open(&windows, main_menu_entries(true, true, false, true));
     let lines = main.entries.iter().filter(|e| !e.separator).count() as f32;
     let gaps = main.entries.len() as f32 - lines;
     let expected = 12.0 + lines * 32.0 + gaps * 9.0;
@@ -759,7 +759,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     places.push(("main", main_place));
 
     // A line that cannot be picked stays dark under the pointer and ignores clicks.
-    let off = open(&windows, main_menu_entries(false, false, true));
+    let off = open(&windows, main_menu_entries(false, false, true, false));
     listen(&off);
     let reopen = off.line_of(MainAction::ReopenClosedTab.id());
     picked.set((-1, false));
@@ -1007,4 +1007,119 @@ fn ui_keys_reach_the_shortcut_table() {
             rust(false, false, false)
         ]
     );
+}
+
+/// The find bar opens beside the omnibox, which makes room for it, and stays reachable in full
+/// screen; Enter and Shift+Enter walk the matches and Esc closes it.
+#[test]
+fn find_bar_sits_beside_the_omnibox() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![
+        TabData {
+            title: "The Rust Programming Language".into(),
+            page: Page::Web,
+            ..Default::default()
+        },
+        TabData {
+            title: "New Tab".into(),
+            page: Page::NewTab,
+            ..Default::default()
+        },
+    ])));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_address("https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html".into());
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    ui.on_find_step({
+        let steps = steps.clone();
+        move |forward| steps.borrow_mut().push(forward)
+    });
+    let edited = Rc::new(RefCell::new(Vec::new()));
+    ui.on_find_edited({
+        let edited = edited.clone();
+        move |text| edited.borrow_mut().push(text.to_string())
+    });
+    let closed = Rc::new(Cell::new(false));
+    ui.on_close_find({
+        let closed = closed.clone();
+        move || closed.set(true)
+    });
+    ui.show().unwrap();
+    let size = (1280.0, 720.0);
+    let toolbar = |shot: &Shot| {
+        let (top, bottom) = (36 * shot.width, 78 * shot.width);
+        shot.pixels[top..bottom].to_vec()
+    };
+    let before = draw(&window, 1.0, size);
+
+    ui.set_find_open(true);
+    ui.set_find_text("ownership".into());
+    ui.set_find_count(12);
+    ui.set_find_active(3);
+    ui.invoke_focus_find();
+    // The bar slides open: the first frame starts it, the next one shows it done.
+    draw(&window, 1.0, size);
+    screen
+        .now
+        .set(screen.now.get() + Duration::from_millis(400));
+    let open = draw(&window, 1.0, size);
+    open.save(dump.as_deref(), "find-bar");
+    draw(&window, 2.0, size).save(dump.as_deref(), "find-bar-2x");
+    assert!(
+        toolbar(&open) != toolbar(&before),
+        "the bar shows in the toolbar"
+    );
+    // Field-colored pills along a row just inside their top edge, above any text: before, the
+    // omnibox alone; after, a shorter omnibox and the find bar right of it.
+    let field = |p: Rgb8Pixel| (18..=40).contains(&p.r) && p.r == p.g && p.g == p.b;
+    let pills = |shot: &Shot, y: usize| {
+        let mut found = Vec::new();
+        let mut start = None;
+        for x in 0..=shot.width {
+            match (x < shot.width && field(shot.at(x, y)), start) {
+                (true, None) => start = Some(x),
+                (false, Some(s)) => {
+                    if x - s > 50 {
+                        found.push((s, x));
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        found
+    };
+    let (was, now) = (pills(&before, 44), pills(&open, 44));
+    assert_eq!(was.len(), 1, "the omnibox alone: {was:?}");
+    assert_eq!(now.len(), 2, "the omnibox and the find bar: {now:?}");
+    assert!(now[0].1 < was[0].1, "the omnibox makes room");
+    assert!((200..=330).contains(&(now[1].1 - now[1].0)), "{now:?}");
+
+    ui.set_find_count(0);
+    ui.set_find_active(0);
+    draw(&window, 1.0, size).save(dump.as_deref(), "find-bar-no-match");
+
+    // Typing goes into the bar; its keys walk the matches and close it.
+    key(&window, "s");
+    assert_eq!(edited.borrow().last().map(String::as_str), Some("s"));
+    ui.set_find_count(4);
+    key(&window, Key::Return);
+    holding(&window, Key::Shift, || key(&window, Key::Return));
+    assert_eq!(*steps.borrow(), [true, false]);
+    key(&window, Key::Escape);
+    assert!(closed.get());
+
+    // In full screen the toolbar hides, unless the bar is open.
+    ui.set_fullscreen(true);
+    let full = draw(&window, 1.0, size);
+    ui.set_find_open(false);
+    let hidden = draw(&window, 1.0, size);
+    assert!(
+        field(full.at(full.width - 250, 8)),
+        "the bar stays reachable"
+    );
+    assert!(!field(hidden.at(hidden.width - 250, 8)));
+    full.save(dump.as_deref(), "find-bar-fullscreen");
 }

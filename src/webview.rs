@@ -97,7 +97,10 @@ impl CefEnvironment {
 pub enum EngineEvent {
     TitleChanged(String),
     SourceChanged(String),
-    NavigationStarting,
+    /// A new document starts loading in the main frame; `reload` when it is the same one again.
+    NavigationStarting {
+        reload: bool,
+    },
     /// Why the page did not load; None when it did, or when the navigation was superseded.
     NavigationCompleted(Option<String>),
     /// A renderer or helper process for this tab terminated abnormally.
@@ -123,6 +126,12 @@ pub enum EngineEvent {
     UnsavedInput(bool),
     /// The page started or stopped playing sound.
     Audible(bool),
+    /// Find in page counted `count` matches so far; `active` is the one selected (1-based, 0 or
+    /// less when none is yet).
+    FindResult {
+        count: i32,
+        active: i32,
+    },
 }
 
 /// Send changes to residency guards before a tab switch can trigger eviction.
@@ -964,10 +973,12 @@ wrap_load_handler! {
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _transition_type: TransitionType,
+            transition_type: TransitionType,
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
-                post_engine(self.tab, EngineEvent::NavigationStarting);
+                // The low byte is the core transition; TT_RELOAD is 8.
+                let reload = transition_type.get_raw() & 0xFF == 8;
+                post_engine(self.tab, EngineEvent::NavigationStarting { reload });
             }
         }
 
@@ -1321,39 +1332,77 @@ wrap_keyboard_handler! {
     }
 }
 
-wrap_client! {
-    struct TachyonClient {
-        life_span: LifeSpanHandler,
-        display: DisplayHandler,
-        load: LoadHandler,
-        request: RequestHandler,
-        download: DownloadHandler,
-        keyboard: KeyboardHandler,
-        audio: AudioHandler,
+wrap_find_handler! {
+    struct TachyonFindHandler {
+        tab: TabId,
     }
 
-    impl Client {
-        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(self.life_span.clone())
-        }
-        fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(self.display.clone())
-        }
-        fn load_handler(&self) -> Option<LoadHandler> {
-            Some(self.load.clone())
-        }
-        fn request_handler(&self) -> Option<RequestHandler> {
-            Some(self.request.clone())
-        }
-        fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(self.download.clone())
-        }
-        fn audio_handler(&self) -> Option<AudioHandler> { Some(self.audio.clone()) }
-        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
-            Some(self.keyboard.clone())
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            _final_update: ::std::os::raw::c_int,
+        ) {
+            post_engine(
+                self.tab,
+                EngineEvent::FindResult {
+                    count,
+                    active: active_match_ordinal,
+                },
+            );
         }
     }
 }
+
+/// One field per CEF handler, and the macro's constructor takes them all: past clippy's limit of
+/// seven arguments, which the macro gives no place to allow except around it.
+#[allow(clippy::too_many_arguments)]
+mod client {
+    use super::*;
+
+    wrap_client! {
+        pub(super) struct TachyonClient {
+            life_span: LifeSpanHandler,
+            display: DisplayHandler,
+            load: LoadHandler,
+            request: RequestHandler,
+            download: DownloadHandler,
+            keyboard: KeyboardHandler,
+            audio: AudioHandler,
+            find: FindHandler,
+        }
+
+        impl Client {
+            fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+                Some(self.life_span.clone())
+            }
+            fn display_handler(&self) -> Option<DisplayHandler> {
+                Some(self.display.clone())
+            }
+            fn load_handler(&self) -> Option<LoadHandler> {
+                Some(self.load.clone())
+            }
+            fn request_handler(&self) -> Option<RequestHandler> {
+                Some(self.request.clone())
+            }
+            fn download_handler(&self) -> Option<DownloadHandler> {
+                Some(self.download.clone())
+            }
+            fn audio_handler(&self) -> Option<AudioHandler> { Some(self.audio.clone()) }
+            fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+                Some(self.keyboard.clone())
+            }
+            fn find_handler(&self) -> Option<FindHandler> {
+                Some(self.find.clone())
+            }
+        }
+    }
+}
+use client::TachyonClient;
 
 // ---------------------------------------------------------------------------------------------
 // WebView handle (one per live tab or docked DevTools pane)
@@ -1405,6 +1454,7 @@ pub fn create_view(
         TachyonDownloadHandler::new(tab, Arc::new(Mutex::new(HashMap::new()))),
         TachyonKeyboardHandler::new(tab),
         audio::TabAudio::new(cdp.borrow().audio.clone()),
+        TachyonFindHandler::new(tab),
     );
 
     let rect = bounds.to_cef_rect();
@@ -1523,6 +1573,21 @@ impl WebView {
     /// Reloads the page and everything on it from the network, past the cache.
     pub fn reload_ignore_cache(&self) {
         self.browser.reload_ignore_cache();
+    }
+
+    /// Finds `text` in the page and selects a match: the first one for a new search, else the
+    /// next one (or previous, `forward` false) after the selected one.
+    pub fn find(&self, text: &str, forward: bool, next: bool) {
+        if let Some(host) = self.browser.host() {
+            host.find(Some(&CefString::from(text)), forward.into(), 0, next.into());
+        }
+    }
+
+    /// Ends find in page; `clear` drops the selected match too, else it stays selected.
+    pub fn stop_finding(&self, clear: bool) {
+        if let Some(host) = self.browser.host() {
+            host.stop_finding(clear.into());
+        }
     }
 
     /// The system print dialog for the page.
