@@ -758,7 +758,7 @@ struct Tab {
     favicon: Image,
     /// A private tab: in-memory profile, and nothing is written to history or the session.
     private: bool,
-    /// Zero uses the ordinary profile. Other IDs select persistent, isolated WebView2 profiles.
+    /// Zero uses the ordinary profile. Other IDs select persistent, isolated CEF request contexts.
     roblox_profile: u64,
     /// Opened by an AI agent (MCP / CDP): tinted in the tab bar and kept out of session save.
     agent: bool,
