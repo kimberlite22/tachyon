@@ -31,7 +31,7 @@ use crate::storage::{
     self, Bookmarks, FolderEntry, History, Session, SessionTab, SessionWindow, SuggestionKind,
     WindowState, ZoomLevels, OTHER_FOLDER,
 };
-use crate::tabs::{self, Action, MemoryState, Policy, Residency, TabId, TabSnapshot};
+use crate::tabs::{self, Action, AgentState, MemoryState, Policy, Residency, TabId, TabSnapshot};
 use crate::theme::{self, ThemeConfig};
 use crate::url_input;
 use crate::webview::{
@@ -936,10 +936,37 @@ impl Tab {
         }
     }
 
+    fn resume(&mut self) {
+        if self.suspended || self.suspending {
+            if let Some(view) = &self.view {
+                view.resume();
+            }
+            self.suspending = false;
+            self.suspended = false;
+        }
+    }
+
+    fn agent_state(&self) -> AgentState {
+        if self.work.busy() {
+            AgentState::Running
+        } else if !self.agent {
+            AgentState::None
+        } else if self.work.owner.is_none()
+            || self.work.canvas
+            || !self.muted
+            || self.creating
+            || self.loading
+        {
+            AgentState::Running
+        } else {
+            AgentState::Idle
+        }
+    }
+
     fn background_visibility(&self) -> PageVisibility {
         // Native tools bracket their work with Begin/End. A legacy CDP client
         // drives its own pages directly, so we can't tell when it needs frames.
-        if self.agent && (self.work.busy() || self.work.owner.is_none()) {
+        if self.agent && (self.work.needs_frames() || self.work.owner.is_none()) {
             PageVisibility::Covered
         } else {
             PageVisibility::Background
@@ -2738,6 +2765,7 @@ impl App {
     }
 
     fn reload_tab(&mut self, idx: usize, bypass_cache: bool) {
+        self.wake_agent_page(idx);
         let tab = &self.tabs[idx];
         let Some(view) = &tab.view else {
             self.ensure_view(idx);
@@ -2904,13 +2932,7 @@ impl App {
         self.address_edited = false;
         let tab = &mut self.tabs[idx];
         tab.last_active_ms = now;
-        if let Some(view) = &tab.view {
-            if tab.suspended || tab.suspending {
-                view.resume();
-                tab.suspending = false;
-                tab.suspended = false;
-            }
-        }
+        tab.resume();
         // An internal page loads its data as it comes on screen, when its fields start out empty.
         let desk_slot = desk::slot(&tab.url);
         if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
@@ -3053,6 +3075,7 @@ impl App {
 
     /// Points a tab at `url`. A web page loads in the tab's WebView; an internal page lets go of it.
     fn load(&mut self, idx: usize, url: String) {
+        self.wake_agent_page(idx);
         let page = page_of(&url);
         let tab = &mut self.tabs[idx];
         if tab.work.canvas {
@@ -3507,7 +3530,7 @@ impl App {
                         residency: t.residency(),
                         active: i == active,
                         pinned: t.pinned,
-                        agent: t.agent || t.work.busy(),
+                        agent: t.agent_state(),
                         unsaved: t.unsaved,
                         // Muting is how the user says the sound may go.
                         audible: t.audible && !t.muted,
@@ -3685,6 +3708,10 @@ impl App {
                     }
                 }
                 self.tabs[idx].loading = false;
+                if self.tabs[idx].agent {
+                    // A wait=false open or a popup can finish long after its command.
+                    self.tabs[idx].last_active_ms = self.now_ms();
+                }
                 self.refresh_tabs();
                 if is_active {
                     self.refresh_toolbar();
@@ -3765,7 +3792,8 @@ impl App {
                 tab.suspending = false;
                 tab.suspended = ok;
                 debug!("tab {id}: frozen={ok}");
-                if ok {
+                // A short gap between agent calls is no reason to force a full GC.
+                if ok && !tab.agent {
                     if let Some(view) = &tab.view {
                         view.trim_memory();
                     }
@@ -4888,6 +4916,9 @@ impl App {
     }
 
     fn set_tab_muted(&mut self, idx: usize, muted: bool) -> Result<(), String> {
+        if !muted {
+            self.wake_agent_page(idx);
+        }
         let tab = &mut self.tabs[idx];
         if let Some(view) = &tab.view {
             view.set_muted(muted, tab.agent)?;
@@ -5510,8 +5541,17 @@ impl App {
         }
     }
 
+    /// History, reload and legacy script calls don't go through native Begin/End.
+    fn wake_agent_page(&mut self, idx: usize) {
+        if self.tabs[idx].agent && !self.tabs[idx].work.busy() {
+            self.tabs[idx].last_active_ms = self.now_ms();
+            self.tabs[idx].resume();
+        }
+    }
+
     /// Returns the tab's WebView, creating it first if the tab was discarded.
     fn mcp_live_view(&mut self, idx: usize) -> Result<&WebView, String> {
+        self.wake_agent_page(idx);
         if self.tabs[idx].view.is_none() {
             if page_of(&self.tabs[idx].url) != Page::Web {
                 return Err("This tab does not contain a web page".into());

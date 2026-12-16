@@ -537,8 +537,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         return result["content"] if all_blocks else result["content"][0]
 
     def background_frames(tab):
-        # A native evaluate would wake the page we're trying to measure.
+        # A native evaluate also requests frames. Sample through the legacy API instead.
         return int(call("execute_js", tab_id=tab, script="window.draws")["text"])
+
+    def suspended(tab):
+        return next(t for t in state()["tabs"] if t["tab_id"] == tab)["suspended"]
 
     animation = """
         window.draws = 0;
@@ -594,6 +597,30 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
             call("execute_js", tab_id=tab, script="cancelAnimationFrame(window.frame)")
             print("Idle agent drew zero frames and resumed twice without tab activation", flush=True)
+
+            # A hidden document can still run scripts. Check the actual lifecycle,
+            # including a DOM-only wake and a frame-dependent wake, without a reload.
+            call("execute_js", tab_id=tab, script="""
+                window.pauses = 0;
+                document.addEventListener('freeze', () => ++window.pauses);
+                document.addEventListener('visibilitychange', () => {
+                    if (!document.hidden) ++window.shows;
+                });
+                window.shows = 0;
+            """)
+            wait_for("idle agent suspension", lambda: suspended(tab), 12)
+            assert next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)["suspended"]
+            assert "Tachyon page 0" in request("first", "read", tab=tab)[1]["text"]
+            assert "Tachyon page 0" in request("first", "snapshot", tab=tab)[1]["text"]
+            assert not suspended(tab)
+            assert call("execute_js", tab_id=tab, script="window.shows")["text"] == "0"
+            wait_for("agent suspension after reading", lambda: suspended(tab), 12)
+            wake = request("first", "evaluate", tab=tab, script="""
+                new Promise(resolve => requestAnimationFrame(() => resolve(window.pauses)))
+            """)
+            assert wake[1]["text"] == "2", wake
+            assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
+            print("Agent froze twice, read without drawing and resumed frames in the same document", flush=True)
 
         def output_muted():
             return next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)["speaker_muted"]
@@ -751,8 +778,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             wait_for("resource samples", lambda: len(measurements()) >= before + 7)
             readings = measurements()[-5:]
             info = state()
+            info["cpu_ms_per_s"] = statistics.mean(float(cpu) for _, _, cpu in readings)
             print(f"{label}: {statistics.median(int(mb) for mb, _, _ in readings)} MiB median, "
-                  f"{statistics.mean(float(cpu) for _, _, cpu in readings):.2f} CPU ms/s mean "
+                  f"{info['cpu_ms_per_s']:.2f} CPU ms/s mean "
                   f"with {sum(t['loaded'] for t in info['tabs'])} views over 5 samples {readings}", flush=True)
             return info
         time.sleep(2.5)
@@ -760,6 +788,41 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         print(f"{label}: {info['browser_bytes'] / 1048576:.1f} MiB in {info['processes']} processes, "
               f"{sum(t['loaded'] for t in info['tabs'])} views", flush=True)
         return info
+
+    def benchmark_agent():
+        # Same hidden page and process tree before and after suspension. No sound
+        # or animation. Unmuting opts out of suspension for the control interval.
+        tab = json.loads(call("open", session="bench", url=pages[0], muted=False)["text"])["tab"]
+        call("execute_js", tab_id=tab, script="""
+            window.batches = 0;
+            const source = new Blob([`
+                const scores = new Float64Array(50000);
+                onmessage = () => {
+                    for (let i = 0; i < scores.length; i++) scores[i] = Math.random();
+                    postMessage(scores.sort()[0]);
+                };
+            `], {type:'text/javascript'});
+            const worker = new Worker(URL.createObjectURL(source));
+            worker.onmessage = () => { ++window.batches; worker.postMessage(null); };
+            worker.postMessage(null);
+        """)
+        wait_for("hidden worker", lambda: call("execute_js", tab_id=tab,
+                 script="document.hidden && window.batches > 1")["text"] == "true", 10)
+        live = sample("Hidden native agent with a continuous sorting worker")["cpu_ms_per_s"]
+        assert not suspended(tab)
+        call("mute", session="bench", tab=tab, muted=True)
+        wait_for("worker page suspension", lambda: suspended(tab), 12)
+        idle = sample("Same hidden native agent suspended")["cpu_ms_per_s"]
+        assert suspended(tab)
+        if idle:
+            print(f"Whole browser CPU reduction with worker: {live / idle:.1f}x", flush=True)
+        start = time.monotonic()
+        resumed = call("evaluate", session="bench", tab=tab, all_blocks=True, script="window.batches")
+        batches = int(resumed[1]["text"])
+        print(f"First command after suspension: {(time.monotonic()-start)*1000:.1f} ms", flush=True)
+        wait_for("worker to resume", lambda: int(call("execute_js", tab_id=tab,
+                 script="window.batches")["text"]) > batches, 6)
+        call("close_tab", tab_id=tab)
 
     try:
         path = root / "mcp-url.txt"
@@ -889,6 +952,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     sample("Idle native agent" if native else "Always-drawing CDP agent")
                     print("Background frames during sample", background_frames(tab) - initial, flush=True)
                     call("close_tab", tab_id=tab)
+                benchmark_agent()
             activate(5)
             assert call("execute_js", script="typeof window.payload")["text"] == "undefined"
         else:
