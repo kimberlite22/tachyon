@@ -14,7 +14,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Tachyon"
-            VALUE "FileDescription", "Tachyon Browser"
+            VALUE "FileDescription", "Tachyon"
             VALUE "FileVersion", "0.1.0.0"
             VALUE "InternalName", "tachyon"
             VALUE "OriginalFilename", "tachyon.exe"
