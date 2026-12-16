@@ -467,13 +467,10 @@ mod imp {
             // Alloy wraps the Chromium widget in a CefBrowserWindow. Hiding
             // or shrinking only the wrapper leaves requestAnimationFrame
             // running in the inner widget. Keep both windows at page size.
-            use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
-            let widget = FindWindowExW(
-                Some(hwnd),
-                None,
-                windows::core::w!("Chrome_WidgetWin_0"),
-                PCWSTR::null(),
-            );
+            // This wrapper has one direct child. Chromium varies the
+            // Chrome_WidgetWin class suffix between builds.
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_CHILD};
+            let widget = GetWindow(hwnd, GW_CHILD);
             if visibility == PageVisibility::Shown {
                 let _ = SetWindowPos(
                     hwnd,
@@ -494,7 +491,7 @@ mod imp {
                         Ok(widget) => {
                             let _ = ShowWindow(widget, SW_HIDE);
                         }
-                        Err(e) => log!("Could not find the Chromium page widget: {e}"),
+                        Err(_) => log!("Chromium page has no child widget to hide"),
                     }
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);

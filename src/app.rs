@@ -2705,7 +2705,9 @@ impl App {
                     tab.id,
                     (bounds.left, bounds.top, bounds.right, bounds.bottom)
                 );
-                view.set_bounds(bounds);
+                if !self.minimized {
+                    view.set_bounds(bounds);
+                }
                 view.set_visibility(visibility);
                 active_host = view.host();
             } else {
@@ -2721,7 +2723,9 @@ impl App {
         }
 
         if let Some(view) = &self.devtools_view {
-            view.set_bounds(self.devtools_bounds());
+            if !self.minimized {
+                view.set_bounds(self.devtools_bounds());
+            }
             view.set_visibility(visibility);
         }
     }
