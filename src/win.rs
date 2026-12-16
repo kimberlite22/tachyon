@@ -175,6 +175,20 @@ mod imp {
         takes_focus: bool,
     }
 
+    /// The interface's device. wgpu reserves one shader-visible heap for a million texture and
+    /// buffer views by default, about 90 MB of this process's memory; a frame of tabs, icons and
+    /// Horizon binds two per image it draws, so 65,536 leaves room for 30,000 images in flight.
+    pub fn ui_device(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+        wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_non_sampler_bindings: 1 << 16,
+                ..wgpu::Limits::default().using_resolution(adapter.limits())
+            },
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }
+    }
+
     /// Share one Direct3D device across browser windows, menus and dialogs. Ask for the
     /// device before selecting Slint's backend so a failed driver can fall back cleanly.
     fn gpu() -> Result<WGPUConfiguration, String> {
@@ -188,12 +202,8 @@ mod imp {
         if info.device_type == wgpu::DeviceType::Cpu {
             return Err("only a software adapter was found".into());
         }
-        let (device, queue) = spin_on::spin_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
+        let (device, queue) = spin_on::spin_on(adapter.request_device(&ui_device(&adapter)))
+            .map_err(|e| e.to_string())?;
         log!("UI renderer: Direct3D 12 on {}", info.name);
         Ok(WGPUConfiguration::Manual {
             instance,
@@ -1272,6 +1282,8 @@ mod imp {
 pub use imp::destroy_browser_child;
 #[cfg(target_os = "linux")]
 pub use imp::set_menu_owner;
+#[cfg(all(windows, test))]
+pub use imp::ui_device;
 #[cfg(windows)]
 pub use imp::{cloak_drag, cursor_and_window_rect, never_activate, set_menu_border, window_below};
 #[cfg(unix)]
