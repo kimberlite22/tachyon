@@ -14,6 +14,7 @@ pub(super) fn id_base() -> u64 {
 #[derive(Default)]
 pub(super) struct Activity {
     pub owner: Option<Identity>,
+    pub previous_tab: Option<TabId>,
     pub important: bool,
     pub load_error: Option<String>,
     last_user: Option<Instant>,
@@ -217,6 +218,9 @@ impl App {
                         v["active"] = json!(i == selected);
                         v["window"] = json!(id);
                         v["focused"] = json!(id == self.focused && i == selected);
+                        if let Some(old) = t.work.previous_tab {
+                            v["previous_tab"] = json!(old);
+                        }
                         tabs.push(v);
                     }
                 }

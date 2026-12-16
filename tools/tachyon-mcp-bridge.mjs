@@ -4,7 +4,7 @@
 // share one purple tab group in Tachyon, named by the label the agent gives new_page.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { nativeHandler, nativeServer, toolsChanged, watchEndpoint } from './tachyon-stdio.mjs';
+import { connection, nativeHandler, nativeServer } from './tachyon-stdio.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -252,7 +252,7 @@ if (!fs.existsSync(MCP_BIN)) {
 
 let child = null;
 let upgraded = null;
-let watcher;
+const link = automatic && connection(TACHYON_DATA,readTachyonEndpoint,endpoint,toClient);
 const listIds = new Set();
 
 function toClient(msg) {
@@ -310,6 +310,7 @@ function startChild(port) {
     }
     if (automatic && msg.id === initialize?.id && msg.result?.capabilities?.tools) {
       msg.result.capabilities.tools.listChanged = true;
+      msg.result.capabilities.logging ??= {};
     }
     if (msg.id !== undefined && listIds.has(msg.id)) {
       listIds.delete(msg.id);
@@ -335,7 +336,7 @@ lines(process.stdin, (line) => {
 });
 process.stdin.on('end', () => {
   queue.then(() => {
-    watcher?.close();
+    if (link) link.close();
     if (child) {
       child.stdin.end();
       setTimeout(() => child.kill(), 3000).unref();
@@ -356,16 +357,17 @@ async function fromClient(line) {
     void upgraded(msg);
     return;
   }
+  if (link && msg.method === 'logging/setLevel' && msg.id !== undefined) return link.setLevel(msg);
+  if (link && ['notifications/initialized','tools/list','tools/call'].includes(msg.method)) link.watch();
   if (automatic && msg.method === 'tools/list' && msg.id !== undefined) {
-    watcher ??= watchEndpoint(TACHYON_DATA,readTachyonEndpoint,endpoint,()=>toClient(toolsChanged));
     // Switch only when the client asks for fresh tools. A client ignoring
     // notifications can keep using its existing page IDs and DevTools schema.
-    const current = readTachyonEndpoint();
+    const current = link.read();
     if (current && (await healthOf(current))?.agent_mcp >= 1) {
       const previous = child;
       child = null;
       previous.stdin.end();
-      upgraded = nativeHandler(readTachyonEndpoint,cache,toClient,initialize?.params?.clientInfo?.name);
+      upgraded = nativeHandler(link,cache,toClient,initialize?.params?.clientInfo?.name);
       void upgraded(msg);
       return;
     }
