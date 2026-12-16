@@ -19,7 +19,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
     Tool{name:"read",desc:"Read text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset with the same view. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask?"},
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit?"},
-    Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab.",fields:"tab selector? element? region?"},
+    Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport x,y. Optionally wait for the resulting panel before returning changes.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
     Tool{name:"hover",desc:"Hover an element or viewport point without moving the system cursor.",fields:"tab selector? element? x? y? snapshot?"},
     Tool{name:"fill",desc:"Replace the contents of an input, textarea or editable element.",fields:"tab selector? element? text snapshot?"},
@@ -63,7 +63,7 @@ pub fn batchable(name: &str) -> bool {
 fn kind(field: &str) -> &'static str {
     match field {
         "seconds" | "frames" | "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track"
-        | "after" | "wait_ms" | "context" => "integer",
+        | "after" | "wait_ms" | "context" | "padding" | "stable_ms" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
@@ -157,6 +157,12 @@ fn describe(tool: &Tool) -> Value {
             "actions" => {
                 json!({"type":"array","minItems":1,"maxItems":40,"items":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":TOOLS.iter().filter(|t|batchable(t.name)).map(|t|t.name).collect::<Vec<_>>()}}}})
             }
+            "padding" => {
+                json!({"type":"integer","minimum":0,"maximum":128,"description":"Extra CSS pixels around the target, for example to include a focus ring."})
+            }
+            "stable_ms" => {
+                json!({"type":"integer","minimum":1,"maximum":5000,"description":"Wait for a stationary target and viewport. Requires a fully visible region or element. Fails if layout changes during capture."})
+            }
             "region" => {
                 json!({"type":"object","description":"Document CSS pixels: x, y, width, height"})
             }
@@ -235,6 +241,26 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         .find(|t| t.name == name)
         .ok_or("Unknown tool")?;
     let fields = || tool.fields.split_whitespace();
+    if name == "capture" {
+        let targeted = ["selector", "element", "region"]
+            .iter()
+            .any(|key| args.get(key).is_some());
+        if args
+            .get("padding")
+            .is_some_and(|p| !targeted || p.as_u64().is_none_or(|n| n > 128))
+        {
+            return Err("Use padding of 0 to 128 CSS pixels with an element or region".into());
+        }
+        if args
+            .get("stable_ms")
+            .is_some_and(|p| !targeted || p.as_u64().is_none_or(|n| !(1..=5000).contains(&n)))
+        {
+            return Err("Use stable_ms of 1 to 5000 with an element or region".into());
+        }
+        if args.get("timeout").is_some() && args.get("stable_ms").is_none() {
+            return Err("Use timeout with stable_ms".into());
+        }
+    }
     if let Some(ready) = args.get("ready") {
         check_ready(args, ready)?;
         if name == "wait"

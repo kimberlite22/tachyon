@@ -21,8 +21,21 @@ function control(attrs = {}, fields = {}) {
 
 function inspect(op, document, args = {}) {
   return runInNewContext('(' + page + ')(' + JSON.stringify({op,args,session:'test'}) + ')',
-    {document,window:{},crypto:webcrypto,innerWidth:100,innerHeight:100,CSS:{escape:id=>id}});
+    {document,window:{devicePixelRatio:2},crypto:webcrypto,innerWidth:100,innerHeight:100,scrollX:0,scrollY:0,CSS:{escape:id=>id}});
 }
+
+test('capture padding includes external outlines and checks the final pixel budget', async () => {
+  const target = control({}, {getBoundingClientRect:()=>({x:2,y:5,width:30,height:10})});
+  const doc = {querySelector:()=>target};
+  const region = await inspect('measure',doc,{selector:'button',padding:4});
+  assert.deepEqual({...region.clip},{x:0,y:1,width:36,height:18,scale:1});
+  assert.equal(region.viewport.dpr,2);
+  const big = {region:{x:0,y:0,width:4000,height:4000},padding:1};
+  await assert.rejects(inspect('clip',doc,big),/megapixels/);
+  const outside = {region:{x:90,y:25,width:20,height:30}};
+  await assert.rejects(inspect('measure',doc,outside),/entire target/);
+  assert.equal((await inspect('clip',doc,outside)).width,20);
+});
 
 test('snapshot identifies active options, accessible counts and dialog links', async () => {
   const nodes = [

@@ -1,0 +1,125 @@
+use super::{json, Duration, Instant, Job, ResultValue, Value};
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+impl Job<'_> {
+    // CDP's beyond-viewport capture can cause a responsive layout to reflow. For a
+    // stable capture ask for the ordinary viewport, then crop on the request thread.
+    pub(super) fn stable_capture(&self, args: &Value, delay: Duration) -> ResultValue {
+        let mut last = Value::Null;
+        let mut since = Instant::now();
+        let geometry = self.until(args, "stable capture layout", || {
+            let current = self.page("measure", args)?;
+            if last != current {
+                last = current;
+                since = Instant::now();
+                return Ok(None);
+            }
+            Ok((since.elapsed() >= delay).then_some(current))
+        })?;
+        let shot = self.cdp(
+            "Page.captureScreenshot",
+            json!({"format":"png","fromSurface":true,"captureBeyondViewport":false}),
+        )?;
+        if self.page("measure", args)? != geometry {
+            return Err("Layout changed during capture. Retry after the page settles.".into());
+        }
+        let data = shot["data"].as_str().ok_or("No frame was available")?;
+        let bytes = STANDARD.decode(data).map_err(|e| e.to_string())?;
+        let viewport = &geometry["viewport"];
+        let clip = &geometry["clip"];
+        let cropped = crop(&bytes, viewport, clip)?;
+        Ok(
+            json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(cropped),
+            "_meta":{"viewport":viewport,"clip":clip}}),
+        )
+    }
+}
+
+fn bounds(
+    view: &Value,
+    clip: &Value,
+    pos: &str,
+    size: &str,
+    pixels: u32,
+) -> Result<(usize, usize), String> {
+    let number = |n: &Value| n.as_f64().ok_or("Missing viewport geometry");
+    let extent = number(&view[size])?;
+    let scale = f64::from(pixels) / extent;
+    let start = (number(&clip[pos])? - number(&view[pos])?) * scale;
+    let end = start + number(&clip[size])? * scale;
+    if extent <= 0.0 || start < 0.0 || end <= start || end > f64::from(pixels) + 0.001 {
+        return Err("Crop outside the composited viewport".into());
+    }
+    Ok((
+        start.floor() as usize,
+        (end.ceil() as usize).min(pixels as usize),
+    ))
+}
+
+// Keep only the selected rows. No full-size uncompressed copy besides the decoder.
+fn crop(bytes: &[u8], view: &Value, clip: &Value) -> Result<Vec<u8>, String> {
+    let mut reader = png::Decoder::new(bytes)
+        .read_info()
+        .map_err(|e| e.to_string())?;
+    let info = reader.info();
+    let channels = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        _ => return Err("Unsupported viewport color format".into()),
+    };
+    if info.bit_depth != png::BitDepth::Eight
+        || info.interlaced
+        || u64::from(info.width) * u64::from(info.height) > 32_000_000
+    {
+        return Err("Unsupported viewport or over 32 megapixels".into());
+    }
+    let (left, right) = bounds(view, clip, "x", "width", info.width)?;
+    let (top, bottom) = bounds(view, clip, "y", "height", info.height)?;
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, (right - left) as u32, (bottom - top) as u32);
+    encoder.set_color(info.color_type);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+    for row in 0..bottom {
+        let line = reader
+            .next_row()
+            .map_err(|e| e.to_string())?
+            .ok_or("Incomplete screenshot")?;
+        if row >= top {
+            use std::io::Write;
+            stream
+                .write_all(&line.data()[left * channels..right * channels])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    stream.finish().map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_includes_fractional_edges_after_scroll_and_display_scaling() {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 6, 4);
+        encoder.set_color(png::ColorType::Rgb);
+        let raw: Vec<u8> = (0..72).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&raw)
+            .unwrap();
+        let view = json!({"x":2,"y":50,"width":3,"height":2});
+        let clip = json!({"x":3.25,"y":50.5,"width":1,"height":1});
+        let result = crop(&bytes, &view, &clip).unwrap();
+        let mut decoder = png::Decoder::new(result.as_slice()).read_info().unwrap();
+        let mut data = vec![0; decoder.output_buffer_size()];
+        let info = decoder.next_frame(&mut data).unwrap();
+        assert_eq!((info.width, info.height), (3, 2));
+        assert_eq!(data, [&raw[24..33], &raw[42..51]].concat());
+        assert!(crop(&bytes, &view, &json!({"x":1,"y":50,"width":2,"height":1})).is_err());
+    }
+}
