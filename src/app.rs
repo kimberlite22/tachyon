@@ -3780,36 +3780,53 @@ impl App {
             .filter(|t| Some(t.id) != current && !t.private && !t.url.is_empty())
             .map(|t| (t.id, t.title.as_str(), t.url.as_str()))
             .collect();
-        let items: Vec<SuggestionData> = storage::suggestions(
+        let items = Self::address_suggestions(
+            &self.ui,
             &text,
             &open,
             &self.bookmarks,
             &self.history,
             &self.cfg.search_url,
-            8,
-        )
-        .into_iter()
-        .map(|s| SuggestionData {
-            title: s.title.into(),
-            url: s.url.into(),
-            kind: match s.kind {
-                SuggestionKind::Search => "search",
-                SuggestionKind::Url => "url",
-                SuggestionKind::Bookmark => "bookmark",
-                SuggestionKind::History => "history",
-                SuggestionKind::Tab(_) => "tab",
-            }
-            .into(),
-            tab_id: if let SuggestionKind::Tab(id) = s.kind {
-                id as i32
-            } else {
-                -1
-            },
-        })
-        .collect();
+        );
         self.models.suggestions.set_vec(items);
         self.ui.set_selected_suggestion(-1);
         self.set_suggestions_open(true);
+    }
+
+    fn address_suggestions(
+        ui: &AppWindow,
+        text: &str,
+        open: &[(TabId, &str, &str)],
+        bookmarks: &Bookmarks,
+        history: &History,
+        search_url: &str,
+    ) -> Vec<SuggestionData> {
+        if ui.get_completion_request() == text {
+            if let Some(suffix) = storage::inline_suffix(text, open, bookmarks, history) {
+                ui.invoke_complete_address(suffix.into());
+            }
+        }
+        // Keep the dropdown (especially its search action) based on just what was typed.
+        storage::suggestions(text, open, bookmarks, history, search_url, 8)
+            .into_iter()
+            .map(|s| SuggestionData {
+                title: s.title.into(),
+                url: s.url.into(),
+                kind: match s.kind {
+                    SuggestionKind::Search => "search",
+                    SuggestionKind::Url => "url",
+                    SuggestionKind::Bookmark => "bookmark",
+                    SuggestionKind::History => "history",
+                    SuggestionKind::Tab(_) => "tab",
+                }
+                .into(),
+                tab_id: if let SuggestionKind::Tab(id) = s.kind {
+                    id as i32
+                } else {
+                    -1
+                },
+            })
+            .collect()
     }
 
     fn set_suggestions_open(&mut self, open: bool) {

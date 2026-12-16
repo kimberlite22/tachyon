@@ -2313,6 +2313,26 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Rust handles edits from a queue. Only finish the same keystroke, while the caret is
+    // still at the end. Host completions use ASCII, so character counts are UTF-8 offsets.
+    out property <string> completion-request: address-input.has-focus && address-input.prefix == root.address
+        && address-input.preedit-text == "" && root.selected-suggestion < 0
+        && address-input.cursor-position-byte-offset == root.address.character-count
+        && address-input.anchor-position-byte-offset == root.address.character-count ? root.address : "";
+
+    public function complete-address(suffix: string) {
+        root.address = root.address + suffix;
+        address-input.set-selection-offsets(root.address.character-count, address-input.prefix.character-count);
+    }
+
+    function dismiss-completion() {
+        if (address-input.inline-selected) {
+            root.address = address-input.prefix;
+            address-input.set-selection-offsets(root.address.character-count, root.address.character-count);
+        }
+        address-input.prefix = "";
+    }
+
     // Keys reach `keys` only through a focused element inside it. When that element goes away
     // (the omnibox hidden by full screen, a field of the internal page just left) Slint leaves
     // nothing focused, and every shortcut, F11 included, is dropped until the user clicks a field.
@@ -2426,6 +2446,7 @@ export component AppWindow inherits Window {
                     && root.selected-suggestion < root.suggestions.length
                     && root.suggestions[root.selected-suggestion].kind == "history") {
                     root.remove-history(root.suggestions[root.selected-suggestion].url);
+                    root.dismiss-completion();
                     root.address-edited(root.address);
                     return accept;
                 }
@@ -2440,7 +2461,9 @@ export component AppWindow inherits Window {
                         root.navigate-with(root.suggestions[root.selected-suggestion].url, false, e.modifiers.shift, e.modifiers.alt);
                     }
                 } else {
-                    root.navigate-with(address-input.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
+                    // Ctrl+Enter wraps the name the user typed in www. and .com.
+                    root.navigate-with(e.modifiers.control && address-input.inline-selected ? address-input.prefix : address-input.text,
+                        e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
                 }
                 return accept;
             }
@@ -4619,6 +4642,11 @@ export component AppWindow inherits Window {
                         // A bare TextInput scrolled the way std LineEdit does it, so the field can
                         // be drawn here instead of LineEdit's own frame.
                         address-input := TextInput {
+                            property <string> typed-key;
+                            property <string> prefix;
+                            property <bool> inline-selected: self.prefix != "" && self.text != self.prefix
+                                && self.cursor-position-byte-offset == self.prefix.character-count
+                                && self.anchor-position-byte-offset == self.text.character-count;
                             property <bool> trimmed: !self.has-focus && root.address == root.page-url && root.display-address != root.address;
                             property <length> computed-x;
                             x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
@@ -4642,7 +4670,17 @@ export component AppWindow inherits Window {
                                     self.computed-x = parent.width - pos.x - self.text-cursor-width;
                                 }
                             }
+                            // Deleting, undoing or pasting should never reinsert a completion.
+                            key-pressed(e) => {
+                                self.typed-key = e.modifiers.control || e.modifiers.alt ? "" : e.text;
+                                return reject;
+                            }
+                            key-released(e) => {
+                                self.typed-key = "";
+                                return reject;
+                            }
                             edited => {
+                                self.prefix = self.typed-key != "" && self.text.ends-with(self.typed-key) ? self.text : "";
                                 root.selected-suggestion = -1;
                                 root.address-edited(self.text);
                             }
@@ -4657,6 +4695,7 @@ export component AppWindow inherits Window {
                                 // No select-all here: clicking should place the caret like any text
                                 // field. Ctrl+L / Alt+D / F6 go through focus-address(), which selects.
                                 if (!self.has-focus) {
+                                    root.dismiss-completion();
                                     self.computed-x = 0px;
                                 }
                                 root.address-focus-changed(self.has-focus);

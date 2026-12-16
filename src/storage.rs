@@ -1,7 +1,7 @@
 //! Bookmarks, history and the saved session, stored as small JSON files.
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -360,6 +360,47 @@ fn matches_words(words: &[String], title: &str, url: &str) -> bool {
 
 // ---------------------------------------------------------------------------------------------
 // Address bar suggestions
+
+/// Complete only the host. A frequent site can have hundreds of different page URLs, none of
+/// which make the short dropdown list. Count them together, breaking ties by the latest visit.
+pub fn inline_suffix<'a>(
+    text: &str,
+    tabs: &[(crate::tabs::TabId, &str, &'a str)],
+    bookmarks: &'a Bookmarks,
+    history: &'a History,
+) -> Option<&'a str> {
+    let prefix = crate::url_input::HostPrefix::parse(text)?;
+    let mut scores = HashMap::<&str, (u64, u64)>::new();
+    for entry in history.items() {
+        if let Some(suffix) = prefix.suffix(&entry.url) {
+            if suffix.is_empty() {
+                return None;
+            }
+            let (visits, last) = scores.entry(suffix).or_default();
+            *visits += u64::from(entry.visits);
+            *last = (*last).max(entry.last_visit);
+        }
+    }
+    let mut best = scores
+        .into_iter()
+        .max_by_key(|&(suffix, score)| (score, suffix))
+        .map(|(suffix, _)| suffix);
+    // A saved or open exact match also wins over a longer name.
+    for url in bookmarks
+        .items()
+        .iter()
+        .map(|b| b.url.as_str())
+        .chain(tabs.iter().map(|&(_, _, url)| url))
+    {
+        if let Some(suffix) = prefix.suffix(url) {
+            if suffix.is_empty() {
+                return None;
+            }
+            best.get_or_insert(suffix);
+        }
+    }
+    best
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SuggestionKind {
@@ -750,6 +791,59 @@ mod tests {
         h.record("https://gitlab.com/x", "GitLab", 2);
         assert_eq!(h.search("git slint", 10).len(), 1);
         assert_eq!(h.search("GIT", 10).len(), 2);
+    }
+
+    #[test]
+    fn inline_completion_ranks_hosts_across_pages_before_recency() {
+        let dir = temp_dir("completion");
+        let bm = Bookmarks::load(&dir.join("b.json"));
+        let mut h = History::load(&dir.join("h.json"));
+        assert_eq!(inline_suffix("x", &[], &bm, &h), None);
+        h.record("https://x.com/home", "Home", 1);
+        h.record("https://www.x.com/user?q=1", "Profile", 2);
+        h.record("https://xbox.com/", "Xbox", 3);
+        // Even a full dropdown of newer title, path or substring matches cannot drown it out.
+        for i in 0..40 {
+            h.record(&format!("https://example.org/{i}"), "X", 4 + i);
+        }
+        assert_eq!(inline_suffix("X", &[], &bm, &h), Some(".com"));
+        h.record("https://xbox.com/", "Xbox", 50);
+        assert_eq!(inline_suffix("x", &[], &bm, &h), Some("box.com"));
+        h.clear();
+        assert_eq!(inline_suffix("x", &[], &bm, &h), None);
+    }
+
+    #[test]
+    fn inline_completion_uses_only_matching_web_hosts() {
+        let dir = temp_dir("completion-sources");
+        let mut bm = Bookmarks::load(&dir.join("b.json"));
+        let mut h = History::load(&dir.join("h.json"));
+        let tabs = [(7, "Chat", "https://web.example.org:8443/chat#recent")];
+        bm.add("https://www.whatsapp.com/download", "WhatsApp", "");
+        h.record("https://www.google.com/search?q=whatsapp", "WhatsApp", 1);
+        h.record("https://wrong.com@another.com/", "", 2);
+        bm.add("file:///work.txt", "", "");
+        bm.add("javascript://wrong.com/", "", "");
+        let suffix = |s: &str| inline_suffix(s, &tabs, &bm, &h);
+        assert_eq!(suffix("w"), Some("hatsapp.com"));
+        assert_eq!(suffix("https://WWW.WH"), Some("atsapp.com"));
+        assert_eq!(suffix("web."), Some("example.org:8443"));
+        for s in [
+            "",
+            "http://wh",
+            "what is",
+            "w ",
+            "!w",
+            "wrong",
+            "whatsapp.com/",
+            "w?",
+            "w@",
+            "é",
+        ] {
+            assert_eq!(suffix(s), None, "{s}");
+        }
+        h.record("https://whatsapp.com.example.org", "", 3);
+        assert_eq!(inline_suffix("whatsapp.com", &tabs, &bm, &h), None);
     }
 
     #[test]
