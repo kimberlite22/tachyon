@@ -27,6 +27,22 @@ fn catalog_matches_dispatch_and_validates_every_step_before_input() {
 }
 
 #[test]
+fn read_search_is_validated_before_batch_input() {
+    let args = json!({"tab":1,"find":"a.b","context":0,"offset":12});
+    assert!(catalog::validate("read", &args).is_ok());
+    assert!(catalog::validate("snapshot", &args).is_err());
+    for bad in [
+        json!({"find":""}),
+        json!({"find":"\u{200b}\u{ad}"}),
+        json!({"find":"a".repeat(257)}),
+        json!({"find":"a","context":501}),
+        json!({"context":1}),
+    ] {
+        assert!(catalog::validate_step("read", &bad).is_err());
+    }
+}
+
+#[test]
 fn batch_uses_one_tab_stops_on_failure_and_reports_human_activity() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();

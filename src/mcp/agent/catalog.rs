@@ -16,7 +16,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_tab explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot?"},
-    Tool{name:"read",desc:"Read visible text, optionally in an element. Page through long documents with offset and limit.",fields:"tab selector? element? offset? limit?"},
+    Tool{name:"read",desc:"Read visible text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset to continue. All positions are zero-based UTF-16 offsets in the original text, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context?"},
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit?"},
     Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab.",fields:"tab selector? element? region?"},
     Tool{name:"click",desc:"Click an element ID, CSS selector or viewport x,y. Returns changes.",fields:"tab selector? element? x? y? snapshot?"},
@@ -54,7 +54,7 @@ pub fn batchable(name: &str) -> bool {
 fn kind(field: &str) -> &'static str {
     match field {
         "seconds" | "frames" | "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track"
-        | "after" | "wait_ms" => "integer",
+        | "after" | "wait_ms" | "context" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" => "boolean",
@@ -76,6 +76,23 @@ fn describe(tool: &Tool) -> Value {
             required.push(key);
         }
         properties[key] = match key {
+            "find" => {
+                json!({"type":"string","minLength":1,"maxLength":256,"description":"Case-insensitive literal text. Ignore zero-width spaces and soft hyphens. Each match has an offset and a verbatim excerpt starting at start."})
+            }
+            "context" => {
+                json!({"type":"integer","minimum":0,"maximum":500,"default":100,"description":"Characters on either side of each find match."})
+            }
+            "offset" => {
+                let unit = if tool.name == "snapshot" {
+                    "Row index from next"
+                } else {
+                    "UTF-16 text position to start reading or searching"
+                };
+                json!({"type":"integer","minimum":0,"description":unit})
+            }
+            "limit" => {
+                json!({"type":"integer","description":"Text budget in UTF-16 units, default 12000, capped at 50000. Snapshot pagination uses row numbers."})
+            }
             "display" => {
                 json!({"type":"string","description":"Open a dedicated window on left, right, primary or a named display. Omit to open in the current window or restore saved placement. Opening only."})
             }
@@ -148,6 +165,19 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         .find(|t| t.name == name)
         .ok_or("Unknown tool")?;
     let fields = || tool.fields.split_whitespace();
+    if name == "read" {
+        if let Some(query) = args.get("find").and_then(Value::as_str) {
+            if query.trim_matches(['\u{200b}', '\u{ad}']).is_empty() || query.chars().count() > 256
+            {
+                return Err("Supply 1 to 256 characters for find".into());
+            }
+        }
+        if let Some(context) = args.get("context") {
+            if args.get("find").is_none() || context.as_u64().is_none_or(|n| n > 500) {
+                return Err("Use context from 0 to 500 with find".into());
+            }
+        }
+    }
     for key in fields().filter(|k| !k.ends_with('?')) {
         if (!step || key != "tab") && args.get(key).is_none() {
             return Err(format!("Missing {key}"));
