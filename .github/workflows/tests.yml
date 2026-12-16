@@ -117,8 +117,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check MCP discovery across browser restarts
-        run: node --test tools/tachyon-stdio.test.mjs
+      - name: Check MCP discovery and page reads
+        run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs
 
       - name: Check cloud failure reporting
         shell: powershell

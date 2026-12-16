@@ -1,4 +1,4 @@
-async ({op, args: a, session}) => {
+async ({op, args: a, session}, search) => {
   // IDs belong to one document. Never put attributes in the site's DOM or
   // resolve a stale ID to the element which happened to take its place.
   const key = Symbol.for('tachyon.page.v1');
@@ -31,8 +31,11 @@ async ({op, args: a, session}) => {
   const limit = Math.min(50000, Math.max(1, a.limit ?? 12000));
   if (op === 'read') {
     const value = root.innerText ?? root.textContent;
-    return {text: value.slice(offset, offset + limit), total: value.length,
-      next: offset + limit < value.length ? offset + limit : null};
+    if (search) return search(value, a.find, a.context ?? 100, offset, limit);
+    const start = Math.min(offset, value.length);
+    const end = Math.min(start + limit, value.length);
+    return {text: value.slice(start, end), start, end, total: value.length,
+      next: end < value.length ? end : null};
   }
   if (op === 'snapshot') {
     const rows = [];

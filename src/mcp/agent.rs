@@ -263,10 +263,16 @@ impl Job<'_> {
     }
 
     fn page(&self, action: &str, args: &Value) -> ResultValue {
+        let search = if action == "read" && args.get("find").is_some() {
+            include_str!("agent/find.js")
+        } else {
+            ""
+        };
         let expr = format!(
-            "({})({})",
+            "({})({},{})",
             include_str!("agent/page.js"),
-            json!({"op":action,"args":args,"session":self.who.session})
+            json!({"op":action,"args":args,"session":self.who.session}),
+            search
         );
         self.eval(&expr)
     }
