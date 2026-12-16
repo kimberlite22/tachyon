@@ -80,6 +80,39 @@ sealed partial class Desktop
         calculatorShellPid = shell.Id;
     }
 
+    // Explorer creates the desktop before the packaged-app host is ready.
+    // On systems without the Start host, fall back to the shell after the
+    // bounded startup wait. An already-running desktop needs no extra wait.
+    static void WaitForShell(AutoResetEvent changed)
+    {
+        var deadline = Environment.TickCount64 + 5000;
+        while (true)
+        {
+            long remaining = deadline - Environment.TickCount64;
+            if (remaining <= 0) break;
+            if (GetShellWindow() != IntPtr.Zero)
+            {
+                var hosts = Process.GetProcessesByName("StartMenuExperienceHost");
+                try
+                {
+                    foreach (var host in hosts)
+                    {
+                        if (host.SessionId != Session) continue;
+                        if (host.WaitForInputIdle((int)remaining)) return;
+                    }
+                }
+                // A suspended or exiting Start process may have no input queue.
+                // Keep the bounded wait and verify Calculator itself afterwards.
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                finally { foreach (var host in hosts) host.Dispose(); }
+            }
+            changed.WaitOne((int)Math.Max(0, deadline - Environment.TickCount64));
+        }
+        if (GetShellWindow() == IntPtr.Zero)
+            throw new TimeoutException("The Windows desktop is not ready for Calculator.");
+    }
+
     // The Desk worker is the session's shell. The Windows Calculator launcher
     // starts a process but its packaged app cannot activate without Explorer.
     object OpenCalculator(string client, int revision)
@@ -92,33 +125,18 @@ sealed partial class Desktop
             try { changed.Set(); }
             catch (ObjectDisposedException) { } // An event was already in flight.
         };
-        IntPtr WaitForWindow(Func<IntPtr> find, int timeout, string error)
-        {
-            var deadline = Environment.TickCount64 + timeout;
-            while (true)
-            {
-                lock (gate)
-                {
-                    turn.Check(client, revision);
-                    var window = find();
-                    if (window != IntPtr.Zero) return window;
-                }
-                long remaining = deadline - Environment.TickCount64;
-                if (remaining <= 0) throw new TimeoutException(error);
-                changed.WaitOne((int)remaining);
-            }
-        }
-
         Automation.AddAutomationFocusChangedEventHandler(signal);
         try
         {
+            bool starting;
             lock (gate)
             {
                 turn.Check(client, revision);
                 CheckSession(pair);
-                if (GetShellWindow() == IntPtr.Zero) StartCalculatorShell();
+                starting = GetShellWindow() == IntPtr.Zero;
+                if (starting) StartCalculatorShell();
             }
-            WaitForWindow(GetShellWindow, 5000, "The Windows desktop is not ready for Calculator.");
+            if (starting) WaitForShell(changed);
             int started;
             IntPtr previous;
             lock (gate)
@@ -131,12 +149,20 @@ sealed partial class Desktop
             }
             // calc.exe hands off to a different process. Confirm a real foreground
             // window in this session instead of treating the launcher's PID as success.
-            var window = WaitForWindow(() =>
+            var deadline = Environment.TickCount64 + 8000;
+            while (true)
             {
-                var active = GetForegroundWindow();
-                return active != IntPtr.Zero && active != previous && CalculatorWindow(active) ? active : IntPtr.Zero;
-            }, 8000, "No new Calculator window appeared. Inspect the desktop.");
-            return new { started, verified = true, window = window.ToInt64() };
+                lock (gate)
+                {
+                    turn.Check(client, revision);
+                    var window = GetForegroundWindow();
+                    if (window != IntPtr.Zero && window != previous && CalculatorWindow(window))
+                        return new { started, verified = true, window = window.ToInt64() };
+                }
+                long remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0) throw new TimeoutException("No new Calculator window appeared. Inspect the desktop.");
+                changed.WaitOne((int)remaining);
+            }
         }
         finally { Automation.RemoveAutomationFocusChangedEventHandler(signal); }
     }
