@@ -38,7 +38,7 @@ static class Input
 
     static Bitmap Screen()
     {
-        var bitmap = new Bitmap(1280, 720, PixelFormat.Format32bppArgb);
+        var bitmap = new Bitmap(1280, 720, PixelFormat.Format32bppRgb);
         try
         {
             using var g = Graphics.FromImage(bitmap);
@@ -61,7 +61,7 @@ static class Input
     internal static byte[] Frame()
     {
         using var bitmap = Screen();
-        var data = bitmap.LockBits(new Rectangle(0, 0, 1280, 720), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var data = bitmap.LockBits(new Rectangle(0, 0, 1280, 720), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
         try
         {
             var bytes = GC.AllocateUninitializedArray<byte>(1280 * 720 * 4);

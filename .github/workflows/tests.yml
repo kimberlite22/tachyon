@@ -158,7 +158,6 @@ jobs:
       - name: Run cargo test
         id: run
         env:
-          TACHYON_SHOT_DIR: ${{ github.workspace }}\report\shots
           CEF_PATH: ${{ runner.temp }}\cef-cache
           # The headless UI tests draw the browser chrome there, for review in result-test.
           TACHYON_SHOT_DIR: ${{ github.workspace }}\report\shots
