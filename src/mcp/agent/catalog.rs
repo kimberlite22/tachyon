@@ -41,10 +41,12 @@ pub fn known(name: &str) -> bool {
     TOOLS.iter().any(|t| t.name == name)
 }
 pub fn batchable(name: &str) -> bool {
-    known(name)
+    // A canvas request owns its whole tab lifecycle, including opening a new tab.
+    name != "canvas"
+        && known(name)
         && !matches!(
             name,
-            "open" | "cleanup" | "tabs" | "perform" | "downloads" | "listen" | "watch" | "canvas"
+            "open" | "cleanup" | "tabs" | "perform" | "downloads" | "listen" | "watch"
         )
 }
 

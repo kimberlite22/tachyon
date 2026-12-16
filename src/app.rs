@@ -4600,13 +4600,16 @@ impl App {
             pinned: tab.pinned,
             muted: tab.muted,
             discard,
-            can_discard: idx != self.active && tab.view.is_some() && !tab.creating,
+            can_discard: idx != self.active
+                && tab.view.is_some()
+                && !tab.creating
+                && !tab.work.canvas,
             can_move_left: neighbour(idx.checked_sub(1)),
             can_move_right: neighbour(Some(idx + 1)),
             tabs_to_right: idx + 1 < self.tabs.len(),
             others: self.tabs.len() > 1,
             can_reopen: !self.closed.is_empty(),
-            can_keep: tab.agent && !tab.work.important,
+            can_keep: tab.agent && !tab.work.important && !tab.work.canvas,
             agent_busy: tab.work.busy(),
             agent_tabs: self.all_tabs().filter(|t| t.agent).count(),
         });

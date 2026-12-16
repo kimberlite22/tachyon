@@ -112,7 +112,9 @@ impl Activity {
             })
             .unwrap_or_default();
         let volume = if muted { "Muted" } else { "Sound on" };
-        let note = if self.important {
+        let note = if self.canvas {
+            "Canvas stays open"
+        } else if self.important {
             "Kept for you"
         } else if self.busy() {
             "Right-click to stop"
@@ -220,12 +222,12 @@ impl App {
                 {
                     for (i, t) in list.iter().enumerate() {
                         let mut v = t.work.status(t, &who);
-                        if t.work.canvas {
-                            v["canvas"] = json!(true);
-                        }
                         v["active"] = json!(i == selected);
                         v["window"] = json!(id);
                         v["focused"] = json!(id == self.focused && i == selected);
+                        if t.work.canvas {
+                            v["canvas"] = json!(true);
+                        }
                         tabs.push(v);
                     }
                 }
@@ -278,7 +280,6 @@ impl App {
                 t.muted = muted;
                 t.work.owner = Some(who);
                 t.work.canvas = canvas;
-                t.work.important = canvas;
                 t.work.started = Some(Instant::now());
                 let id = t.id;
                 if activate {
@@ -385,6 +386,9 @@ mod tests {
         };
         assert!(w.popup().cleanup(&a));
         assert!(!w.cleanup(&b));
+        w.canvas = true;
+        assert!(!w.cleanup(&a));
+        w.canvas = false;
         w.begin(b, "read".into());
         assert!(!w.cleanup(&a));
         assert!(w.mine(&a));

@@ -171,7 +171,34 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     print("Detached page has an independent top-level window", flush=True)
 
 
-def check_canvas(call, state, wait_for):
+def confirm_canvas_save(pid):
+    """Accept Save As only in the isolated Windows runner's own browser."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.GetDlgItem.restype = wintypes.HWND
+    user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def find(hwnd, _):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user.IsWindowVisible(hwnd):
+            name, title = ctypes.create_unicode_buffer(128), ctypes.create_unicode_buffer(128)
+            user.GetClassNameW(hwnd, name, 128)
+            user.GetWindowTextW(hwnd, title, 128)
+            if name.value == "#32770" and "save" in title.value.lower():
+                button = user.GetDlgItem(hwnd, 1)
+                if button and user.PostMessageW(button, 0x00F5, 0, 0):  # BM_CLICK
+                    print("Confirmed the Canvas Save As dialog", flush=True)
+                    return False
+        return True
+
+    user.EnumWindows(find, 0)
+
+
+def check_canvas(call, state, wait_for, pid):
     """Exercise the native tool and its sandbox on the packaged browser."""
     def canvas(**args):
         return json.loads(call("canvas", session="display", **args)["text"])
@@ -224,20 +251,32 @@ def check_canvas(call, state, wait_for):
         result = canvas(tab=tab, after=i, wait_ms=2500)
         assert result["cursor"] == i + 1 and len(result["events"]) == 1, result
         assert result["events"][0]["value"] == str(i), result
-    click("#save")
-    def saved():
-        return next((d["path"] for d in json.loads(call("downloads", session="display", tab=tab)["text"])
-                     if d["state"] == "Completed"), None)
-    wait_for("Canvas HTML export", saved, 8)
-    exported = Path(saved()).read_text(encoding="utf-8")
-    assert 'sandbox="allow-scripts"' in exported and "allow-same-origin" not in exported
-    assert "item" in exported and "Content-Security-Policy" in exported
+    js("window.beforeReload = true")
     call("reload", tab_id=tab)
-    wait_for("Canvas reload", lambda: js("typeof window.__tachyonCanvas") == "function")
+    wait_for("Canvas reload", lambda: js("!window.beforeReload && typeof window.__tachyonCanvas === 'function'") == "true")
     assert canvas(tab=tab, patch={"item": "still here"})["revision"] == 7
+    assert canvas(tab=tab, after=2)["events"] == []
+    if sys.platform == "win32":
+        click("#save")
+
+        def saved():
+            downloads = json.loads(call("downloads", session="display", tab=tab)["text"])
+            if downloads:
+                latest = downloads[0]
+                if latest["state"] == "Completed":
+                    return latest["path"]
+                assert latest["state"] == "InProgress", latest
+            confirm_canvas_save(pid)
+            return None
+
+        wait_for("Canvas HTML export", saved, 12)
+        exported = Path(saved()).read_text(encoding="utf-8")
+        assert 'sandbox="allow-scripts"' in exported and "allow-same-origin" not in exported
+        assert "still here" in exported and "Content-Security-Policy" in exported
+        print("Canvas HTML saved with latest patch and sandbox", flush=True)
     call("activate_tab", tab_id=original)
     call("close_tab", tab_id=tab)
-    print("Canvas background open, routing, pause, feedback, export and reload passed", flush=True)
+    print("Canvas background open, routing, pause, feedback and reload passed", flush=True)
 
 
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0):
@@ -599,7 +638,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert [t["tab_id"] for t in state()["tabs"]] == ids
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
-                check_canvas(call, state, wait_for)
+                check_canvas(call, state, wait_for, process.pid)
                 # A script setting input.value is not a trusted edit. Send real input
                 # through the renderer and make this tab the oldest of three.
                 call("execute_js", script="document.querySelector('input').focus(); document.addEventListener('input', e => window.inputTrusted=e.isTrusted)")
