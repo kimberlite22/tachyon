@@ -34,7 +34,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"media",desc:"Inspect media time, captions, format support, player bounds and content ID when available. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
     Tool{name:"video_frames",desc:"Pause and seek a finite video in your own untouched tab. Returns a labeled JPEG sheet of permitted decoded frames with actual timestamps. Leaves it paused. Retry just the missing times. Never changes autoplay settings.",fields:"tab selector? times video_id? frame_width? frame_timeout_ms?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the expression result. structuredContent separates metadata, type and result, including null.",fields:"tab script"},
-    Tool{name:"diagnostics",desc:"Set enabled=true to start collecting console, dialogs and network summaries, omit to read, false to stop. Bounded to 150 events.",fields:"tab enabled? clear?"},
+    Tool{name:"diagnostics",desc:"Set enabled=true before navigation to collect up to 150 events. Omit to read, false to stop. Use summary for counts by host and failure cause without page text. Default page is 30 rows, up to 150.",fields:"tab enabled? clear? summary? host? limit? offset?"},
     Tool{name:"dialog",desc:"Accept or dismiss the current JavaScript dialog. Optional prompt text.",fields:"tab accept text?"},
     Tool{name:"devtools",desc:"Advanced Chromium DevTools Protocol call on this exact tab, e.g. Network.getResponseBody or Page.handleJavaScriptDialog.",fields:"tab method params?"},
     Tool{name:"perform",desc:"Run up to 40 actions in order. Each item takes action plus that tool's arguments, without tab. Stops on failure and returns completed steps.",fields:"tab actions snapshot?"},
@@ -70,7 +70,7 @@ fn kind(field: &str) -> &'static str {
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
-        | "details" | "keep" | "collapsed" | "mask" => "boolean",
+        | "details" | "keep" | "collapsed" | "mask" | "summary" => "boolean",
         "params" | "region" | "patch" | "ready" => "object",
         "marks" | "actions" | "times" => "array",
         _ => "string",
@@ -89,6 +89,18 @@ fn describe(tool: &Tool) -> Value {
             required.push(key);
         }
         properties[key] = match key {
+            "summary" => {
+                json!({"type":"boolean","description":"Group requests by host and outcome. Pending means no response or failure in the retained events. Includes document protocol and verified-format Test stage headers."})
+            }
+            "host" => {
+                json!({"type":"string","description":"Exact request host. Leaves out console messages and other domains."})
+            }
+            "limit" if tool.name == "diagnostics" => {
+                json!({"type":"integer","minimum":1,"maximum":150,"default":30})
+            }
+            "offset" if tool.name == "diagnostics" => {
+                json!({"type":"integer","minimum":0,"description":"Next event or summary row from the retained window. New events can shift row positions."})
+            }
             "times" => {
                 json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"number","minimum":0},"description":"Requested video timestamps in seconds, up to 8 per call."})
             }
@@ -256,6 +268,23 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         .find(|t| t.name == name)
         .ok_or("Unknown tool")?;
     let fields = || tool.fields.split_whitespace();
+    if name == "diagnostics" {
+        if args
+            .get("limit")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| !(1..=150).contains(&n)))
+        {
+            return Err("Use 1 to 150 diagnostic rows".into());
+        }
+        if args.get("host").and_then(Value::as_str).is_some_and(|s| {
+            s.is_empty()
+                || s.len() > 253
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+        }) {
+            return Err("Provide a hostname without URL or path".into());
+        }
+    }
     if name == "video_frames" {
         let times = args["times"].as_array().ok_or("Provide video times")?;
         if !(1..=8).contains(&times.len())

@@ -1,0 +1,229 @@
+use crate::url_input::host_of;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+// Remove query, fragment and credentials before the event enters the tab's buffer.
+pub(super) fn url(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.split(['?', '#']).next()?;
+    let (scheme, rest) = raw.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let server = authority.rsplit('@').next()?;
+    if server.is_empty() || server.len() > 260 || server.contains('\\') {
+        return None;
+    }
+    Some(format!(
+        "{scheme}://{server}{}",
+        path.chars().take(240).collect::<String>()
+    ))
+}
+
+pub(super) fn response(r: &Value, document: bool) -> Value {
+    let mut detail = json!({"status":r["status"],"url":url(&r["url"])});
+    if document {
+        detail["document"] = json!(true);
+        if matches!(
+            r["protocol"].as_str(),
+            Some("h3" | "h2" | "http/1.1" | "http/1.0")
+        ) {
+            detail["protocol"] = r["protocol"].clone();
+        }
+        if detail["url"].as_str().and_then(host_of).as_deref() == Some("test.automatoes.dev") {
+            let stage = r["headers"]
+                .as_object()
+                .and_then(|headers| {
+                    headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-automatoes-stage"))
+                })
+                .and_then(|(_, v)| v.as_str())
+                .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            if let Some(sha) = stage {
+                detail["stage"] = json!(sha);
+            }
+        }
+    }
+    detail
+}
+
+fn reason(row: &Value) -> String {
+    if row["event"] == "Network.loadingFailed" {
+        let error = row["detail"].as_str().unwrap_or_default();
+        return match error.strip_prefix("net::ERR_") {
+            Some(code)
+                if !code.is_empty()
+                    && code.len() <= 60
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+            {
+                error.to_owned()
+            }
+            _ => "failed".into(),
+        };
+    }
+    match row["detail"]["status"].as_u64() {
+        Some(code @ 400..=599) => format!("HTTP {code}"),
+        Some(_) => "response".into(),
+        None => "pending".into(),
+    }
+}
+
+pub(super) fn report(mut result: Value, args: &Value) -> Value {
+    let Some(events) = result["events"].as_array_mut() else {
+        return result;
+    };
+    let window = std::mem::take(events);
+    let filter = args["host"].as_str();
+    let summary = args["summary"] == true;
+    let mut rows = Vec::new();
+    let mut requests: BTreeMap<&str, (String, &Value)> = BTreeMap::new();
+    let mut documents = Vec::new();
+    let mut unmatched = 0;
+    for event in &window {
+        if !summary && filter.is_none() {
+            rows.push(event.clone());
+            continue;
+        }
+        let Some(id) = event["id"].as_str() else {
+            continue;
+        };
+        let detail = &event["detail"];
+        let host = match event["event"].as_str() {
+            Some("Network.requestWillBeSent" | "Network.responseReceived") => {
+                // Redirects can reuse an ID on a different host.
+                requests.remove(id);
+                detail["url"].as_str().and_then(host_of)
+            }
+            Some("Network.loadingFailed") => requests.remove(id).map(|(host, _)| host),
+            _ => continue,
+        };
+        let Some(host) = host else {
+            if event["event"] == "Network.loadingFailed" {
+                unmatched += 1;
+            }
+            continue;
+        };
+        if filter.is_none_or(|f| host.eq_ignore_ascii_case(f)) {
+            if !summary {
+                rows.push(event.clone());
+            } else if detail["document"] == true {
+                documents.push(json!({"host":host,"status":detail["status"],"protocol":detail["protocol"],"stage":detail["stage"]}));
+            }
+        }
+        requests.insert(id, (host, event));
+    }
+    if summary {
+        let mut counts = BTreeMap::new();
+        for (host, event) in requests.into_values() {
+            if filter.is_none_or(|f| host.eq_ignore_ascii_case(f)) {
+                *counts.entry((host, reason(event))).or_insert(0) += 1;
+            }
+        }
+        rows = counts
+            .into_iter()
+            .map(|((host, outcome), count)| json!({"host":host,"outcome":outcome,"count":count}))
+            .collect();
+        result.as_object_mut().unwrap().remove("events");
+        result["documents"] = json!(documents.into_iter().rev().take(5).collect::<Vec<_>>());
+        if filter.is_none() {
+            result["unmatched_failures"] = json!(unmatched);
+        }
+    }
+    let total = rows.len();
+    let start = args["offset"].as_u64().unwrap_or(0).min(total as u64) as usize;
+    let count = args["limit"].as_u64().unwrap_or(30).min(150) as usize;
+    let end = (start + count).min(total);
+    result["total"] = json!(total);
+    result["next"] = json!((end < total).then_some(end));
+    result["window_full"] = json!(window.len() >= 150);
+    result[if summary { "requests" } else { "events" }] =
+        Value::Array(rows.drain(start..end).collect());
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::agent::{catalog, diagnostic};
+
+    fn event(kind: &str, v: Value) -> Value {
+        diagnostic(kind, &serde_json::to_vec(&v).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn only_a_valid_test_revision_and_document_protocol_are_retained() {
+        let mut reply = json!({"status":200,"protocol":"h3","url":"https://name:secret@test.automatoes.dev/pr/5/?token=secret#secret",
+            "headers":{"X-Automatoes-Stage":"a".repeat(40),"Set-Cookie":"secret"}});
+        let detail = response(&reply, true);
+        assert_eq!(detail["stage"], "a".repeat(40));
+        assert_eq!(detail["protocol"], "h3");
+        assert_eq!(detail["url"], "https://test.automatoes.dev/pr/5/");
+        assert!(!detail.to_string().contains("secret"));
+        assert!(response(&reply, false).get("stage").is_none());
+        reply["headers"]["X-Automatoes-Stage"] = json!("not a revision");
+        assert!(response(&reply, true).get("stage").is_none());
+        reply["url"] = json!("https://test.automatoes.dev.example.org");
+        reply["headers"]["X-Automatoes-Stage"] = json!("b".repeat(40));
+        assert!(response(&reply, true).get("stage").is_none());
+        assert!(url(&json!("data:text/plain,private")).is_none());
+    }
+
+    #[test]
+    fn summaries_match_failures_to_hosts_without_returning_paths_or_console_text() {
+        let mut events = vec![json!({"event":"Log.entryAdded","detail":"private"})];
+        for id in ["one", "two", "three"] {
+            events.push(event(
+                "Network.requestWillBeSent",
+                json!({"requestId":id,"request":{"url":"https://a.org/private?token=hidden"}}),
+            ));
+            if id != "three" {
+                events.push(event(
+                    "Network.loadingFailed",
+                    json!({"requestId":id,"errorText":"net::ERR_BLOCKED_BY_CLIENT"}),
+                ));
+            }
+        }
+        events.push(event(
+            "Network.loadingFailed",
+            json!({"requestId":"expired","errorText":"private"}),
+        ));
+        events.push(event("Network.responseReceived",json!({"requestId":"else","type":"Document","response":{"status":404,"url":"https://b.org/private","protocol":"h2"}})));
+        let result = json!({"events":events,"enabled":true});
+        let summary = report(result.clone(), &json!({"summary":true}));
+        assert_eq!(summary["unmatched_failures"], 1);
+        assert_eq!(
+            summary["requests"],
+            json!([
+                {"host":"a.org","outcome":"net::ERR_BLOCKED_BY_CLIENT","count":2},
+                {"host":"a.org","outcome":"pending","count":1},
+                {"host":"b.org","outcome":"HTTP 404","count":1}
+            ])
+        );
+        assert_eq!(summary["documents"][0]["protocol"], "h2");
+        assert!(!summary.to_string().contains("private"));
+        let only = report(result, &json!({"host":"A.org"}));
+        assert_eq!(only["total"], 5);
+        assert!(!only.to_string().contains("hidden"));
+    }
+
+    #[test]
+    fn diagnostics_paginate_and_reject_bad_bounds_before_collection() {
+        let rows = json!({"events":vec![json!({"event":"sample"}); 31]});
+        let first = report(rows.clone(), &json!({}));
+        assert_eq!(first["events"].as_array().unwrap().len(), 30);
+        assert_eq!(first["next"], 30);
+        let last = report(rows, &json!({"offset":30}));
+        assert_eq!(last["events"].as_array().unwrap().len(), 1);
+        assert!(last["next"].is_null());
+        for bad in [
+            json!({"host":"https://a.org"}),
+            json!({"limit":151}),
+            json!({"limit":0}),
+        ] {
+            assert!(catalog::validate_step("diagnostics", &bad).is_err());
+        }
+    }
+}
