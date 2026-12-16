@@ -31,7 +31,10 @@ external services, and local models. Manually drawn graphics in code are fine : 
   sources in Tachyon through that MCP and link the pages your answer rests on. Read only: never
   sign in, buy, or submit forms. If the bridge fails, finish with search and fetch, say so, and log
   it.
-- **Secrets:** Ask via `request_secret` (`delivery: "file"`). Never print or copy one.
+- **Secrets:** Before asking Tim for a password, service token, or API key, check the shared
+  Automatoes vault at `C:\Dev\Kimberlites-Macro-Menu\tools\vault.ps1`. Use existing credentials
+  only for the authorized task. If you still need a secret, ask via `request_secret`
+  (`delivery: "file"`). Never print or copy a secret.
 
 ### Git and PRs
 
