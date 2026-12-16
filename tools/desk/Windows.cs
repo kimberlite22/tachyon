@@ -63,35 +63,45 @@ sealed partial class Desktop
     // starts a process but its packaged app cannot activate without Explorer.
     object OpenCalculator(string client, int revision)
     {
-        Process? shell = null;
-        lock (gate)
-        {
-            turn.Check(client, revision);
-            CheckSession(pair);
-            if (GetShellWindow() == IntPtr.Zero)
-                shell = StartLocal(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
-        }
-        using (shell)
-        {
-            if (shell != null)
-            {
-                try { shell.WaitForInputIdle(4000); }
-                catch (InvalidOperationException) when (shell.HasExited) { }
-                if (GetShellWindow() == IntPtr.Zero)
-                    throw new InvalidOperationException("The Windows desktop is not ready for Calculator.");
-            }
-        }
-        // calc.exe hands off to a different process. Confirm a real foreground
-        // window in this session. Subscribe only during the launch.
+        // Explorer's first input idle can precede its desktop window. Subscribe
+        // before launch and recheck the actual window after each focus event.
         using var changed = new AutoResetEvent(false);
         AutomationFocusChangedEventHandler signal = (_, _) =>
         {
             try { changed.Set(); }
             catch (ObjectDisposedException) { } // An event was already in flight.
         };
+        IntPtr WaitForWindow(Func<IntPtr> find, int timeout, string error)
+        {
+            var deadline = Environment.TickCount64 + timeout;
+            while (true)
+            {
+                lock (gate)
+                {
+                    turn.Check(client, revision);
+                    var window = find();
+                    if (window != IntPtr.Zero) return window;
+                }
+                long remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0) throw new TimeoutException(error);
+                changed.WaitOne((int)remaining);
+            }
+        }
+
         Automation.AddAutomationFocusChangedEventHandler(signal);
         try
         {
+            lock (gate)
+            {
+                turn.Check(client, revision);
+                CheckSession(pair);
+                if (GetShellWindow() == IntPtr.Zero)
+                {
+                    using var shell = StartLocal(Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
+                }
+            }
+            WaitForWindow(GetShellWindow, 5000, "The Windows desktop is not ready for Calculator.");
             int started;
             IntPtr previous;
             lock (gate)
@@ -102,20 +112,14 @@ sealed partial class Desktop
                 using var launcher = StartLocal(CalculatorPath);
                 started = launcher.Id;
             }
-            var deadline = Environment.TickCount64 + 8000;
-            while (true)
+            // calc.exe hands off to a different process. Confirm a real foreground
+            // window in this session instead of treating the launcher's PID as success.
+            var window = WaitForWindow(() =>
             {
-                lock (gate)
-                {
-                    turn.Check(client, revision);
-                    var window = GetForegroundWindow();
-                    if (window != IntPtr.Zero && window != previous && CalculatorWindow(window))
-                        return new { started, verified = true, window = window.ToInt64() };
-                }
-                long remaining = deadline - Environment.TickCount64;
-                if (remaining <= 0) throw new TimeoutException("No new Calculator window appeared. Inspect the desktop.");
-                changed.WaitOne((int)remaining);
-            }
+                var active = GetForegroundWindow();
+                return active != IntPtr.Zero && active != previous && CalculatorWindow(active) ? active : IntPtr.Zero;
+            }, 8000, "No new Calculator window appeared. Inspect the desktop.");
+            return new { started, verified = true, window = window.ToInt64() };
         }
         finally { Automation.RemoveAutomationFocusChangedEventHandler(signal); }
     }
