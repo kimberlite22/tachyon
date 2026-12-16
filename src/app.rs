@@ -2619,6 +2619,7 @@ impl App {
         self.ui.set_accounts_open(false);
         let now = self.now_ms();
         if idx != self.active {
+            self.remember_zoom(self.active);
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.last_active_ms = now;
             }
@@ -3083,6 +3084,22 @@ impl App {
         }
     }
 
+    /// Ctrl+mouse wheel zooms a page inside the engine, which says nothing about it. Before the
+    /// page moves on within its site or goes into the background, the zoom it ended with becomes
+    /// its site's, so it sticks and the site's other tabs follow, as in Chrome.
+    fn remember_zoom(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let (Some(view), Some(host)) = (&tab.view, url_input::host_of(&tab.url)) else {
+            return;
+        };
+        let factor = view.zoom();
+        if (factor - self.zoom.get(&host)).abs() > 0.001 {
+            self.set_site_zoom(idx, factor);
+        }
+    }
+
     /// Makes `factor` the zoom of the tab's site: remembered, and the site's other tabs follow,
     /// like Chrome.
     fn set_site_zoom(&mut self, idx: usize, factor: f64) {
@@ -3216,6 +3233,11 @@ impl App {
                 }
             }
             EngineEvent::SourceChanged(url) => {
+                // Within a site, the zoom the page has now is the user's (Ctrl+wheel): keep it
+                // rather than putting the site's old one back below.
+                if url_input::host_of(&self.tabs[idx].url) == url_input::host_of(&url) {
+                    self.remember_zoom(idx);
+                }
                 let tab = &mut self.tabs[idx];
                 if tab.url != url {
                     tab.url = url;

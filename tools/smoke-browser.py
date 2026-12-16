@@ -522,36 +522,60 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state):
     import ctypes
     from ctypes import wintypes
     user = ctypes.WinDLL("user32", use_last_error=True)
-    window = int(subprocess.check_output([
-        "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
-    ]))
-    assert window
     user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user.IsWindowVisible.argtypes = [wintypes.HWND]
     user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-    def width(hwnd):
+    def size(hwnd):
         bounds = wintypes.RECT()
-        assert user.GetClientRect(hwnd, ctypes.byref(bounds))
-        return bounds.right
+        user.GetClientRect(hwnd, ctypes.byref(bounds))
+        return bounds.right, bounds.bottom
+
+    def class_of(hwnd):
+        name = ctypes.create_unicode_buffer(64)
+        user.GetClassNameW(hwnd, name, 64)
+        return name.value
 
     def page_widget():
-        """Chromium's window for the page on screen, which takes its keys and clicks."""
-        found = []
+        """Chromium's window for the page on screen, which takes its keys and clicks: the
+        largest visible one in any of the browser's windows."""
+        tops, found = [], []
 
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def record(hwnd, _):
-            name = ctypes.create_unicode_buffer(64)
-            user.GetClassNameW(hwnd, name, 64)
-            if (name.value == "Chrome_WidgetWin_0" and user.IsWindowVisible(hwnd)
-                    and width(hwnd) > width(window) // 2):
-                found.append(hwnd)
+        @enum_proc
+        def top(hwnd, _):
+            owner = wintypes.DWORD()
+            user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid and user.IsWindowVisible(hwnd):
+                tops.append(hwnd)
             return True
 
-        user.EnumChildWindows(wintypes.HWND(window), record, 0)
+        @enum_proc
+        def child(hwnd, _):
+            if class_of(hwnd).startswith("Chrome_WidgetWin_") and user.IsWindowVisible(hwnd):
+                w, h = size(hwnd)
+                found.append((w * h, hwnd))
+            return True
+
+        user.EnumWindows(top, 0)
+        for hwnd in tops:
+            user.EnumChildWindows(hwnd, child, 0)
+        if not found:
+            def tree(hwnd):
+                kids = []
+
+                @enum_proc
+                def kid(h, _):
+                    kids.append((class_of(h), size(h), bool(user.IsWindowVisible(h))))
+                    return True
+
+                user.EnumChildWindows(hwnd, kid, 0)
+                return kids
+            print("Browser windows", [(class_of(h), size(h), tree(h)) for h in tops], flush=True)
         assert found, "No visible Chromium widget for the page"
-        return found[0]
+        return max(found)[1]
 
     def js(script):
         try:
