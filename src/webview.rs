@@ -262,6 +262,11 @@ fn arm_timer(deadline: Instant) {
         return;
     }
     PUMP_DEADLINE.set(Some(deadline));
+    // CEF can request its next pump from inside DoMessageLoopWork, even
+    // while a nested native message loop is running. Arm only on return.
+    if PUMP_RUNNING.get() {
+        return;
+    }
     PUMP_TIMER.with(|slot| {
         let mut slot = slot.borrow_mut();
         let timer = slot.get_or_insert_with(slint::Timer::default);
@@ -278,15 +283,13 @@ fn pump_once() {
     if !ENGINE_INITIALIZED.get() {
         return;
     }
-    if PUMP_RUNNING.replace(true) {
-        schedule_pump(0);
-        return;
-    }
+    PUMP_RUNNING.set(true);
     let interval = PUMP_INTERVAL.get();
     PUMP_INTERVAL.set((interval * 2).min(MAX_PUMP_DELAY));
     drain_cef();
     PUMP_RUNNING.set(false);
-    arm_timer(Instant::now() + interval);
+    let fallback = Instant::now() + interval;
+    arm_timer(PUMP_DEADLINE.take().unwrap_or(fallback).min(fallback));
 }
 
 fn drain_cef() {
@@ -695,6 +698,10 @@ fn send_cdp(
         if let Some(cb) = callback {
             cb(Err("Could not send CDP message to CEF browser".into()));
         }
+    } else {
+        // Agent requests and tab lifecycle changes should never wait for
+        // the idle safety timer, even if Chromium sends no wake request.
+        arm_pump(Instant::now());
     }
 }
 
@@ -1447,6 +1454,7 @@ impl WebView {
     pub fn focus(&self) {
         if let Some(host) = self.browser.host() {
             host.set_focus(1);
+            arm_pump(Instant::now());
         }
     }
 

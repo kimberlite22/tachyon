@@ -77,7 +77,7 @@ def rejoin_linux_tab(original, wait_for):
                     "mouseup", "1"], check=True, timeout=10)
 
 
-def detach_windows_tab(pid, index, count, wait_for):
+def detach_windows_tab(pid, index, count, wait_for, call):
     """Drag a live tab in the runner's isolated window and track its native child."""
     import ctypes
     from ctypes import wintypes
@@ -102,6 +102,17 @@ def detach_windows_tab(pid, index, count, wait_for):
     while child and (not user.IsWindowVisible(child) or width(child) < parent_width // 2):
         child = user.GetWindow(child, 2)  # GW_HWNDNEXT
     assert child, "No visible Chromium page window"
+
+    # Minimize and restore the existing tab without recreating the renderer.
+    # Check the browser's page visibility signal, not just the parent HWND.
+    assert user.PostMessageW(window, 0x0112, 0xF020, 0)  # SC_MINIMIZE
+    wait_for("the minimized page to hide", lambda: call(
+        "execute_js", script="document.visibilityState")["text"] == "hidden", 6)
+    assert user.PostMessageW(window, 0x0112, 0xF120, 0)  # SC_RESTORE
+    wait_for("the restored page to resume", lambda: call(
+        "execute_js", script="document.visibilityState")["text"] == "visible", 6)
+    assert call("execute_js", script="window.detachMarker")["text"] == "81"
+    print("Minimize hid the page and restore retained its state", flush=True)
 
     def popup():
         found = []
@@ -266,6 +277,30 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                 if index in (0, 1, 2, 7):
                     sample(f"{index+1} pages with default settings")
             assert len(state()["tabs"]) == len(ids)
+
+            # Use touched, reachable buffers so a garbage collection alone
+            # cannot free the pages. Observe real default freeze/unload timers.
+            for index in (5, 6):
+                activate(index)
+                assert call("execute_js", script="""
+                    window.payload = new Uint8Array(64 * 1024 * 1024).fill(37);
+                    window.payload.byteLength
+                """)["text"] == "67108864"
+            activate(7)
+            call("execute_js", script="window.activeMarker = 81")
+            heavy = sample("Two frozen tabs holding 64 MiB each")
+            assert all(heavy["tabs"][i + 1]["suspended"] for i in (5, 6))
+            time.sleep(100)
+            wait_for("default idle unload", lambda: sum(t["loaded"] for t in state()["tabs"]) == 1, 35)
+            after = sample("Same tabs after idle unload")
+            assert [tab["tab_id"] for tab in after["tabs"]] == ids
+            assert after["tabs"][-1]["active"]
+            start = time.monotonic()
+            assert call("execute_js", script="window.activeMarker")["text"] == "81"
+            print(f"Active page response after idle: {(time.monotonic() - start) * 1000:.1f} ms",
+                  flush=True)
+            activate(5)
+            assert call("execute_js", script="typeof window.payload")["text"] == "undefined"
         else:
             activate(0)
             if not benchmark:
@@ -337,7 +372,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                 if sys.platform in ("win32", "linux"):
                     call("execute_js", script="window.detachMarker = 81")
                     if sys.platform == "win32":
-                        detach_windows_tab(process.pid, 2, len(ids), wait_for)
+                        detach_windows_tab(process.pid, 2, len(ids), wait_for, call)
                     else:
                         original = detach_linux_tab(2, len(ids), wait_for)
                     wait_for("the detached tab", lambda: len({t["window"] for t in state()["tabs"]}) == 2)

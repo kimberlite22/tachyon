@@ -116,7 +116,7 @@ jobs:
 
       - name: Measure process-tree CPU and private working set
         if: inputs.benchmark
-        timeout-minutes: 4
+        timeout-minutes: 6
         run: python tools/smoke-browser.py dist/tachyon.exe --benchmark-defaults
 
       - name: Capture the isolated settings and extensions pages
