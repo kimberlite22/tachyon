@@ -266,8 +266,7 @@ impl App {
             } => {
                 let url = url_input::to_url_with_bangs(&url, &self.cfg.search_url, &self.cfg.bangs)
                     .ok_or("Invalid URL")?;
-                let idx = self.insert_tab(self.tabs.len(), url, String::new(), None);
-                let idx = self.join_group(idx, &who.session, Some(&who.label));
+                let idx = self.insert_agent_tab(url, &who.session, Some(&who.label));
                 let t = &mut self.tabs[idx];
                 t.private = private;
                 t.muted = muted;

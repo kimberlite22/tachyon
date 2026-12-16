@@ -2690,6 +2690,26 @@ impl App {
         title: String,
         opener: Option<TabId>,
     ) -> usize {
+        let idx = self.insert_unsettled(at, url, title, opener);
+        let id = self.tabs[idx].id;
+        self.settle_tabs();
+        self.index_of(id).unwrap_or(idx)
+    }
+
+    /// Assign the group before sorting. Sorting an agent tab as a personal
+    /// tab first would move it in front of every existing agent tab.
+    fn insert_agent_tab(&mut self, url: String, key: &str, label: Option<&str>) -> usize {
+        let idx = self.insert_unsettled(self.tabs.len(), url, String::new(), None);
+        self.join_group(idx, key, label)
+    }
+
+    fn insert_unsettled(
+        &mut self,
+        at: usize,
+        url: String,
+        title: String,
+        opener: Option<TabId>,
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         let mut tab = Tab::new(id, url, title);
@@ -2712,10 +2732,7 @@ impl App {
             self.active += 1;
         }
         self.session_dirty = true;
-        // Put in another run (among pinned tabs, or in an agent group), it moves to the nearest
-        // end of its own.
-        self.settle_tabs();
-        self.index_of(id).unwrap_or(at)
+        at
     }
 
     fn index_of(&self, id: TabId) -> Option<usize> {
@@ -5295,13 +5312,11 @@ impl App {
                         url_input::to_url_with_bangs(&u, &self.cfg.search_url, &self.cfg.bangs)
                     })
                     .unwrap_or_else(|| "about:blank".to_string());
-                let at = self.tabs.len();
-                let idx = self.insert_tab(at, url, String::new(), None);
                 // The agent session's own key, or else its label: one group per agent.
                 let key = group
                     .or_else(|| label.as_deref().map(agent_groups::clean_label))
                     .unwrap_or_default();
-                let idx = self.join_group(idx, &key, label.as_deref());
+                let idx = self.insert_agent_tab(url, &key, label.as_deref());
                 self.tabs[idx].muted = true;
                 let id = self.tabs[idx].id;
                 if activate {
