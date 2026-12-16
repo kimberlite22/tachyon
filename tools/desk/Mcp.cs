@@ -57,17 +57,38 @@ static class Mcp
         };
     }
 
-    // Tachyon's local HTTP parser reads a Content-Length body, not a chunked stream.
-    internal static StringContent ViewerRequest(string client, string label) =>
-        new(JsonSerializer.Serialize(new
-        {
-            url = "tachyon://desk",
-            activate = false,
-            group = Environment.GetEnvironmentVariable("TACHYON_AGENT_SESSION") ?? client,
-            label
-        }), Encoding.UTF8, "application/json");
+    // Keep the tab in the thread's browser group (tools/tachyon-stdio.mjs). Only the tab
+    // identity is shared. The desktop input lease always uses a fresh random client ID.
+    internal static string BrowserSession(string thread) =>
+        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(thread)))[..24];
 
-    static object OpenViewer(string client, string label)
+    internal static StringContent ViewerRequest(string client, string label, string agent = "Agent")
+    {
+        string thread = client;
+        foreach (var key in new[] { "TACHYON_SESSION", "T3CODE_THREAD_ID", "CODEX_THREAD_ID",
+            "CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID", "OPENCODE_SESSION_ID" })
+        {
+            if (Environment.GetEnvironmentVariable(key) is { Length: > 0 } id)
+            {
+                thread = id;
+                break;
+            }
+        }
+        return new StringContent(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0", id = 1, method = "tools/call",
+            @params = new {
+                name = "open",
+                arguments = new { url = "tachyon://desk", activate = false, wait = false, label },
+                _meta = new Dictionary<string, string> {
+                    ["tachyon/session"] = BrowserSession(thread),
+                    ["tachyon/agent"] = Environment.GetEnvironmentVariable("TACHYON_AGENT") ?? agent
+                }
+            }
+        }), Encoding.UTF8, "application/json");
+    }
+
+    static long OpenViewer(string client, string label, string agent)
     {
         var root = Environment.GetEnvironmentVariable("TACHYON_DATA") ??
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Tachyon");
@@ -79,15 +100,19 @@ static class Mcp
         {
             Timeout = TimeSpan.FromSeconds(4)
         };
-        var endpoint = new Uri(url, "/api/" + url.Segments[2] + "/open");
-        using var body = ViewerRequest(client, label);
-        using var response = http.PostAsync(endpoint, body).GetAwaiter().GetResult();
+        using var body = ViewerRequest(client, label, agent);
+        using var response = http.PostAsync(url, body).GetAwaiter().GetResult();
         response.EnsureSuccessStatusCode();
         var reply = JsonNode.Parse(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
-        return reply?["tab_id"]?.GetValue<long>() ?? throw new InvalidDataException("Tachyon declined the desktop tab.");
+        var result = reply?["result"];
+        var content = result?["content"]?[0]?["text"]?.ToString();
+        if (result?["isError"]?.GetValue<bool>() == true || content == null)
+            throw new InvalidDataException(content ?? "Tachyon declined the desktop tab.");
+        return JsonNode.Parse(content)?["tab"]?.GetValue<long>()
+            ?? throw new InvalidDataException("No desktop tab ID returned.");
     }
 
-    internal static object Invoke(JsonObject message, string client, Func<object, JsonObject> send)
+    internal static object Invoke(JsonObject message, string client, Func<object, JsonObject> send, string agent = "Agent")
     {
         var method = message["method"]?.ToString();
         var p = message["params"];
@@ -115,7 +140,7 @@ static class Mcp
             var response = send(new { client, tool, args });
             if (tool == "claim" && response["acquired"]?.GetValue<bool>() == true)
             {
-                try { response["tab"] = JsonValue.Create(OpenViewer(client, args["label"]!.ToString())); }
+                try { response["tab"] = OpenViewer(client, args["label"]!.ToString(), agent); }
                 catch (Exception e) { response["viewerError"] = e.Message + " Open tachyon://desk in Tachyon."; }
             }
             var content = new List<object>();
@@ -133,6 +158,7 @@ static class Mcp
     internal static int Run()
     {
         string client = Guid.NewGuid().ToString("N");
+        string agent = "Agent";
         bool owns = false;
         try
         {
@@ -144,13 +170,15 @@ static class Mcp
                     var message = JsonNode.Parse(line)!.AsObject();
                     if (!message.ContainsKey("id")) continue;
                     id = message["id"];
+                    if (message["method"]?.ToString() == "initialize")
+                        agent = message["params"]?["clientInfo"]?["name"]?.ToString() ?? "Agent";
                     var result = Invoke(message, client, request =>
                     {
                         var reply = Program.Call(request);
                         if (reply.ContainsKey("acquired")) owns = true;
                         if (reply.ContainsKey("released")) owns = false;
                         return reply;
-                    });
+                    }, agent);
                     Console.WriteLine(JsonSerializer.Serialize(new { jsonrpc = "2.0", id, result }));
                 }
                 catch (Exception e)

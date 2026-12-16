@@ -66,8 +66,11 @@ static class Checks
         CheckPipe();
         using var body = Mcp.ViewerRequest("operator", "Research");
         Require(body.Headers.ContentLength > 0);
-        var tab = JsonNode.Parse(body.ReadAsStringAsync().GetAwaiter().GetResult())!;
-        Require(tab["url"]!.ToString() == "tachyon://desk" && !tab["activate"]!.GetValue<bool>());
+        var rpc = JsonNode.Parse(body.ReadAsStringAsync().GetAwaiter().GetResult())!["params"]!;
+        Require(Mcp.BrowserSession("operator") == "06e55b633481f7bb072957ea");
+        Require(rpc["name"]!.ToString() == "open" && rpc["_meta"]!["tachyon/session"]!.ToString().Length == 24);
+        var tab = rpc["arguments"]!;
+        Require(tab["url"]!.ToString() == "tachyon://desk" && !tab["activate"]!.GetValue<bool>() && !tab["wait"]!.GetValue<bool>());
         var t = new Turn();
         Require(t.Claim("a", "One"));
         int revision = t.Revision;
