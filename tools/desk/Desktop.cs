@@ -56,6 +56,9 @@ sealed class Turn
 sealed class Desktop(Pair pair)
 {
     [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW")]
+    static extern bool WTSQuerySessionInformation(IntPtr server, int session, int info, out IntPtr data, out int size);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr data);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
@@ -67,11 +70,28 @@ sealed class Desktop(Pair pair)
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static Desktop() { SetProcessDPIAware(); }
 
+    static bool ActiveRdp()
+    {
+        // WTSConnectState must be WTSActive and WTSClientProtocolType must be RDP.
+        foreach (var info in new[] { 8, 16 })
+        {
+            if (!WTSQuerySessionInformation(IntPtr.Zero, Session, info, out var data, out int size)) return false;
+            try
+            {
+                if (info == 8 ? size < 4 || Marshal.ReadInt32(data) != 0 : size < 2 || Marshal.ReadInt16(data) != 2)
+                    return false;
+            }
+            finally { WTSFreeMemory(data); }
+        }
+        return true;
+    }
+
     internal static void CheckSession(Pair pair)
     {
-        if (Session == 0 || WTSGetActiveConsoleSessionId() == Session || GetSystemMetrics(0x1000) == 0 ||
-            pair.workerSid == pair.operatorSid || WindowsIdentity.GetCurrent().User?.Value != pair.workerSid ||
-            new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
+        using var user = WindowsIdentity.GetCurrent();
+        if (Session == 0 || WTSGetActiveConsoleSessionId() == Session || !ActiveRdp() ||
+            pair.workerSid == pair.operatorSid || user.User?.Value != pair.workerSid ||
+            new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator))
             throw new UnauthorizedAccessException("Only a separate standard user inside the paired RDP session can run the worker.");
         if (GetSystemMetrics(0) != 1280 || GetSystemMetrics(1) != 720)
             throw new InvalidOperationException("A 1280 by 720 remote desktop is required.");
@@ -172,7 +192,7 @@ sealed class Desktop(Pair pair)
                 {
                     var step = item!.AsObject();
                     var key = step["tool"]!.ToString();
-                    if (key is "capture" or "snapshot" or "windows" or "files" || clock.ElapsedMilliseconds > 15000)
+                    if (key is "capture" or "snapshot" or "windows" or "files" or "focus" || clock.ElapsedMilliseconds > 15000)
                         throw new InvalidOperationException("Read state outside batches and keep batches under 15 seconds.");
                     completed.Add(Step(client, revision, key, step));
                 }
@@ -203,6 +223,7 @@ sealed class Desktop(Pair pair)
                 }
                 Thread.Sleep(125);
             } while (timer.ElapsedMilliseconds < ms);
+            lock (gate) observed = IntPtr.Zero;
             throw new TimeoutException("Text did not appear in the foreground window.");
         }
         lock (gate)

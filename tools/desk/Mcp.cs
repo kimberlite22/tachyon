@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
-using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -13,7 +13,7 @@ static class Mcp
 {
     internal static readonly Dictionary<string, (string help, string fields)> Tools = new()
     {
-        ["status"] = ("Read desktop name, owner task and control state. Never operates the host.", ""),
+        ["status"] = ("Read the owner task and control state. Never operates the host.", ""),
         ["claim"] = ("Claim the isolated desktop for one task. Opens its viewer in a background Tachyon tab. Use a short label.", "label"),
         ["windows"] = ("List windows and session-local IDs.", ""),
         ["focus"] = ("Switch to a window ID inside the paired desktop and read its controls.", "window"),
@@ -57,6 +57,16 @@ static class Mcp
         };
     }
 
+    // Tachyon's local HTTP parser reads a Content-Length body, not a chunked stream.
+    internal static StringContent ViewerRequest(string client, string label) =>
+        new(JsonSerializer.Serialize(new
+        {
+            url = "tachyon://desk",
+            activate = false,
+            group = Environment.GetEnvironmentVariable("TACHYON_AGENT_SESSION") ?? client,
+            label
+        }), Encoding.UTF8, "application/json");
+
     static object OpenViewer(string client, string label)
     {
         var root = Environment.GetEnvironmentVariable("TACHYON_DATA") ??
@@ -70,13 +80,8 @@ static class Mcp
             Timeout = TimeSpan.FromSeconds(4)
         };
         var endpoint = new Uri(url, "/api/" + url.Segments[2] + "/open");
-        using var response = http.PostAsJsonAsync(endpoint, new
-        {
-            url = "tachyon://desk",
-            activate = false,
-            group = Environment.GetEnvironmentVariable("TACHYON_AGENT_SESSION") ?? client,
-            label
-        }).GetAwaiter().GetResult();
+        using var body = ViewerRequest(client, label);
+        using var response = http.PostAsync(endpoint, body).GetAwaiter().GetResult();
         response.EnsureSuccessStatusCode();
         var reply = JsonNode.Parse(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
         return reply?["tab_id"]?.GetValue<long>() ?? throw new InvalidDataException("Tachyon declined the desktop tab.");
