@@ -16,7 +16,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_tab explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
-    Tool{name:"read",desc:"Read visible text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset to continue. All positions are zero-based UTF-16 offsets in the original text, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context?"},
+    Tool{name:"read",desc:"Read visible text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset to continue. All positions are zero-based UTF-16 offsets in the original text, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured?"},
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit?"},
     Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab.",fields:"tab selector? element? region?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport x,y. Optionally wait for the resulting panel before returning changes.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
@@ -31,7 +31,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"listen",desc:"Return real tab sound as a WAV clip during playback, even when tab speakers are muted. Optional media selector for player-only capture. 1-30 seconds.",fields:"tab seconds? selector?"},
     Tool{name:"watch",desc:"Sample timestamped frames and optional WAV audio during playback. 1-30 seconds, up to 12 frames. Optional selector clips to a player.",fields:"tab seconds? frames? audio? selector?"},
     Tool{name:"media",desc:"Inspect media, playback time and captions. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
-    Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the expression result.",fields:"tab script"},
+    Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the expression result. structuredContent separates metadata, type and result, including null.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to start collecting console, dialogs and network summaries, omit to read, false to stop. Bounded to 150 events.",fields:"tab enabled? clear?"},
     Tool{name:"dialog",desc:"Accept or dismiss the current JavaScript dialog. Optional prompt text.",fields:"tab accept text?"},
     Tool{name:"devtools",desc:"Advanced Chromium DevTools Protocol call on this exact tab, e.g. Network.getResponseBody or Page.handleJavaScriptDialog.",fields:"tab method params?"},
@@ -57,7 +57,7 @@ fn kind(field: &str) -> &'static str {
         | "after" | "wait_ms" | "context" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
-        | "changes" | "playing" | "accept" | "enabled" | "clear" => "boolean",
+        | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" => "boolean",
         "params" | "region" | "patch" | "ready" => "object",
         "marks" | "actions" => "array",
         _ => "string",
@@ -76,6 +76,9 @@ fn describe(tool: &Tool) -> Value {
             required.push(key);
         }
         properties[key] = match key {
+            "structured" => {
+                json!({"type":"boolean","description":"Also return the text and positions as structuredContent.result with separate metadata."})
+            }
             "ready" => readiness(),
             "find" => {
                 json!({"type":"string","minLength":1,"maxLength":256,"description":"Case-insensitive literal text. Ignore zero-width spaces and soft hyphens. Each match has an offset and a verbatim excerpt starting at start."})

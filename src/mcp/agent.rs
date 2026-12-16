@@ -86,6 +86,9 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 fn text(v: Value) -> Value {
+    text_block(&v)
+}
+fn text_block(v: &Value) -> Value {
     json!({"type":"text","text":v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string())})
 }
 fn result(v: Value) -> Value {
@@ -204,9 +207,10 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     }
     let status = job.send(Op::End);
     let mut errors = Vec::new();
-    if let Err(e) = output {
+    let value = output.unwrap_or_else(|e| {
         errors.push(e);
-    }
+        None
+    });
     let mut info = match status {
         Ok(mut v) => {
             if args["verbose"] != true && errors.is_empty() && v["error"].is_null() {
@@ -229,8 +233,25 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         info["notice"] =
             json!("Tim interacted with this tab. His changes matter. Cleanup will keep it.");
     }
+    let mut reply = json!({"isError":!errors.is_empty()});
+    if let Some(value) = value {
+        let kind = match value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        // Keep the text blocks for older clients, including the takeover notice.
+        blocks.push(text_block(&value));
+        let mut structured = json!({"metadata":info,"type":kind});
+        structured["result"] = value;
+        reply["structuredContent"] = structured;
+    }
     blocks.insert(0, text(info));
-    Ok(json!({"content":blocks,"isError":!errors.is_empty()}))
+    reply["content"] = Value::Array(blocks);
+    Ok(reply)
 }
 
 impl Job<'_> {
@@ -408,12 +429,15 @@ impl Job<'_> {
         })
     }
 
-    fn run(&self, name: &str, args: &Value, out: &mut Vec<Value>) -> Result<(), String> {
+    fn run(&self, name: &str, args: &Value, out: &mut Vec<Value>) -> Result<Option<Value>, String> {
         if matches!(name, "watch" | "listen") {
-            return self.observe(name, args, out);
+            return self.observe(name, args, out).map(|_| None);
         }
         if name == "open" && args["wait"] == false {
-            return Ok(());
+            return Ok(None);
+        }
+        if name == "evaluate" || (name == "read" && args["structured"] == true) {
+            return self.step(name, args).map(Some);
         }
         if name == "perform" {
             let steps = args["actions"].as_array().ok_or("Provide actions")?;
@@ -467,7 +491,7 @@ impl Job<'_> {
                 state = self.send(Op::Status)?;
             }
             if state["dialog"].is_object() {
-                return Ok(());
+                return Ok(None);
             }
             let mut snapshot = json!({"changes":name!="open"});
             if let Some(selector) = args["ready"].get("selector") {
@@ -475,7 +499,7 @@ impl Job<'_> {
             }
             out.push(text(self.page("snapshot", &snapshot)?));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn step(&self, name: &str, args: &Value) -> ResultValue {
