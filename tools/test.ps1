@@ -125,6 +125,22 @@ if ($bad.Count -gt 0) {
 }
 $suitesCsv = $Only -join ','
 
+# A change that touches only Markdown files (rules, README) has nothing for a suite to check, so it
+# returns at once instead of taking runner time. -Only asks for a run anyway.
+if (-not $PSBoundParameters.ContainsKey('Only')) {
+    $changed = @()
+    $base = (& git -C $repoRoot merge-base HEAD origin/main 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $base) {
+        $changed += @(& git -C $repoRoot diff --name-only $base.Trim() HEAD)
+        $changed += @(& git -C $repoRoot status --porcelain --untracked-files=all | ForEach-Object { $_.Substring(3).Trim('"') -replace '^.* -> ', '' })
+        $changed = @($changed | Where-Object { $_ } | Select-Object -Unique)
+        if ($changed.Count -gt 0 -and @($changed | Where-Object { $_ -notmatch '\.md$' }).Count -eq 0) {
+            Write-Host ("Only Markdown files changed ({0}), so no suite runs." -f ($changed -join ', '))
+            exit 0
+        }
+    }
+}
+
 function New-SnapshotCommit {
     $status = & git -C $repoRoot status --porcelain
     if ($LASTEXITCODE -ne 0) { throw 'git status failed.' }
