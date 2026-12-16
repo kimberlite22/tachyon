@@ -241,6 +241,7 @@ impl App {
                 }
             }
             Op::Status => {}
+            Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),
             Op::Events(enabled, clear) => {
                 return Ok(Some(self.mcp_live_view(idx)?.events(enabled, clear)))
             }

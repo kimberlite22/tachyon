@@ -24,6 +24,7 @@ use crate::shortcuts::{self, Modifiers, Shortcut};
 use crate::tabs::TabId;
 use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 
+mod audio;
 mod profiles;
 pub use profiles::{purge_removed_profiles, Profile};
 
@@ -603,6 +604,7 @@ struct CdpState {
     parent: NativeWindow,
     pending: HashMap<i32, CdpCallback>,
     dialog: Option<serde_json::Value>,
+    audio: Arc<Mutex<audio::Tap>>,
     page_log: bool,
     events: Option<std::collections::VecDeque<serde_json::Value>>,
     closing: bool,
@@ -615,6 +617,7 @@ impl CdpState {
             parent,
             pending: HashMap::new(),
             dialog: None,
+            audio: Default::default(),
             page_log: false,
             events: None,
             closing: false,
@@ -1269,6 +1272,7 @@ wrap_client! {
         request: RequestHandler,
         download: DownloadHandler,
         keyboard: KeyboardHandler,
+        audio: AudioHandler,
     }
 
     impl Client {
@@ -1287,6 +1291,7 @@ wrap_client! {
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(self.download.clone())
         }
+        fn audio_handler(&self) -> Option<AudioHandler> { Some(self.audio.clone()) }
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(self.keyboard.clone())
         }
@@ -1342,6 +1347,7 @@ pub fn create_view(
         ),
         TachyonDownloadHandler::new(tab, Arc::new(Mutex::new(HashMap::new()))),
         TachyonKeyboardHandler::new(tab),
+        audio::TabAudio::new(cdp.borrow().audio.clone()),
     );
 
     let rect = bounds.to_cef_rect();
@@ -1602,7 +1608,25 @@ impl WebView {
         );
     }
 
-    pub fn set_muted(&self, muted: bool) {
+    pub fn audio_clip(&self, start: bool) -> Result<serde_json::Value, String> {
+        let cdp = self.cdp.borrow();
+        let mut tap = cdp.audio.lock().map_err(|_| "Audio capture unavailable")?;
+        if start {
+            return tap.start().map(|on| serde_json::json!(on));
+        }
+        let samples = tap.finish()?;
+        drop(tap);
+        let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        Ok(serde_json::Value::String(
+            base64::engine::general_purpose::STANDARD.encode(pcm),
+        ))
+    }
+
+    pub fn set_muted(&self, muted: bool, agent: bool) {
+        if let Ok(mut tap) = self.cdp.borrow().audio.lock() {
+            // A normal mute on a personal tab must not attach a loopback.
+            tap.set_muted(muted && agent);
+        }
         if let Some(host) = self.browser.host() {
             host.set_audio_muted(i32::from(muted));
         }

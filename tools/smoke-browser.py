@@ -275,6 +275,28 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         assert json.loads(r[-1]["text"])["result"] == "first only", r
         assert request("second", "evaluate", tab=tab, script="document.querySelector('input').value")[1]["text"] == "first only"
         assert request("first", "evaluate", tab=second, script="document.querySelector('input').value")[1]["text"] == ""
+        # Exercise media calls on the isolated Windows runner without playing to a speaker.
+        if sys.platform == "win32":
+            request("first", "evaluate", tab=tab, script="""(async () => {
+                const ctx = window.tone = new AudioContext();
+                const osc = ctx.createOscillator(), sink = ctx.createMediaStreamDestination();
+                osc.connect(sink); osc.start(); await ctx.resume();
+                const el = document.createElement('audio');
+                document.body.append(el); el.srcObject=sink.stream; await el.play(); return true;
+            })()""")
+            clip = request("first", "listen", tab=tab, seconds=2, selector="audio")
+            sound = base64.b64decode(clip[-1]["data"])
+            assert sound[:4] == b"RIFF" and len(sound) > 16000 and any(sound[44:]), len(sound)
+            watch = request("first", "watch", tab=tab, seconds=2, frames=2, audio=True)
+            metadata = [b["text"] for b in watch if b["type"] == "text" and "duration_ms" in b["text"]]
+            print("Watch audio source", metadata, flush=True)
+            assert any(b["type"] == "audio" and any(base64.b64decode(b["data"])[44:]) for b in watch), metadata
+            live = request("first", "evaluate", tab=tab, script="document.querySelector('audio').srcObject.getAudioTracks()[0].readyState")
+            assert live[1]["text"] == "live", live
+            images = [b for b in watch if b["type"] == "image"]
+            assert len(images) == 2 and base64.b64decode(images[0]["data"])[:2] == b"\xff\xd8"
+            assert next(t for t in first("first", "tabs")["tabs"] if t["tab"]==tab)["muted"]
+            print("Silent WAV capture and timed background frames passed", flush=True)
         assert first("first", "close_all_pages")["closed"] == [tab]
         assert first("second", "cleanup")["closed"] == [second]
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]

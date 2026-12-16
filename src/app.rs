@@ -2724,7 +2724,7 @@ impl App {
                     view.observe_dialogs();
                 }
                 if self.tabs[idx].muted {
-                    view.set_muted(true);
+                    view.set_muted(true, self.tabs[idx].agent);
                 }
                 view.set_dark(self.cfg.dark_mode);
                 let tab = &mut self.tabs[idx];
@@ -4222,7 +4222,7 @@ impl App {
         };
         tab.muted = !tab.muted;
         if let Some(view) = &tab.view {
-            view.set_muted(tab.muted);
+            view.set_muted(tab.muted, tab.agent);
         }
         self.refresh_tabs();
     }
