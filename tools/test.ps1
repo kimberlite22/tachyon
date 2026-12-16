@@ -16,6 +16,7 @@ powershell -ExecutionPolicy Bypass -File tools\test.ps1
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -Only lint
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -NoWait
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890
+powershell -ExecutionPolicy Bypass -File tools\test.ps1 -MatchHead
 #>
 [CmdletBinding()]
 param(
@@ -23,6 +24,8 @@ param(
     [switch]$NoCache,
     [switch]$NoWait,
     [string]$CheckRun = '',
+    # Look up a complete successful run for the clean current commit and identical checked-out files.
+    [switch]$MatchHead,
     [switch]$DryRun
 )
 
@@ -89,6 +92,12 @@ function Show-RunResult {
     }
 
     $summary = ''
+    $sourcePath = Join-Path $tmpDir 'source.json'
+    if (Test-Path -LiteralPath $sourcePath -PathType Leaf) {
+        $source = [IO.File]::ReadAllText($sourcePath) | ConvertFrom-Json
+        Write-Host "Tested commit $($source.commit), tree $($source.tree)"
+        if ($source.base) { Write-Host "Merge preview base $($source.base)" }
+    }
     $summaryPath = Join-Path $tmpDir 'summary.txt'
     if (Test-Path -LiteralPath $summaryPath) {
         $summary = [IO.File]::ReadAllText($summaryPath).Trim()
@@ -115,6 +124,30 @@ function Show-RunResult {
 }
 
 $repo = Get-OriginRepo
+
+if ($MatchHead) {
+    if ($CheckRun -or $NoWait -or $NoCache -or $DryRun -or $PSBoundParameters.ContainsKey('Only')) {
+        throw 'Use -MatchHead alone.'
+    }
+    $dirty = & git -C $repoRoot status --porcelain
+    if ($LASTEXITCODE -or $dirty) { throw 'Matching a run requires a clean checkout.' }
+    $head = & git -C $repoRoot rev-parse HEAD
+    $tree = & git -C $repoRoot rev-parse 'HEAD^{tree}'
+    if ($LASTEXITCODE -or !$head -or !$tree) { throw 'Cannot identify HEAD.' }
+    $match = Find-CompleteSourcePass $repo $head $tree
+    if (!$match) {
+        Write-Host "No verified full pass found for $head. Run tools\test.ps1 to dispatch tests."
+        exit 2
+    }
+    $dirty = & git -C $repoRoot status --porcelain
+    if ($LASTEXITCODE -or $dirty -or (& git -C $repoRoot rev-parse HEAD) -cne $head) {
+        throw 'The checkout changed during verification.'
+    }
+    Write-Host "Verified the full Windows, Linux and macOS checks for $head, tree $tree"
+    Write-Host "Tested commit $($match.Commit) in $($match.Url)"
+    if ($match.Base) { Write-Host "Merge preview base $($match.Base)" }
+    exit 0
+}
 
 if ($CheckRun) {
     Show-RunResult -RunId $CheckRun -Repo $repo
@@ -232,6 +265,7 @@ if (-not $runId) {
 }
 
 Write-Host "Dispatched cloud test run $runId ($suitesCsv): $runUrl"
+Write-Host 'If a duplicate job is waiting for a runner, use tools\test.ps1 -MatchHead to check for a completed full pass.'
 if ($NoWait) {
     Write-Host "Check later with: powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun $runId"
     exit 0

@@ -1,6 +1,22 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'test-results.ps1')
 
+$head = 'a' * 40
+$tree = 'b' * 40
+$source = @{commit=('c' * 40); tree=$tree}
+$full = @{status='completed'; conclusion='success'; headSha=$head; jobs=@()}
+foreach ($job in 'lint','test','desktop (ubuntu-latest)','desktop (macos-latest)','summary') {
+    $full.jobs += @{name=$job; conclusion='success'}
+}
+if (!(Test-CompleteSourcePass $full $source $head $tree)) { throw 'Matching merge preview missed' }
+if (Test-CompleteSourcePass $full $source ('d' * 40) $tree) { throw 'Accepted different head' }
+if (Test-CompleteSourcePass $full $source $head ('e' * 40)) { throw 'Accepted different tree' }
+if (Test-CompleteSourcePass $full $null $head $tree) { throw 'Accepted missing source' }
+$full.jobs[3].conclusion = 'cancelled'
+if (Test-CompleteSourcePass $full $source $head $tree) { throw 'Accepted cancelled macOS job' }
+$full.jobs = @($full.jobs[0..2])
+if (Test-CompleteSourcePass $full $source $head $tree) { throw 'Accepted partial run' }
+
 $summary = "lint PASS 1s`r`ntest PASS 2s`r`nLinux check PASS 3s`r`nDarwin check FAIL 4s"
 foreach ($name in 'lint', 'test', 'Linux') {
     if (-not (Test-PassingLog $summary $name)) { throw "Printed a passing log for $name" }
