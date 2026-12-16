@@ -16,8 +16,8 @@ pub use imp::os_build;
 
 pub use imp::{
     acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_unprotect,
-    is_default_browser, make_default_browser, open_csv_dialog, os_version, set_dark_menus,
-    system_memory,
+    is_default_browser, make_default_browser, open_csv_dialog, os_version,
+    refresh_browser_registration, set_dark_menus, system_memory,
 };
 
 #[cfg(windows)]
@@ -82,6 +82,12 @@ mod imp {
     }
 
     const URL_PROGID: &str = "TachyonURL";
+    /// ProgID of the files Tachyon opens: web pages, PDFs, and the images browsers show.
+    const FILE_PROGID: &str = "TachyonHTML";
+    /// The file types Chrome registers, so everything a browser opens can move to Tachyon.
+    const FILE_TYPES: [&str; 8] = [
+        ".htm", ".html", ".pdf", ".shtml", ".svg", ".webp", ".xht", ".xhtml",
+    ];
     const CLIENT_KEY: &str = r"Software\Clients\StartMenuInternet\Tachyon";
 
     fn set_reg_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
@@ -102,44 +108,104 @@ mod imp {
             .map_err(|e| format!(r"HKCU\{subkey}: {}", e.message()))
     }
 
-    pub fn make_default_browser(exe: &std::path::Path) -> Result<(), String> {
-        let exe = exe.display().to_string();
-        let open = format!("\"{exe}\" \"%1\"");
-        let icon = format!("\"{exe}\",0");
+    fn open_command(exe: &std::path::Path) -> String {
+        format!("\"{}\" \"%1\"", exe.display())
+    }
+
+    /// Every HKCU value that registers `exe` as a browser for web links and web files.
+    fn registration(exe: &std::path::Path) -> Vec<(String, &'static str, String)> {
+        let open = open_command(exe);
+        let icon = format!("\"{}\",0", exe.display());
         let caps = format!(r"{CLIENT_KEY}\Capabilities");
-        let progid = format!(r"Software\Classes\{URL_PROGID}");
-        for (key, name, value) in [
-            (progid.as_str(), "", "Tachyon URL"),
-            (progid.as_str(), "URL Protocol", ""),
-            (&format!(r"{progid}\DefaultIcon"), "", &icon),
-            (&format!(r"{progid}\shell\open\command"), "", &open),
-            (CLIENT_KEY, "", "Tachyon"),
-            (&format!(r"{CLIENT_KEY}\DefaultIcon"), "", &icon),
-            (
-                &format!(r"{CLIENT_KEY}\shell\open\command"),
-                "",
-                &format!("\"{exe}\""),
-            ),
-            (&caps, "ApplicationName", "Tachyon"),
-            (&caps, "ApplicationDescription", "Tachyon"),
-            (&caps, "ApplicationIcon", &icon),
-            (&format!(r"{caps}\URLAssociations"), "http", URL_PROGID),
-            (&format!(r"{caps}\URLAssociations"), "https", URL_PROGID),
-            (
-                &format!(r"{caps}\StartMenu"),
-                "StartMenuInternet",
-                "Tachyon",
-            ),
-            (r"Software\RegisteredApplications", "Tachyon", &caps),
+        let mut values = Vec::new();
+        for (progid, description) in [
+            (URL_PROGID, "Tachyon URL"),
+            (FILE_PROGID, "Tachyon Document"),
         ] {
-            set_reg_string(key, name, value)?;
+            let key = format!(r"Software\Classes\{progid}");
+            values.push((format!(r"{key}\DefaultIcon"), "", icon.clone()));
+            values.push((format!(r"{key}\shell\open\command"), "", open.clone()));
+            values.push((key, "", description.to_string()));
         }
+        values.push((
+            format!(r"Software\Classes\{URL_PROGID}"),
+            "URL Protocol",
+            String::new(),
+        ));
+        values.extend([
+            (CLIENT_KEY.to_string(), "", "Tachyon".to_string()),
+            (format!(r"{CLIENT_KEY}\DefaultIcon"), "", icon.clone()),
+            (
+                format!(r"{CLIENT_KEY}\shell\open\command"),
+                "",
+                format!("\"{}\"", exe.display()),
+            ),
+            (caps.clone(), "ApplicationName", "Tachyon".into()),
+            (caps.clone(), "ApplicationDescription", "Tachyon".into()),
+            (caps.clone(), "ApplicationIcon", icon),
+            (
+                format!(r"{caps}\StartMenu"),
+                "StartMenuInternet",
+                "Tachyon".into(),
+            ),
+        ]);
+        for scheme in ["http", "https"] {
+            values.push((
+                format!(r"{caps}\URLAssociations"),
+                scheme,
+                URL_PROGID.into(),
+            ));
+        }
+        for ext in FILE_TYPES {
+            values.push((format!(r"{caps}\FileAssociations"), ext, FILE_PROGID.into()));
+            // Offered under "Open with" too, whichever app is the default.
+            values.push((
+                format!(r"Software\Classes\{ext}\OpenWithProgids"),
+                FILE_PROGID,
+                String::new(),
+            ));
+        }
+        values.push((r"Software\RegisteredApplications".into(), "Tachyon", caps));
+        values
+    }
+
+    /// Writes the registration values that differ; true when any did.
+    fn write_registration(exe: &std::path::Path) -> Result<bool, String> {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+        let mut changed = false;
+        for (key, name, value) in registration(exe) {
+            if reg_string(HKEY_CURRENT_USER, &key, name).as_deref() != Some(value.as_str()) {
+                set_reg_string(&key, name, &value)?;
+                changed = true;
+            }
+        }
+        if changed {
+            unsafe {
+                use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Brings an earlier "Make default" up to date with this build, such as file types it adds.
+    /// Only when Windows already starts this very exe for web links, so a copy run from elsewhere
+    /// (a test build) never takes the registration over.
+    pub fn refresh_browser_registration(exe: &std::path::Path) -> Result<bool, String> {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+        let command = format!(r"Software\Classes\{URL_PROGID}\shell\open\command");
+        let registered = reg_string(HKEY_CURRENT_USER, &command, "").unwrap_or_default();
+        if !registered.eq_ignore_ascii_case(&open_command(exe)) {
+            return Ok(false);
+        }
+        write_registration(exe)
+    }
+
+    pub fn make_default_browser(exe: &std::path::Path) -> Result<(), String> {
+        write_registration(exe)?;
         unsafe {
-            use windows::Win32::UI::Shell::{
-                SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
-            };
+            use windows::Win32::UI::Shell::ShellExecuteW;
             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
             ShellExecuteW(
                 None,
                 &HSTRING::from("open"),
@@ -153,10 +219,19 @@ mod imp {
     }
 
     fn reg_value(root: windows::Win32::System::Registry::HKEY, subkey: &str, name: &str) -> String {
+        reg_string(root, subkey, name).unwrap_or_default()
+    }
+
+    /// A string or DWORD value as text, or `None` when it is missing.
+    fn reg_string(
+        root: windows::Win32::System::Registry::HKEY,
+        subkey: &str,
+        name: &str,
+    ) -> Option<String> {
         use windows::Win32::System::Registry::{
             RegGetValueW, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
         };
-        let mut buf = [0u16; 128];
+        let mut buf = [0u16; 1024];
         let mut len = std::mem::size_of_val(&buf) as u32;
         let mut kind = REG_VALUE_TYPE::default();
         let err = unsafe {
@@ -171,18 +246,44 @@ mod imp {
             )
         };
         if err.is_err() {
-            String::new()
+            None
         } else if kind == REG_DWORD {
-            (buf[0] as u32 | (buf[1] as u32) << 16).to_string()
+            Some((buf[0] as u32 | (buf[1] as u32) << 16).to_string())
         } else {
-            String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1).min(buf.len())])
+            Some(String::from_utf16_lossy(
+                &buf[..(len as usize / 2).saturating_sub(1).min(buf.len())],
+            ))
         }
     }
 
+    /// Whether Windows opens web links and web pages with Tachyon. Asks Windows itself: newer
+    /// Windows 11 builds keep the choice in `UserChoiceLatest`, so the older `UserChoice` key can
+    /// still name the previous browser.
     pub fn is_default_browser() -> bool {
-        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-        let key = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice";
-        reg_value(HKEY_CURRENT_USER, key, "ProgId") == URL_PROGID
+        use windows::Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCF_NONE};
+        assoc_progid("https", ASSOCF_IS_PROTOCOL).as_deref() == Some(URL_PROGID)
+            && assoc_progid(".html", ASSOCF_NONE).as_deref() == Some(FILE_PROGID)
+    }
+
+    /// The ProgID Windows uses for a link scheme or file extension.
+    fn assoc_progid(assoc: &str, flags: windows::Win32::UI::Shell::ASSOCF) -> Option<String> {
+        use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCSTR_PROGID};
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let hr = unsafe {
+            AssocQueryStringW(
+                flags,
+                ASSOCSTR_PROGID,
+                &HSTRING::from(assoc),
+                PCWSTR::null(),
+                Some(windows::core::PWSTR(buf.as_mut_ptr())),
+                &mut len,
+            )
+        };
+        // `len` counts the closing null.
+        hr.is_ok().then(|| {
+            String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1).min(buf.len())])
+        })
     }
 
     /// Windows' build number: 22000 and up is Windows 11.
@@ -462,6 +563,47 @@ mod imp {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn registration_offers_web_links_and_web_files() {
+            let exe = std::path::Path::new(r"C:\Users\A B\AppData\Local\Tachyon\bin\tachyon.exe");
+            let values = registration(exe);
+            let get = |key: &str, name: &str| {
+                values
+                    .iter()
+                    .find(|(k, n, _)| k == key && *n == name)
+                    .map(|(_, _, v)| v.as_str())
+            };
+            let caps = r"Software\Clients\StartMenuInternet\Tachyon\Capabilities";
+            for scheme in ["http", "https"] {
+                let key = format!(r"{caps}\URLAssociations");
+                assert_eq!(get(&key, scheme), Some("TachyonURL"));
+            }
+            for ext in [".htm", ".html", ".pdf", ".svg"] {
+                let key = format!(r"{caps}\FileAssociations");
+                assert_eq!(get(&key, ext), Some("TachyonHTML"));
+                let open_with = format!(r"Software\Classes\{ext}\OpenWithProgids");
+                assert_eq!(get(&open_with, "TachyonHTML"), Some(""));
+            }
+            let command = r#""C:\Users\A B\AppData\Local\Tachyon\bin\tachyon.exe" "%1""#;
+            for progid in ["TachyonURL", "TachyonHTML"] {
+                let key = format!(r"Software\Classes\{progid}\shell\open\command");
+                assert_eq!(get(&key, ""), Some(command));
+            }
+            assert_eq!(
+                get(r"Software\Classes\TachyonURL", "URL Protocol"),
+                Some("")
+            );
+            assert_eq!(
+                get(r"Software\RegisteredApplications", "Tachyon"),
+                Some(caps)
+            );
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -509,6 +651,10 @@ mod imp {
 
     pub fn make_default_browser(_exe: &std::path::Path) -> Result<(), String> {
         Err("Set Tachyon as your default browser in your OS system settings.".into())
+    }
+
+    pub fn refresh_browser_registration(_exe: &std::path::Path) -> Result<bool, String> {
+        Ok(false)
     }
 
     pub fn is_default_browser() -> bool {

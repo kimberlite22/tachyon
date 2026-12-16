@@ -346,6 +346,15 @@ pub fn run() {
         }
     }
 
+    // An earlier "Make default" picks up what this build registers (such as web file types).
+    if let Ok(exe) = std::env::current_exe() {
+        match platform::refresh_browser_registration(&exe) {
+            Ok(true) => log!("updated the default browser registration"),
+            Ok(false) => {}
+            Err(e) => log!("cannot update the default browser registration: {e}"),
+        }
+    }
+
     #[cfg(windows)]
     unsafe {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
