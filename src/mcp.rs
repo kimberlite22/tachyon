@@ -13,13 +13,14 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-/// What an LLM asked the browser to do. Executed on the UI thread.
+/// What an LLM asked the browser to do. Executed on the UI thread. `CloseAgentTabs` closes every
+/// agent tab, or with a `group` only that agent session's.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
     ListTabs,
-    NewTab { url: Option<String>, activate: bool },
+    NewTab(NewTab),
     CloseTab { tab: u64 },
-    CloseAgentTabs,
+    CloseAgentTabs { group: Option<String> },
     ActivateTab { tab: u64 },
     Navigate { tab: Option<u64>, url: String },
     Back { tab: Option<u64> },
@@ -30,6 +31,16 @@ pub enum Call {
     ExecuteJs { tab: Option<u64>, script: String },
     Screenshot { tab: Option<u64> },
     CdpInfo,
+}
+
+/// An agent tab to open. It joins the tab group of its agent session (`group`, or else its
+/// `label`), which `label` names on the strip.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewTab {
+    pub url: Option<String>,
+    pub activate: bool,
+    pub group: Option<String>,
+    pub label: Option<String>,
 }
 
 /// Runs a [`Call`] and returns its result, or a message explaining why it could not run.
@@ -83,9 +94,14 @@ fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
     }
     if clean_path == format!("/api/{token}/open") && request.method == "POST" {
         let v = serde_json::from_str::<Value>(&request.body).unwrap_or_else(|_| json!({}));
-        let url = v.get("url").and_then(Value::as_str).map(str::to_string);
-        let activate = v.get("activate").and_then(Value::as_bool).unwrap_or(false);
-        let body = match dispatch(Call::NewTab { url, activate }) {
+        let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+        let call = Call::NewTab(NewTab {
+            url: text("url"),
+            activate: v.get("activate").and_then(Value::as_bool).unwrap_or(false),
+            group: text("group").filter(|g| !g.is_empty()),
+            label: text("label"),
+        });
+        let body = match dispatch(call) {
             Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
             Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
                 .unwrap_or_else(|_| b"{}".to_vec()),
@@ -94,7 +110,13 @@ fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
         return;
     }
     if clean_path == format!("/api/{token}/close-agent") && request.method == "POST" {
-        let body = match dispatch(Call::CloseAgentTabs) {
+        let v = serde_json::from_str::<Value>(&request.body).unwrap_or_else(|_| json!({}));
+        let group = v
+            .get("group")
+            .and_then(Value::as_str)
+            .filter(|g| !g.is_empty())
+            .map(str::to_string);
+        let body = match dispatch(Call::CloseAgentTabs { group }) {
             Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
             Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
                 .unwrap_or_else(|_| b"{}".to_vec()),
@@ -250,18 +272,20 @@ fn call_tool(params: &Value, dispatch: &Dispatcher) -> Result<Value, (i64, Strin
 
     let call = match name {
         "list_tabs" => Call::ListTabs,
-        "new_tab" => Call::NewTab {
+        "new_tab" => Call::NewTab(NewTab {
             url: text_arg("url"),
             activate: args
                 .get("activate")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        },
+            group: None,
+            label: text_arg("label"),
+        }),
         "close_tab" => match tab {
             Some(tab) => Call::CloseTab { tab },
             None => return Ok(tool_error("close_tab needs tab_id")),
         },
-        "close_agent_tabs" => Call::CloseAgentTabs,
+        "close_agent_tabs" => Call::CloseAgentTabs { group: None },
         "activate_tab" => match tab {
             Some(tab) => Call::ActivateTab { tab },
             None => return Ok(tool_error("activate_tab needs tab_id")),
@@ -325,13 +349,15 @@ pub fn tool_definitions() -> Vec<Value> {
         no_args("list_tabs", "List the open tabs with their id, title, URL and which one is active.", false),
         json!({
             "name": "new_tab",
-            "description": "Open a new visible Agent-marked tab, optionally at a URL (background by default so it never steals focus).",
+            "description": "Open a new visible agent tab, optionally at a URL (background by default so it never steals focus). Your tabs gather in one tab group named by your label.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "URL to open; a blank tab when omitted" },
                     "activate": { "type": "boolean", "description": "Switch to the new tab (default false)" },
+                    "label": { "type": "string", "description": "One or two words saying what you are working on, such as \"Site deploy\"; shown on your tab group so the user can tell whose tabs these are. Use the same label for all your tabs." },
                 },
+                "required": ["label"],
             },
         }),
         json!({
@@ -487,10 +513,10 @@ mod tests {
         );
         assert_eq!(
             seen[1],
-            Call::NewTab {
+            Call::NewTab(NewTab {
                 url: Some("https://b.com".into()),
-                activate: false
-            }
+                ..NewTab::default()
+            })
         );
     }
 

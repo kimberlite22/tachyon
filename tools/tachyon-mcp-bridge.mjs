@@ -1,11 +1,13 @@
 // MCP stdio launcher for Tachyon: bridges chrome-devtools-mcp to Tachyon's native CEF CDP
 // port while routing new_page and close_all_pages through Tachyon's local HTTP API so every
-// agent-opened tab appears visibly in the background with Tachyon's native purple AGENT badge.
+// agent-opened tab appears visibly in the background. Each bridge is one agent session: its tabs
+// share one purple tab group in Tachyon, named by the label the agent gives new_page.
 //
 // chrome-devtools-mcp sees every tab in Tachyon: Tim's and those of other agents. This bridge
 // shows each agent only the pages it opened (and pages those opened): page lists in every reply
 // are cut down to them, and page tools refuse to work on any other page.
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,7 +27,7 @@ const MCP_BIN =
 
 const CLOSE_TOOL = {
   name: 'close_all_pages',
-  description: 'Closes every AGENT tab you opened in Tachyon. Tim\'s tabs and other agents\' tabs stay open.',
+  description: 'Closes every tab you opened in Tachyon (your tab group). Tim\'s tabs and other agents\' tabs stay open.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   annotations: { readOnlyHint: false, destructiveHint: true },
 };
@@ -182,6 +184,25 @@ function refusal(name, args) {
   return ownPages.has(selectedPage) ? null : NONE_SELECTED;
 }
 
+// This session's tab group, and the label Tim sees on it.
+const GROUP = randomUUID();
+let groupLabel = '';
+const LABEL = {
+  type: 'string',
+  description:
+    'One or two words saying what you are working on, such as "Site deploy" or "Price check". ' +
+    'Tachyon shows it on your tab group so Tim can tell which agent the tabs belong to. Use the same label for all your pages.',
+};
+
+// Asks for the label on new_page, which this bridge answers itself.
+function withLabel(tool) {
+  if (tool?.name !== 'new_page') return;
+  const schema = tool.inputSchema || { type: 'object' };
+  schema.properties = { ...(schema.properties || {}), label: LABEL };
+  schema.required = [...new Set([...(schema.required || []), 'label'])];
+  tool.inputSchema = schema;
+}
+
 function warn(msg) {
   process.stderr.write(`[tachyon-mcp] ${msg}\n`);
 }
@@ -265,7 +286,7 @@ async function openAgentTab(url, background) {
   const r = await fetch(`${origin}/api/${token}/open`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ url: url || 'about:blank', activate: background === false }),
+    body: JSON.stringify({ url: url || 'about:blank', activate: background === false, group: GROUP, label: groupLabel }),
     signal: AbortSignal.timeout(15_000),
   });
   const body = await r.json();
@@ -297,7 +318,7 @@ async function closeAgentTabs() {
   const ep = readTachyonEndpoint();
   if (!ownTabs.size || !ep || !(await tachyonHealth(ep.origin))) {
     ownTabs.clear();
-    return { content: [{ type: 'text', text: 'You had no open AGENT tabs.' }] };
+    return { content: [{ type: 'text', text: 'You had no open tabs in Tachyon.' }] };
   }
   let closed = 0;
   for (const tab_id of [...ownTabs]) {
@@ -316,7 +337,7 @@ async function closeAgentTabs() {
     ownTabs.delete(tab_id);
   }
   return {
-    content: [{ type: 'text', text: closed ? `Closed ${closed} Tachyon AGENT tab${closed === 1 ? '' : 's'}.` : 'Your AGENT tabs were already closed.' }],
+    content: [{ type: 'text', text: closed ? `Closed ${closed} Tachyon tab${closed === 1 ? '' : 's'}.` : 'Your tabs were already closed.' }],
   };
 }
 
@@ -371,7 +392,7 @@ async function ensureChild() {
 }
 
 /**
- * Opens an AGENT tab through Tachyon, finds its page among the pages chrome-devtools-mcp lists
+ * Opens a tab in this agent's group through Tachyon, finds its page among the pages chrome-devtools-mcp lists
  * (the new one on the same site), and selects it so the next page tool works on it.
  */
 async function openOwnPage(url, background) {
@@ -387,7 +408,7 @@ async function openOwnPage(url, background) {
     if (mine.length || lastTry) break;
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
-  const tab = `Opened Tachyon AGENT tab (tab_id=${opened.tab_id}) for ${url}`;
+  const tab = `Opened Tachyon tab (tab_id=${opened.tab_id}) for ${url} in your "${opened.group || groupLabel || 'Agent'}" tab group`;
   if (!mine.length) {
     unclaimed.push(claim);
     return { content: [{ type: 'text', text: `${tab}, but its page has not shown up yet. Call list_pages in a moment.` }] };
@@ -479,8 +500,9 @@ function startChild(port) {
     }
     if (msg.id !== undefined && listIds.has(msg.id)) {
       listIds.delete(msg.id);
-      if (Array.isArray(msg.result?.tools) && !msg.result.tools.some((t) => t.name === CLOSE_TOOL.name)) {
-        msg.result.tools.push(CLOSE_TOOL);
+      if (Array.isArray(msg.result?.tools)) {
+        msg.result.tools.forEach(withLabel);
+        if (!msg.result.tools.some((t) => t.name === CLOSE_TOOL.name)) msg.result.tools.push(CLOSE_TOOL);
       }
     }
     toClient(msg);
@@ -529,6 +551,7 @@ async function fromClient(line) {
     const args = msg.params?.arguments || {};
     const fail = (text) => toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: true } });
     if (name === 'new_page') {
+      if (typeof args.label === 'string' && args.label.trim()) groupLabel = args.label.trim();
       try {
         toClient({ jsonrpc: '2.0', id: msg.id, result: await openOwnPage(args.url || 'about:blank', args.background !== false) });
       } catch (e) {

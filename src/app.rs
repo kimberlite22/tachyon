@@ -9,7 +9,7 @@
 //! event first brings in the window it concerns (`App::enter`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -43,6 +43,7 @@ use crate::{crx, devtools, mcp, update};
 
 slint::include_modules!();
 
+mod agent_groups;
 #[cfg(test)]
 mod chrome_tests;
 #[cfg(test)]
@@ -51,8 +52,10 @@ mod menu;
 mod roblox;
 pub(crate) mod tab_drag;
 
+use agent_groups::{AgentGroup, Lane};
 use menu::{
-    Anchor, BookmarkAction, FolderAction, Line, MainAction, Menu, MenuKind, Outcome, TabAction,
+    Anchor, BookmarkAction, FolderAction, GroupAction, Line, MainAction, Menu, MenuKind, Outcome,
+    TabAction,
 };
 
 /// Internal pages are tabs whose URL names the page, so they open, switch and close like any other
@@ -221,6 +224,9 @@ pub enum UiEvent {
     TabContextMenu(usize),
     /// The tab's speaker icon was clicked.
     ToggleMute(usize),
+    /// An agent group's chip was clicked or right-clicked: the index of the group's first tab.
+    ToggleGroup(usize),
+    GroupContextMenu(usize),
     /// The ⋮ button was clicked; its bottom-right corner in logical window coordinates.
     MainMenu(f32, f32),
     /// What an open menu's window heard.
@@ -595,6 +601,8 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_close_tab(move |i| ui_post(UiEvent::CloseTab(i.max(0) as usize)));
     ui.on_tab_context_menu(move |i| ui_post(UiEvent::TabContextMenu(i.max(0) as usize)));
     ui.on_toggle_tab_mute(move |i| ui_post(UiEvent::ToggleMute(i.max(0) as usize)));
+    ui.on_toggle_group(move |i| ui_post(UiEvent::ToggleGroup(i.max(0) as usize)));
+    ui.on_group_context_menu(move |i| ui_post(UiEvent::GroupContextMenu(i.max(0) as usize)));
     ui.on_main_menu(move |x, y| ui_post(UiEvent::MainMenu(x, y)));
     ui.on_address_menu(move || ui_post(UiEvent::AddressMenu));
     ui.on_navigate(move |text| ui_post(UiEvent::Navigate(text.into())));
@@ -752,8 +760,11 @@ struct Tab {
     private: bool,
     /// Zero uses the ordinary profile. Other IDs select persistent, isolated WebView2 profiles.
     roblox_profile: u64,
-    /// Opened by an AI agent (MCP / CDP): labeled AGENT in the tab bar and kept out of session save.
+    /// Opened by an AI agent (MCP / CDP): tinted in the tab bar and kept out of session save.
     agent: bool,
+    /// The agent session that opened it, which its tab group is keyed by; empty for an agent that
+    /// gave none.
+    group: String,
     /// Memory of the renderers running this tab, from the last measurement; 0 when unknown.
     bytes: u64,
     /// The page last reported, when it went to the background, that it holds text the user
@@ -788,6 +799,7 @@ impl Tab {
             private: false,
             roblox_profile: 0,
             agent: false,
+            group: String::new(),
             bytes: 0,
             unsaved: false,
             audible: false,
@@ -1023,6 +1035,10 @@ struct App {
     /// Tabs whose DevTools the user left open. Like Chrome they come back with the tab, but only
     /// the tab in front has a DevTools WebView: one per tab would cost a renderer each.
     devtools_tabs: HashSet<TabId>,
+    /// Agent tab groups by their agent session's key, shared by every window.
+    agent_groups: HashMap<String, AgentGroup>,
+    /// Group chips' slot widths by label, each measured once.
+    chip_widths: RefCell<HashMap<String, f32>>,
     /// The bookmark editor window, made on first use and kept, hidden, for the next one.
     bookmark_editor: Option<BookmarkEditor>,
     /// The browser window the editor was made over, which owns it.
@@ -1155,6 +1171,8 @@ impl App {
             pending_devtools_url: None,
             devtools_tab: 0,
             devtools_tabs: HashSet::new(),
+            agent_groups: HashMap::new(),
+            chip_widths: RefCell::new(HashMap::new()),
             bookmark_editor: None,
             editor_owner: None,
             editor_window: FIRST_WINDOW,
@@ -1206,7 +1224,7 @@ impl App {
         if app.tabs.is_empty() {
             app.push_tab(String::new(), String::new());
         }
-        app.reorder_pinned_first();
+        app.settle_tabs();
         let active = session.active.min(app.tabs.len() - 1);
         app.ui.set_settings(app.settings_data());
         app.apply_theme();
@@ -1223,7 +1241,7 @@ impl App {
                 app.tabs[idx].pinned = t.pinned;
                 app.tabs[idx].roblox_profile = t.roblox_profile;
             }
-            app.reorder_pinned_first();
+            app.settle_tabs();
             let active = saved.active.min(app.tabs.len() - 1);
             app.activate(active);
         }
@@ -1619,13 +1637,15 @@ impl App {
 
     /// Inserts a tab after transferring its page (or before the new native window is ready).
     fn adopt_tab(&mut self, at: usize, tab: Tab) -> usize {
+        let id = tab.id;
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, tab);
         if at <= self.active && self.tabs.len() > 1 {
             self.active += 1;
         }
         self.session_dirty = true;
-        at
+        self.settle_tabs();
+        self.index_of(id).unwrap_or(at)
     }
 
     /// The button may already be up by the time the new native window is ready.
@@ -2004,6 +2024,8 @@ impl App {
             UiEvent::CloseTab(i) => self.close_tab(i),
             UiEvent::TabContextMenu(i) => self.tab_context_menu(i),
             UiEvent::ToggleMute(i) => self.toggle_mute(i),
+            UiEvent::ToggleGroup(i) => self.toggle_group(i),
+            UiEvent::GroupContextMenu(i) => self.group_context_menu(i),
             UiEvent::MainMenu(x, y) => self.main_menu(x, y),
             UiEvent::Menu(input) => match self.menu.input(input) {
                 Outcome::Picked { id, new_tab } => self.menu_picked(id, new_tab),
@@ -2353,9 +2375,13 @@ impl App {
         let id = self.next_id;
         self.next_id += 1;
         let mut tab = Tab::new(id, url, title);
+        // A popup must never escape a private or agent session.
         if let Some(parent) = opener.and_then(|id| self.index_of(id)) {
-            tab.roblox_profile = self.tabs[parent].roblox_profile;
-            tab.private = self.tabs[parent].private;
+            let parent = &self.tabs[parent];
+            tab.roblox_profile = parent.roblox_profile;
+            tab.private = parent.private;
+            tab.agent = parent.agent;
+            tab.group = parent.group.clone();
         }
         tab.opener = opener;
         tab.last_active_ms = self.now_ms();
@@ -2366,7 +2392,10 @@ impl App {
             self.active += 1;
         }
         self.session_dirty = true;
-        at
+        // Put in another run (among pinned tabs, or in an agent group), it moves to the nearest
+        // end of its own.
+        self.settle_tabs();
+        self.index_of(id).unwrap_or(at)
     }
 
     fn index_of(&self, id: TabId) -> Option<usize> {
@@ -3210,16 +3239,14 @@ impl App {
 
     fn on_new_window(&mut self, opener_idx: usize, req: NewWindowRequest) {
         let opener = &self.tabs[opener_idx];
-        let (id, private, agent) = (opener.id, opener.private, opener.agent);
+        let (id, agent) = (opener.id, opener.agent);
         let url = if req.uri.is_empty() {
             "about:blank".into()
         } else {
             req.uri
         };
+        // insert_tab keeps it in the opener's private or agent session.
         let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(id));
-        // A popup must never escape a private or agent session.
-        self.tabs[idx].private = private;
-        self.tabs[idx].agent = agent;
         if req.background {
             if agent {
                 self.ensure_view(idx);
@@ -3785,10 +3812,12 @@ impl App {
     }
 
     fn refresh_tabs(&self) {
+        let (slots, totals) = self.group_slots();
         let data: Vec<TabData> = self
             .tabs
             .iter()
-            .map(|t| TabData {
+            .zip(slots)
+            .map(|(t, slot)| TabData {
                 title: t.title.clone().into(),
                 url: t.url.clone().into(),
                 loading: t.loading && (t.view.is_some() || t.creating),
@@ -3798,6 +3827,19 @@ impl App {
                 favicon: t.favicon.clone(),
                 private: t.private,
                 agent: t.agent,
+                grouped: slot.grouped,
+                group_start: slot.group_start,
+                group_label: if slot.group_start {
+                    self.group_label(&t.group).into()
+                } else {
+                    SharedString::new()
+                },
+                group_first: slot.group_first as i32,
+                group_last: slot.group_last as i32,
+                folded: slot.folded,
+                icons_before: slot.icons_before as i32,
+                lead: slot.lead,
+                chip_w: slot.chip_w,
                 audible: t.audible,
                 muted: t.muted,
                 page: page_of(&t.url),
@@ -3818,6 +3860,9 @@ impl App {
         self.ui.set_active_tab(self.active as i32);
         self.ui
             .set_pinned_count(self.tabs.iter().filter(|t| t.pinned).count() as i32);
+        self.ui.set_grouped_count(totals.grouped as i32);
+        self.ui.set_folded_count(totals.folded as i32);
+        self.ui.set_chips_width(totals.chips);
     }
 
     fn refresh_toolbar(&self) {
@@ -4009,15 +4054,6 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Tab management: pinning, duplicate, context menu, reordering
 
-    /// Keeps pinned tabs as the first entries (stable within each group), tracking the active tab.
-    fn reorder_pinned_first(&mut self) {
-        let active_id = self.tabs.get(self.active).map(|t| t.id);
-        self.tabs.sort_by_key(|t| !t.pinned); // false (pinned) sorts before true
-        if let Some(id) = active_id {
-            self.active = self.index_of(id).unwrap_or(0);
-        }
-    }
-
     fn set_tab_favicon_from_cache(&mut self, idx: usize) {
         if let Some(tab) = self.tabs.get(idx) {
             let url = tab.url.clone();
@@ -4038,10 +4074,10 @@ impl App {
             (mb, false) => format!("Discard tab ({mb} MB)"),
             (mb, true) => format!("Discard tab ({mb} MB, unsaved input)"),
         };
-        // Moves stay on their side of the pinned tabs, as move_tab() keeps them.
+        // Moves stay in the tab's run, as move_tab() keeps them.
         let neighbour = |at: Option<usize>| {
             at.and_then(|at| self.tabs.get(at))
-                .is_some_and(|t| t.pinned == tab.pinned)
+                .is_some_and(|t| t.lane() == tab.lane())
         };
         let entries = menu::tab_menu_entries(&menu::TabMenu {
             pinned: tab.pinned,
@@ -4089,21 +4125,27 @@ impl App {
             TabAction::CloseToRight => self.close_tabs_to_right(idx),
             TabAction::ReopenClosed => self.run_shortcut(Shortcut::ReopenClosedTab),
             TabAction::CloseAgentTabs => {
-                let closed = self.close_agent_tabs();
+                let closed = self.close_agent_tabs(None);
                 self.set_status(&format!("Closed {closed} agent tab(s)"));
             }
         }
     }
 
-    /// Closes the agent tabs of every window; a window left with nothing closes too.
-    fn close_agent_tabs(&mut self) -> usize {
+    /// Closes the agent tabs of every window, or only the tabs of one agent's group; a window left
+    /// with nothing closes too.
+    fn close_agent_tabs(&mut self, group: Option<&str>) -> usize {
         let home = self.win;
         let mut closed = 0;
         for win in self.window_ids() {
             if !self.enter(win) {
                 continue;
             }
-            let ids: Vec<TabId> = self.tabs.iter().filter(|t| t.agent).map(|t| t.id).collect();
+            let ids: Vec<TabId> = self
+                .tabs
+                .iter()
+                .filter(|t| t.agent && group.is_none_or(|key| t.lane() == Lane::Group(key)))
+                .map(|t| t.id)
+                .collect();
             if ids.is_empty() {
                 continue;
             }
@@ -4409,7 +4451,7 @@ impl App {
             return;
         };
         tab.pinned = !tab.pinned;
-        self.reorder_pinned_first();
+        self.settle_tabs();
         self.session_dirty = true;
         let active = self.active;
         self.activate(active);
@@ -4436,8 +4478,8 @@ impl App {
         if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
             return;
         }
-        // Don't let a move cross the pinned/unpinned boundary.
-        if self.tabs[from].pinned != self.tabs[to].pinned {
+        // A tab stays in its run: pinned tabs, the user's tabs, or its agent group.
+        if self.tabs[from].lane() != self.tabs[to].lane() {
             return;
         }
         let tab = self.tabs.remove(from);
@@ -4778,6 +4820,7 @@ impl App {
                         .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active)))
                         .collect();
                 windows.sort_by_key(|w| w.0);
+                let this = &*self;
                 let tabs: Vec<serde_json::Value> = windows
                     .into_iter()
                     .flat_map(|(win, tabs, active)| {
@@ -4790,6 +4833,7 @@ impl App {
                                 "window": win,
                                 "pinned": t.pinned,
                                 "agent": t.agent,
+                                "group": t.agent.then(|| this.group_label(&t.group)),
                                 "loaded": t.view.is_some(),
                                 "suspended": t.suspended,
                                 "task_bytes": t.bytes,
@@ -4804,7 +4848,12 @@ impl App {
                     ),
                 );
             }
-            Call::NewTab { url, activate } => {
+            Call::NewTab(mcp::NewTab {
+                url,
+                activate,
+                group,
+                label,
+            }) => {
                 let url = url
                     .and_then(|u| {
                         url_input::to_url_with_bangs(&u, &self.cfg.search_url, &self.cfg.bangs)
@@ -4812,7 +4861,11 @@ impl App {
                     .unwrap_or_else(|| "about:blank".to_string());
                 let at = self.tabs.len();
                 let idx = self.insert_tab(at, url, String::new(), None);
-                self.tabs[idx].agent = true;
+                // The agent session's own key, or else its label: one group per agent.
+                let key = group
+                    .or_else(|| label.as_deref().map(agent_groups::clean_label))
+                    .unwrap_or_default();
+                let idx = self.join_group(idx, &key, label.as_deref());
                 let id = self.tabs[idx].id;
                 if activate {
                     self.activate(idx);
@@ -4822,7 +4875,9 @@ impl App {
                 }
                 reply(
                     &answer,
-                    Ok(serde_json::json!({ "tab_id": id, "agent": true })),
+                    Ok(
+                        serde_json::json!({ "tab_id": id, "agent": true, "group": self.group_label(&key) }),
+                    ),
                 );
             }
             Call::CloseTab { tab } => match self.mcp_tab_index(Some(tab)) {
@@ -4832,8 +4887,8 @@ impl App {
                 }
                 Err(e) => reply(&answer, Err(e)),
             },
-            Call::CloseAgentTabs => {
-                let closed = self.close_agent_tabs();
+            Call::CloseAgentTabs { group } => {
+                let closed = self.close_agent_tabs(group.as_deref());
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));
             }
             Call::CdpInfo => {
@@ -5116,6 +5171,11 @@ impl App {
             MenuKind::Tab(tab) => {
                 if let Some(action) = TabAction::from_id(id) {
                     self.tab_menu_picked(tab, action);
+                }
+            }
+            MenuKind::Group(key) => {
+                if let Some(action) = GroupAction::from_id(id) {
+                    self.group_menu_picked(&key, action);
                 }
             }
             MenuKind::Bookmark { index, url } => {

@@ -419,6 +419,143 @@ fn tab_landing_slot_and_tear_off() {
 }
 
 #[test]
+fn agent_groups_fold_to_icons_behind_their_chip() {
+    use agent_groups::Lane::{Free, Group, Pinned};
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let icon = site_icon(255, 0, 51);
+    let label = "YouTube stats";
+    // A pinned tab, two of the user's tabs, and one agent's group of three, laid out as
+    // App::refresh_tabs lays them out.
+    let show = |open: bool, active: i32| {
+        let lanes = [Pinned, Free, Free, Group("a"), Group("a"), Group("a")];
+        ui.set_chip_probe(label.into());
+        let chip = ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA;
+        let (slots, totals) = agent_groups::slots(&lanes, |_| open, |_| chip);
+        let rows: Vec<TabData> = lanes
+            .iter()
+            .zip(slots)
+            .enumerate()
+            .map(|(i, (lane, s))| TabData {
+                title: format!("Tab {i}").into(),
+                page: Page::Web,
+                favicon: icon.clone(),
+                pinned: *lane == Pinned,
+                agent: s.grouped,
+                grouped: s.grouped,
+                group_start: s.group_start,
+                group_label: if s.group_start {
+                    label.into()
+                } else {
+                    SharedString::new()
+                },
+                group_first: s.group_first as i32,
+                group_last: s.group_last as i32,
+                folded: s.folded,
+                icons_before: s.icons_before as i32,
+                lead: s.lead,
+                chip_w: s.chip_w,
+                ..Default::default()
+            })
+            .collect();
+        ui.set_tabs(ModelRc::new(VecModel::from(rows)));
+        ui.set_pinned_count(1);
+        ui.set_active_tab(active);
+        ui.set_grouped_count(totals.grouped as i32);
+        ui.set_folded_count(totals.folded as i32);
+        ui.set_chips_width(totals.chips);
+        chip
+    };
+    let chip = show(false, 0);
+    assert!(
+        chip > agent_groups::CHIP_EXTRA + 40.0,
+        "the label is measured"
+    );
+    ui.show().unwrap();
+    let render = || draw(&window, 1.0, (960., 540.));
+    let folded = render();
+    folded.save(dump.as_deref(), "agent-groups-folded");
+
+    // The chip is the first purple on the row through its middle; the band starts 4px before it,
+    // and the user's tabs end 3px before that.
+    let purple = |p: Rgb8Pixel| p.r > 100 && p.r < 150 && p.g < 80 && p.b > 200;
+    let chip_x = (0..960)
+        .find(|&x| purple(folded.at(x, 19)))
+        .expect("the chip shows") as f32;
+    let free_end = chip_x - 7.0;
+    let normal_w = (free_end - 49.0) / 2.0;
+    let frame = folded.at(30, 1);
+    let band = Rgb8Pixel {
+        r: 0x14,
+        g: 0x0d,
+        b: 0x1f,
+    };
+    assert_eq!(folded.at(chip_x as usize + 2, 33), band);
+    // The user's tabs keep the line between them, but none comes before the group.
+    let near = |x: f32| (x as usize - 2)..=(x as usize + 2);
+    assert!(near(48.0 + normal_w).any(|x| folded.at(x, 19) != frame));
+    assert!(near(free_end - 1.0).all(|x| folded.at(x, 19) == frame));
+    // Folded, the group's tabs take icon slots, and a tab from another window lands before it.
+    let first_icon = free_end + chip + 22.0;
+    assert_eq!(folded.at((first_icon + 3.0 * 44.0) as usize, 33), frame);
+    assert_eq!(ui.invoke_tab_drop_index(800., 20., false), 3);
+
+    let toggled = Rc::new(Cell::new(None));
+    ui.on_toggle_group({
+        let toggled = toggled.clone();
+        move |i| toggled.set(Some(i))
+    });
+    let menu = Rc::new(Cell::new(None));
+    ui.on_group_context_menu({
+        let menu = menu.clone();
+        move |i| menu.set(Some(i))
+    });
+    press(&window, chip_x + 10.0, 19.0);
+    assert_eq!(toggled.take(), Some(3));
+    click(&window, chip_x + 10.0, 19.0, PointerEventButton::Right);
+    assert_eq!((menu.take(), toggled.take()), (Some(3), None));
+
+    // A tab is dragged only among its own: the group's tabs within the group, the user's tabs
+    // up to the group.
+    let moved = Rc::new(Cell::new(None));
+    ui.on_move_tab({
+        let moved = moved.clone();
+        move |i, j| moved.set(Some((i, j)))
+    });
+    let drag = |from: f32, to: f32| {
+        let button = PointerEventButton::Left;
+        let at = |x| LogicalPosition::new(x, 20.);
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(from) });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: at(from),
+            button,
+        });
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(to) });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: at(to),
+            button,
+        });
+        ui.invoke_end_tab_drag();
+        render();
+        moved.take()
+    };
+    assert_eq!(drag(first_icon, first_icon + 50.0), Some((3, 4)));
+    assert_eq!(drag(first_icon, first_icon + 200.0), Some((3, 5)));
+    assert_eq!(drag(first_icon, first_icon - 200.0), None);
+    assert_eq!(drag(49.0 + normal_w / 2.0, 900.0), Some((1, 2)));
+
+    show(false, 4);
+    render().save(dump.as_deref(), "agent-groups-active");
+    show(true, 0);
+    let open = render();
+    open.save(dump.as_deref(), "agent-groups-open");
+    // Open, the group's tabs take full slots, so its band reaches further.
+    let tinted = |shot: &Shot| (0..960).filter(|&x| shot.at(x, 33) == band).count();
+    assert!(tinted(&open) > tinted(&folded) + 150);
+}
+
+#[test]
 fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     let (Headless { windows, now }, dump) = setup();
     let tick = |ms: u64| {

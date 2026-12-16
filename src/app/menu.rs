@@ -63,6 +63,11 @@ actions! {
 }
 
 actions! {
+    /// An agent group chip's right-click menu.
+    GroupAction { Toggle, Close }
+}
+
+actions! {
     /// A bookmarks-bar bookmark's right-click menu.
     BookmarkAction { Open, OpenInNewTab, Edit, Delete, SortBar }
 }
@@ -83,6 +88,8 @@ pub(super) enum MenuKind {
     #[default]
     Main,
     Tab(TabId),
+    /// An agent group's chip: the group's key.
+    Group(String),
     /// A bookmark's index and URL as the menu opened, in case the list changes meanwhile.
     Bookmark {
         index: usize,
@@ -298,6 +305,24 @@ pub(super) fn tab_menu_entries(t: &TabMenu) -> Vec<MenuEntry> {
         ));
     }
     entries
+}
+
+/// An agent group chip's lines: whether the group is open, and how many tabs it holds.
+pub(super) fn group_menu_entries(open: bool, tabs: usize) -> Vec<MenuEntry> {
+    use GroupAction as A;
+    vec![
+        line(
+            A::Toggle.id(),
+            if open {
+                "Collapse group"
+            } else {
+                "Expand group"
+            },
+            "",
+            "",
+        ),
+        line(A::Close.id(), &format!("Close group ({tabs})"), "", ""),
+    ]
 }
 
 pub(super) fn bookmark_menu_entries() -> Vec<MenuEntry> {

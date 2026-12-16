@@ -34,13 +34,13 @@ pub struct ThemeConfig {
     pub accent: String,
     /// Destructive / warning color.
     pub danger: String,
-    /// Background tint for agent-opened tabs.
+    /// Background tint for agent-opened tabs and their tab groups.
     pub agent_bg: String,
-    /// Top accent stripe on agent-opened tabs.
+    /// Mixed into the tint for a hovered agent tab.
     pub agent_accent: String,
-    /// Pill badge background for the "AGENT" label.
+    /// An agent tab group's chip.
     pub agent_badge_bg: String,
-    /// Pill badge text color for the "AGENT" label.
+    /// The label on an agent tab group's chip.
     pub agent_badge_fg: String,
     /// Tab strip height in logical pixels (28..52).
     pub tab_height: i32,
