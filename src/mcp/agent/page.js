@@ -14,6 +14,11 @@ async ({op, args: a, session}, search) => {
     return value;
   }
   const visible = el => el?.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0;
+  const compact = s => (s ?? '').replace(/\s+/g,' ').trim().slice(0,240);
+  const labelOf = el => compact(el.getAttribute('aria-label') ||
+    el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => document.getElementById(key)?.textContent).join(' ') ||
+    el.labels?.[0]?.innerText || el.placeholder || el.innerText || el.alt || el.title ||
+    el.querySelector('img')?.alt);
   const byId = a.element != null;
   const target = byId ? state.refs.get(a.element)?.deref() :
     a.selector != null ? document.querySelector(a.selector) : null;
@@ -39,20 +44,26 @@ async ({op, args: a, session}, search) => {
   }
   if (op === 'snapshot') {
     const rows = [];
-    const elements = 'a[href],button,input:not([type=hidden]),textarea,select,summary,[role],[tabindex],[contenteditable=true],video,audio,iframe,h1,h2,h3,h4,h5,h6,p,li,pre,td,th,label';
+    const elements = 'a[href],button,input:not([type=hidden]),textarea,select,summary,dialog,[role],[aria-label],[tabindex],[contenteditable=true],video,audio,iframe,h1,h2,h3,h4,h5,h6,p,li,pre,td,th,label';
     let size = 0, index = 0, next = null;
-    const compact = s => (s ?? '').replace(/\s+/g,' ').trim().slice(0,240);
     const add = el => {
       if (!visible(el)) return;
       const tag = el.localName;
       const kind = el.getAttribute('role') || (tag === 'input' ? el.type : tag);
-      const label = compact(el.getAttribute('aria-label') || el.labels?.[0]?.innerText ||
-        el.placeholder || el.innerText || el.alt || el.title || el.querySelector('img')?.alt);
+      const label = labelOf(el);
       const interactive = el.matches('a,button,input,textarea,select,summary,[role],[tabindex],[contenteditable=true],video,audio,iframe');
       if (!interactive && !label) return;
       if (index++ < offset) return;
-      const line = [interactive ? '['+id(el)+']' : '', kind, label,
-        el.disabled && 'disabled', el.checked && 'checked', el.getAttribute('aria-expanded') === 'true' && 'expanded',
+      const flags = [];
+      for (const attr of ['checked','pressed','selected','expanded','current','busy','disabled']) {
+        const attrValue = el.getAttribute('aria-' + attr);
+        if (attrValue === 'true' || (attr === 'checked' && el.checked) ||
+            (attr === 'disabled' && el.disabled) || (attr === 'selected' && el.selected)) flags.push(attr);
+        else if (attrValue) flags.push(attr + '=' + compact(attrValue));
+      }
+      const dialog = el.closest('dialog,[role=dialog],[role=alertdialog]');
+      if (dialog && dialog !== el) flags.push('in-dialog');
+      const line = [interactive ? '['+id(el)+']' : '', kind, label, ...flags,
         tag === 'a' && el.href?.slice(0,200)].filter(Boolean).join(' ');
       if (size && size + line.length > limit) { next = index - 1; return; }
       rows.push(line);
@@ -84,7 +95,13 @@ async ({op, args: a, session}, search) => {
     const r = target.getBoundingClientRect();
     const x = (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
     const y = (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
-    if (!target.contains(document.elementFromPoint(x,y))) throw Error('Element hidden or covered');
+    const hit = document.elementFromPoint(x,y);
+    if (!hit || r.width <= 0 || r.height <= 0) throw Error('Element hidden or outside the viewport');
+    if (!target.contains(hit)) {
+      const blocker = hit.closest('dialog,[role=dialog],[role=alertdialog],button,a[href],[role]') ?? hit;
+      const role = blocker.getAttribute('role') || blocker.localName;
+      throw Error('Element covered by ' + role + ' ' + JSON.stringify(labelOf(blocker)));
+    }
     return {x,y};
   }
   if (op === 'clip') {
@@ -122,7 +139,13 @@ async ({op, args: a, session}, search) => {
     return target.value;
   }
   target.focus();
-  if (document.activeElement !== target) throw Error('Cannot focus element');
+  if (document.activeElement !== target) {
+    const duplicates = target.id ? Array.from(document.querySelectorAll('#' + CSS.escape(target.id))) : [];
+    const hidden = duplicates.filter(el => el !== target && !visible(el)).length;
+    const shown = duplicates.filter(el => el !== target && visible(el)).length;
+    throw Error('Cannot focus element (visible=' + !!visible(target) + ', disabled=' + !!target.disabled +
+      ', readOnly=' + !!target.readOnly + ', same ID elsewhere: hidden=' + hidden + ', visible=' + shown + ')');
+  }
   if (op === 'fill') {
     if (target.isContentEditable) getSelection().selectAllChildren(target);
     else if (target.select && !target.readOnly) target.select();

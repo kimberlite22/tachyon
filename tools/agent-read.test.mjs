@@ -9,6 +9,57 @@ const page = source('page.js');
 const search = source('find.js');
 const ready = source('ready.js');
 
+function control(attrs = {}, fields = {}) {
+  return {
+    localName:'button', getAttribute:key=>attrs[key] ?? null, querySelector:()=>null,
+    matches:name=>name.startsWith('a,'), closest:()=>null,
+    checkVisibility:()=>true, getClientRects:()=>[{}], isConnected:true,
+    ...fields,
+  };
+}
+
+function inspect(op, document, args = {}) {
+  return runInNewContext('(' + page + ')(' + JSON.stringify({op,args,session:'test'}) + ')',
+    {document,window:{},crypto:webcrypto,innerWidth:100,innerHeight:100,CSS:{escape:id=>id}});
+}
+
+test('snapshot identifies active options, accessible counts and dialog links', async () => {
+  const nodes = [
+    control({'aria-label':'Annual','role':'tab','aria-selected':'true','aria-pressed':'false'}),
+    control({'role':'checkbox','aria-checked':'mixed','aria-disabled':'true'}, {innerText:'Include all'}),
+    control({'aria-label':'12,345'}, {localName:'span',innerText:'12',matches:()=>false}),
+    control({}, {localName:'a',innerText:'Sign in',closest:()=>({})}),
+  ];
+  const body = control({}, {localName:'body',matches:()=>false,querySelectorAll:()=>nodes});
+  const result = await inspect('snapshot',{body});
+  assert.match(result.view, /tab Annual pressed=false selected/);
+  assert.match(result.view, /checkbox Include all checked=mixed disabled/);
+  assert.match(result.view, /span 12,345/);
+  assert.match(result.view, /Sign in in-dialog/);
+});
+
+test('a covered target is centered once and identifies the covering dialog', async () => {
+  const scrolls = [];
+  const target = control({}, {contains:()=>false,scrollIntoView:opts=>scrolls.push(opts),
+    getBoundingClientRect:()=>({left:10,top:15,right:110,bottom:45,width:100,height:30})});
+  const blocker = control({role:'dialog','aria-label':'About'});
+  const doc = {querySelector:()=>target,elementFromPoint:(x,y)=>{
+    assert.equal(x,55);
+    assert.equal(y,30);
+    return control({}, {closest:()=>blocker});
+  }};
+  await assert.rejects(inspect('point',doc,{selector:'button'}), /covered by dialog "About"/);
+  assert.equal(scrolls.length,1);
+  assert.equal(scrolls[0].block,'center');
+});
+
+test('focus errors show hidden duplicate IDs without echoing field values', async () => {
+  const input = control({}, {id:'find',value:'private text',focus:()=>{}});
+  const doc = {querySelector:()=>input,querySelectorAll:()=>[control({}, {checkVisibility:()=>false}),input]};
+  await assert.rejects(inspect('fill',doc,{selector:'#find'}), error =>
+    error.message.includes('visible=true') && error.message.includes('hidden=1') && !error.message.includes(input.value));
+});
+
 test('a panel and selection must be ready together even before load completes', () => {
   let scrolled = false;
   const panel = {
