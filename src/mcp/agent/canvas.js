@@ -122,22 +122,28 @@ function mount(url, toolbar, colors) {
     const lines = svg(group, 'svg', {viewBox:'0 0 100 100', preserveAspectRatio:'none'});
     const edge = svg(lines, 'polyline', {stroke:'#132039', 'vector-effect':'non-scaling-stroke'});
     const line = svg(lines, 'polyline', {stroke:color, 'vector-effect':'non-scaling-stroke'});
+    const [x,y] = points[0];
     if (label) {
-      const [x,y] = points[0];
       svg(group,'text',{x:x+'%',y:y+'%',dx:x>50?-11:11,dy:5,
         'text-anchor':x>50?'end':'start', 'paint-order':'stroke',stroke:'#132039',
         'stroke-width':4,fill:color,'font-size':16,'font-weight':600}).textContent = label;
     }
-    function update() {
-      const dot = points.length === 1;
-      const coords = (dot ? [points[0], points[0]] : points).join(' ');
+    // Append points directly. Keep the whole stroke on screen without
+    // serializing it again on every pointer movement.
+    const pin = svg(group, 'circle', {cx:x+'%', cy:y+'%', r:6, fill:color, stroke:'#132039', 'stroke-width':2});
+    edge.setAttribute('stroke-width', 5);
+    line.setAttribute('stroke-width', 3);
+    function append([px,py]) {
+      if (pin.parentNode && line.points.numberOfItems) pin.remove();
       for (const path of [edge, line]) {
-        path.setAttribute('points', coords);
-        path.setAttribute('stroke-width', (dot ? 12 : 3) + (path === edge ? 2 : 0));
+        const p = ink.createSVGPoint();
+        p.x = px;
+        p.y = py;
+        path.points.appendItem(p);
       }
     }
-    update();
-    return {group, points, update};
+    points.forEach(append);
+    return {group, points, append};
   }
   function drawing(on) {
     ink.classList.toggle('drawing', on);
@@ -167,10 +173,8 @@ function mount(url, toolbar, colors) {
     const {points,box} = stroke;
     const p = point(e,box), prev = points.at(-1);
     if (p[0] === prev[0] && p[1] === prev[1]) return;
-    // Keep an entire long gesture in one bounded event, including its endpoint.
-    if (points.length >= 128) points.splice(0,128,...points.filter((_,i)=>i%2===0));
     points.push(p);
-    stroke.update();
+    stroke.append(p);
   };
   ink.onpointerup = e => {
     if (!e.isTrusted || stroke?.pointer !== e.pointerId) return;
@@ -178,9 +182,13 @@ function mount(url, toolbar, colors) {
     const done = stroke;
     stroke = null;
     done.group.dataset.id = cursor + 1;
-    if (mine.childElementCount > 64) mine.firstChild.remove();
     undo.disabled = false;
-    record({name:'ink',revision:done.revision,points:done.points});
+    // Bound the wire payload only. The original drawing stays intact and
+    // undoable even when older feedback has rolled out of the event queue.
+    const all = done.points;
+    const points = all.length <= 128 ? all :
+      Array.from({length:128}, (_,i) => all[Math.round(i*(all.length-1)/127)]);
+    record({name:'ink',revision:done.revision,points});
   };
   ink.onlostpointercapture = e => {
     if (stroke?.pointer !== e.pointerId) return;

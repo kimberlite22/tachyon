@@ -327,6 +327,8 @@ def check_canvas(call, state, wait_for, pid):
         assert len(events) == 1 and events[0]["name"] == "ink", events
         points = events[0]["points"]
         assert len(points) > 2 and abs(points[0][0] - 54) < 1 and abs(points[-1][1] - 45) < 1, points
+    assert js("document.querySelectorAll('#agent circle').length") == "2"
+    assert js("document.querySelector('#mine polyline').points.numberOfItems > 2") == "true"
     if sys.platform == "win32":
         js("""for (const selector of ['#pen', '#undo', 'main']) {
           const s = document.querySelector(selector).style;
@@ -344,6 +346,10 @@ def check_canvas(call, state, wait_for, pid):
     undo = canvas(tab=tab, after=1)["events"]
     assert len(undo) == 1 and undo[0]["name"] == "undo" and undo[0]["value"] == 1, undo
     assert js("document.querySelector('#mine').childElementCount") == "0"
+    call("click", session="display", tab=tab, x=80, y=round(top+40), snapshot=False)
+    pin = canvas(tab=tab, after=2)["events"]
+    assert len(pin) == 1 and len(pin[0]["points"]) == 1, pin
+    assert js("document.querySelectorAll('#mine circle').length") == "1"
     call("activate_tab", tab_id=original)
     call("close_tab", tab_id=tab)
     print("Canvas background open, routing, pause, feedback, reload and sketch passed", flush=True)
