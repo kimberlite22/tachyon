@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { connection } from './tachyon-stdio.mjs';
+import { connection, nativeHandler } from './tachyon-stdio.mjs';
 
 const bridge = fileURLToPath(new URL('./tachyon-mcp-bridge.mjs', import.meta.url));
 const tool = name => ({ name, inputSchema: { type:'object', properties:{} } });
@@ -40,6 +40,61 @@ test('each live bridge waits through the gap and recognizes a changed port only 
   }
   assert.deepEqual(await Promise.all(waiting),[endpoint,endpoint]);
   assert.equal(await cancelled,undefined);
+});
+
+test('Canvas wakes once per unread gesture without replaying writes or publishing page data',
+  {timeout:10000}, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-ink-'));
+  const messages = [], reads = [], writes = [];
+  let release, ready, notify;
+  const waiting = new Promise(resolve=>ready=resolve);
+  const notified = new Promise(resolve=>notify=resolve);
+  const server = createServer(async (req,res)=>{
+    let body = '';
+    for await (const chunk of req) body+=chunk;
+    const {id,params} = JSON.parse(body);
+    const args = params.arguments;
+    const send = state => res.end(JSON.stringify({id,jsonrpc:'2.0',
+      result:{content:[{type:'text',text:JSON.stringify(state)}]}}));
+    if (args.wait_ms) {
+      reads.push(params);
+      release = () => send({tab:5,cursor:4,events:[{name:'pick',value:'private value'}]});
+      ready();
+    } else {
+      writes.push(params);
+      send(params.name==='canvas' ? {tab:5,viewport:[800,600],cursor:3} : {tab:9});
+    }
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'one'};
+  const output = message=>{ messages.push(message); if (message.method) notify(message); };
+  const link = connection(dir,()=>endpoint,endpoint,output);
+  t.after(()=>{
+    link.close();
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  const handle = nativeHandler(link,path.join(dir,'cache'),output);
+  const call = (id,name,args)=>handle({id,method:'tools/call',params:{name,arguments:args}});
+  await call(1,'canvas',{title:'Idea',session:'sketch'});
+  await waiting;
+  await call(2,'canvas',{tab:5,marks:[],session:'sketch'});
+  assert.equal(reads.length,1);
+  assert.equal(reads[0]._meta['tachyon/session'],'sketch');
+  assert.deepEqual(Object.keys(reads[0].arguments).sort(),['after','session','tab','wait_ms']);
+  assert.equal(reads[0].arguments.after,3);
+  assert.equal(reads[0].arguments.tab,5);
+  release();
+  const hint = {tab:5,after:3,cursor:4};
+  assert.deepEqual((await notified).params.data,hint);
+  await call(3,'read',{tab:9});
+  assert.deepEqual(JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback,[hint]);
+  await call(4,'read',{tab:9});
+  assert.equal(JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback,undefined);
+  assert.equal(writes.length,4);
+  assert.equal(reads.length,1);
+  assert.ok(!JSON.stringify(messages).includes('private value'));
 });
 
 for (const mode of ['native', 'offline', 'legacy']) {

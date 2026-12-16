@@ -94,14 +94,100 @@ function mount(url, toolbar, colors) {
     }
   }
 
-  function feedback(data) {
-    if (typeof data?.name !== 'string') return;
-    if (!['boolean','string'].includes(typeof data.value)) return;
-    events.push({id: ++cursor, revision, name: data.name.slice(0, 100),
-      value: typeof data.value === 'boolean' ? data.value : data.value.slice(0, 512)});
+  function record(event) {
+    events.push({id: ++cursor, revision, ...event});
     if (events.length > 64) events.shift();
     for (const wake of listeners) wake();
   }
+
+  function feedback(data) {
+    if (typeof data?.name !== 'string') return;
+    if (!['boolean','string'].includes(typeof data.value)) return;
+    record({name: data.name.slice(0, 100),
+      value: typeof data.value === 'boolean' ? data.value : data.value.slice(0, 512)});
+  }
+
+  // Only collect explicit strokes on the shell. Normal page input goes straight
+  // to the sandbox. Never give the child access to the user's ink or the queue.
+  const ink = el('ink'), mine = el('mine'), pen = el('pen'), undo = el('undo');
+  let stroke;
+  function svg(parent, name, attrs) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const [k,v] of Object.entries(attrs)) node.setAttribute(k, v);
+    parent.append(node);
+    return node;
+  }
+  function mark(parent, {points, label}, color) {
+    const group = svg(parent, 'g', {fill:'none', 'stroke-linecap':'round', 'stroke-linejoin':'round'});
+    const lines = svg(group, 'svg', {viewBox:'0 0 100 100', preserveAspectRatio:'none'});
+    const edge = svg(lines, 'polyline', {stroke:'#132039', 'vector-effect':'non-scaling-stroke'});
+    const line = svg(lines, 'polyline', {stroke:color, 'vector-effect':'non-scaling-stroke'});
+    if (label) {
+      const [x,y] = points[0];
+      svg(group,'text',{x:x+'%',y:y+'%',dx:x>50?-11:11,dy:5,
+        'text-anchor':x>50?'end':'start', 'paint-order':'stroke',stroke:'#132039',
+        'stroke-width':4,fill:color,'font-size':16,'font-weight':600}).textContent = label;
+    }
+    function update() {
+      const dot = points.length === 1;
+      const coords = (dot ? [points[0], points[0]] : points).join(' ');
+      for (const path of [edge, line]) {
+        path.setAttribute('points', coords);
+        path.setAttribute('stroke-width', (dot ? 12 : 3) + (path === edge ? 2 : 0));
+      }
+    }
+    update();
+    return {group, points, update};
+  }
+  function drawing(on) {
+    ink.classList.toggle('drawing', on);
+    pen.setAttribute('aria-pressed', String(on));
+  }
+  pen.onclick = () => drawing(!ink.classList.contains('drawing'));
+  undo.onclick = () => {
+    if (stroke || !mine.lastChild) return;
+    const id = Number(mine.lastChild.dataset.id);
+    mine.lastChild.remove();
+    undo.disabled = !mine.lastChild;
+    record({name:'undo', value:id});
+  };
+  function point(e, box) {
+    const pct = n => Math.round(Math.max(0,Math.min(1,n))*1000)/10;
+    return [pct((e.clientX-box.left)/box.width), pct((e.clientY-box.top)/box.height)];
+  }
+  ink.onpointerdown = e => {
+    if (!e.isTrusted || stroke || e.button !== 0 || !e.isPrimary || !shown) return;
+    ink.setPointerCapture(e.pointerId);
+    const box = ink.getBoundingClientRect();
+    stroke = {...mark(mine, {points:[point(e,box)]}, '#ffda73'), box, pointer:e.pointerId, revision};
+    undo.disabled = true;
+  };
+  ink.onpointermove = e => {
+    if (!e.isTrusted || stroke?.pointer !== e.pointerId) return;
+    const {points,box} = stroke;
+    const p = point(e,box), prev = points.at(-1);
+    if (p[0] === prev[0] && p[1] === prev[1]) return;
+    // Keep an entire long gesture in one bounded event, including its endpoint.
+    if (points.length >= 128) points.splice(0,128,...points.filter((_,i)=>i%2===0));
+    points.push(p);
+    stroke.update();
+  };
+  ink.onpointerup = e => {
+    if (!e.isTrusted || stroke?.pointer !== e.pointerId) return;
+    ink.onpointermove(e);
+    const done = stroke;
+    stroke = null;
+    done.group.dataset.id = cursor + 1;
+    if (mine.childElementCount > 64) mine.firstChild.remove();
+    undo.disabled = false;
+    record({name:'ink',revision:done.revision,points:done.points});
+  };
+  ink.onlostpointercapture = e => {
+    if (stroke?.pointer !== e.pointerId) return;
+    stroke.group.remove();
+    stroke = null;
+    undo.disabled = !mine.lastChild;
+  };
 
   function load(doc) {
     port?.close();
@@ -152,6 +238,11 @@ function mount(url, toolbar, colors) {
     try {
       if (replace) await load(doc);
       else if (changes) await patch(changes);
+      if (!shown || (replace && shown.blank)) drawing(doc.blank);
+      if (shown?.marks !== doc.marks) {
+        el('agent').replaceChildren();
+        for (const item of doc.marks) mark(el('agent'), item, '#86f2ff');
+      }
       shown = doc;
       revision++;
       pending = null;
@@ -182,7 +273,8 @@ function mount(url, toolbar, colors) {
     link.download = (shown.title.replace(/[^\p{L}\d _-]/gu, '').trim() || 'Tachyon Canvas') + ' ' + stamp + '.html';
     const html = '<!doctype html><meta charset="utf-8">' + policy.outerHTML +
       '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-      '<style>body{margin:0}iframe{display:block;width:100%;height:100vh;border:0}</style>' + copy.outerHTML;
+      '<style>body{margin:0}iframe,#ink{position:absolute;inset:0;width:100%;height:100%;border:0}#ink{pointer-events:none;font:14px system-ui}</style>' +
+      copy.outerHTML + ink.outerHTML;
     link.href = URL.createObjectURL(new Blob([html], {type:'text/html;charset=utf-8'}));
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 30000);
@@ -211,13 +303,15 @@ function mount(url, toolbar, colors) {
       .finally(() => { busy = false; render(); });
   };
   render();
-  window.__tachyonCanvas = async ({title, html, patch: changes, after, wait}) => {
+  window.__tachyonCanvas = async ({title, html, patch: changes, after, wait, marks}) => {
     await restored;
-    if (title || html || changes) {
+    if (title || html || changes || marks) {
       if (busy) throw Error('Another canvas update is in progress. Retry this update.');
       const base = pending?.doc || shown;
-      if (!base && !html) throw Error('Provide the initial canvas html');
-      const doc = {title: title?.trim() || base.title, html: html || base.html,
+      const blank = !base && !html;
+      if (blank) html = '<style>body{background:#121621 radial-gradient(#303747 1px,transparent 1px) 0 0/24px 24px;color:#eee;font:18px system-ui}</style><div id="board"></div>';
+      const doc = {title: title?.trim() || base.title, html: html || base.html, blank: html ? blank : base.blank,
+        marks: marks || (html ? [] : base.marks),
         patch: html ? {} : {...base.patch, ...changes}};
       if (Object.keys(doc.patch).length > 128 || JSON.stringify(doc.patch).length > 524288) {
         throw Error('Send fresh html after 128 distinct patch targets or 512 KiB of patches');
@@ -229,8 +323,12 @@ function mount(url, toolbar, colors) {
       } else await display(doc, Boolean(html), changes);
     }
     after ??= 0;
-    if (wait && cursor <= after) await nextEvent(wait);
+    if (wait && cursor <= after) {
+      if (listeners.size >= 8) throw Error('Too many Canvas listeners');
+      await nextEvent(wait);
+    }
     return {revision, paused, pending: Boolean(pending), cursor,
+      viewport: [frame.clientWidth, frame.clientHeight],
       missed: Math.max(0, cursor - events.length - after),
       events: events.filter(e => e.id > after), error: problem || undefined};
   };

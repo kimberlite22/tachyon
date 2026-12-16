@@ -1,5 +1,6 @@
 """Exercise only the packaged browser on an isolated GitHub Actions runner."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -291,7 +292,61 @@ def check_canvas(call, state, wait_for, pid):
     assert not next(t for t in listing["tabs"] if t["tab"] == tab).get("canvas")
     call("activate_tab", tab_id=original)
     call("close_tab", tab_id=tab)
-    print("Canvas background open, routing, pause, feedback and reload passed", flush=True)
+    # A title alone starts a sketch. A pending read must not block drawing,
+    # take over the tab or ignore input from a concurrent request.
+    marks = [{"points": [[22, 38]], "label": "Sketch"},
+             {"points": [[36, 38], [60, 38], [58, 35], [60, 38], [58, 41]]},
+             {"points": [[70, 38]], "label": "Try it"}]
+    tab = canvas(title="First idea", marks=marks, activate=True)["tab"]
+    assert js("document.querySelector('#pen').getAttribute('aria-pressed')") == "true"
+    assert js("document.querySelector('#agent').childElementCount") == "3"
+    try:
+        call("canvas", session="other", tab=tab, after=0)
+    except RuntimeError as err:
+        assert "opened by this session" in str(err), err
+    else:
+        raise AssertionError("Another session read private ink")
+    top = float(js("document.querySelector('main').getBoundingClientRect().top"))
+    width, height = canvas(tab=tab)["viewport"]
+
+    def mouse(kind, x, y):
+        call("devtools", session="display", tab=tab, method="Input.dispatchMouseEvent",
+             params={"type": kind, "button": "left", "buttons": int(kind != "mouseReleased"),
+                     "clickCount": 1, "x": x * width / 100, "y": top + y * height / 100})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(canvas, tab=tab, after=0, wait_ms=9000)
+        mouse("mousePressed", 54, 45)
+        for x, y in [(55, 33), (59, 29), (72, 29), (75, 35), (74, 44), (66, 48)]:
+            mouse("mouseMoved", x, y)
+        assert not future.done()
+        start = time.monotonic()
+        mouse("mouseReleased", 54, 45)
+        events = future.result()["events"]
+        print("Canvas release to listener %.1f ms" % ((time.monotonic() - start) * 1000), flush=True)
+        assert len(events) == 1 and events[0]["name"] == "ink", events
+        points = events[0]["points"]
+        assert len(points) > 2 and abs(points[0][0] - 54) < 1 and abs(points[-1][1] - 45) < 1, points
+    if sys.platform == "win32":
+        js("""for (const selector of ['#pen', '#undo', 'main']) {
+          const s = document.querySelector(selector).style;
+          s.outline = '2px solid #ff615f';
+          s.outlineOffset = selector === 'main' ? '-3px' : '2px';
+        }""")
+        (previews / "canvas-sketch.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
+    click("#pause")
+    assert canvas(tab=tab, marks=[], patch={"board": "Next idea"})["pending"]
+    assert js("document.querySelector('#agent').childElementCount") == "3"
+    click("#pause")
+    wait_for("the paused sketch", lambda: js("document.querySelector('#agent').childElementCount") == "0")
+    assert js("document.querySelector('#mine').childElementCount") == "1"
+    click("#undo")
+    undo = canvas(tab=tab, after=1)["events"]
+    assert len(undo) == 1 and undo[0]["name"] == "undo" and undo[0]["value"] == 1, undo
+    assert js("document.querySelector('#mine').childElementCount") == "0"
+    call("activate_tab", tab_id=original)
+    call("close_tab", tab_id=tab)
+    print("Canvas background open, routing, pause, feedback, reload and sketch passed", flush=True)
 
 
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0):

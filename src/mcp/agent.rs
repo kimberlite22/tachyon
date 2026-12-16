@@ -64,6 +64,7 @@ pub enum Op {
     Audio(bool),
     Mute(bool),
     Events(Option<bool>, bool),
+    CanvasRead(String),
     Cdp(String, Value),
 }
 
@@ -220,6 +221,10 @@ impl Job<'_> {
 
     fn eval(&self, expression: &str) -> ResultValue {
         let response=self.cdp("Runtime.evaluate",json!({"expression":expression, "returnByValue":true,"awaitPromise":true,"userGesture":true,"timeout":10000}))?;
+        Self::eval_result(response)
+    }
+
+    fn eval_result(response: Value) -> ResultValue {
         if let Some(exc) = response.get("exceptionDetails") {
             return Err(exc["exception"]["description"]
                 .as_str()
