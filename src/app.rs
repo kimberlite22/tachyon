@@ -26,7 +26,7 @@ use crate::logging::{self, debug, log, trace, Level};
 use crate::memory;
 use crate::paths::Paths;
 use crate::platform;
-use crate::shortcuts::{self, Shortcut};
+use crate::shortcuts::{self, Modifiers, Shortcut};
 use crate::storage::{
     self, Bookmarks, FolderEntry, History, Session, SessionTab, SessionWindow, SuggestionKind,
     WindowState, ZoomLevels, OTHER_FOLDER,
@@ -145,6 +145,8 @@ pub enum Event {
     /// Windows asked to paint a part of a window that something had covered.
     RepaintAll(NativeWindow),
     HomePaused(NativeWindow, bool),
+    /// A browser command the window itself heard: the mouse's back and forward buttons.
+    WindowShortcut(NativeWindow, Shortcut),
     Tick,
 }
 
@@ -169,6 +171,13 @@ pub enum UiEvent {
     TearOffTab(usize, f32, f32),
     CloseTab(usize),
     Navigate(String),
+    /// Enter in the address bar with Ctrl, Shift or Alt held: what was typed, and which.
+    NavigateWith {
+        text: String,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    },
     OpenUrl(String),
     OpenUrlNewTab(String),
     /// An open tab was picked from the address bar's suggestions.
@@ -597,6 +606,16 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
             ui_post(UiEvent::Command(s));
         }
     });
+    // A key typed while the browser's own UI has the focus: the same table as keys in a page.
+    ui.on_shortcut_key(move |text, ctrl, shift, alt, repeat| {
+        let Some(s) = shortcuts::from_slint_key(&text, Modifiers { ctrl, shift, alt }) else {
+            return false;
+        };
+        if !repeat || s.repeats() {
+            ui_post(UiEvent::Command(s));
+        }
+        true
+    });
     ui.on_select_tab(move |i| ui_post(UiEvent::SelectTab(i.max(0) as usize)));
     ui.on_move_tab(move |from, to| {
         ui_post(UiEvent::MoveTab(from.max(0) as usize, to.max(0) as usize))
@@ -610,6 +629,14 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_main_menu(move |x, y| ui_post(UiEvent::MainMenu(x, y)));
     ui.on_address_menu(move || ui_post(UiEvent::AddressMenu));
     ui.on_navigate(move |text| ui_post(UiEvent::Navigate(text.into())));
+    ui.on_navigate_with(move |text, ctrl, shift, alt| {
+        ui_post(UiEvent::NavigateWith {
+            text: text.into(),
+            ctrl,
+            shift,
+            alt,
+        })
+    });
     ui.on_open_url(move |url| ui_post(UiEvent::OpenUrl(url.into())));
     ui.on_open_url_new_tab(move |url| ui_post(UiEvent::OpenUrlNewTab(url.into())));
     ui.on_switch_to_tab(move |id| ui_post(UiEvent::SwitchToTab(id.max(0) as TabId)));
@@ -1317,6 +1344,7 @@ impl App {
             Event::RepaintAll(hwnd)
             | Event::HomePaused(hwnd, _)
             | Event::WindowActivated(hwnd)
+            | Event::WindowShortcut(hwnd, _)
             | Event::DropTab(hwnd, ..) => Some(self.window_of_hwnd(*hwnd).unwrap_or(ANY_WINDOW)),
             _ => None,
         };
@@ -1382,6 +1410,7 @@ impl App {
                 #[cfg(windows)]
                 self.set_minimized(paused);
             }
+            Event::WindowShortcut(_, s) => self.run_shortcut(s),
             Event::Tick => self.tick(),
         }
     }
@@ -2005,6 +2034,7 @@ impl App {
         let personal = matches!(
             event,
             UiEvent::Navigate(_)
+                | UiEvent::NavigateWith { .. }
                 | UiEvent::OpenUrl(_)
                 | UiEvent::OpenUrlNewTab(_)
                 | UiEvent::AddressEdited(_)
@@ -2066,6 +2096,12 @@ impl App {
                     self.navigate_active(url);
                 }
             }
+            UiEvent::NavigateWith {
+                text,
+                ctrl,
+                shift,
+                alt,
+            } => self.navigate_with(text, ctrl, shift, alt),
             UiEvent::OpenUrl(url) => self.open_url(url),
             UiEvent::OpenUrlNewTab(url) => {
                 let at = self.active + 1;
@@ -2104,6 +2140,10 @@ impl App {
                 // here stole a click that had just landed in the page.
                 if !focused && self.suggestions_open {
                     self.set_suggestions_open(false);
+                }
+                // Left without typing (Ctrl+K empties it): the page's address again.
+                if !focused && !self.address_edited {
+                    self.sync_address();
                 }
             }
             UiEvent::CloseSuggestions => {
@@ -2329,7 +2369,135 @@ impl App {
             Shortcut::ToggleDevtools => self.toggle_devtools(),
             Shortcut::ResetZoom => self.set_site_zoom(self.active, 1.0),
             Shortcut::ReloadTheme => self.reload_theme(),
+            Shortcut::NewWindow => self.open_window(String::new(), false),
+            Shortcut::CloseWindow => self.close_window("Ctrl+Shift+W"),
+            // move_tab() keeps a tab on its side of the pinned ones and inside the strip.
+            Shortcut::MoveTabLeft => {
+                if let Some(to) = self.active.checked_sub(1) {
+                    self.move_tab(self.active, to);
+                }
+            }
+            Shortcut::MoveTabRight => self.move_tab(self.active, self.active + 1),
+            Shortcut::FocusSearch => {
+                self.focus_address();
+                self.ui.set_address(SharedString::new());
+            }
+            Shortcut::Back => self.with_active_view(WebView::go_back),
+            Shortcut::Forward => self.with_active_view(WebView::go_forward),
+            Shortcut::Home => self.navigate_active(String::new()),
+            Shortcut::HardReload => match self.page() {
+                Page::Web if self.tabs[self.active].view.is_some() => {
+                    self.with_active_view(WebView::reload_ignore_cache)
+                }
+                _ => self.reload_active(),
+            },
+            Shortcut::Stop => self.with_active_view(WebView::stop),
+            Shortcut::Escape => {
+                if self.tabs[self.active].loading {
+                    self.with_active_view(WebView::stop);
+                }
+            }
+            Shortcut::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
+            Shortcut::ClearBrowsingData => self.show_page(Page::History),
+            Shortcut::OpenFile => self.open_file(),
+            Shortcut::SavePage => {
+                let url = self.tabs[self.active].url.clone();
+                if self.page() == Page::Web && storage::is_recordable(&url) {
+                    self.with_active_view(|view| view.download(&url));
+                }
+            }
+            Shortcut::Print => {
+                if self.page() == Page::Web {
+                    self.with_active_view(WebView::print);
+                }
+            }
+            Shortcut::ViewSource => {
+                let (id, url) = (self.tabs[self.active].id, &self.tabs[self.active].url);
+                if self.page() == Page::Web && storage::is_recordable(url) {
+                    let url = format!("view-source:{url}");
+                    let idx = self.insert_tab(self.active + 1, url, String::new(), Some(id));
+                    self.activate(idx);
+                }
+            }
+            Shortcut::ZoomIn | Shortcut::ZoomOut => {
+                if let Some(view) = &self.tabs[self.active].view {
+                    let factor = shortcuts::zoom_step(view.zoom(), shortcut == Shortcut::ZoomIn);
+                    self.set_site_zoom(self.active, factor);
+                }
+            }
+            Shortcut::OpenDevtools => {
+                if self.devtools_view.is_none() && !self.devtools_creating {
+                    self.toggle_devtools();
+                }
+            }
+            Shortcut::OpenMainMenu => self.ui.invoke_open_main_menu(),
         }
+    }
+
+    /// Ctrl+N: a new window the size of this one, with one tab on `url` (the new tab page when
+    /// empty). Its tabs open, close and move like any window's.
+    fn open_window(&mut self, url: String, private: bool) {
+        let (width, height) = self.restored_size();
+        let state = WindowState {
+            width,
+            height,
+            maximized: self.ui.window().is_maximized(),
+        };
+        let Some(id) = self.new_window(Some(state), None) else {
+            return;
+        };
+        let idx = self.push_tab(url, String::new());
+        self.tabs[idx].private = private;
+        self.focused = id;
+        self.activate(idx);
+    }
+
+    /// Enter in the address bar with a modifier, as in Chrome: Ctrl adds www. and .com to a bare
+    /// name, Alt opens the page in a new tab beside this one, Shift in a new window.
+    fn navigate_with(&mut self, text: String, ctrl: bool, shift: bool, alt: bool) {
+        let text = if ctrl {
+            url_input::with_www_com(&text)
+        } else {
+            text
+        };
+        let Some(url) = url_input::to_url_with_bangs(&text, &self.cfg.search_url, &self.cfg.bangs)
+        else {
+            return;
+        };
+        if !shift && !alt {
+            self.navigate_active(url);
+            return;
+        }
+        // This tab's bar shows its own page again.
+        self.address_edited = false;
+        self.set_suggestions_open(false);
+        self.sync_address();
+        if shift {
+            let private = self.tabs[self.active].private;
+            self.open_window(url, private);
+        } else {
+            let opener = self.tabs[self.active].id;
+            let idx = self.insert_tab(self.active + 1, url, String::new(), Some(opener));
+            self.activate(idx);
+        }
+    }
+
+    /// Ctrl+O: a file from disk, in this tab.
+    fn open_file(&mut self) {
+        let Some(hwnd) = self.hwnd else { return };
+        let Some(path) = platform::open_file_dialog(hwnd) else {
+            return;
+        };
+        if let Some(url) = url_input::to_url(&path.to_string_lossy(), &self.cfg.search_url) {
+            self.navigate_active(url);
+        }
+    }
+
+    /// Ctrl+Shift+B and the ⋮ menu's switch.
+    fn toggle_bookmarks_bar(&mut self) {
+        let mut s = self.settings_data();
+        s.show_bookmarks_bar = !self.cfg.show_bookmarks_bar;
+        self.save_settings(s);
     }
 
     fn reload_active(&mut self) {
@@ -2451,6 +2619,7 @@ impl App {
         self.ui.set_accounts_open(false);
         let now = self.now_ms();
         if idx != self.active {
+            self.remember_zoom(self.active);
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.last_active_ms = now;
             }
@@ -2915,6 +3084,22 @@ impl App {
         }
     }
 
+    /// Ctrl+mouse wheel zooms a page inside the engine, which says nothing about it. Before the
+    /// page moves on within its site or goes into the background, the zoom it ended with becomes
+    /// its site's, so it sticks and the site's other tabs follow, as in Chrome.
+    fn remember_zoom(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let (Some(view), Some(host)) = (&tab.view, url_input::host_of(&tab.url)) else {
+            return;
+        };
+        let factor = view.zoom();
+        if (factor - self.zoom.get(&host)).abs() > 0.001 {
+            self.set_site_zoom(idx, factor);
+        }
+    }
+
     /// Makes `factor` the zoom of the tab's site: remembered, and the site's other tabs follow,
     /// like Chrome.
     fn set_site_zoom(&mut self, idx: usize, factor: f64) {
@@ -3048,6 +3233,11 @@ impl App {
                 }
             }
             EngineEvent::SourceChanged(url) => {
+                // Within a site, the zoom the page has now is the user's (Ctrl+wheel): keep it
+                // rather than putting the site's old one back below.
+                if url_input::host_of(&self.tabs[idx].url) == url_input::host_of(&url) {
+                    self.remember_zoom(idx);
+                }
                 let tab = &mut self.tabs[idx];
                 if tab.url != url {
                     tab.url = url;
@@ -3225,11 +3415,6 @@ impl App {
                 tab.audible = playing;
                 self.refresh_tabs();
             }
-            EngineEvent::Zoom(ratio) => {
-                if let Some(view) = &self.tabs[idx].view {
-                    self.set_site_zoom(idx, (view.zoom() * ratio).clamp(0.25, 5.0));
-                }
-            }
             EngineEvent::FullScreen(on) => {
                 debug!("tab {id}: page full screen {on}");
                 // A background tab's video must not take over the window.
@@ -3292,6 +3477,13 @@ impl App {
         } else {
             req.uri
         };
+        // Shift+click opens a window of its own, private if the opener is. An agent's popups
+        // stay among its tabs.
+        if req.new_window && !agent {
+            let private = self.tabs[opener_idx].private;
+            self.open_window(url, private);
+            return;
+        }
         // insert_tab keeps it in the opener's private or agent session.
         let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(id));
         if req.background || agent {
@@ -5225,9 +5417,7 @@ impl App {
         // The bookmarks bar's switch flips where it is and the menu stays, so the bar is seen to
         // come and go.
         if kind == MenuKind::Main && MainAction::from_id(id) == Some(MainAction::BookmarksBar) {
-            let mut s = self.settings_data();
-            s.show_bookmarks_bar = !self.cfg.show_bookmarks_bar;
-            self.save_settings(s);
+            self.toggle_bookmarks_bar();
             self.menu.set_checked(id, self.cfg.show_bookmarks_bar);
             return;
         }

@@ -140,14 +140,14 @@ mod imp {
     use windows::Win32::Graphics::Gdi::GetUpdateRect;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
-        VK_CAPITAL, VK_CONTROL, VK_MENU,
+        VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
         LR_SHARED, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE,
+        SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_APPCOMMAND,
         WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
         WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY,
         WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
@@ -629,8 +629,11 @@ mod imp {
                 ) {
                     // The physical key, read now: Ctrl goes to the page's window in CEF's process,
                     // so this thread's own key state need not have seen it.
-                    let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
-                    let background = event == WM_MBUTTONDOWN || (event == WM_LBUTTONDOWN && ctrl);
+                    let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+                    // With Shift as well, Chrome opens the link in front instead.
+                    let background = !down(VK_SHIFT.0)
+                        && (event == WM_MBUTTONDOWN
+                            || (event == WM_LBUTTONDOWN && down(VK_CONTROL.0)));
                     PAGE_PRESS.set(Some((background, Instant::now())));
                 }
             }
@@ -682,6 +685,20 @@ mod imp {
                     }
                 }
             },
+            // The mouse's back and forward buttons, and a keyboard's browser keys. A page passes
+            // the button up unhandled, so Windows turns it into this command and hands it from
+            // the page's window up to ours. Handled, it must say so: unhandled, Windows would pass
+            // it on and the page could go back twice.
+            WM_APPCOMMAND => {
+                let command = ((lparam.0 as usize >> 16) & 0x0FFF) as u32;
+                if let Some(shortcut) = crate::shortcuts::from_app_command(command) {
+                    crate::app::post(crate::app::Event::WindowShortcut(
+                        NativeWindow::from_hwnd(hwnd),
+                        shortcut,
+                    ));
+                    return LRESULT(1);
+                }
+            }
             // A lone Alt (or F10) puts the window into the menu bar's keyboard mode. With no menu bar
             // nothing shows, and the next click only ends the mode: a tab could not be clicked or
             // dragged. Chrome never enters it. Alt+Space (lparam ' ') still opens the system menu.

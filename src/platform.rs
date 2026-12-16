@@ -23,6 +23,8 @@ pub use imp::{
 #[cfg(windows)]
 pub use imp::{create_singleton_window, destroy_singleton_window};
 
+pub use imp::open_file_dialog;
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -402,13 +404,21 @@ mod imp {
     }
 
     pub fn open_csv_dialog(owner: NativeWindow) -> Option<PathBuf> {
+        pick_file(owner, "CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0\0")
+    }
+
+    /// Ctrl+O: any file, for the browser to open.
+    pub fn open_file_dialog(owner: NativeWindow) -> Option<PathBuf> {
+        pick_file(owner, "All files (*.*)\0*.*\0\0")
+    }
+
+    /// The system Open dialog; `filter` is its list of name and pattern pairs, each ended by \0.
+    fn pick_file(owner: NativeWindow, filter: &str) -> Option<PathBuf> {
         use windows::Win32::UI::Controls::Dialogs::{
             GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OPENFILENAMEW,
         };
         unsafe {
-            let mut filter: Vec<u16> = "CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0\0"
-                .encode_utf16()
-                .collect();
+            let mut filter: Vec<u16> = filter.encode_utf16().collect();
             let mut buffer = [0u16; 1024];
             let mut ofn = OPENFILENAMEW {
                 lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -752,6 +762,10 @@ mod imp {
     }
 
     pub fn open_csv_dialog(_owner: NativeWindow) -> Option<PathBuf> {
+        None
+    }
+
+    pub fn open_file_dialog(_owner: NativeWindow) -> Option<PathBuf> {
         None
     }
     pub fn copy_secret_to_clipboard(_owner: NativeWindow, text: &str) -> bool {

@@ -123,8 +123,6 @@ pub enum EngineEvent {
     UnsavedInput(bool),
     /// The page started or stopped playing sound.
     Audible(bool),
-    /// The page's zoom changed.
-    Zoom(f64),
 }
 
 /// Send changes to residency guards before a tab switch can trigger eviction.
@@ -192,6 +190,8 @@ pub struct NewWindowRequest {
     pub uri: String,
     /// Ctrl/middle click: open in a background tab without loading it yet.
     pub background: bool,
+    /// Shift+click: open in a new window, as Chrome does.
+    pub new_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -831,9 +831,14 @@ wrap_life_span_handler! {
             let uri = target_url.map(|u| u.to_string()).unwrap_or_default();
             let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
                 || win::page_background_click();
+            let new_window = target_disposition == WindowOpenDisposition::NEW_WINDOW;
             post_engine(
                 self.tab,
-                EngineEvent::NewWindow(NewWindowRequest { uri, background }),
+                EngineEvent::NewWindow(NewWindowRequest {
+                    uri,
+                    background,
+                    new_window,
+                }),
             );
             // Cancel CEF's native popup window; Tachyon opens it as a managed tab instead.
             1
@@ -1172,10 +1177,11 @@ wrap_download_handler! {
     }
 }
 
-fn handle_pre_key_event(tab: TabId, event: Option<&KeyEvent>) -> ::std::os::raw::c_int {
-    let Some(ev) = event else { return 0 };
+/// The browser command a key press in a page asks for, and whether the key is held down.
+fn shortcut_of(event: Option<&KeyEvent>) -> Option<(Shortcut, bool)> {
+    let ev = event?;
     if ev.type_ != KeyEventType::RAWKEYDOWN {
-        return 0;
+        return None;
     }
     let ctrl = (ev.modifiers & EVENTFLAG_CONTROL_DOWN) != 0
         || (cfg!(target_os = "macos") && (ev.modifiers & EVENTFLAG_COMMAND_DOWN) != 0);
@@ -1185,26 +1191,50 @@ fn handle_pre_key_event(tab: TabId, event: Option<&KeyEvent>) -> ::std::os::raw:
         alt: (ev.modifiers & EVENTFLAG_ALT_DOWN) != 0,
     };
     let vk = ev.windows_key_code as u32;
-    if ctrl && !mods.alt && matches!(vk, 0xBB | 0x6B | 0xBD | 0x6D) {
-        let ratio = if matches!(vk, 0xBB | 0x6B) {
-            1.2
-        } else {
-            1.0 / 1.2
-        };
-        post_engine(tab, EngineEvent::Zoom(ratio));
-        return 1;
-    }
     let shortcut = if BROWSER_FULLSCREEN.with(Cell::get) {
         shortcuts::from_virtual_key_in_fullscreen(vk, mods)
     } else {
         shortcuts::from_virtual_key(vk, mods)
-    };
-    let Some(shortcut) = shortcut else { return 0 };
-    let repeat = (ev.modifiers & EVENTFLAG_IS_REPEAT) != 0;
-    if !repeat || matches!(shortcut, Shortcut::NextTab | Shortcut::PrevTab) {
+    }?;
+    Some((shortcut, (ev.modifiers & EVENTFLAG_IS_REPEAT) != 0))
+}
+
+fn run_shortcut(tab: TabId, shortcut: Shortcut, repeat: bool) {
+    if !repeat || shortcut.repeats() {
         post_engine(tab, EngineEvent::Shortcut(shortcut));
     }
+}
+
+/// Before the page sees a key. The shortcuts the browser keeps for itself take it here; the
+/// others are marked as shortcuts and go on to the page, and come back through
+/// `handle_key_event` if the page leaves them alone, as in Chrome.
+fn handle_pre_key_event(
+    tab: TabId,
+    event: Option<&KeyEvent>,
+    is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+) -> ::std::os::raw::c_int {
+    let Some((shortcut, repeat)) = shortcut_of(event) else {
+        return 0;
+    };
+    if !shortcut.before_page() {
+        if let Some(flag) = is_keyboard_shortcut {
+            *flag = 1;
+        }
+        return 0;
+    }
+    run_shortcut(tab, shortcut, repeat);
     1
+}
+
+/// After the page had a key and did not use it (no `preventDefault`).
+fn handle_key_event(tab: TabId, event: Option<&KeyEvent>) -> ::std::os::raw::c_int {
+    match shortcut_of(event) {
+        Some((shortcut, repeat)) if !shortcut.before_page() => {
+            run_shortcut(tab, shortcut, repeat);
+            1
+        }
+        _ => 0,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1219,9 +1249,18 @@ wrap_keyboard_handler! {
             _browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
             _os_event: Option<&mut cef::sys::MSG>,
-            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+            is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            handle_pre_key_event(self.tab, event)
+            handle_pre_key_event(self.tab, event, is_keyboard_shortcut)
+        }
+
+        fn on_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::MSG>,
+        ) -> ::std::os::raw::c_int {
+            handle_key_event(self.tab, event)
         }
     }
 }
@@ -1238,9 +1277,18 @@ wrap_keyboard_handler! {
             _browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
             _os_event: Option<&mut cef::sys::XEvent>,
-            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+            is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            handle_pre_key_event(self.tab, event)
+            handle_pre_key_event(self.tab, event, is_keyboard_shortcut)
+        }
+
+        fn on_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::XEvent>,
+        ) -> ::std::os::raw::c_int {
+            handle_key_event(self.tab, event)
         }
     }
 }
@@ -1257,9 +1305,18 @@ wrap_keyboard_handler! {
             _browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
             _os_event: *mut u8,
-            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+            is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            handle_pre_key_event(self.tab, event)
+            handle_pre_key_event(self.tab, event, is_keyboard_shortcut)
+        }
+
+        fn on_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: *mut u8,
+        ) -> ::std::os::raw::c_int {
+            handle_key_event(self.tab, event)
         }
     }
 }
@@ -1461,6 +1518,25 @@ impl WebView {
 
     pub fn reload(&self) {
         self.browser.reload();
+    }
+
+    /// Reloads the page and everything on it from the network, past the cache.
+    pub fn reload_ignore_cache(&self) {
+        self.browser.reload_ignore_cache();
+    }
+
+    /// The system print dialog for the page.
+    pub fn print(&self) {
+        if let Some(host) = self.browser.host() {
+            host.print();
+        }
+    }
+
+    /// Downloads `url` (the page's own address, for Save page) through the usual Save As dialog.
+    pub fn download(&self, url: &str) {
+        if let Some(host) = self.browser.host() {
+            host.start_download(Some(&CefString::from(url)));
+        }
     }
 
     pub fn stop(&self) {

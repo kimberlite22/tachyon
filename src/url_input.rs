@@ -55,6 +55,22 @@ pub fn to_url(input: &str, search_url: &str) -> Option<String> {
     Some(search_url.replace("{}", &encode_query(text)))
 }
 
+/// Ctrl+Enter in the address bar, as in Chrome: a bare name becomes `www.name.com`
+/// (`google/maps` becomes `www.google.com/maps`). What already names a site, an address with a
+/// scheme, a search with spaces and a `!bang` stay as they are.
+pub fn with_www_com(input: &str) -> String {
+    let text = input.trim();
+    if text.starts_with('!') || text.chars().any(char::is_whitespace) || has_scheme(text) {
+        return text.to_string();
+    }
+    let (host, rest) = text.split_at(text.find(['/', '?', '#']).unwrap_or(text.len()));
+    let name = host.strip_prefix("www.").unwrap_or(host);
+    if name.is_empty() || name.contains(['.', ':', '@', '[']) {
+        return text.to_string();
+    }
+    format!("www.{name}.com{rest}")
+}
+
 /// `file:` URL for an absolute Windows path: `C:\dir\a.pdf`, `C:/dir/a.pdf` or `\\server\share\a`.
 fn file_url(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
@@ -309,6 +325,24 @@ mod tests {
             search_hint("https://search.internal.corp/?q={}"),
             "Search or enter URL"
         );
+    }
+
+    #[test]
+    fn ctrl_enter_adds_www_and_com() {
+        assert_eq!(with_www_com("google"), "www.google.com");
+        assert_eq!(with_www_com(" youtube "), "www.youtube.com");
+        assert_eq!(
+            with_www_com("google/maps?hl=de"),
+            "www.google.com/maps?hl=de"
+        );
+        assert_eq!(with_www_com("www.github"), "www.github.com");
+        // Already a site, an address, a search or a bang: left alone.
+        assert_eq!(with_www_com("example.org"), "example.org");
+        assert_eq!(with_www_com("localhost:8080"), "localhost:8080");
+        assert_eq!(with_www_com("https://news"), "https://news");
+        assert_eq!(with_www_com("rust borrow checker"), "rust borrow checker");
+        assert_eq!(with_www_com("!yt"), "!yt");
+        assert_eq!(with_www_com(""), "");
     }
 
     #[test]

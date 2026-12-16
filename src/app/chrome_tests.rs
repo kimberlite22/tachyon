@@ -924,3 +924,87 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
         std::fs::write(dir.join("menus.txt"), text).expect("places written");
     }
 }
+
+/// Runs `f` with a modifier key held down, as the window sees it.
+fn holding(window: &MinimalSoftwareWindow, modifier: Key, f: impl FnOnce()) {
+    let text = SharedString::from(modifier);
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    f();
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+/// Keys typed in the browser's own UI go through the same shortcut table as keys in a page;
+/// Enter with a modifier takes the address elsewhere; everything else is typed as usual.
+#[test]
+fn ui_keys_reach_the_shortcut_table() {
+    let (screen, _dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    ui.on_shortcut_key({
+        let ran = ran.clone();
+        move |text, ctrl, shift, alt, _repeat| {
+            let shortcut = shortcuts::from_slint_key(&text, Modifiers { ctrl, shift, alt });
+            ran.borrow_mut().extend(shortcut);
+            shortcut.is_some()
+        }
+    });
+    let navigated = Rc::new(RefCell::new(Vec::new()));
+    ui.on_navigate({
+        let navigated = navigated.clone();
+        move |text| {
+            navigated
+                .borrow_mut()
+                .push((text.to_string(), false, false, false))
+        }
+    });
+    ui.on_navigate_with({
+        let navigated = navigated.clone();
+        move |text, ctrl, shift, alt| {
+            navigated
+                .borrow_mut()
+                .push((text.to_string(), ctrl, shift, alt))
+        }
+    });
+    ui.show().unwrap();
+    draw(&window, 1.0, (960., 540.));
+    ui.invoke_focus_address();
+
+    for c in ["r", "u", "s", "t"] {
+        key(&window, c);
+    }
+    assert_eq!(ui.get_address(), "rust", "typing goes into the address bar");
+    assert!(ran.borrow().is_empty());
+
+    holding(&window, Key::Control, || key(&window, "t"));
+    holding(&window, Key::Control, || {
+        holding(&window, Key::Shift, || key(&window, Key::PageDown))
+    });
+    holding(&window, Key::Alt, || key(&window, Key::LeftArrow));
+    key(&window, Key::F5);
+    assert_eq!(
+        *ran.borrow(),
+        [
+            Shortcut::NewTab,
+            Shortcut::MoveTabRight,
+            Shortcut::Back,
+            Shortcut::Reload
+        ]
+    );
+    assert_eq!(ui.get_address(), "rust", "a shortcut types nothing");
+
+    holding(&window, Key::Control, || key(&window, Key::Return));
+    holding(&window, Key::Alt, || key(&window, Key::Return));
+    holding(&window, Key::Shift, || key(&window, Key::Return));
+    key(&window, Key::Return);
+    let rust = |ctrl, shift, alt| ("rust".to_string(), ctrl, shift, alt);
+    assert_eq!(
+        *navigated.borrow(),
+        [
+            rust(true, false, false),
+            rust(false, false, true),
+            rust(false, true, false),
+            rust(false, false, false)
+        ]
+    );
+}
