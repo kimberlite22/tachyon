@@ -252,6 +252,8 @@ sealed partial class Desktop(Pair pair)
         string Text(string key) => a[key]?.GetValue<string>() ?? throw new ArgumentException("Missing " + key);
         int Number(string key) => a[key]?.GetValue<int>() ?? throw new ArgumentException("Missing " + key);
         int ms = a["ms"]?.GetValue<int>() ?? (tool == "wait" ? 3000 : 0);
+        if (tool == "focus") return Focus(client, revision, new IntPtr(Number("window")));
+        if (tool == "open" && IsSystemCalculator(Text("app"))) return OpenCalculator(client, revision);
         if (tool == "wait")
         {
             string target = Text("text");
@@ -262,7 +264,7 @@ sealed partial class Desktop(Pair pair)
                 lock (gate)
                 {
                     turn.Check(client, revision);
-                    if (Controls(Foreground()).Any(c => !c.Current.IsPassword &&
+                    if (GetForegroundWindow() != IntPtr.Zero && Controls(Foreground()).Any(c => !c.Current.IsPassword &&
                         c.Current.Name.Contains(target, StringComparison.OrdinalIgnoreCase)))
                         return new { verified = true, matched = target };
                 }
@@ -279,27 +281,13 @@ sealed partial class Desktop(Pair pair)
             {
                 case "files":
                     return Exchange.Run(a);
-                case "focus":
-                    var handle = new IntPtr(Number("window"));
-                    GetWindowThreadProcessId(handle, out uint id);
-                    if (id == 0 || Process.GetProcessById((int)id).SessionId != Session)
-                        throw new InvalidOperationException("Window is outside this desktop.");
-                    if (IsIconic(handle)) ShowWindowAsync(handle, 9);
-                    SetForegroundWindow(handle);
-                    if (GetForegroundWindow() != handle)
-                        throw new InvalidOperationException("Windows did not switch focus. Inspect the desktop.");
-                    return Snapshot(false);
                 case "open":
                     string app = Text("app");
                     if (!app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || app.StartsWith(@"\\") ||
                         (!Path.IsPathFullyQualified(app) && Path.GetFileName(app) != app))
                         throw new ArgumentException("Use an executable name or local absolute path.");
-                    using (var process = Process.Start(new ProcessStartInfo(app) { UseShellExecute = false }))
-                    {
-                        if (process != null && !process.HasExited && process.SessionId != Session)
-                            throw new InvalidOperationException("The app opened outside this desktop. No input was sent.");
-                        return new { started = process?.Id, verified = false };
-                    }
+                    using (var process = StartLocal(app))
+                        return new { started = process.Id, verified = false };
                 case "windows":
                     return new
                     {
@@ -329,7 +317,8 @@ sealed partial class Desktop(Pair pair)
                 {
                     var value = (ValuePattern)c.GetCurrentPattern(ValuePattern.Pattern);
                     value.SetValue(Text("text"));
-                    if (value.Current.Value != Text("text")) throw new InvalidOperationException("Value did not match.");
+                    if (!MatchesEdit(Text("text"), value.Current.Value, c.Current.ClassName))
+                        throw new InvalidOperationException("Value did not match.");
                     return new { verified = true };
                 }
                 if (tool != "click") throw new ArgumentException("Unsupported element action.");
@@ -349,6 +338,18 @@ sealed partial class Desktop(Pair pair)
             }
             return new { sent = tool, verified = false, windowChanged = observed != GetForegroundWindow() };
         }
+    }
+
+    internal static bool MatchesEdit(string expected, string actual, string className)
+    {
+        if (expected == actual) return true;
+        // Rich Edit exposes its final paragraph mark even in an empty document.
+        // Strip just that mark, preserving user-entered newlines and whitespace.
+        static string Lines(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n');
+        var target = Lines(expected);
+        return Lines(actual) == target ||
+            (actual.EndsWith('\r') && className.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) &&
+             Lines(actual[..^1]) == target);
     }
 
     static bool Inside(AutomationElement c, IntPtr hwnd)

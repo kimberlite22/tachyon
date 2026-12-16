@@ -68,6 +68,19 @@ static class Checks
     {
         CheckFrames();
         CheckPipe();
+        Require(Desktop.IsSystemCalculator("CALC.EXE"));
+        Require(Desktop.IsSystemCalculator(Path.Combine(Environment.SystemDirectory, "calc.exe")));
+        Require(!Desktop.IsSystemCalculator(@"C:\Other\calc.exe"));
+        Require(!Desktop.IsSystemCalculator("mycalc.exe"));
+        Require(Desktop.MatchesEdit("plain", "plain", "Edit"));
+        Require(Desktop.MatchesEdit("a\nb", "a\r\nb", "Edit"));
+        Require(Desktop.MatchesEdit("a\nb", "a\rb\r", "RICHEDIT50W"));
+        Require(Desktop.MatchesEdit("", "\r", "RichEdit20W"));
+        Require(Desktop.MatchesEdit("a\n", "a\r\r", "RICHEDIT50W"));
+        Require(!Desktop.MatchesEdit("a", "a\r\r", "RICHEDIT50W"));
+        Require(!Desktop.MatchesEdit("a", "a\r", "Edit"));
+        Require(!Desktop.MatchesEdit("a", "a \r", "RICHEDIT50W"));
+        Require(!Desktop.MatchesEdit("a", "b\r", "RICHEDIT50W"));
         var p = new Pair("user", "user", Guid.NewGuid().ToString("N"), 1, "Desk1");
         Require(Desktop.ValidSession(p, 2, 1, true, "DESK1"));
         Require(!Desktop.ValidSession(p, 1, 1, true, "Desk1"));
