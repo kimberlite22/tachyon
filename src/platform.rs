@@ -45,6 +45,12 @@ mod imp {
     const SINGLETON_CLASS: PCWSTR = windows::core::w!("Tachyon_Singleton");
     const WM_COPYDATA_OPEN_URL: usize = 0x4C42; // 'LB'
 
+    thread_local! {
+        /// Title of this instance's hidden window: empty for the default data folder, so a
+        /// newer build still finds an older running copy.
+        static INSTANCE_TITLE: RefCell<HSTRING> = RefCell::new(HSTRING::new());
+    }
+
     pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
         unsafe {
             let input = CRYPT_INTEGER_BLOB {
@@ -324,11 +330,21 @@ mod imp {
     }
 
     pub fn acquire_single_instance(
-        _root: &std::path::Path,
+        root: &std::path::Path,
         url_to_open: Option<&str>,
     ) -> Result<SingleInstance, String> {
+        // One instance per data folder, like the Unix lock file.
+        let mut key = "Tachyon_SingleInstance".to_string();
+        if std::env::var_os("TACHYON_DATA").is_some_and(|v| !v.is_empty()) {
+            let path = root.to_string_lossy().to_lowercase();
+            let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            key = format!("{key}_{hash:016x}");
+            INSTANCE_TITLE.with(|t| *t.borrow_mut() = HSTRING::from(key.as_str()));
+        }
         unsafe {
-            let name = HSTRING::from("Local\\Tachyon_SingleInstance");
+            let name = HSTRING::from(format!("Local\\{key}"));
             let handle = match CreateMutexW(None, true, &name) {
                 Ok(h) => h,
                 Err(e) => return Err(format!("cannot lock the browser instance: {e}")),
@@ -345,7 +361,9 @@ mod imp {
 
     fn send_to_existing(url: Option<&str>) {
         unsafe {
-            let Ok(hwnd) = FindWindowW(SINGLETON_CLASS, PCWSTR::null()) else {
+            let title = INSTANCE_TITLE.with(|t| t.borrow().clone());
+            let title = if title.is_empty() { PCWSTR::null() } else { PCWSTR(title.as_ptr()) };
+            let Ok(hwnd) = FindWindowW(SINGLETON_CLASS, title) else {
                 return;
             };
             if hwnd.0.is_null() {
@@ -501,10 +519,11 @@ mod imp {
                 ..Default::default()
             };
             RegisterClassW(&class);
+            let title = INSTANCE_TITLE.with(|t| t.borrow().clone());
             if let Ok(hwnd) = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 SINGLETON_CLASS,
-                PCWSTR::null(),
+                &title,
                 WS_POPUP,
                 0,
                 0,
