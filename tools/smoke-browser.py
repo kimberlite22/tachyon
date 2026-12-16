@@ -118,6 +118,9 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     time.sleep(.5)
     print("Minimized page", width(child), call("execute_js", script=
           "({state: document.visibilityState, width: innerWidth, frames: framesDrawn})")["text"], flush=True)
+    if call("execute_js", script="document.visibilityState")["text"] != "hidden":
+        time.sleep(.5)
+        print("Minimized frame count after another half second", frames(), flush=True)
     wait_for("the minimized page to hide", lambda: call(
         "execute_js", script="document.visibilityState")["text"] == "hidden", 6)
     paused = frames()

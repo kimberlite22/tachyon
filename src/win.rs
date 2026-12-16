@@ -464,6 +464,16 @@ mod imp {
         }
         let hwnd = HWND(child.0.cast());
         unsafe {
+            // Alloy wraps the Chromium widget in a CefBrowserWindow. Hiding
+            // or shrinking only the wrapper leaves requestAnimationFrame
+            // running in the inner widget. Keep both windows at page size.
+            use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+            let widget = FindWindowExW(
+                Some(hwnd),
+                None,
+                windows::core::w!("Chrome_WidgetWin_0"),
+                PCWSTR::null(),
+            );
             if visibility == PageVisibility::Shown {
                 let _ = SetWindowPos(
                     hwnd,
@@ -475,21 +485,16 @@ mod imp {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
+                if let Ok(widget) = widget {
+                    let _ = ShowWindow(widget, SW_SHOWNA);
+                }
             } else {
                 if visibility == PageVisibility::Background {
-                    // Hiding the outer HWND alone leaves Alloy's inner
-                    // Chromium widget active. CEF's windowed client sends
-                    // a zero-size WM_SIZE to hide that widget as well.
-                    if let Err(e) = SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE,
-                    ) {
-                        log!("Could not shrink background page: {e}");
+                    match widget {
+                        Ok(widget) => {
+                            let _ = ShowWindow(widget, SW_HIDE);
+                        }
+                        Err(e) => log!("Could not find the Chromium page widget: {e}"),
                     }
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
