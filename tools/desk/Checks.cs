@@ -68,6 +68,13 @@ static class Checks
     {
         CheckFrames();
         CheckPipe();
+        LocalLink.RequireNoRoblox(new[] { "explorer", "RobloxCrashHandler", "RobloxStudioBeta" }.Any(LocalLink.IsRoblox));
+        foreach (var game in new[] { "RobloxPlayerBeta", "robloxplayerlauncher", "ROBLOXPLAYER", "Windows10Universal" })
+            Refuses(() => LocalLink.RequireNoRoblox(new[] { "explorer", game }.Any(LocalLink.IsRoblox)));
+        var init = Mcp.Invoke(new JsonObject { ["method"] = "initialize" }, "test",
+            _ => throw new InvalidOperationException("Initialization must not start a desktop."));
+        Require(JsonSerializer.SerializeToNode(init)!["instructions"]!.ToString().Contains("Roblox"));
+        Require(Mcp.Tools["claim"].help.Contains("Roblox"));
         Require(Desktop.IsSystemCalculator("CALC.EXE"));
         Require(Desktop.IsSystemCalculator(Path.Combine(Environment.SystemDirectory, "calc.exe")));
         Require(!Desktop.IsSystemCalculator(@"C:\Other\calc.exe"));
