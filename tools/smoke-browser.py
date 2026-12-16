@@ -171,6 +171,75 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     print("Detached page has an independent top-level window", flush=True)
 
 
+def check_canvas(call, state, wait_for):
+    """Exercise the native tool and its sandbox on the packaged browser."""
+    def canvas(**args):
+        return json.loads(call("canvas", session="display", **args)["text"])
+
+    original = next(t["tab_id"] for t in state()["tabs"] if t["active"])
+    opened = canvas(title="Build monitor", html=Path(__file__).with_name("canvas-example.html").read_text(encoding="utf-8"))
+    tab = opened["tab"]
+    assert opened["revision"] == 1 and not opened["paused"], opened
+    assert next(t["tab_id"] for t in state()["tabs"] if t["active"]) == original
+    assert tab in json.loads(call("cleanup", session="display")["text"])["kept_important_or_busy"]
+    assert json.loads(call("close_agent_tabs")["text"])["closed"] == 0
+    for session, target in [("other", tab), ("display", original)]:
+        try:
+            call("canvas", session=session, tab=target, html="wrong tab")
+        except RuntimeError as err:
+            assert "opened by this session" in str(err), err
+        else:
+            raise AssertionError("Canvas accepted the wrong owner or tab")
+    call("activate_tab", tab_id=tab)
+
+    def js(script):
+        return call("execute_js", tab_id=tab, script=script)["text"]
+
+    def click(selector):
+        call("click", tab=tab, session="display", selector=selector, snapshot=False)
+
+    assert js("document.querySelector('iframe').contentDocument === null") == "true"
+    assert canvas(tab=tab, patch={"count": "48"})["revision"] == 2
+    click("#pause")
+    queued = canvas(tab=tab, patch={"count": "49"})
+    assert queued["pending"] and queued["paused"] and queued["revision"] == 2, queued
+    assert js("history.state.shown.patch.count") == "48"
+    click("#pause")
+    wait_for("the queued update", lambda: js("history.state.shown.patch.count") == "49")
+    if sys.platform == "win32":
+        previews = Path("previews")
+        previews.mkdir(exist_ok=True)
+        (previews / "canvas.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
+
+    # A real click inside the sandbox returns the updated value. A script-driven
+    # click is ignored, and changing another element preserves the local counter.
+    canvas(tab=tab, html="""<style>body{margin:0}button{width:200px;height:80px}</style>
+        <button data-send="pick" value="0">Pick</button><span id="item">old</span>
+        <script>const b=document.querySelector('button'); b.click();
+        b.onclick=()=>b.value=String(Number(b.value)+1)</script>""")
+    y = int(float(js("document.querySelector('iframe').getBoundingClientRect().top"))) + 25
+    for i in range(2):
+        canvas(tab=tab, patch={"item": str(i)})
+        call("click", session="display", tab=tab, x=50, y=y, snapshot=False)
+        result = canvas(tab=tab, after=i, wait_ms=2500)
+        assert result["cursor"] == i + 1 and len(result["events"]) == 1, result
+        assert result["events"][0]["value"] == str(i), result
+    click("#save")
+    def saved():
+        return next((d["path"] for d in json.loads(call("downloads", session="display", tab=tab)["text"])
+                     if d["state"] == "Completed"), None)
+    wait_for("Canvas HTML export", saved, 8)
+    exported = Path(saved()).read_text(encoding="utf-8")
+    assert 'sandbox="allow-scripts"' in exported and "allow-same-origin" not in exported
+    assert "item" in exported and "Content-Security-Policy" in exported
+    call("reload", tab_id=tab)
+    wait_for("Canvas reload", lambda: js("typeof window.__tachyonCanvas") == "function")
+    assert canvas(tab=tab, patch={"item": "still here"})["revision"] == 7
+    call("activate_tab", tab_id=original)
+    call("close_tab", tab_id=tab)
+    print("Canvas background open, routing, pause, feedback, export and reload passed", flush=True)
+
+
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0):
     settings = f"mcp_port = {mcp_port}\ncdp_port = 0\n"
     if not defaults:
@@ -530,6 +599,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert [t["tab_id"] for t in state()["tabs"]] == ids
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
+                check_canvas(call, state, wait_for)
                 # A script setting input.value is not a trusted edit. Send real input
                 # through the renderer and make this tab the oldest of three.
                 call("execute_js", script="document.querySelector('input').focus(); document.addEventListener('input', e => window.inputTrusted=e.isTrusted)")

@@ -3,6 +3,7 @@
 use super::{Call, Dispatcher};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+pub(crate) mod canvas;
 mod catalog;
 mod media;
 #[cfg(test)]
@@ -53,6 +54,7 @@ pub enum Op {
         activate: bool,
         muted: bool,
         private: bool,
+        canvas: bool,
     },
     Begin(String),
     End,
@@ -144,12 +146,14 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         "tabs" => return job.send(Op::Tabs).map(result),
         "cleanup" => return job.send(Op::Cleanup).map(result),
         "downloads" => return job.downloads(args).map(result),
+        "canvas" => return job.canvas(args).map(result),
         "open" => {
             let opened = job.send(Op::Open {
                 url: string(args, "url")?.into(),
                 activate: args["activate"] == true,
                 muted: args["muted"] != false,
                 private: args["private"] == true,
+                canvas: false,
             })?;
             job.tab = opened["tab"].as_u64();
         }

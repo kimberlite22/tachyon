@@ -3450,6 +3450,9 @@ impl App {
                 }
                 let tab = &mut self.tabs[idx];
                 if tab.url != url {
+                    if url != mcp::agent::canvas::URL {
+                        tab.work.canvas = false;
+                    }
                     tab.url = url;
                     debug!("tab {id}: now on {}", tab.site());
                     tab.favicon = Image::default();
@@ -3515,6 +3518,16 @@ impl App {
                     ),
                     None => {
                         if let Some(view) = &self.tabs[idx].view {
+                            if self.tabs[idx].work.canvas {
+                                view.execute_script(
+                                    &mcp::agent::canvas::shell(&self.theme),
+                                    |result| {
+                                        if let Err(e) = result {
+                                            log!("Canvas initialization failed: {e}");
+                                        }
+                                    },
+                                );
+                            }
                             view.apply_page_hooks(self.user_css_script.as_deref());
                         }
                         debug!("tab {id}: page loaded ({})", self.tabs[idx].site());
@@ -4664,7 +4677,11 @@ impl App {
             let ids: Vec<TabId> = self
                 .tabs
                 .iter()
-                .filter(|t| t.agent && group.is_none_or(|key| t.lane() == Lane::Group(key)))
+                .filter(|t| {
+                    t.agent
+                        && !t.work.canvas
+                        && group.is_none_or(|key| t.lane() == Lane::Group(key))
+                })
                 .map(|t| t.id)
                 .collect();
             if ids.is_empty() {
