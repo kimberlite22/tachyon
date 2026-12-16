@@ -1,6 +1,10 @@
 // MCP stdio launcher for Tachyon: bridges chrome-devtools-mcp to Tachyon's native CEF CDP
 // port while routing new_page and close_all_pages through Tachyon's local HTTP API so every
 // agent-opened tab appears visibly in the background with Tachyon's native purple AGENT badge.
+//
+// chrome-devtools-mcp sees every tab in Tachyon: Tim's and those of other agents. This bridge
+// shows each agent only the pages it opened (and pages those opened): page lists in every reply
+// are cut down to them, and page tools refuse to work on any other page.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,6 +32,155 @@ const CLOSE_TOOL = {
 
 /** Tachyon tab ids this bridge opened with new_page. */
 const ownTabs = new Set();
+
+/** chrome-devtools-mcp page ids of this agent's pages. Ids are never reused within one child. */
+const ownPages = new Set();
+/** The page chrome-devtools-mcp has selected, as its last page list showed; null when unknown. */
+let selectedPage = null;
+/** Tabs opened with new_page whose page had not shown up yet: { before, url, until }. */
+const unclaimed = [];
+
+/**
+ * Tools that work without a page of the agent's own being selected: the page list tools and the
+ * heap snapshot tools, which read saved snapshot files. Page tools name their page with pageId.
+ */
+const PAGELESS_TOOLS = new Set(['list_pages', 'new_page', 'select_page', 'close_page', CLOSE_TOOL.name]);
+const pageless = (name) => PAGELESS_TOOLS.has(name) || (/heapsnapshot/.test(name) && name !== 'take_heapsnapshot');
+const NOT_YOURS = 'Page %s is not one of your pages. You can only use pages you opened with new_page.';
+const NONE_SELECTED =
+  'None of your pages is selected. Open one with new_page, or pick one of yours with select_page.';
+
+function forgetPages() {
+  ownPages.clear();
+  selectedPage = null;
+  unclaimed.length = 0;
+}
+
+function hostOf(url) {
+  for (const candidate of [url, `https://${url}`]) {
+    try {
+      const host = new URL(candidate).hostname;
+      if (host) return host.replace(/^www\./, '');
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Pages that appeared since `claim.before` and are on the site that claim opened. A search or a
+ * redirect to another site leaves nothing to match: with `allowSingle`, one new page is then
+ * taken as ours, but never a guess between several, since one of them may be Tim's. Two agents
+ * opening the same site within the same second both get both pages: chrome-devtools-mcp does not
+ * say which Tachyon tab a page is.
+ */
+function claimPages(claim, pages, allowSingle) {
+  const fresh = [...pages.keys()].filter((id) => !claim.before.has(id) && !ownPages.has(id));
+  const blank = claim.url === 'about:blank';
+  const wanted = blank ? null : hostOf(claim.url);
+  const matching = fresh.filter((id) =>
+    blank ? pages.get(id) === 'about:blank' : wanted !== null && hostOf(pages.get(id)) === wanted,
+  );
+  if (matching.length) return matching;
+  return allowSingle && fresh.length === 1 ? fresh : [];
+}
+
+/**
+ * Updates what this agent owns from a reply's structured content, never from its text: page
+ * content such as a dialog or console message lands in the text and could fake a page list.
+ * Returns every listed page by id with its URL.
+ */
+function notePages(structured) {
+  const pages = new Map();
+  if (!structured || typeof structured !== 'object') return pages;
+  if (structured.reconnected) forgetPages();
+  const listed = Array.isArray(structured.pages) ? structured.pages : null;
+  for (const page of listed || []) {
+    if (Number.isInteger(page?.id)) pages.set(page.id, String(page.url ?? ''));
+  }
+  for (const page of Array.isArray(structured.openedPages) ? structured.openedPages : []) {
+    if (Number.isInteger(page?.id)) ownPages.add(page.id);
+  }
+  if (listed) selectedPage = listed.find((page) => page?.selected)?.id ?? null;
+  const now = Date.now();
+  for (let i = unclaimed.length - 1; i >= 0; i--) {
+    const claim = unclaimed[i];
+    const mine = now < claim.until ? claimPages(claim, pages, false) : [];
+    for (const id of mine) ownPages.add(id);
+    if (mine.length || now >= claim.until) unclaimed.splice(i, 1);
+  }
+  return pages;
+}
+
+/** Cuts every page list in a reply down to this agent's pages. */
+function scopeText(text) {
+  const out = [];
+  let section = null;
+  let kept = 0;
+  const closeSection = () => {
+    if (section === 'pages' && !kept) out.push('None of your pages are open.');
+    section = null;
+  };
+  let fenced = false;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('```')) fenced = !fenced;
+    if (fenced || line.startsWith('```')) {
+      closeSection();
+      out.push(line);
+      continue;
+    }
+    if (line === '## Pages' || line === '## Opened pages') {
+      closeSection();
+      section = line === '## Pages' ? 'pages' : 'opened';
+      kept = 0;
+      out.push(line);
+      continue;
+    }
+    const m = section && /^(\d+): /.exec(line);
+    if (m) {
+      if (ownPages.has(Number(m[1]))) {
+        out.push(line);
+        kept += 1;
+      }
+      continue;
+    }
+    closeSection();
+    // "Page N is now selected" after the selected page closed: say nothing about others' pages.
+    const fallback = /^(Note: the previously selected page .*?\.) Page (\d+) is now selected\.$/.exec(line);
+    out.push(fallback && !ownPages.has(Number(fallback[2])) ? fallback[1] : line);
+  }
+  closeSection();
+  return out.join('\n');
+}
+
+/**
+ * Cuts a tool reply from chrome-devtools-mcp down to this agent's pages. The structured content
+ * is only for the bridge (agents got none before), so it is dropped after reading.
+ */
+function scopeReply(msg, track) {
+  const result = msg.result;
+  if (!result || typeof result !== 'object') return msg;
+  if (track) notePages(result.structuredContent);
+  delete result.structuredContent;
+  for (const item of Array.isArray(result.content) ? result.content : []) {
+    if (item?.type === 'text' && typeof item.text === 'string') item.text = scopeText(item.text);
+  }
+  return msg;
+}
+
+/** Applies a reply to one of the agent's tool calls to the ownership state and scopes it. */
+function scopeResult(name, msg, args) {
+  if (name === 'close_page' && msg.result && !msg.result.isError) ownPages.delete(Number(args?.pageId));
+  return scopeReply(msg, true);
+}
+
+/** Why a tool call must not run, or null when it may. */
+function refusal(name, args) {
+  if (args?.pageId !== undefined && args.pageId !== null) {
+    return ownPages.has(Number(args.pageId)) ? null : NOT_YOURS.replace('%s', String(args.pageId));
+  }
+  if (pageless(name)) return null;
+  return ownPages.has(selectedPage) ? null : NONE_SELECTED;
+}
 
 function warn(msg) {
   process.stderr.write(`[tachyon-mcp] ${msg}\n`);
@@ -174,6 +327,78 @@ if (!fs.existsSync(MCP_BIN)) {
 
 let child = null;
 const listIds = new Set();
+/** Tool calls forwarded to chrome-devtools-mcp, by request id, so their replies can be scoped. */
+const toolCalls = new Map();
+/** The bridge's own calls to chrome-devtools-mcp, by request id. */
+const internalCalls = new Map();
+let internalSeq = 0;
+
+function callChild(name, args = {}) {
+  const id = `tachyon-bridge-${++internalSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      internalCalls.delete(id);
+      reject(new Error(`chrome-devtools-mcp did not answer ${name} in time.`));
+    }, 60_000);
+    internalCalls.set(id, (msg) => {
+      clearTimeout(timer);
+      if (msg.error) reject(new Error(msg.error.message || `${name} failed`));
+      else resolve(msg.result);
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+  });
+}
+
+function resultText(result) {
+  return (result?.content || [])
+    .filter((item) => item?.type === 'text')
+    .map((item) => item.text)
+    .join('\n');
+}
+
+/** Every page chrome-devtools-mcp sees, by id with its URL. Only the bridge reads this list. */
+async function listAllPages() {
+  const result = await callChild('list_pages');
+  if (result?.isError) throw new Error(resultText(result) || 'list_pages failed');
+  if (!result?.structuredContent) throw new Error('chrome-devtools-mcp sent no page data, so the bridge cannot tell your pages apart.');
+  return notePages(result.structuredContent);
+}
+
+async function ensureChild() {
+  const info = await ensureTachyon();
+  if (info.cdpPort !== childPort) startChild(info.cdpPort);
+  return info;
+}
+
+/**
+ * Opens an AGENT tab through Tachyon, finds its page among the pages chrome-devtools-mcp lists
+ * (the new one on the same site), and selects it so the next page tool works on it.
+ */
+async function openOwnPage(url, background) {
+  await ensureChild();
+  const claim = { before: new Set((await listAllPages()).keys()), url, until: Date.now() + 60_000 };
+  const opened = await openAgentTab(url, background);
+  const noSite = url !== 'about:blank' && hostOf(url) === null;
+  const deadline = Date.now() + 5000;
+  let mine = [];
+  for (;;) {
+    const lastTry = Date.now() >= deadline;
+    mine = claimPages(claim, await listAllPages(), lastTry || noSite);
+    if (mine.length || lastTry) break;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  const tab = `Opened Tachyon AGENT tab (tab_id=${opened.tab_id}) for ${url}`;
+  if (!mine.length) {
+    unclaimed.push(claim);
+    return { content: [{ type: 'text', text: `${tab}, but its page has not shown up yet. Call list_pages in a moment.` }] };
+  }
+  for (const id of mine) ownPages.add(id);
+  const selected = scopeResult('select_page', { result: await callChild('select_page', { pageId: mine[0] }) }, { pageId: mine[0] }).result;
+  return {
+    content: [{ type: 'text', text: `${tab} as page ${mine[0]} and selected it.\n${resultText(selected)}` }],
+    ...(selected?.isError ? { isError: true } : {}),
+  };
+}
 
 function toClient(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
@@ -202,8 +427,17 @@ let initialized;
 function startChild(port) {
   const previous = child;
   childPort = port;
+  if (previous) {
+    // A new chrome-devtools-mcp numbers pages from 1 again, so the old ids would point at
+    // other tabs.
+    forgetPages();
+    for (const done of internalCalls.values()) done({ error: { message: 'chrome-devtools-mcp restarted.' } });
+    internalCalls.clear();
+  }
   const cdpUrl = 'http://127.0.0.1:' + port;
-  child = spawn(process.execPath, [MCP_BIN, '--browserUrl', cdpUrl, '--no-usage-statistics', '--no-performance-crux'], {
+  // Structured content gives the bridge page ids it can trust; agents never see it.
+  const args = ['--browserUrl', cdpUrl, '--no-usage-statistics', '--no-performance-crux', '--experimental-structured-content'];
+  child = spawn(process.execPath, [MCP_BIN, ...args], {
     stdio: ['pipe', 'pipe', 'inherit'],
     windowsHide: true,
   });
@@ -227,6 +461,21 @@ function startChild(port) {
     if (replay && msg.id === initialize.id) {
       replay = false;
       return;
+    }
+    if (typeof msg.id === 'string' && msg.id.startsWith('tachyon-bridge-')) {
+      const done = server === child && internalCalls.get(msg.id);
+      internalCalls.delete(msg.id);
+      if (done) done(msg);
+      return;
+    }
+    if (msg.id !== undefined && toolCalls.has(msg.id)) {
+      const call = toolCalls.get(msg.id);
+      toolCalls.delete(msg.id);
+      // A late reply from a replaced chrome-devtools-mcp is only cut down: its ids mean nothing now.
+      if (server === child) scopeResult(call.name, msg, call.args);
+      else scopeReply(msg, false);
+    } else if (msg.id !== undefined && msg.result) {
+      scopeReply(msg, false);
     }
     if (msg.id !== undefined && listIds.has(msg.id)) {
       listIds.delete(msg.id);
@@ -277,36 +526,32 @@ async function fromClient(line) {
         .catch((e) => toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } }));
       return;
     }
+    const args = msg.params?.arguments || {};
+    const fail = (text) => toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError: true } });
     if (name === 'new_page') {
-      const url = msg.params?.arguments?.url || 'about:blank';
-      const background = msg.params?.arguments?.background !== false;
       try {
-        const opened = await openAgentTab(url, background);
-        // Let chrome-devtools-mcp refresh its page list so subsequent tool calls see the new tab.
-        toClient({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {
-            content: [
-              {
-                type: 'text',
-                text: `Opened Tachyon AGENT tab (tab_id=${opened.tab_id}) for ${url}. Call list_pages to select it over CDP.`,
-              },
-            ],
-          },
-        });
+        toClient({ jsonrpc: '2.0', id: msg.id, result: await openOwnPage(args.url || 'about:blank', args.background !== false) });
       } catch (e) {
-        toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } });
+        fail(e.message);
       }
       return;
     }
     try {
-      const info = await ensureTachyon();
-      if (info.cdpPort !== childPort) startChild(info.cdpPort);
+      await ensureChild();
+      // Closing the selected page makes chrome-devtools-mcp select another tab, which may be
+      // Tim's, so look at the real selection before every tool that works on the selected page.
+      if (!pageless(name) && (args.pageId === undefined || args.pageId === null)) await listAllPages();
     } catch (e) {
-      toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } });
+      fail(e.message);
       return;
     }
+    const refused = refusal(name, args);
+    if (refused) {
+      fail(refused);
+      return;
+    }
+    if (name === 'select_page') selectedPage = Number(args.pageId);
+    toolCalls.set(msg.id, { name, args });
   }
   child.stdin.write(JSON.stringify(msg) + '\n');
 }
