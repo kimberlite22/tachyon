@@ -8,6 +8,7 @@ const source = name => readFileSync(new URL('../src/mcp/agent/' + name, import.m
 const page = source('page.js');
 const search = source('find.js');
 const ready = source('ready.js');
+const view = source('view.js');
 
 function control(attrs = {}, fields = {}) {
   return {
@@ -92,15 +93,49 @@ test('a panel and selection must be ready together even before load completes', 
   assert.equal(check({...args,url:'/other'}).matched, false);
 });
 
-async function read(text, args, section) {
+async function read(text, args, section, root) {
   const document = {
-    body: {innerText:text},
+    body: root ?? {innerText:text},
     querySelector: name => name === 'main' && {innerText:section, isConnected:true},
   };
   const input = JSON.stringify({op:'read', args, session:'test'});
-  const code = '(' + page + ')(' + input + ',' + (args.find == null ? '' : search) + ')';
-  return structuredClone(await runInNewContext(code, {window:{}, document, crypto:webcrypto}));
+  const code = '(' + page + ')(' + input + ',' + (args.find == null ? 'null' : search) + ',' + (args.view ? view : '') + ')';
+  return structuredClone(await runInNewContext(code, {window:{}, document, crypto:webcrypto,location:{href:'https://example.com/doc'}}));
 }
+
+test('links prefer descriptive labels and ignore hidden and non-web URLs', async () => {
+  const href = 'https://example.com/plans?tracking=test';
+  const root = {querySelectorAll:()=>[
+    control({}, {href,innerText:'Here'}),control({}, {href,innerText:'Compare plans'}),
+    control({}, {href:'data:text/plain,page',innerText:'Ignore'}),
+    control({}, {href,innerText:'This one is hidden',checkVisibility:()=>false})
+  ]};
+  const result = await read('',{view:'links',mask:true},null,root);
+  assert.equal(result.text,'Compare plans\thttps://example.com/plans?[masked]');
+});
+
+test('tables keep row labels, column gaps and empty cells and require explicit hidden access', async () => {
+  const table = control({'aria-label':'Pricing'});
+  const row = control({}, {id:'country', closest:()=>table,checkVisibility:()=>false});
+  row.querySelectorAll = () => [
+    control({}, {closest:()=>row,textContent:'DE'}),
+    control({'aria-colindex':'3'}, {closest:()=>row,textContent:''})
+  ];
+  const root = {querySelectorAll:()=>[row]};
+  assert.equal((await read('',{view:'tables'},null,root)).text,'');
+  const result = await read('',{view:'tables',collapsed:true},null,root);
+  assert.deepEqual(JSON.parse(result.text),{table:'Pricing',id:'country',hidden:true,cells:['DE',null,'']});
+});
+
+test('sections retain headings and article reads can mask emails before filtering', async () => {
+  const main = control({}, {matches:()=>true,innerText:'Owner user@example.com',querySelectorAll:()=>[
+    control({}, {matches:()=>true,id:'billing',innerText:'Billing'}),
+    control({}, {matches:()=>false,innerText:'Next payment'})
+  ]});
+  assert.equal((await read('',{view:'article',mask:true},null,main)).text,'Owner [email]');
+  const result = await read('',{view:'sections',find:'payment'},null,main);
+  assert.equal(result.matches[0].text,'Billing\thttps://example.com/doc#billing\tNext payment');
+});
 
 test('literal search in an element returns original reusable offsets', async () => {
   const text = 'İ\u{1f4d6} A.\u200bB+(x)\u00ad/1 and ACB';

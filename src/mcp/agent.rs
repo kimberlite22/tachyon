@@ -305,13 +305,19 @@ impl Job<'_> {
         let search = if action == "read" && args.get("find").is_some() {
             include_str!("agent/find.js")
         } else {
+            "null"
+        };
+        let view = if action == "read" && args.get("view").is_some() {
+            include_str!("agent/view.js")
+        } else {
             ""
         };
         let expr = format!(
-            "({})({},{})",
+            "({})({},{},{})",
             include_str!("agent/page.js"),
             json!({"op":action,"args":args,"session":self.who.session}),
-            search
+            search,
+            view
         );
         self.eval(&expr)
     }
