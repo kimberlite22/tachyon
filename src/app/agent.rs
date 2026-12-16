@@ -308,7 +308,9 @@ impl App {
                 t.work.running = t.work.running.saturating_sub(1);
                 self.refresh_tabs();
             }
-            Op::Mute(muted) => self.set_tab_muted(idx, muted)?,
+            Op::Mute(muted) => {
+                self.set_tab_muted(idx, muted)?;
+            }
             Op::Status => {}
             Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),
             Op::Events(enabled, clear) => {

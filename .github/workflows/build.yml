@@ -187,7 +187,7 @@ jobs:
             command -v ninja || brew install ninja
           else
             sudo apt-get update -qq
-            sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libx11-dev libgtk-3-dev libgtk-3-0t64 libnss3 libasound2t64 xvfb xauth openbox dbus-x11 x11-utils xdotool desktop-file-utils
+            sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libx11-dev libgtk-3-dev libgtk-3-0t64 libnss3 libasound2t64 xvfb xauth openbox dbus-x11 x11-utils xdotool desktop-file-utils pulseaudio pulseaudio-utils libasound2-plugins
           fi
       - name: Build and package
         env:
@@ -225,6 +225,10 @@ jobs:
             test "$(stat -c '%u:%g:%a' /opt/tachyon/chrome-sandbox)" = 0:0:4755
             xvfb-run -a dbus-run-session -- bash -ec '
               openbox > /dev/null 2>&1 &
+              pulseaudio --start --exit-idle-time=-1
+              pactl load-module module-null-sink sink_name=tachyon_trial
+              pactl set-default-sink tachyon_trial
+              export PULSE_SINK=tachyon_trial
               python tools/smoke-browser.py /usr/bin/tachyon
             '
           fi

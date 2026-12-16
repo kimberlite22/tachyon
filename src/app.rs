@@ -2950,7 +2950,11 @@ impl App {
         // Don't give Chromium a playable URL until the speaker mute is confirmed.
         // An empty initial URL creates the view without a provisional navigation.
         let defer_load = tab.muted;
-        let requested = tab.url.clone();
+        let requested = if defer_load {
+            String::new()
+        } else {
+            tab.url.clone()
+        };
         if let Err(e) = self.roblox.check_account(tab.roblox_profile) {
             self.tabs[idx].loading = false;
             self.show_view_error(idx, &e);
@@ -2972,7 +2976,7 @@ impl App {
             move |result| {
                 post(Event::ViewCreated {
                     tab: id,
-                    requested: if defer_load { String::new() } else { requested },
+                    requested,
                     result,
                 });
             },

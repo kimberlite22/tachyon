@@ -283,10 +283,14 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         assert request("second", "evaluate", tab=tab, script="document.querySelector('input').value")[1]["text"] == "first only"
         assert request("first", "evaluate", tab=second, script="document.querySelector('input').value")[1]["text"] == ""
         # Exercise media calls on the isolated Windows runner without playing to a speaker.
-        if sys.platform == "win32":
-            # Measure from before playback, including the first render quantum.
-            from speaker_meter import SpeakerMeter
-            meter = SpeakerMeter()
+        if sys.platform == "win32" or os.getenv("PULSE_SINK") == "tachyon_trial":
+            # Sample real output from before playback, including its first quantum.
+            if sys.platform == "win32":
+                from speaker_meter import SpeakerMeter
+                meter = SpeakerMeter()
+            else:
+                from virtual_speaker import VirtualSpeaker
+                meter = VirtualSpeaker(request, second)
             meter.start()
             request("first", "evaluate", tab=tab, script="""(async () => {
                 const ctx = window.tone = new AudioContext();
