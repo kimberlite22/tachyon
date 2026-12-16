@@ -10,7 +10,8 @@ struct Tool {
 // tool discovery and the list of supported actions in a batch.
 const TOOLS:&[Tool]=&[
     Tool{name:"tabs",desc:"List all tabs across windows with owner, session, user activity, current work and popup opener. Any tab can be used.",fields:""},
-    Tool{name:"open",desc:"Open in the background, silent by default. Returns a reusable tab ID, page status and compact snapshot. Give a short task label.",fields:"url label activate? private? muted? wait? timeout? snapshot?"},
+    Tool{name:"open",desc:"Open in the background, silent by default. Returns a reusable tab ID, page status and compact snapshot. A label sets your tab group's label; omit it to keep the current one.",fields:"url label? activate? private? muted? wait? timeout? snapshot?"},
+    Tool{name:"label",desc:"Change your tab group's label at any time, e.g. to say what Tim should do in your tabs. An empty label removes it.",fields:"label"},
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_tab explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot?"},
@@ -43,7 +44,7 @@ pub fn batchable(name: &str) -> bool {
     known(name)
         && !matches!(
             name,
-            "open" | "cleanup" | "tabs" | "perform" | "downloads" | "listen" | "watch"
+            "open" | "cleanup" | "label" | "tabs" | "perform" | "downloads" | "listen" | "watch"
         )
 }
 
@@ -74,7 +75,7 @@ fn describe(tool: &Tool) -> Value {
         }
         properties[key] = match key {
             "label" => {
-                json!({"type":"string","description":"One or two words for your task. Reuse this label for the whole session."})
+                json!({"type":"string","description":"Up to 32 characters Tim sees on your tab group and its hover card: your task, or what he should do there, like \"Switch card to Revolut\"."})
             }
             "actions" => {
                 json!({"type":"array","minItems":1,"maxItems":40,"items":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":TOOLS.iter().filter(|t|batchable(t.name)).map(|t|t.name).collect::<Vec<_>>()}}}})
