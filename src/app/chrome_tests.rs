@@ -1244,6 +1244,77 @@ fn ui_keys_reach_the_shortcut_table() {
 }
 
 #[test]
+#[cfg(windows)]
+fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().into(),
+    };
+    let mut saved = Bookmarks::load(&paths.bookmarks());
+    saved.add("https://a.test/", "Nested", "Folder/Sub");
+    saved.add("https://b.test/", "Bar", "");
+    saved.add("https://c.test/", "Other", OTHER_FOLDER);
+    saved.save_if_dirty();
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        paths,
+        None,
+        Ok(Config::default()),
+        Horizon::default(),
+    );
+    assert_eq!(app.models.bookmarks.row_count(), 0);
+    assert_eq!(app.models.bar.row_count(), 0);
+    app.toggle_bookmarks_bar();
+    assert_eq!(app.models.bar.row_count(), 2);
+    assert!(app.models.bar.row_data(0).unwrap().folder);
+    assert_eq!(app.models.bar.row_data(1).unwrap().index, 1);
+    assert_eq!(app.ui.get_other_folder(), OTHER_FOLDER);
+    assert_eq!(app.models.bookmarks.row_count(), 0);
+
+    app.show_page(Page::Bookmarks);
+    let other = AppWindow::new().unwrap();
+    app.init_window_ui(&other);
+    other.set_page(Page::Bookmarks);
+    app.parked.push(WindowSlot::new(2, other.clone_strong()));
+    assert_eq!(other.get_bookmark_items().row_count(), 3);
+    let icon = || {
+        other
+            .get_bookmark_items()
+            .row_data(0)
+            .unwrap()
+            .favicon
+            .size()
+            .width
+    };
+    assert_eq!(icon(), 0);
+    app.favicons
+        .borrow_mut()
+        .store("https://a.test/", include_bytes!("../../assets/icon.png"))
+        .unwrap();
+    assert_eq!(icon(), 256);
+    assert_eq!(
+        app.models
+            .bookmarks
+            .row_data(0)
+            .unwrap()
+            .favicon
+            .size()
+            .width,
+        0
+    );
+
+    app.activate(0);
+    assert_eq!(other.get_bookmark_items().row_count(), 3);
+    app.enter(2);
+    app.drop_window();
+    assert_eq!(app.models.bookmarks.row_count(), 0);
+    app.toggle_bookmarks_bar();
+    assert_eq!(app.models.bar.row_count(), 0);
+    assert!(app.ui.get_other_folder().is_empty());
+}
+
+#[test]
 fn address_completes_only_the_selected_suffix() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();
