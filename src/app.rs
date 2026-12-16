@@ -509,6 +509,12 @@ fn start_mcp_server() {
         std::sync::Arc::new(mcp_dispatch),
     ) {
         Ok(mut bound) => {
+            if port != 0 && bound.port() != port {
+                log!(
+                    "MCP port {port} was busy, using {} for this run",
+                    bound.port()
+                );
+            }
             // 0.0.0.0 cannot be dialed; a client on this machine reaches it through loopback.
             if bound.ip().is_unspecified() {
                 bound.set_ip(match bound.ip() {
@@ -519,7 +525,9 @@ fn start_mcp_server() {
             let url = format!("http://{bound}/mcp/{token}");
             log!("MCP endpoint listening on {bound}");
             // The token is new on every run, so write the current URL out for client config.
-            let _ = crate::paths::write_atomic(&paths.mcp_url(), url.as_bytes());
+            if let Err(e) = crate::paths::write_atomic(&paths.mcp_url(), url.as_bytes()) {
+                log!("Could not publish the MCP endpoint for agent discovery: {e}");
+            }
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.mcp_url = url.clone();

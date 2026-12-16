@@ -108,7 +108,7 @@ export function nativeHandler(readEndpoint, cache, output, clientName) {
       if (message.method === 'tools/list') return output({jsonrpc:'2.0',id:message.id,
         result:{tools:fs.existsSync(cache) ? catalog(JSON.parse(fs.readFileSync(cache,'utf8'))) : []}});
       if (message.method === 'ping') return output({jsonrpc:'2.0',id:message.id,result:{}});
-      throw Error('Tachyon is closed. Open it to reconnect.');
+      throw Error('Tachyon MCP is unavailable. Open Tachyon if needed. If it is already running, check that its agent server is enabled and started successfully.');
     }
     const response = await fetch(endpoint.origin + '/mcp/' + endpoint.token, {
       method:'POST', headers:{'content-type':'application/json'},
