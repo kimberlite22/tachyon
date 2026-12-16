@@ -73,9 +73,11 @@ fn supported(f: &AudioFormat) -> bool {
 #[derive(Debug, Default, Clone)]
 pub struct Sound(pub Arc<Mutex<Clip>>, Arc<AtomicU8>);
 impl Sound {
-    pub fn no_samples(&self) -> &'static str {
+    pub fn no_samples(&self, playback_open: bool) -> &'static str {
+        // Windows can open the dynamic channel at logon but wait for the first
+        // application to play sound before sending its audio formats.
         match self.1.load(Ordering::Relaxed) {
-            0 => "unavailable",
+            0 if !playback_open => "unavailable",
             1 => "unsupported",
             _ => "silent",
         }
@@ -105,6 +107,16 @@ impl RdpsndClientHandler for Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_channel_is_silent_before_the_first_format_offer() {
+        let sound = Sound::default();
+        assert_eq!(sound.no_samples(false), "unavailable");
+        assert_eq!(sound.no_samples(true), "silent");
+        assert!(sound.choose_formats(&[]).is_empty());
+        assert_eq!(sound.no_samples(true), "unsupported");
+    }
+
     #[test]
     fn only_a_requested_interval_is_retained() {
         let mut clip = Clip::default();
