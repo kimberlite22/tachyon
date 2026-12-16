@@ -237,7 +237,7 @@ fn virtual_key_of_slint_text(text: &str) -> Option<u32> {
         (Key::F11, VK_F11),
         (Key::F12, VK_F12),
     ];
-    if let Some(&(_, vk)) = special.iter().find(|(k, _)| char::from(k.clone()) == c) {
+    if let Some(&(_, vk)) = special.iter().find(|(k, _)| char::from(*k) == c) {
         return Some(vk);
     }
     match c {
