@@ -30,6 +30,11 @@ external services, and local models. Manually drawn SVG/vector graphics in code 
 - **Never use the T3 integrated browser (`preview_*` tools):** Use the `chrome-devtools` MCP. It
   routes through Tim's agent browser bridge (`tools\tachyon-mcp-bridge.mjs`, switchable between
   Tachyon and Vivaldi with `tools\switch-agent-browser.ps1`). Close agent pages/tabs when done.
+- **Research in Tachyon:** When Tim asks you to research anything beyond a quick fact (prices,
+  plans, comparisons, which option to pick), read the real sources in Tachyon through that MCP: use
+  search (WebSearch, `web-access`) only to find pages, then open and check them there, and link the
+  pages your answer rests on. Read only: never sign in, buy, or submit forms. If the bridge fails,
+  finish with search and fetch and say so.
 
 ## Communication, naming, and releases
 
