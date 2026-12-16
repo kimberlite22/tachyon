@@ -93,18 +93,53 @@ async function cdpReady(port) {
   }
 }
 
+// Asks the running desktop shell to start Tachyon, as if Tim clicked it: unelevated, and outside
+// the agent's process tree and app package. A child of the agent, even one started through
+// explorer.exe, keeps the package of a host that runs its agents inside one (T3 Code does), so
+// Windows showed Tachyon under the host's icon in the taskbar and Task Manager.
+const DESKTOP_LAUNCH = "$ErrorActionPreference = 'Stop'; $hwnd = 0; " +
+  '$desktop = (New-Object -ComObject Shell.Application).Windows().FindWindowSW(0, $null, 8, [ref]$hwnd, 1); ' +
+  "$desktop.Document.Application.ShellExecute($env:TACHYON_LAUNCH_EXE, '', (Split-Path $env:TACHYON_LAUNCH_EXE), 'open', 1)";
+
+function spawnTachyonDetached(file, args) {
+  const browser = spawn(file, args, { windowsHide: true, detached: true, stdio: 'ignore' });
+  browser.on('error', (err) => warn('Could not launch Tachyon: ' + err.message));
+  browser.unref();
+}
+
+function launchTachyon() {
+  if (process.platform !== 'win32') {
+    spawnTachyonDetached(TACHYON_EXE, []);
+    return;
+  }
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const shell = spawn(powershell, ['-NoProfile', '-NonInteractive', '-Command', DESKTOP_LAUNCH], {
+    windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, TACHYON_LAUNCH_EXE: TACHYON_EXE },
+  });
+  let stderr = '';
+  let done = false;
+  shell.stderr.on('data', (chunk) => { stderr += chunk; });
+  const finish = (failure) => {
+    if (done) return;
+    done = true;
+    if (!failure) return;
+    // Without a desktop shell to ask (Explorer not running), start it the old way: still
+    // unelevated, but it may count as part of the agent's host app.
+    warn('Could not start Tachyon through the desktop shell (' + failure + '); starting it through explorer.exe.');
+    spawnTachyonDetached('explorer.exe', [TACHYON_EXE]);
+  };
+  shell.on('error', (err) => finish(err.message));
+  shell.on('close', (code) => finish(code === 0 ? null : (stderr.trim().split(/\r?\n/)[0] || 'exit code ' + code)));
+}
+
 async function ensureTachyon() {
   let ep = readTachyonEndpoint();
   if (!ep || !(await tachyonHealth(ep.origin))) {
     if (path.isAbsolute(TACHYON_EXE) && !fs.existsSync(TACHYON_EXE)) {
       throw new Error("Tachyon executable not found at " + TACHYON_EXE);
     }
-    const windows = process.platform === 'win32';
-    const browser = spawn(windows ? 'explorer.exe' : TACHYON_EXE, windows ? [TACHYON_EXE] : [], {
-      windowsHide: true, detached: true, stdio: 'ignore',
-    });
-    browser.on('error', (err) => warn('Could not launch Tachyon: ' + err.message));
-    browser.unref();
+    launchTachyon();
   }
 
   // An empty Tachyon window runs without Chromium. Ask the authenticated API
