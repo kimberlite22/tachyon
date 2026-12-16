@@ -117,6 +117,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Check MCP discovery across browser restarts
+        run: node --test tools/tachyon-stdio.test.mjs
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Ensure Ninja is installed

@@ -64,9 +64,34 @@ export function translate(message, who) {
   return {...message,params:{name:command,arguments:parameters,_meta:meta}};
 }
 
-export async function nativeServer(readEndpoint, cache) {
-  let who = identity(process.env);
-  const output = message => process.stdout.write(JSON.stringify(message)+'\n');
+// A restart replaces mcp-url.txt atomically. Watching the directory survives
+// replacement and avoids an idle timer or periodic connections to the browser.
+export function watchEndpoint(directory, readEndpoint, initial, changed) {
+  let previous = initial;
+  function refresh() {
+    const current = readEndpoint();
+    // Closing the browser does not invalidate the offline schema.
+    if (!current || (previous?.token === current.token && previous.origin === current.origin)) return;
+    previous = current;
+    changed();
+  }
+  const warn = e => process.stderr.write('Tachyon tool refresh unavailable: ' + e.message + '\n');
+  try {
+    if (!fs.existsSync(directory)) fs.mkdirSync(directory,{recursive:true});
+    const watcher = fs.watch(directory, {persistent:false}, (_, name) => {
+      if (!name || name.toLowerCase() === 'mcp-url.txt') refresh();
+    });
+    watcher.on('error', warn);
+    refresh(); // Also cover a restart during initial negotiation.
+    return watcher;
+  } catch (e) {
+    warn(e);
+    return null;
+  }
+}
+
+export function nativeHandler(readEndpoint, cache, output, clientName) {
+  const who = identity(process.env, clientName);
   async function handle(message) {
     if (message.id === undefined) return;
     if (message.method === 'initialize') {
@@ -77,11 +102,11 @@ export async function nativeServer(readEndpoint, cache) {
       // Only negotiation and tool discovery work offline. A later call will
       // automatically read the new authenticated URL after a launch.
       if (message.method === 'initialize') return output({jsonrpc:'2.0',id:message.id,result:{
-        protocolVersion:message.params.protocolVersion, capabilities:{tools:{}},
+        protocolVersion:message.params?.protocolVersion ?? '2025-06-18', capabilities:{tools:{listChanged:true}},
         serverInfo:{name:'tachyon',version:'offline'}
       }});
       if (message.method === 'tools/list') return output({jsonrpc:'2.0',id:message.id,
-        result:{tools:catalog(JSON.parse(fs.readFileSync(cache,'utf8')))}});
+        result:{tools:fs.existsSync(cache) ? catalog(JSON.parse(fs.readFileSync(cache,'utf8'))) : []}});
       if (message.method === 'ping') return output({jsonrpc:'2.0',id:message.id,result:{}});
       throw Error('Tachyon is closed. Open it to reconnect.');
     }
@@ -92,6 +117,9 @@ export async function nativeServer(readEndpoint, cache) {
     });
     if (!response.ok) throw Error('Tachyon MCP returned HTTP ' + response.status);
     const reply = await response.json();
+    if (message.method === 'initialize' && reply.result?.capabilities?.tools) {
+      reply.result.capabilities.tools.listChanged = true;
+    }
     if (message.method === 'tools/list' && reply.result?.tools) {
       // Only a live tools/list should pay for discovery. Cache no request data.
       const schema = JSON.stringify(reply.result.tools);
@@ -108,17 +136,32 @@ export async function nativeServer(readEndpoint, cache) {
     }
     output(reply);
   }
-  // Independent requests can run in parallel. Each perform call stays ordered in Tachyon.
-  for await (const line of createInterface({input:process.stdin,crlfDelay:Infinity})) {
-    if (!line.trim()) continue;
-    let message;
-    try { message=JSON.parse(line); }
-    catch { output({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Invalid JSON'}}); continue; }
-    handle(message).catch(error => {
-      const failure = message.method === 'tools/call'
-        ? {result:{isError:true,content:[{type:'text',text:error.message}]}}
-        : {error:{code:-32603,message:error.message}};
-      output({jsonrpc:'2.0',id:message.id,...failure});
-    });
-  }
+  return message => handle(message).catch(error => {
+    const failure = message.method === 'tools/call'
+      ? {result:{isError:true,content:[{type:'text',text:error.message}]}}
+      : {error:{code:-32603,message:error.message}};
+    output({jsonrpc:'2.0',id:message.id,...failure});
+  });
+}
+
+export const toolsChanged = {jsonrpc:'2.0',method:'notifications/tools/list_changed'};
+
+export async function nativeServer(readEndpoint, cache, directory, initial) {
+  const output = message => process.stdout.write(JSON.stringify(message)+'\n');
+  const handle = nativeHandler(readEndpoint, cache, output);
+  let watcher;
+  try {
+    for await (const line of createInterface({input:process.stdin,crlfDelay:Infinity})) {
+      if (!line.trim()) continue;
+      let message;
+      try { message=JSON.parse(line); }
+      catch { output({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Invalid JSON'}}); continue; }
+      // Start after negotiation. Some clients omit notifications/initialized.
+      if (message.method === 'tools/list' && !watcher) {
+        watcher = watchEndpoint(directory,readEndpoint,initial,()=>output(toolsChanged));
+      }
+      // Independent requests run in parallel. Each perform stays ordered in Tachyon.
+      void handle(message);
+    }
+  } finally { watcher?.close(); }
 }
