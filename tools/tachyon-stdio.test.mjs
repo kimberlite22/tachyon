@@ -68,7 +68,9 @@ for (const mode of ['native', 'offline', 'legacy']) {
     assert.equal(init.capabilities.tools.listChanged,true);
     assert.equal((await request('tools/list')).tools[0].name,mode);
     for(const name of ['version2','version3']) {
-      fs.unlinkSync(file('mcp-url.txt'));
+      // First launch from the offline catalog has no old endpoint. Also
+      // exercise atomic replacement without an intervening delete.
+      if(version!=='offline' && name==='version2') fs.unlinkSync(file('mcp-url.txt'));
       version=name;
       publish();
       assert.deepEqual(await next(),{jsonrpc:'2.0',method:'notifications/tools/list_changed'});
