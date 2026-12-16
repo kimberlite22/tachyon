@@ -17,6 +17,7 @@ sealed partial class Desktop
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
     [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
     [DllImport("kernel32.dll")] static extern bool FreeConsole();
+    [DllImport("user32.dll", SetLastError = true)] static extern bool ExitWindowsEx(uint flags, uint reason);
 
     internal static string CurrentClient(int id = -1)
     {
@@ -71,7 +72,11 @@ sealed partial class Desktop
         idle = new Timer(_ => CheckIdle(), null, Grace, Timeout.Infinite);
     }
 
-    // Only the alternate shell may exit. Never log off by user name or terminate applications.
+    internal static bool OwnsIdleShell(int started, uint current, Turn control, bool hasWindows) =>
+        started > 0 && current == started && control.Owner == null &&
+        control.Mode is "agent" or "stopped" && !hasWindows;
+
+    // Never log off by user name or force an application to close.
     void CheckIdle()
     {
         lock (gate)
@@ -96,7 +101,18 @@ sealed partial class Desktop
                 var apps = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition)
                     .Cast<AutomationElement>().Any(w => w.Current.NativeWindowHandle != console.ToInt64() &&
                         w.Current.ProcessId != Environment.ProcessId && w.Current.ControlType == ControlType.Window);
-                if (!apps) Environment.Exit(0);
+                if (apps) return;
+                if (calculatorShellPid == 0) Environment.Exit(0);
+                // Explorer keeps the logon alive after the alternate shell
+                // exits. Only end our own idle session, and only if we still
+                // own the shell. EWX_LOGOFF (0) lets any app veto the request.
+                var shell = GetShellWindow();
+                if (shell == IntPtr.Zero) Environment.Exit(0);
+                GetWindowThreadProcessId(shell, out uint pid);
+                if (!OwnsIdleShell(calculatorShellPid, pid, turn, apps)) return;
+                CheckSession(pair);
+                if (!ExitWindowsEx(0, 0))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             }
             catch (Exception e) { Console.Error.WriteLine(e.Message); }
             finally { idle!.Change(Grace, Timeout.Infinite); }

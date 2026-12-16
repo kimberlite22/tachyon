@@ -66,7 +66,9 @@ sealed class Pool
                 list.Add(state);
             }
             if (list.Count == 0) throw new InvalidOperationException("No matching desktop has been set up.");
-            return new JsonObject { ["desktops"] = list };
+            var result = new JsonObject { ["desktops"] = list };
+            if (op == "desktops") result["robloxRunning"] = LocalLink.RobloxRunning();
+            return result;
         }
         if (op == "claim" && held == null)
         {

@@ -68,6 +68,26 @@ static class Checks
     {
         CheckFrames();
         CheckPipe();
+        LocalLink.RequireNoRoblox(new[] { "explorer", "RobloxCrashHandler", "RobloxStudioBeta" }.Any(LocalLink.IsRoblox));
+        foreach (var game in new[] { "RobloxPlayerBeta", "robloxplayerlauncher", "ROBLOXPLAYER", "Windows10Universal" })
+            Refuses(() => LocalLink.RequireNoRoblox(new[] { "explorer", game }.Any(LocalLink.IsRoblox)));
+        var init = Mcp.Invoke(new JsonObject { ["method"] = "initialize" }, "test",
+            _ => throw new InvalidOperationException("Initialization must not start a desktop."));
+        Require(JsonSerializer.SerializeToNode(init)!["instructions"]!.ToString().Contains("Roblox"));
+        Require(Mcp.Tools["claim"].help.Contains("Roblox"));
+        Require(Desktop.IsSystemCalculator("CALC.EXE"));
+        Require(Desktop.IsSystemCalculator(Path.Combine(Environment.SystemDirectory, "calc.exe")));
+        Require(!Desktop.IsSystemCalculator(@"C:\Other\calc.exe"));
+        Require(!Desktop.IsSystemCalculator("mycalc.exe"));
+        Require(Desktop.MatchesEdit("plain", "plain", "Edit"));
+        Require(Desktop.MatchesEdit("a\nb", "a\r\nb", "Edit"));
+        Require(Desktop.MatchesEdit("a\nb", "a\rb\r", "RICHEDIT50W"));
+        Require(Desktop.MatchesEdit("", "\r", "RichEdit20W"));
+        Require(Desktop.MatchesEdit("a\n", "a\r\r", "RICHEDIT50W"));
+        Require(!Desktop.MatchesEdit("a", "a\r\r", "RICHEDIT50W"));
+        Require(!Desktop.MatchesEdit("a", "a\r", "Edit"));
+        Require(!Desktop.MatchesEdit("a", "a \r", "RICHEDIT50W"));
+        Require(!Desktop.MatchesEdit("a", "b\r", "RICHEDIT50W"));
         var p = new Pair("user", "user", Guid.NewGuid().ToString("N"), 1, "Desk1");
         Require(Desktop.ValidSession(p, 2, 1, true, "DESK1"));
         Require(!Desktop.ValidSession(p, 1, 1, true, "Desk1"));
@@ -90,7 +110,12 @@ static class Checks
         var tab = rpc["arguments"]!;
         Require(tab["url"]!.ToString() == "tachyon://desk" && !tab["activate"]!.GetValue<bool>() && !tab["wait"]!.GetValue<bool>());
         var t = new Turn();
+        Require(Desktop.OwnsIdleShell(123, 123, t, false));
+        Require(!Desktop.OwnsIdleShell(0, 0, t, false));
+        Require(!Desktop.OwnsIdleShell(123, 124, t, false));
+        Require(!Desktop.OwnsIdleShell(123, 123, t, true));
         Require(t.Claim("a", "One"));
+        Require(!Desktop.OwnsIdleShell(123, 123, t, false));
         int revision = t.Revision;
         t.Check("a", revision);
         Refuses(() => t.Claim("b", "Two"));
@@ -107,6 +132,10 @@ static class Checks
         t.Check("b", t.Revision);
         t.Release("b");
         Require(t.Owner == null);
+        t.Switch("human");
+        Require(!Desktop.OwnsIdleShell(123, 123, t, false));
+        t.Switch("paused");
+        Require(!Desktop.OwnsIdleShell(123, 123, t, false));
         Require(Input.Code("Ctrl") == 17 && Input.Code("Enter") == 13);
         Require(Input.ViewerKey("Ctrl+\uf702") == "Ctrl+Left");
         Require(Input.ViewerKey("Shift+\x10") == "");

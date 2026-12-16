@@ -17,6 +17,28 @@ namespace TachyonDesk;
 // A separate local RDP client for each desk. Only the console host owns the sign-in.
 static class LocalLink
 {
+    internal static bool IsRoblox(string name) =>
+        name.Equals("RobloxPlayerBeta", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("RobloxPlayerLauncher", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("RobloxPlayer", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Windows10Universal", StringComparison.OrdinalIgnoreCase);
+
+    // One machine-wide snapshot per explicit listing or cold start. A failed
+    // scan also stops launch. No timer or process monitoring while idle.
+    internal static bool RobloxRunning()
+    {
+        var processes = Process.GetProcesses();
+        try { return processes.Any(process => IsRoblox(process.ProcessName)); }
+        finally { foreach (var process in processes) process.Dispose(); }
+    }
+
+    internal static void RequireNoRoblox(bool running)
+    {
+        if (running)
+            throw new InvalidOperationException("Roblox is running. A new Remote Desktop connection can close every game. " +
+                "No connection was started. Reuse a running desktop or ask the user when it is safe to continue.");
+    }
+
     static string ServerKey()
     {
         using var store = new X509Store("Remote Desktop", StoreLocation.LocalMachine);
@@ -69,6 +91,7 @@ static class LocalLink
                 RedirectStandardError = true,
                 StandardInputEncoding = new UTF8Encoding(false)
             };
+            RequireNoRoblox(RobloxRunning());
             using var child = Process.Start(info) ?? throw new IOException("Could not start the desktop connection.");
             using var writer = child.StandardInput;
             using var identity = WindowsIdentity.GetCurrent();

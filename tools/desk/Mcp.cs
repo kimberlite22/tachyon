@@ -11,11 +11,17 @@ namespace TachyonDesk;
 
 static class Mcp
 {
+    const string StartupGuide = "Check desk_desktops first and prefer a running desktop. " +
+        "A new Remote Desktop connection can close every Roblox game on this PC. " +
+        "While Roblox is open in any session, do not start an offline desktop. " +
+        "Ask the user when it is safe to continue. Never close their games.";
+
     internal static readonly Dictionary<string, (string help, string fields)> Tools = new()
     {
         ["status"] = ("Read the owner task and control state. Never operates the host.", ""),
-        ["desktops"] = ("List configured desktops, session IDs, and availability without starting them.", ""),
-        ["claim"] = ("Claim a free desktop or choose a number. Starts it on demand and opens a background Tachyon tab. Use a short task label.", "label desktop?"),
+        ["desktops"] = ("List desktops and check whether Roblox is running in any Windows session. Starts no connections.", ""),
+        ["claim"] = ("Claim a free desktop or choose a number. May start a new connection and opens a background Tachyon tab. " +
+            StartupGuide, "label desktop?"),
         ["windows"] = ("List windows and session-local IDs.", ""),
         ["focus"] = ("Switch to a window ID inside the paired desktop and read its controls.", "window"),
         ["files"] = ("List the desktop's exchange folder, read a named file as base64, or create a new file from base64. Only simple filenames up to 128 KiB.", "file? base64?"),
@@ -152,7 +158,7 @@ static class Mcp
                 protocolVersion = version is "2024-11-05" or "2025-03-26" or "2025-06-18" or "2025-11-25" ? version : "2025-06-18",
                 capabilities = new { tools = new { } },
                 serverInfo = new { name = "tachyon-desktop", version = "0.2.0" },
-                instructions = "Use desk_claim first. Desktops can share the user's Windows files, settings and signed-in apps. Use a separate app profile when needed. Respect takeover. Read snapshot or capture before input. Actions return control changes, not proof of success. Use desk_release when done."
+                instructions = StartupGuide + " Use desk_claim before controlling a desktop. Desktops can share the user's Windows files, settings and signed-in apps. Use a separate app profile when needed. Respect takeover. Read snapshot or capture before input. Actions return control changes, not proof of success. Use desk_release when done."
             };
         }
         if (method == "ping") return new { };
