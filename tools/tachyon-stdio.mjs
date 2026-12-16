@@ -72,14 +72,14 @@ export function translate(message, who) {
 }
 
 const sameEndpoint = (a,b) => a?.origin === b?.origin && a?.token === b?.token;
-const restartMessage = 'Tachyon restarted and reconnected. Use tabs to find your current tab IDs, then take a fresh snapshot to continue. Check interrupted actions before retrying.';
+const restartMessage = 'Tachyon restarted and reconnected. Use tabs to match previous_tab to the new tab ID, then take a fresh snapshot to continue. Check interrupted actions before retrying.';
 const levels = ['debug','info','notice','warning','error','critical','alert','emergency'];
 
 // Keep one connection per stdio client, including across a legacy-to-native
 // upgrade. The browser publishes its URL only after binding the new listener.
 export function connection(directory, readEndpoint, initial, output) {
   let previous = initial, restarted, watcher, watching = false, log = true;
-  const waiting = new Set();
+  const waiting = new Map();
   function read() {
     const current = readEndpoint();
     // Keep the last live address through the shutdown gap. First launch
@@ -92,7 +92,7 @@ export function connection(directory, readEndpoint, initial, output) {
       }
       previous = current;
       output({jsonrpc:'2.0',method:'notifications/tools/list_changed'});
-      for (const resume of waiting) resume(current);
+      for (const resume of waiting.values()) resume(current);
     }
     return current;
   }
@@ -115,8 +115,9 @@ export function connection(directory, readEndpoint, initial, output) {
     read, watch,
     close() {
       watcher?.close();
-      for (const resume of waiting) resume(null);
+      for (const resume of waiting.values()) resume();
     },
+    cancel(id) { waiting.get(id)?.(); },
     setLevel({id,params}) {
       const level = levels.indexOf(params?.level);
       if (level < 0) return output({jsonrpc:'2.0',id,error:{code:-32602,message:'Invalid log level'}});
@@ -125,17 +126,17 @@ export function connection(directory, readEndpoint, initial, output) {
     },
     // Only wait for a missing endpoint BEFORE sending a tool call. Never
     // retry a dispatched request, even if its response was lost on shutdown.
-    async ready() {
+    async ready(id) {
       const current = read();
       if (current || !previous || !watcher) return current;
       return new Promise(resolve => {
         const resume = endpoint => {
           clearTimeout(timeout);
-          waiting.delete(resume);
+          waiting.delete(id);
           resolve(endpoint);
         };
         const timeout = setTimeout(() => resume(read()), 5000);
-        waiting.add(resume);
+        waiting.set(id,resume);
       });
     },
     // Some hosts hide MCP log messages. Include the notice exactly once
@@ -238,13 +239,15 @@ export function nativeHandler(link, cache, output, clientName) {
 
   async function handle(message) {
     if (['notifications/initialized','tools/list','tools/call'].includes(message.method)) link.watch();
+    if (message.method === 'notifications/cancelled') return link.cancel(message.params?.requestId);
     if (message.id === undefined) return;
     if (message.method === 'logging/setLevel') return link.setLevel(message);
     if (message.method === 'initialize') {
       who['tachyon/agent'] = process.env.TACHYON_AGENT || message.params?.clientInfo?.name || 'Agent';
     }
     const call = message.method === 'tools/call';
-    const endpoint = call && message.params?.name !== toolInfo.name ? await link.ready() : link.read();
+    const endpoint = call && message.params?.name !== toolInfo.name ? await link.ready(message.id) : link.read();
+    if (endpoint === undefined) return; // Cancelled while waiting for the browser.
     const respond = result => {
       if (call && Array.isArray(result?.content)) {
         const browser_restart = link.notice(endpoint);
@@ -278,7 +281,10 @@ export function nativeHandler(link, cache, output, clientName) {
     // Refresh on first use after rotation, never poll or replay an action.
     if (call && last && !sameEndpoint(last.endpoint,endpoint)) {
       try { await list(endpoint); }
-      catch (error) { process.stderr.write('Tachyon tool refresh failed: ' + error.message + '\n'); }
+      catch (error) {
+        if (!sameEndpoint(endpoint,link.read())) throw Error('Tachyon changed during tool discovery. The action was not sent. Check tabs before continuing.');
+        process.stderr.write('Tachyon tool refresh failed: ' + error.message + '\n');
+      }
     }
     const request = translate(message,who);
     let reply;

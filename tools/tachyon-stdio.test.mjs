@@ -26,7 +26,9 @@ test('each live bridge waits through the gap and recognizes a changed port only 
     fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
   });
   endpoint = null;
-  const waiting = clients.map(({link})=>link.ready());
+  const waiting = clients.map(({link})=>link.ready(1));
+  const cancelled = clients[0].link.ready(2);
+  clients[0].link.cancel(2);
   endpoint = {...old,origin:'http://127.0.0.1:5678'};
   for (const {link,messages} of clients) {
     link.read();
@@ -37,6 +39,7 @@ test('each live bridge waits through the gap and recognizes a changed port only 
     assert.equal(link.notice(endpoint),undefined);
   }
   assert.deepEqual(await Promise.all(waiting),[endpoint,endpoint]);
+  assert.equal(await cancelled,undefined);
 });
 
 for (const mode of ['native', 'offline', 'legacy']) {
