@@ -37,8 +37,25 @@ export struct TabData {
     pinned: bool,
     favicon: image,
     private: bool,
-    // Opened by an AI agent (MCP / CDP): shows a subtle purple AGENT pill and never auto-discards.
+    // Opened by an AI agent (MCP / CDP): tinted purple and never auto-discarded.
     agent: bool,
+    // Unpinned agent tabs sit together per agent at the end of the strip, behind a chip with the
+    // agent's label (see the tab strip). `grouped` is set on every tab of a group.
+    grouped: bool,
+    // The group's first tab, which the chip and the group's band are drawn from, and its label.
+    group-start: bool,
+    group-label: string,
+    // The first and last tab of the group: where its band ends, and how far a drag can take a tab.
+    group-first: int,
+    group-last: int,
+    // The group is collapsed: its tabs take a pinned tab's slot and show only their icons.
+    folded: bool,
+    // What comes before this tab's slot besides the plain row: how many folded tabs, and how wide
+    // the chips are.
+    icons-before: int,
+    lead: length,
+    // On the group's first tab: the width of the chip's slot.
+    chip-w: length,
     // Playing sound (also while muted), and muted by the user.
     audible: bool,
     muted: bool,
@@ -209,6 +226,8 @@ export global Theme {
     out property <color> outline: text.mix(page, 0.16);
     // The thin line between two idle tabs.
     out property <color> separator: text.mix(frame, 0.2);
+    // A hovered tab in an agent group, as a solid color so its title fade can blend into it.
+    out property <color> agent-hover: agent-bg.mix(agent-accent, 0.86);
     // Private tabs sit a shade darker than the strip.
     out property <color> private-tab: frame.mix(#000000, 0.5);
     out property <color> private-tab-hover: frame.mix(#000000, 0.75);
@@ -256,6 +275,8 @@ global Icons {
     // Material's "tab": a window with a raised tab at its top left.
     out property <string> tab: "M 3.5 5 L 20.5 5 L 20.5 19 L 3.5 19 Z M 11 5 L 11 9 L 20.5 9";
     out property <string> private: "M 2 9 L 22 9 M 3 9 A 4.5 4.5 0 0 0 10 15 L 14 15 A 4.5 4.5 0 0 0 21 9 M 7 9 L 9 5 L 15 5 L 17 9";
+    // A four-pointed spark, filled: the mark of an agent's tab group.
+    out property <string> agent: "M 12 2 C 12.8 8.6 15.4 11.2 22 12 C 15.4 12.8 12.8 15.4 12 22 C 11.2 15.4 8.6 12.8 2 12 C 8.6 11.2 11.2 8.6 12 2 Z";
     // Caption glyphs, drawn in a 10x10 box.
     out property <string> caption-minimize: "M 0 5 L 10 5";
     out property <string> caption-maximize: "M 0.5 0.5 L 9.5 0.5 L 9.5 9.5 L 0.5 9.5 Z";
@@ -418,7 +439,7 @@ component TabItem inherits Rectangle {
     property <bool> lit: touch.has-hover && !root.active;
     // The solid color behind the title, for its fade-out.
     property <color> fill: root.active ? Theme.surface
-        : root.tab.agent ? Theme.agent-bg
+        : root.tab.agent ? (root.lit ? Theme.agent-hover : Theme.agent-bg)
         : root.tab.private ? (root.lit ? Theme.private-tab-hover : Theme.private-tab)
         : root.lit ? Theme.tab-hover : Theme.frame;
     property <color> ink: root.active ? Theme.text
@@ -564,26 +585,6 @@ component TabItem inherits Rectangle {
                 }
             }
 
-            if root.tab.agent && !root.compact: VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    height: 16px;
-                    width: agent-lbl.preferred-width + 10px;
-                    border-radius: 8px;
-                    background: Theme.agent-badge-bg;
-                    agent-lbl := Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "AGENT";
-                        font-size: 9px;
-                        font-weight: 700;
-                        color: Theme.agent-badge-fg;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
             if !root.compact: Rectangle {
                 horizontal-stretch: 1;
                 // `overflow: clip` only stops eliding; the text itself spills unless the parent clips,
@@ -666,15 +667,65 @@ component TabItem inherits Rectangle {
             }
         }
     }
+}
 
-    // Over the contents, so a long title's fade never covers it. Agent tabs stand out at a glance.
-    if root.tab.agent: Rectangle {
-        x: 8px;
-        y: 0px;
-        width: max(0px, parent.width - 16px);
-        height: 2px;
-        border-radius: 1px;
-        background: Theme.agent-accent;
+// An agent's tab group: a band in the agent tint under its tabs, and in front of them a chip with
+// the label the agent gave. Clicking the chip folds the group to its tabs' icons or opens it again.
+component AgentGroup inherits Rectangle {
+    in property <string> label;
+    // The chip's slot: the chip and the room round it, from 3px left of the band.
+    in property <length> chip-w;
+    callback toggle;
+    callback context-menu;
+
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    background: Theme.agent-bg;
+
+    Rectangle {
+        x: 4px;
+        // A little above the middle, as the tabs center their contents.
+        y: (parent.height - self.height) / 2 - 1px;
+        width: root.chip-w - 11px;
+        height: 20px;
+        border-radius: 10px;
+        background: touch.pressed ? Theme.agent-badge-bg.darker(0.15)
+            : touch.has-hover ? Theme.agent-badge-bg.brighter(0.12) : Theme.agent-badge-bg;
+
+        touch := TouchArea {
+            clicked => {
+                root.toggle();
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+                    root.context-menu();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 5px;
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 10px;
+                    height: 10px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: Icons.agent;
+                    fill: Theme.agent-badge-fg;
+                }
+            }
+
+            Text {
+                text: root.label;
+                font-size: 11px;
+                font-weight: 600;
+                color: Theme.agent-badge-fg;
+                vertical-alignment: center;
+            }
+        }
     }
 }
 
@@ -1853,6 +1904,14 @@ export component AppWindow inherits Window {
     // A tab held over this window still belongs to the window being dragged.
     in property <int> incoming-index: -1;
     in property <TabData> incoming-tab;
+    // Agent groups, all at the end of the strip: how many tabs they hold, how many of those are
+    // folded, and how wide their chips' slots are in all.
+    in property <int> grouped-count;
+    in property <int> folded-count;
+    in property <length> chips-width;
+    // A chip label for Rust to measure, and its width at the chip's font.
+    in property <string> chip-probe;
+    out property <length> chip-probe-width: chip-probe-text.preferred-width;
     in-out property <string> address;
     // The active tab's URL, and how the omnibox shows it while not being edited (no scheme, no
     // lone trailing slash, as Chrome and Firefox do).
@@ -1976,6 +2035,9 @@ export component AppWindow inherits Window {
     callback close-tab(int);
     callback tab-context-menu(int);
     callback toggle-tab-mute(int);
+    // A group chip was clicked or right-clicked: the index of the group's first tab.
+    callback toggle-group(int);
+    callback group-context-menu(int);
     // The ⋮ button; its bottom-right corner in window coordinates, where the menu hangs from.
     callback main-menu(length, length);
     // The ⋮ menu is open over this window.
@@ -2059,8 +2121,9 @@ export component AppWindow inherits Window {
         if (pinned) {
             return clamp(Math.floor((x - tab-strip.start) / tab-strip.pin-w), 0, root.pinned-count);
         }
+        // A tab from another window lands among the user's tabs, before any agent group.
         return clamp(root.pinned-count + Math.floor((x - tab-strip.start - root.pinned-count * tab-strip.pin-w)
-            / tab-strip.pitch(root.tabs.length + 1, root.pinned-count)), root.pinned-count, root.tabs.length);
+            / tab-strip.pitch(root.tabs.length + 1, root.pinned-count)), root.pinned-count, root.tabs.length - root.grouped-count);
     }
 
     public function focus-address() {
@@ -2285,7 +2348,8 @@ export component AppWindow inherits Window {
                 }
 
                 // Tabs are laid out in slots: pinned tabs (always the first `pinned-count`) get a
-                // compact slot, the rest share the space up to Chrome's 238px pitch.
+                // compact slot, and so do the tabs of a folded agent group; each group's chip takes
+                // a slot of its own, and the rest share the space up to Chrome's 238px pitch.
                 property <length> pin-w: 44px;
                 property <length> start: 5px;
                 property <bool> incoming: root.incoming-index >= 0;
@@ -2293,23 +2357,39 @@ export component AppWindow inherits Window {
                 property <int> pins: root.pinned-count + (self.incoming && root.incoming-tab.pinned ? 1 : 0);
                 // Caption buttons plus room for the "+" button.
                 function pitch(count: int, pins: int) -> length {
-                    return clamp((self.width - self.start - caption-buttons.width - 48px - pins * self.pin-w)
-                        / max(1, count - pins), 48px, 238px);
+                    return clamp((self.width - self.start - caption-buttons.width - 48px
+                        - (pins + root.folded-count) * self.pin-w - root.chips-width)
+                        / max(1, count - pins - root.folded-count), 48px, 238px);
                 }
                 property <length> normal-w: self.pitch(self.count, self.pins);
+                // The slot a tab held over the strip from another window takes.
+                property <length> incoming-w: !self.incoming ? 0px : root.incoming-tab.pinned ? self.pin-w : self.normal-w;
                 property <int> hover-index: -1;
 
-                function tab-x(i: int) -> length {
-                    if (i < self.pins) {
-                        return self.start + i * self.pin-w;
+                // Where slot i starts in a row of pinned and plain tabs only: the user's tabs,
+                // which come before any agent group.
+                function plain-x(i: int) -> length {
+                    return self.start + min(i, root.pinned-count) * self.pin-w + max(0, i - root.pinned-count) * self.normal-w;
+                }
+                // Where tab i's slot starts (i == tabs.length: the end of the row), before a held
+                // tab makes room. Rust counts the folded tabs and the chips that come before it.
+                function base-x(i: int) -> length {
+                    if (i < root.pinned-count) {
+                        return self.plain-x(i);
                     }
-                    return self.start + self.pins * self.pin-w + (i - self.pins) * self.normal-w;
+                    return self.plain-x(i)
+                        + (i < root.tabs.length ? root.tabs[i].icons-before : root.folded-count) * (self.pin-w - self.normal-w)
+                        + (i < root.tabs.length ? root.tabs[i].lead : root.chips-width);
+                }
+                function tab-x(i: int) -> length {
+                    return self.base-x(i) + (self.incoming && i >= root.incoming-index ? self.incoming-w : 0px);
                 }
                 function tab-w(i: int) -> length {
-                    return i < self.pins ? self.pin-w : self.normal-w;
+                    return i < root.pinned-count || (i < root.tabs.length && root.tabs[i].folded) ? self.pin-w : self.normal-w;
                 }
 
-                // Dragging a tab: it follows the pointer within its group (pinned or not) and the
+                // Dragging a tab: it follows the pointer among its own kind (pinned tabs, the
+                // user's tabs, or its agent group's tabs, whose slots are all one width) and the
                 // tabs it passes slide over by a slot. Rust reorders the tabs on release and then
                 // calls end-tab-drag(), so the new order and the drop show in the same frame.
                 property <int> drag-index: -1;
@@ -2323,18 +2403,17 @@ export component AppWindow inherits Window {
                 property <length> tear-distance: 24px;
                 // A few pixels of slack, so a click that wobbles stays a click.
                 property <bool> dragging: self.drag-index >= 0 && Math.abs(self.drag-dx) > 6px;
-                property <int> group-first: self.drag-index < root.pinned-count ? 0 : root.pinned-count;
-                property <int> group-last: self.drag-index < root.pinned-count ? root.pinned-count - 1 : root.tabs.length - 1;
-                // Slots within a group are all the same width.
-                property <int> drop-index: clamp(self.drag-index + Math.round(self.drag-dx / self.tab-w(self.drag-index)), self.group-first, self.group-last);
+                property <bool> drag-grouped: self.drag-index >= 0 && self.drag-index < root.tabs.length && root.tabs[self.drag-index].grouped;
+                property <int> drag-first: self.drag-index < root.pinned-count ? 0
+                    : self.drag-grouped ? root.tabs[self.drag-index].group-first : root.pinned-count;
+                property <int> drag-last: self.drag-index < root.pinned-count ? root.pinned-count - 1
+                    : self.drag-grouped ? root.tabs[self.drag-index].group-last : root.tabs.length - root.grouped-count - 1;
+                property <int> drop-index: clamp(self.drag-index + Math.round(self.drag-dx / self.tab-w(self.drag-index)), self.drag-first, self.drag-last);
 
                 function slot-x(i: int) -> length {
-                    if (self.incoming && i >= root.incoming-index) {
-                        return self.tab-x(i + 1);
-                    }
                     if (self.dragging) {
                         if (i == self.drag-index) {
-                            return clamp(self.tab-x(i) + self.drag-dx, self.tab-x(self.group-first), self.tab-x(self.group-last));
+                            return clamp(self.tab-x(i) + self.drag-dx, self.tab-x(self.drag-first), self.tab-x(self.drag-last));
                         }
                         if (self.drag-index < i && i <= self.drop-index) {
                             return self.tab-x(i - 1);
@@ -2346,18 +2425,50 @@ export component AppWindow inherits Window {
                     return self.tab-x(i);
                 }
 
+                // Measures a chip label for Rust (see chip-probe).
+                Rectangle {
+                    width: 0px;
+                    height: 0px;
+                    clip: true;
+                    chip-probe-text := Text {
+                        text: root.chip-probe;
+                        font-size: 11px;
+                        font-weight: 600;
+                    }
+                }
+
+                // Under the tabs, so the active one and a hovered one draw over the band.
+                for t[i] in root.tabs: Rectangle {
+                    if t.group-start: AgentGroup {
+                        x: tab-strip.tab-x(i) - t.chip-w + 3px;
+                        y: 4px;
+                        width: tab-strip.tab-x(t.group-last) + tab-strip.tab-w(t.group-last) - 3px - self.x;
+                        height: parent.height - 4px;
+                        label: t.group-label;
+                        chip-w: t.chip-w;
+                        toggle => {
+                            root.toggle-group(i);
+                        }
+                        context-menu => {
+                            root.group-context-menu(i);
+                        }
+                    }
+                }
+
                 for t[i] in root.tabs: TabItem {
                     x: tab-strip.slot-x(i) + 3px;
                     z: i == tab-strip.drag-index ? 1 : 0;
                     y: 4px;
-                    width: (t.pinned ? tab-strip.pin-w : tab-strip.normal-w) - 6px;
+                    width: (t.pinned || t.folded ? tab-strip.pin-w : tab-strip.normal-w) - 6px;
                     height: parent.height - 4px;
                     reach-up: root.window-maximized ? self.y : 0px;
                     tab: t;
                     active: i == root.active-tab;
-                    compact: t.pinned || (tab-strip.normal-w < 56px && i != root.active-tab);
+                    compact: t.pinned || t.folded || (tab-strip.normal-w < 56px && i != root.active-tab);
                     closable: i == root.active-tab || tab-strip.normal-w >= 96px;
-                    separator: i != root.active-tab && i + 1 != root.active-tab && i != tab-strip.hover-index && i + 1 != tab-strip.hover-index;
+                    // None inside an agent group's band, nor at its edge.
+                    separator: i != root.active-tab && i + 1 != root.active-tab && i != tab-strip.hover-index && i + 1 != tab-strip.hover-index
+                        && !t.grouped && !(i + 1 < root.tabs.length && root.tabs[i + 1].grouped);
                     changed hovered => {
                         if (self.hovered) {
                             tab-strip.hover-index = i;
@@ -2404,9 +2515,9 @@ export component AppWindow inherits Window {
                 }
 
                 if tab-strip.incoming: TabItem {
-                    x: tab-strip.tab-x(root.incoming-index) + 3px;
+                    x: tab-strip.plain-x(root.incoming-index) + 3px;
                     y: 4px;
-                    width: tab-strip.tab-w(root.incoming-index) - 6px;
+                    width: tab-strip.incoming-w - 6px;
                     height: parent.height - 4px;
                     tab: root.incoming-tab;
                     active: true;
@@ -2415,18 +2526,17 @@ export component AppWindow inherits Window {
 
                 // Mark the exact landing slot even while the held tab is between slots.
                 if tab-strip.incoming || tab-strip.dragging: Rectangle {
-                    property <int> slot: tab-strip.incoming ? root.incoming-index : tab-strip.drop-index;
-                    x: tab-strip.tab-x(self.slot) + 9px;
+                    x: (tab-strip.incoming ? tab-strip.plain-x(root.incoming-index) : tab-strip.tab-x(tab-strip.drop-index)) + 9px;
                     y: 4px;
                     z: 2;
-                    width: tab-strip.tab-w(self.slot) - 18px;
+                    width: (tab-strip.incoming ? tab-strip.incoming-w : tab-strip.tab-w(tab-strip.drop-index)) - 18px;
                     height: 2px;
                     border-radius: 1px;
                     background: Theme.accent;
                 }
 
                 IconButton {
-                    x: min(tab-strip.tab-x(tab-strip.count) + 3px, parent.width - caption-buttons.width - self.width - 8px);
+                    x: min(tab-strip.tab-x(root.tabs.length) + 3px, parent.width - caption-buttons.width - self.width - 8px);
                     y: (parent.height - self.height) / 2;
                     size: 28px;
                     icon-size: 18px;
