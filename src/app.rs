@@ -2838,17 +2838,15 @@ impl App {
                 self.forget_passwords();
             }
             if self.ui.get_page() == Page::Desk {
-                self.ui
-                    .invoke_desk_action("leave".into(), 0., 0., "".into());
-                self.ui.set_desk_image(Image::default());
-                self.ui.set_desk_mode("".into());
-                self.ui.set_desk_task("".into());
+                desk::hide(&self.ui);
             }
             self.ui.set_page(page);
             match page {
                 Page::Desk => {
                     self.ui.set_desk_name(desk::saved_name().into());
-                    self.ui.invoke_desk_action("view".into(), 0., 0., "".into());
+                    if !self.minimized {
+                        self.ui.invoke_desk_action("view".into(), 0., 0., "".into());
+                    }
                 }
                 Page::Bookmarks => self.refresh_bookmarks(),
                 Page::History => {
@@ -4239,6 +4237,13 @@ impl App {
     fn set_minimized(&mut self, minimized: bool) {
         if minimized != self.minimized {
             self.minimized = minimized;
+            if self.ui.get_page() == Page::Desk {
+                if minimized {
+                    desk::hide(&self.ui);
+                } else {
+                    self.ui.invoke_desk_action("view".into(), 0., 0., "".into());
+                }
+            }
             #[cfg(unix)]
             self.ui.set_home_paused(minimized);
             // A minimized browser lets the visible page trim its memory too.
@@ -4281,7 +4286,7 @@ impl App {
             .iter()
             .zip(slots)
             .map(|(t, slot)| TabData {
-                title: if page_of(&t.url) == Page::Desk {
+                title: if t.url == "tachyon://desk" {
                     self.ui.get_desk_name()
                 } else {
                     t.title.clone().into()

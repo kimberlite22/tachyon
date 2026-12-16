@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
@@ -6,6 +7,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Windows.Forms;
@@ -58,13 +60,30 @@ static class Input
         return Convert.ToBase64String(stream.GetBuffer(), 0, (int)stream.Length);
     }
 
-    internal static byte[] Frame()
+    // Hash the locked bitmap in a small pooled buffer. Only convert and send changed frames.
+    internal static byte[]? ChangedFrame(Bitmap bitmap, string? previous, out string stamp)
     {
-        using var bitmap = Screen();
+        const int stride = 1280 * 4;
+        const int length = stride * 720;
         var data = bitmap.LockBits(new Rectangle(0, 0, 1280, 720), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
         try
         {
-            var bytes = GC.AllocateUninitializedArray<byte>(1280 * 720 * 4);
+            if (data.Stride != stride) throw new InvalidDataException("Unexpected screen stride.");
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var chunk = ArrayPool<byte>.Shared.Rent(65536);
+            try
+            {
+                for (int offset = 0; offset < length; offset += chunk.Length)
+                {
+                    int count = Math.Min(chunk.Length, length - offset);
+                    Marshal.Copy(data.Scan0 + offset, chunk, 0, count);
+                    hash.AppendData(chunk, 0, count);
+                }
+                stamp = Convert.ToHexString(hash.GetHashAndReset());
+            }
+            finally { ArrayPool<byte>.Shared.Return(chunk, clearArray: true); }
+            if (previous == stamp) return null;
+            var bytes = GC.AllocateUninitializedArray<byte>(length);
             Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
             for (int i = 0; i < bytes.Length; i += 4)
             {
@@ -74,6 +93,12 @@ static class Input
             return bytes;
         }
         finally { bitmap.UnlockBits(data); }
+    }
+
+    internal static byte[]? Frame(string? previous, out string stamp)
+    {
+        using var bitmap = Screen();
+        return ChangedFrame(bitmap, previous, out stamp);
     }
 
     static uint held;

@@ -2102,11 +2102,6 @@ export component AppWindow inherits Window {
     in property <image> desk-image;
     in property <string> desk-error: "Connecting to the desktop…";
     callback desk-action(string, float, float, string);
-    Timer {
-        running: root.page == Page.desk && root.desk-mode != "";
-        interval: 125ms;
-        triggered => { root.desk-action("view", 0, 0, ""); }
-    }
     in property <bool> suggestions-open;
     in property <[SuggestionData]> suggestions;
     in-out property <int> selected-suggestion: -1;

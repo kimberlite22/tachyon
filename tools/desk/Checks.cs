@@ -49,8 +49,20 @@ static class Checks
         Require(echo.Wait(4000));
     }
 
+    static void CheckFrames()
+    {
+        using var sample = new System.Drawing.Bitmap(1280, 720, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+        var first = Input.ChangedFrame(sample, null, out var stamp);
+        Require(first?.Length == 1280 * 720 * 4);
+        Require(Input.ChangedFrame(sample, stamp, out var same) == null && same == stamp);
+        sample.SetPixel(1279, 719, System.Drawing.Color.FromArgb(12, 34, 56));
+        var changed = Input.ChangedFrame(sample, stamp, out var next);
+        Require(next != stamp && changed != null && changed.AsSpan()[^4..].SequenceEqual(new byte[] { 12, 34, 56, 255 }));
+    }
+
     internal static int Run()
     {
+        CheckFrames();
         CheckPipe();
         using var body = Mcp.ViewerRequest("operator", "Research");
         Require(body.Headers.ContentLength > 0);
