@@ -35,7 +35,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -46,7 +46,7 @@ jobs:
           }
 
       - name: Cache CEF binaries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}\cef-cache
           key: cef-158.1.1-win-x64
@@ -104,7 +104,7 @@ jobs:
           $totalMb = ((Get-ChildItem -Recurse -File dist | Measure-Object -Property Length -Sum).Sum) / 1MB
           Write-Host ("Built tachyon.exe ({0:N2} MB), stripped bundle {1:N1} MB" -f $exeMb, $totalMb)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tachyon-windows-x64
           path: dist/
@@ -121,7 +121,7 @@ jobs:
 
       - name: Capture the isolated settings and extensions pages
         run: ./tools/capture-shell.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tachyon-shell
           path: previews/
@@ -132,7 +132,7 @@ jobs:
       # by tools\build-cloud.ps1) are never published.
       - name: Publish main build
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.version.outputs.version }}
           target_commitish: ${{ github.sha }}
@@ -145,7 +145,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             tachyon-windows-x64.zip
@@ -167,12 +167,12 @@ jobs:
             package: tachyon-macos-arm64.tar.gz
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/cef-cache
           key: cef-158.1.1-${{ runner.os }}-${{ runner.arch }}
@@ -206,7 +206,7 @@ jobs:
             dpkg-deb --root-owner-group -Zxz -z6 --threads-max=2 --build dist ${{ matrix.package }}
           fi
           du -sh dist ${{ matrix.package }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.bundle }}
           path: ${{ matrix.package }}
@@ -230,6 +230,6 @@ jobs:
           fi
       - name: Publish desktop archive
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: ${{ matrix.package }}
