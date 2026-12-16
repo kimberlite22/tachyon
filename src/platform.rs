@@ -121,11 +121,7 @@ mod imp {
                 &format!("\"{exe}\""),
             ),
             (&caps, "ApplicationName", "Tachyon"),
-            (
-                &caps,
-                "ApplicationDescription",
-                "Tachyon",
-            ),
+            (&caps, "ApplicationDescription", "Tachyon"),
             (&caps, "ApplicationIcon", &icon),
             (&format!(r"{caps}\URLAssociations"), "http", URL_PROGID),
             (&format!(r"{caps}\URLAssociations"), "https", URL_PROGID),
