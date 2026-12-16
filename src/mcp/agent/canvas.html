@@ -1,0 +1,48 @@
+<style>
+  :root { color-scheme: dark; font: 14px "Inter", "Segoe UI", system-ui, sans-serif }
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column; background: var(--surface); color: var(--text) }
+  header, button, #status { display: flex; align-items: center }
+  header { gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border) }
+  svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0 }
+  #mark { width: 24px; height: 24px; color: var(--purple) }
+  strong { font-weight: 600; letter-spacing: -.3px; white-space: nowrap }
+  #title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; color: color-mix(in srgb, var(--text) 45%, var(--icon)) }
+  #title::before { content: "/"; margin-right: 12px; color: var(--icon) }
+  #status { color: color-mix(in srgb, var(--purple) 55%, var(--text)); gap: 6px; font-size: 12px; font-weight: 600; margin-right: 4px; white-space: nowrap }
+  #status[data-paused] { color: var(--text) }
+  button { font: inherit; font-size: 13px; font-weight: 500; border: 0; color: inherit; background: var(--field); border-radius: 20px; padding: 0 14px; height: 34px; cursor: pointer; gap: 7px }
+  button:hover { background: var(--hover) }
+  button:focus-visible { outline: 2px solid var(--purple); outline-offset: 2px }
+  button[aria-pressed=true] { color: var(--badgeText); background: var(--badge) }
+  button:disabled { opacity: .5; cursor: default }
+  [hidden] { display: none }
+  #error { color: var(--danger); padding: 8px 16px; overflow-wrap: anywhere }
+  iframe { flex: 1; width: 100%; min-height: 0; border: 0; background: white }
+  @media (max-width: 650px) {
+    header { gap: 8px; padding: 8px }
+    strong, #title::before { display: none }
+  }
+  @media (max-width: 460px) {
+    button { padding: 0 9px }
+    button span, #status svg { display: none }
+  }
+</style>
+<header>
+  <svg id="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7 12 2l10 5-10 5z" fill="currentColor" fill-opacity=".26"/><path d="m2 12 10 5 10-5M2 17l10 5 10-5"/></svg>
+  <strong>Tachyon Canvas</strong>
+  <span id="title"></span>
+  <span id="status" role="status">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4m8.4 0a6 6 0 0 0 0-8.4M5 5a10 10 0 0 0 0 14m14 0a10 10 0 0 0 0-14"/></svg>
+    <span id="state">Live</span>
+  </span>
+  <button id="pause" aria-label="Pause updates" title="Pause updates" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path id="icon" stroke-width="2.6" d="M8 5v14M16 5v14"/></svg>
+    <span id="action">Pause</span>
+  </button>
+  <button id="save" aria-label="Save HTML" title="Save the displayed version as a standalone HTML file" disabled>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+    <span>Save HTML</span>
+  </button>
+</header>
+<div id="error" role="alert" hidden></div>
+<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="Canvas content"></iframe>

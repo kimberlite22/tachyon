@@ -2478,9 +2478,7 @@ impl App {
             Shortcut::Forward => self.with_active_view(WebView::go_forward),
             Shortcut::Home => self.navigate_active(String::new()),
             Shortcut::HardReload => match self.page() {
-                Page::Web if self.tabs[self.active].view.is_some() => {
-                    self.with_active_view(WebView::reload_ignore_cache)
-                }
+                Page::Web => self.reload_tab(self.active, true),
                 _ => self.reload_active(),
             },
             Shortcut::Stop => self.with_active_view(WebView::stop),
@@ -2684,18 +2682,32 @@ impl App {
 
     fn reload_active(&mut self) {
         match self.page() {
-            Page::Web => {
-                let tab = &self.tabs[self.active];
-                if tab.view.is_some() {
-                    self.with_active_view(WebView::reload);
-                } else if !tab.url.is_empty() {
-                    self.ensure_view(self.active);
-                }
-            }
+            Page::Web => self.reload_tab(self.active, false),
             Page::History => self.refresh_history(),
             Page::Extensions => self.request_extension_list(),
             Page::Passwords => self.load_passwords(),
             _ => {}
+        }
+    }
+
+    fn reload_tab(&mut self, idx: usize, bypass_cache: bool) {
+        let tab = &self.tabs[idx];
+        let Some(view) = &tab.view else {
+            self.ensure_view(idx);
+            return;
+        };
+        if tab.work.canvas {
+            // The outer document owns the agent connection, pending updates and
+            // feedback. Reload just the visible document from its in-memory source.
+            view.execute_script("window.__tachyonReload()", |result| {
+                if let Err(e) = result {
+                    log!("Canvas reload failed: {e}");
+                }
+            });
+        } else if bypass_cache {
+            view.reload_ignore_cache();
+        } else {
+            view.reload();
         }
     }
 
@@ -3003,6 +3015,14 @@ impl App {
     fn load(&mut self, idx: usize, url: String) {
         let page = page_of(&url);
         let tab = &mut self.tabs[idx];
+        if tab.work.canvas {
+            if url == mcp::agent::canvas::URL {
+                self.reload_tab(idx, false);
+                return;
+            }
+            // The address bar updates tab.url before SourceChanged arrives.
+            tab.work.canvas = false;
+        }
         // An internal page's title is not the web page's, which brings its own once it loads.
         if page_of(&tab.url) != Page::Web {
             tab.title.clear();
@@ -3477,6 +3497,9 @@ impl App {
                 }
                 let tab = &mut self.tabs[idx];
                 if tab.url != url {
+                    if url != mcp::agent::canvas::URL {
+                        tab.work.canvas = false;
+                    }
                     tab.url = url;
                     debug!("tab {id}: now on {}", tab.site());
                     tab.favicon = Image::default();
@@ -3542,6 +3565,16 @@ impl App {
                     ),
                     None => {
                         if let Some(view) = &self.tabs[idx].view {
+                            if self.tabs[idx].work.canvas {
+                                view.execute_script(
+                                    &mcp::agent::canvas::shell(&self.theme),
+                                    |result| {
+                                        if let Err(e) = result {
+                                            log!("Canvas initialization failed: {e}");
+                                        }
+                                    },
+                                );
+                            }
                             view.apply_page_hooks(self.user_css_script.as_deref());
                         }
                         debug!("tab {id}: page loaded ({})", self.tabs[idx].site());
@@ -4614,13 +4647,16 @@ impl App {
             pinned: tab.pinned,
             muted: tab.muted,
             discard,
-            can_discard: idx != self.active && tab.view.is_some() && !tab.creating,
+            can_discard: idx != self.active
+                && tab.view.is_some()
+                && !tab.creating
+                && !tab.work.canvas,
             can_move_left: neighbour(idx.checked_sub(1)),
             can_move_right: neighbour(Some(idx + 1)),
             tabs_to_right: idx + 1 < self.tabs.len(),
             others: self.tabs.len() > 1,
             can_reopen: !self.closed.is_empty(),
-            can_keep: tab.agent && !tab.work.important,
+            can_keep: tab.agent && !tab.work.important && !tab.work.canvas,
             agent_busy: tab.work.busy(),
             agent_tabs: self.all_tabs().filter(|t| t.agent).count(),
         });
@@ -4651,13 +4687,7 @@ impl App {
             TabAction::Pin => self.toggle_pin(idx),
             TabAction::Duplicate => self.duplicate_tab(idx),
             TabAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
-            TabAction::Reload => {
-                if let Some(view) = self.tabs[idx].view.as_ref() {
-                    view.reload();
-                } else {
-                    self.ensure_view(idx);
-                }
-            }
+            TabAction::Reload => self.reload_tab(idx, false),
             TabAction::Mute => self.toggle_mute(idx),
             TabAction::Discard => {
                 self.discard(tab);
@@ -4682,6 +4712,10 @@ impl App {
     /// Closes the agent tabs of every window, or only the tabs of one agent's group; a window left
     /// with nothing closes too.
     fn close_agent_tabs(&mut self, group: Option<&str>) -> usize {
+        self.close_agent_tabs_matching(group, true)
+    }
+
+    fn close_agent_tabs_matching(&mut self, group: Option<&str>, include_canvases: bool) -> usize {
         let home = self.win;
         let mut closed = 0;
         for win in self.window_ids() {
@@ -4691,7 +4725,11 @@ impl App {
             let ids: Vec<TabId> = self
                 .tabs
                 .iter()
-                .filter(|t| t.agent && group.is_none_or(|key| t.lane() == Lane::Group(key)))
+                .filter(|t| {
+                    t.agent
+                        && (include_canvases || !t.work.canvas)
+                        && group.is_none_or(|key| t.lane() == Lane::Group(key))
+                })
                 .map(|t| t.id)
                 .collect();
             if ids.is_empty() {
@@ -5454,7 +5492,7 @@ impl App {
                 Err(e) => reply(&answer, Err(e)),
             },
             Call::CloseAgentTabs { group } => {
-                let closed = self.close_agent_tabs(group.as_deref());
+                let closed = self.close_agent_tabs_matching(group.as_deref(), false);
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));
             }
             Call::CdpInfo => {
@@ -5504,22 +5542,18 @@ impl App {
             Call::Back { tab } | Call::Forward { tab } | Call::Reload { tab } => {
                 let is_back = matches!(call, Call::Back { .. });
                 let is_forward = matches!(call, Call::Forward { .. });
-                match self
-                    .mcp_tab_index(tab)
-                    .and_then(|idx| self.mcp_live_view(idx))
-                {
-                    Ok(view) => {
-                        if is_back {
-                            view.go_back();
-                        } else if is_forward {
-                            view.go_forward();
-                        } else {
-                            view.reload();
-                        }
-                        reply(&answer, Ok(serde_json::json!({ "ok": true })));
+                let result = self.mcp_tab_index(tab).and_then(|idx| {
+                    let view = self.mcp_live_view(idx)?;
+                    if is_back {
+                        view.go_back();
+                    } else if is_forward {
+                        view.go_forward();
+                    } else {
+                        self.reload_tab(idx, false);
                     }
-                    Err(e) => reply(&answer, Err(e)),
-                }
+                    Ok(serde_json::json!({ "ok": true }))
+                });
+                reply(&answer, result);
             }
             Call::PageText { tab } => {
                 self.mcp_script(tab, "document.body ? document.body.innerText : ''", answer)

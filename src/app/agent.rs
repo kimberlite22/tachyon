@@ -14,6 +14,7 @@ pub(super) fn id_base() -> u64 {
 #[derive(Default)]
 pub(super) struct Activity {
     pub owner: Option<Identity>,
+    pub canvas: bool,
     pub important: bool,
     pub load_error: Option<String>,
     pub previous_tab: Option<TabId>,
@@ -49,7 +50,7 @@ impl Activity {
     }
 
     fn cleanup(&self, who: &Identity) -> bool {
-        self.mine(who) && !self.important && !self.busy()
+        self.mine(who) && !self.canvas && !self.important && !self.busy()
     }
 
     pub fn busy(&self) -> bool {
@@ -67,6 +68,7 @@ impl Activity {
                 "read" | "snapshot" => "Reading",
                 "open" | "go" => "Loading",
                 "watch" => "Watching",
+                "canvas" => "Updating Canvas",
                 "listen" => "Listening",
                 "capture" => "Taking a screenshot",
                 "fill" | "type_text" | "press" => "Typing",
@@ -107,7 +109,9 @@ impl Activity {
             })
             .unwrap_or_default();
         let volume = if muted { "Muted" } else { "Sound on" };
-        let note = if self.important {
+        let note = if self.canvas {
+            "Canvas stays open"
+        } else if self.important {
             "Kept for you"
         } else if self.busy() {
             "Right-click to stop"
@@ -221,6 +225,9 @@ impl App {
                         }
                         v["window"] = json!(id);
                         v["focused"] = json!(id == self.focused && i == selected);
+                        if t.work.canvas {
+                            v["canvas"] = json!(true);
+                        }
                         tabs.push(v);
                     }
                 }
@@ -267,6 +274,7 @@ impl App {
                 activate,
                 muted,
                 private,
+                canvas,
             } => {
                 let url = url_input::to_url_with_bangs(&url, &self.cfg.search_url, &self.cfg.bangs)
                     .ok_or("Invalid URL")?;
@@ -275,6 +283,7 @@ impl App {
                 t.private = private;
                 t.muted = muted;
                 t.work.owner = Some(who);
+                t.work.canvas = canvas;
                 t.work.started = Some(Instant::now());
                 let id = t.id;
                 if activate {
@@ -294,6 +303,9 @@ impl App {
         }
         match op {
             Op::Begin(action) => {
+                if action == "canvas" && !(t.work.canvas && t.work.mine(&who)) {
+                    return Err("Use a Canvas tab opened by this session".into());
+                }
                 t.work.begin(who.clone(), action);
                 if let Some(view) = &t.view {
                     view.observe_dialogs();
@@ -378,6 +390,9 @@ mod tests {
         };
         assert!(w.popup().cleanup(&a));
         assert!(!w.cleanup(&b));
+        w.canvas = true;
+        assert!(!w.cleanup(&a));
+        w.canvas = false;
         w.begin(b, "read".into());
         assert!(!w.cleanup(&a));
         assert!(w.mine(&a));

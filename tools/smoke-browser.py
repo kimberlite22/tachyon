@@ -171,6 +171,129 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     print("Detached page has an independent top-level window", flush=True)
 
 
+def confirm_canvas_save(pid):
+    """Accept Save As only in the isolated Windows runner's own browser."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.GetDlgItem.restype = wintypes.HWND
+    user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def find(hwnd, _):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user.IsWindowVisible(hwnd):
+            name, title = ctypes.create_unicode_buffer(128), ctypes.create_unicode_buffer(128)
+            user.GetClassNameW(hwnd, name, 128)
+            user.GetWindowTextW(hwnd, title, 128)
+            if name.value == "#32770" and "save" in title.value.lower():
+                button = user.GetDlgItem(hwnd, 1)
+                if button and user.PostMessageW(button, 0x00F5, 0, 0):  # BM_CLICK
+                    print("Confirmed the Canvas Save As dialog", flush=True)
+                    return False
+        return True
+
+    user.EnumWindows(find, 0)
+
+
+def check_canvas(call, state, wait_for, pid):
+    """Exercise the native tool and its sandbox on the packaged browser."""
+    def canvas(**args):
+        return json.loads(call("canvas", session="display", **args)["text"])
+
+    original = next(t["tab_id"] for t in state()["tabs"] if t["active"])
+    opened = canvas(title="Build monitor", html=Path(__file__).with_name("canvas-example.html").read_text(encoding="utf-8"))
+    tab = opened["tab"]
+    assert opened["revision"] == 1 and not opened["paused"], opened
+    assert next(t["tab_id"] for t in state()["tabs"] if t["active"]) == original
+    assert tab in json.loads(call("cleanup", session="display")["text"])["kept_important_or_busy"]
+    assert json.loads(call("close_agent_tabs")["text"])["closed"] == 0
+    for session, target in [("other", tab), ("display", original)]:
+        try:
+            call("canvas", session=session, tab=target, html="wrong tab")
+        except RuntimeError as err:
+            assert "opened by this session" in str(err), err
+        else:
+            raise AssertionError("Canvas accepted the wrong owner or tab")
+    call("activate_tab", tab_id=tab)
+
+    def js(script):
+        return call("execute_js", tab_id=tab, script=script)["text"]
+
+    def click(selector):
+        call("click", tab=tab, session="display", selector=selector, snapshot=False)
+
+    assert js("document.querySelector('iframe').contentDocument === null") == "true"
+    other = json.loads(call("canvas", session="other", title="Separate task",
+                            html="<span id='count'>0</span>")["text"])["tab"]
+    assert other != tab
+    update = json.loads(call("canvas", session="other", tab=other, patch={"count": "1"})["text"])
+    assert update["revision"] == 2 and canvas(tab=tab)["revision"] == 1
+    assert next(t["tab_id"] for t in state()["tabs"] if t["active"]) == tab
+    call("close_tab", tab_id=other)
+    assert canvas(tab=tab, patch={"count": "48"})["revision"] == 2
+    click("#pause")
+    queued = canvas(tab=tab, patch={"count": "49"}, title="Windows checks")
+    assert queued["pending"] and queued["paused"] and queued["revision"] == 2, queued
+    assert js("document.title") == "Build monitor - Tachyon Canvas"
+    click("#pause")
+    wait_for("the queued update", lambda: js("document.title") == "Windows checks - Tachyon Canvas")
+    if sys.platform == "win32":
+        previews = Path("previews")
+        previews.mkdir(exist_ok=True)
+        (previews / "canvas.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
+
+    # A real click inside the sandbox returns the updated value. A script-driven
+    # click is ignored, and changing another element preserves the local counter.
+    canvas(tab=tab, html="""<style>body{margin:0}button{width:200px;height:80px}</style>
+        <button data-send="pick" value="0">Pick</button><span id="item">old</span>
+        <script>const b=document.querySelector('button'); b.click();
+        b.onclick=()=>b.value=String(Number(b.value)+1)</script>""")
+    y = int(float(js("document.querySelector('iframe').getBoundingClientRect().top"))) + 25
+    for i in range(2):
+        canvas(tab=tab, patch={"item": str(i)})
+        call("click", session="display", tab=tab, x=50, y=y, snapshot=False)
+        result = canvas(tab=tab, after=i, wait_ms=2500)
+        assert result["cursor"] == i + 1 and len(result["events"]) == 1, result
+        assert result["events"][0]["value"] == str(i), result
+    js("document.querySelector('iframe').addEventListener('load', () => window.reloaded = true, {once:true})")
+    call("reload", tab_id=tab)
+    wait_for("Canvas content reload", lambda: js("window.reloaded === true") == "true")
+    assert canvas(tab=tab, patch={"item": "still here"})["revision"] == 7
+    assert len(canvas(tab=tab)["events"]) == 2 and canvas(tab=tab, after=2)["events"] == []
+    if sys.platform == "win32":
+        click("#save")
+        observed = set()
+
+        def saved():
+            downloads = json.loads(call("downloads", session="display", tab=tab)["text"])
+            if downloads:
+                latest = downloads[0]
+                if latest["state"] not in observed:
+                    observed.add(latest["state"])
+                    print("Canvas HTML download", latest["state"], flush=True)
+                if latest["state"] == "Completed":
+                    return latest["path"]
+                assert latest["state"] == "InProgress", latest
+            confirm_canvas_save(pid)
+            return None
+
+        wait_for("Canvas HTML export", saved, 12)
+        exported = Path(saved()).read_text(encoding="utf-8")
+        assert 'sandbox="allow-scripts"' in exported and "allow-same-origin" not in exported
+        assert "still here" in exported and "Content-Security-Policy" in exported
+        print("Canvas HTML saved with latest patch and sandbox", flush=True)
+    call("navigate", tab_id=tab, url="data:text/html,Other%20page")
+    wait_for("regular page after Canvas", lambda: js("document.body.innerText") == "Other page")
+    listing = json.loads(call("tabs", session="display")["text"])
+    assert not next(t for t in listing["tabs"] if t["tab"] == tab).get("canvas")
+    call("activate_tab", tab_id=original)
+    call("close_tab", tab_id=tab)
+    print("Canvas background open, routing, pause, feedback and reload passed", flush=True)
+
+
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0):
     settings = f"mcp_port = {mcp_port}\ncdp_port = 0\n"
     if not defaults:
@@ -556,6 +679,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert [t["tab_id"] for t in state()["tabs"]] == ids
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
+                check_canvas(call, state, wait_for, process.pid)
+                activate(1)  # Two protected canvases can evict an idle page at the two-view limit.
                 # A script setting input.value is not a trusted edit. Send real input
                 # through the renderer and make this tab the oldest of three.
                 call("execute_js", script="document.querySelector('input').focus(); document.addEventListener('input', e => window.inputTrusted=e.isTrusted)")
