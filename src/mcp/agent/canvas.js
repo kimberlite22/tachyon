@@ -12,9 +12,9 @@ function mount(url, toolbar, colors) {
   const el = id => document.getElementById(id);
   const frame = document.querySelector('iframe');
   const pause = el('pause'), save = el('save');
-  let {shown, pending, paused = false, revision = 0, cursor = 0, events = []} = history.state || {};
+  let shown, pending, paused = false, revision = 0, cursor = 0;
   let port, busy = false, problem = '';
-  const listeners = new Set();
+  const events = [], listeners = new Set();
 
   // Runs inside an opaque-origin, scripts-only sandbox. Only explicitly marked
   // controls send feedback. Never report arbitrary typing or form contents.
@@ -94,19 +94,12 @@ function mount(url, toolbar, colors) {
     }
   }
 
-  function remember() {
-    // The native tab has an in-memory profile and is excluded from session restore.
-    history.replaceState({shown, pending, paused, revision, cursor, events}, '');
-    render();
-  }
-
   function feedback(data) {
     if (typeof data?.name !== 'string') return;
     if (!['boolean','string'].includes(typeof data.value)) return;
     events.push({id: ++cursor, revision, name: data.name.slice(0, 100),
       value: typeof data.value === 'boolean' ? data.value : data.value.slice(0, 512)});
     if (events.length > 64) events.shift();
-    remember();
     for (const wake of listeners) wake();
   }
 
@@ -167,7 +160,7 @@ function mount(url, toolbar, colors) {
       throw error;
     } finally {
       busy = false;
-      remember();
+      render();
     }
   }
 
@@ -178,7 +171,7 @@ function mount(url, toolbar, colors) {
       pending = null;
       try { await display(next.doc, next.replace, next.changes); }
       catch { /* display leaves the failure visible and reports it to the agent. */ }
-    } else remember();
+    } else render();
   };
 
   save.onclick = () => {
@@ -207,7 +200,16 @@ function mount(url, toolbar, colors) {
     });
   }
 
-  const restored = shown ? load(shown).catch(e => { problem = e.message; render(); }) : Promise.resolve();
+  let restored = Promise.resolve();
+  window.__tachyonReload = () => {
+    if (!shown || busy) return;
+    busy = true;
+    problem = '';
+    render();
+    restored = load(shown)
+      .catch(e => { problem = e.message; })
+      .finally(() => { busy = false; render(); });
+  };
   render();
   window.__tachyonCanvas = async ({title, html, patch: changes, after, wait}) => {
     await restored;
@@ -223,7 +225,7 @@ function mount(url, toolbar, colors) {
       if (paused) {
         pending = {doc, replace: Boolean(html || pending?.replace),
           changes: html ? null : {...pending?.changes, ...changes}};
-        remember();
+        render();
       } else await display(doc, Boolean(html), changes);
     }
     after ??= 0;

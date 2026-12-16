@@ -228,11 +228,11 @@ def check_canvas(call, state, wait_for, pid):
     assert js("document.querySelector('iframe').contentDocument === null") == "true"
     assert canvas(tab=tab, patch={"count": "48"})["revision"] == 2
     click("#pause")
-    queued = canvas(tab=tab, patch={"count": "49"})
+    queued = canvas(tab=tab, patch={"count": "49"}, title="Windows checks")
     assert queued["pending"] and queued["paused"] and queued["revision"] == 2, queued
-    assert js("history.state.shown.patch.count") == "48"
+    assert js("document.title") == "Build monitor - Tachyon Canvas"
     click("#pause")
-    wait_for("the queued update", lambda: js("history.state.shown.patch.count") == "49")
+    wait_for("the queued update", lambda: js("document.title") == "Windows checks - Tachyon Canvas")
     if sys.platform == "win32":
         previews = Path("previews")
         previews.mkdir(exist_ok=True)
@@ -251,18 +251,22 @@ def check_canvas(call, state, wait_for, pid):
         result = canvas(tab=tab, after=i, wait_ms=2500)
         assert result["cursor"] == i + 1 and len(result["events"]) == 1, result
         assert result["events"][0]["value"] == str(i), result
-    js("window.beforeReload = true")
+    js("document.querySelector('iframe').addEventListener('load', () => window.reloaded = true, {once:true})")
     call("reload", tab_id=tab)
-    wait_for("Canvas reload", lambda: js("!window.beforeReload && typeof window.__tachyonCanvas === 'function'") == "true")
+    wait_for("Canvas content reload", lambda: js("window.reloaded === true") == "true")
     assert canvas(tab=tab, patch={"item": "still here"})["revision"] == 7
-    assert canvas(tab=tab, after=2)["events"] == []
+    assert len(canvas(tab=tab)["events"]) == 2 and canvas(tab=tab, after=2)["events"] == []
     if sys.platform == "win32":
         click("#save")
+        observed = set()
 
         def saved():
             downloads = json.loads(call("downloads", session="display", tab=tab)["text"])
             if downloads:
                 latest = downloads[0]
+                if latest["state"] not in observed:
+                    observed.add(latest["state"])
+                    print("Canvas HTML download", latest["state"], flush=True)
                 if latest["state"] == "Completed":
                     return latest["path"]
                 assert latest["state"] == "InProgress", latest

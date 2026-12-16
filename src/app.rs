@@ -2458,9 +2458,7 @@ impl App {
             Shortcut::Forward => self.with_active_view(WebView::go_forward),
             Shortcut::Home => self.navigate_active(String::new()),
             Shortcut::HardReload => match self.page() {
-                Page::Web if self.tabs[self.active].view.is_some() => {
-                    self.with_active_view(WebView::reload_ignore_cache)
-                }
+                Page::Web => self.reload_tab(self.active, true),
                 _ => self.reload_active(),
             },
             Shortcut::Stop => self.with_active_view(WebView::stop),
@@ -2664,18 +2662,32 @@ impl App {
 
     fn reload_active(&mut self) {
         match self.page() {
-            Page::Web => {
-                let tab = &self.tabs[self.active];
-                if tab.view.is_some() {
-                    self.with_active_view(WebView::reload);
-                } else if !tab.url.is_empty() {
-                    self.ensure_view(self.active);
-                }
-            }
+            Page::Web => self.reload_tab(self.active, false),
             Page::History => self.refresh_history(),
             Page::Extensions => self.request_extension_list(),
             Page::Passwords => self.load_passwords(),
             _ => {}
+        }
+    }
+
+    fn reload_tab(&mut self, idx: usize, bypass_cache: bool) {
+        let tab = &self.tabs[idx];
+        let Some(view) = &tab.view else {
+            self.ensure_view(idx);
+            return;
+        };
+        if tab.work.canvas {
+            // The outer document owns the agent connection, pending updates and
+            // feedback. Reload just the visible document from its in-memory source.
+            view.execute_script("window.__tachyonReload()", |result| {
+                if let Err(e) = result {
+                    log!("Canvas reload failed: {e}");
+                }
+            });
+        } else if bypass_cache {
+            view.reload_ignore_cache();
+        } else {
+            view.reload();
         }
     }
 
@@ -4640,13 +4652,7 @@ impl App {
             TabAction::Pin => self.toggle_pin(idx),
             TabAction::Duplicate => self.duplicate_tab(idx),
             TabAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
-            TabAction::Reload => {
-                if let Some(view) = self.tabs[idx].view.as_ref() {
-                    view.reload();
-                } else {
-                    self.ensure_view(idx);
-                }
-            }
+            TabAction::Reload => self.reload_tab(idx, false),
             TabAction::Mute => self.toggle_mute(idx),
             TabAction::Discard => {
                 self.discard(tab);
@@ -5496,22 +5502,18 @@ impl App {
             Call::Back { tab } | Call::Forward { tab } | Call::Reload { tab } => {
                 let is_back = matches!(call, Call::Back { .. });
                 let is_forward = matches!(call, Call::Forward { .. });
-                match self
-                    .mcp_tab_index(tab)
-                    .and_then(|idx| self.mcp_live_view(idx))
-                {
-                    Ok(view) => {
-                        if is_back {
-                            view.go_back();
-                        } else if is_forward {
-                            view.go_forward();
-                        } else {
-                            view.reload();
-                        }
-                        reply(&answer, Ok(serde_json::json!({ "ok": true })));
+                let result = self.mcp_tab_index(tab).and_then(|idx| {
+                    let view = self.mcp_live_view(idx)?;
+                    if is_back {
+                        view.go_back();
+                    } else if is_forward {
+                        view.go_forward();
+                    } else {
+                        self.reload_tab(idx, false);
                     }
-                    Err(e) => reply(&answer, Err(e)),
-                }
+                    Ok(serde_json::json!({ "ok": true }))
+                });
+                reply(&answer, result);
             }
             Call::PageText { tab } => {
                 self.mcp_script(tab, "document.body ? document.body.innerText : ''", answer)
