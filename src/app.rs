@@ -761,6 +761,13 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
 type McpAnswer = std::sync::mpsc::Sender<Result<serde_json::Value, String>>;
 
 fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
+    let timeout = match &call {
+        mcp::Call::Agent(mcp::agent::Command {
+            op: mcp::agent::Op::CanvasRead(_),
+            ..
+        }) => 70,
+        _ => 30,
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     slint::invoke_from_event_loop(move || {
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
@@ -782,7 +789,7 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     })
     .map_err(|e| format!("Could not dispatch to browser UI thread: {e}"))?;
     // Long enough for a page to load and a script to run, short enough not to hang the model.
-    rx.recv_timeout(Duration::from_secs(30))
+    rx.recv_timeout(Duration::from_secs(timeout))
         .map_err(|_| "Browser did not respond in time".to_string())?
 }
 

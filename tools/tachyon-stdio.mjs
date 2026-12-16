@@ -80,6 +80,7 @@ const levels = ['debug','info','notice','warning','error','critical','alert','em
 export function connection(directory, readEndpoint, initial, output) {
   let previous = initial, restarted, watcher, watching = false, log = true;
   const waiting = new Map();
+  const lifetime = new AbortController();
   function read() {
     const current = readEndpoint();
     // Keep the last live address through the shutdown gap. First launch
@@ -112,8 +113,13 @@ export function connection(directory, readEndpoint, initial, output) {
     read();
   }
   return {
-    read, watch,
+    read, watch, signal:lifetime.signal,
+    canvasNotice(data) {
+      if (log) output({jsonrpc:'2.0',method:'notifications/message',
+        params:{level:'notice',logger:'tachyon.canvas',data}});
+    },
     close() {
+      lifetime.abort();
       watcher?.close();
       for (const resume of waiting.values()) resume();
     },
@@ -149,10 +155,11 @@ export function connection(directory, readEndpoint, initial, output) {
   };
 }
 
-async function post(endpoint, message, timeout = 125000) {
+async function post(endpoint, message, timeout = 125000, lifetime) {
+  const timeoutSignal = AbortSignal.timeout(timeout);
   const response = await fetch(endpoint.origin + '/mcp/' + endpoint.token, {
     method:'POST', headers:{'content-type':'application/json'},
-    body:JSON.stringify(message), signal:AbortSignal.timeout(timeout), redirect:'error'
+    body:JSON.stringify(message), signal:lifetime ? AbortSignal.any([lifetime,timeoutSignal]) : timeoutSignal, redirect:'error'
   });
   if (!response.ok) throw Error('Tachyon MCP returned HTTP ' + response.status);
   return response.json();
@@ -199,6 +206,51 @@ function reportChanges(content, fields) {
 export function nativeHandler(link, cache, output, clientName) {
   const who = identity(process.env, clientName);
   let last, pending, notice;
+  // One outstanding read per live sketch. A gesture wakes it immediately.
+  // Stop on the first unread change or after a quiet minute. No idle polling.
+  const listening = new Map(), unread = new Map();
+  function trackCanvas(endpoint, request, result) {
+    if (result?.isError || link.signal.aborted || !sameEndpoint(link.read(),endpoint)) return;
+    let state;
+    try { state = JSON.parse(result.content[0].text); } catch { return; }
+    // Older browsers have neither viewport coordinates nor minute-long waits.
+    if (!state?.viewport || !Number.isSafeInteger(state.cursor)) return;
+    const {tab,cursor} = state;
+    if (unread.get(tab)?.cursor <= cursor) unread.delete(tab);
+    const active = listening.get(tab);
+    if (active && sameEndpoint(active.endpoint,endpoint)) {
+      active.cursor = Math.max(active.cursor,cursor);
+      active.until = Date.now()+60000;
+      return;
+    }
+    const watch = {endpoint,cursor,until:Date.now()+60000};
+    listening.set(tab,watch);
+    const {session} = request.params.arguments;
+    async function listen() {
+      while (watch.until > Date.now() && !link.signal.aborted) {
+        const {cursor:after,until} = watch;
+        const args = {tab,session,after,wait_ms:Math.max(1,Math.min(60000,until-Date.now()))};
+        const reply = await post(endpoint,{...request,params:{...request.params,arguments:args}},75000,link.signal);
+        if (link.signal.aborted || listening.get(tab)!==watch || !sameEndpoint(link.read(),endpoint)) return;
+        if (reply.error || reply.result?.isError) return; // closed or navigated away
+        const update = JSON.parse(reply.result.content[0].text);
+        if (update.cursor > watch.cursor) {
+          // No page text or drawings in log messages. The owner reads the actual
+          // events from the tab; hosts hiding logs also get a hint on next use.
+          const hint = {tab,after:watch.cursor,cursor:update.cursor};
+          unread.set(tab,hint);
+          link.canvasNotice(hint);
+          return;
+        }
+        if (watch.until === until && update.cursor === after) return;
+      }
+    }
+    listen().catch(error=>{
+      if (!link.signal.aborted && sameEndpoint(link.read(),endpoint)) {
+        process.stderr.write('Canvas notice unavailable: '+error.message+'\n');
+      }
+    }).finally(()=>{ if (listening.get(tab)===watch) listening.delete(tab); });
+  }
 
   async function discover(endpoint) {
     let tools;
@@ -252,7 +304,12 @@ export function nativeHandler(link, cache, output, clientName) {
       if (call && Array.isArray(result?.content)) {
         const browser_restart = link.notice(endpoint);
         const tool_changes = sameEndpoint(last?.endpoint,endpoint) ? notice : undefined;
-        if (browser_restart || tool_changes) reportChanges(result.content,{browser_restart,tool_changes});
+        if (browser_restart) unread.clear();
+        const canvas_feedback = unread.size ? [...unread.values()] : undefined;
+        if (browser_restart || tool_changes || canvas_feedback) {
+          reportChanges(result.content,{browser_restart,tool_changes,canvas_feedback});
+          unread.clear();
+        }
         if (tool_changes) notice = undefined;
       }
       output({jsonrpc:'2.0',id:message.id,result});
@@ -300,6 +357,7 @@ export function nativeHandler(link, cache, output, clientName) {
       reply.result.capabilities.logging = {};
     }
     if (reply.error) return output(reply);
+    if (call && request.params.name === 'canvas') trackCanvas(endpoint, request, reply.result);
     respond(reply.result);
   }
   return message => handle(message).catch(error => {

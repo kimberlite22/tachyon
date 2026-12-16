@@ -1,5 +1,6 @@
 """Exercise only the packaged browser on an isolated GitHub Actions runner."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -252,6 +253,7 @@ def check_canvas(call, state, wait_for, pid):
         <script>const b=document.querySelector('button'); b.click();
         b.onclick=()=>b.value=String(Number(b.value)+1)</script>""")
     y = int(float(js("document.querySelector('iframe').getBoundingClientRect().top"))) + 25
+    assert js(f"document.elementFromPoint(50,{y}) === document.querySelector('iframe')") == "true"
     for i in range(2):
         canvas(tab=tab, patch={"item": str(i)})
         call("click", session="display", tab=tab, x=50, y=y, snapshot=False)
@@ -291,7 +293,86 @@ def check_canvas(call, state, wait_for, pid):
     assert not next(t for t in listing["tabs"] if t["tab"] == tab).get("canvas")
     call("activate_tab", tab_id=original)
     call("close_tab", tab_id=tab)
-    print("Canvas background open, routing, pause, feedback and reload passed", flush=True)
+    # A title alone starts a sketch. A pending read must not block drawing,
+    # take over the tab or ignore input from a concurrent request.
+    marks = [{"points": [[22, 38]], "label": "Sketch"},
+             {"points": [[36, 38], [60, 38], [58, 35], [60, 38], [58, 41]]},
+             {"points": [[70, 38]], "label": "Try it"}]
+    tab = canvas(title="First idea", marks=marks, activate=True)["tab"]
+    assert js("document.querySelector('#pen').getAttribute('aria-pressed')") == "true"
+    assert js("document.querySelector('#agent').childElementCount") == "3"
+    try:
+        call("canvas", session="other", tab=tab, after=0)
+    except RuntimeError as err:
+        assert "opened by this session" in str(err), err
+    else:
+        raise AssertionError("Another session read private ink")
+    top = float(js("document.querySelector('main').getBoundingClientRect().top"))
+    width, height = canvas(tab=tab)["viewport"]
+
+    def mouse(kind, x, y):
+        call("devtools", session="display", tab=tab, method="Input.dispatchMouseEvent",
+             params={"type": kind, "button": "left", "buttons": int(kind != "mouseReleased"),
+                     "clickCount": 1, "x": x * width / 100, "y": top + y * height / 100})
+
+    def listen(after):
+        events = canvas(tab=tab, after=after, wait_ms=9000)["events"]
+        return events, time.perf_counter_ns()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(listen, 0)
+        mouse("mousePressed", 54, 45)
+        for x, y in [(55, 33), (59, 29), (72, 29), (75, 35), (74, 44), (66, 48)]:
+            mouse("mouseMoved", x, y)
+        assert not future.done()
+        start = time.perf_counter_ns()
+        mouse("mouseReleased", 54, 45)
+        events, received = future.result()
+        print("Canvas stroke release to listener %.2f ms" % ((received - start) / 1e6), flush=True)
+        assert len(events) == 1 and events[0]["name"] == "ink", events
+        points = events[0]["points"]
+        assert len(points) > 2 and abs(points[0][0] - 54) < 1 and abs(points[-1][1] - 45) < 1, points
+    assert js("document.querySelectorAll('#agent circle').length") == "2"
+    assert js("document.querySelector('#mine polyline').points.numberOfItems > 2") == "true"
+    if sys.platform == "win32":
+        js("""for (const selector of ['#pen', '#undo', '#ink']) {
+          const s = document.querySelector(selector).style;
+          s.outline = '2px solid #ff615f';
+          s.outlineOffset = selector === '#ink' ? '-3px' : '2px';
+        }""")
+        (previews / "canvas-sketch.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
+    click("#pause")
+    assert canvas(tab=tab, marks=[], patch={"board": "Next idea"})["pending"]
+    assert js("document.querySelector('#agent').childElementCount") == "3"
+    click("#pause")
+    wait_for("the paused sketch", lambda: js("document.querySelector('#agent').childElementCount") == "0")
+    assert js("document.querySelector('#mine').childElementCount") == "1"
+    click("#undo")
+    undo = canvas(tab=tab, after=1)["events"]
+    assert len(undo) == 1 and undo[0]["name"] == "undo" and undo[0]["value"] == 1, undo
+    assert js("document.querySelector('#mine').childElementCount") == "0"
+    call("click", session="display", tab=tab, x=80, y=round(top+40), snapshot=False)
+    pin = canvas(tab=tab, after=2)["events"]
+    assert len(pin) == 1 and len(pin[0]["points"]) == 1, pin
+    assert js("document.querySelectorAll('#mine circle').length") == "1"
+    # Measure delivery to the waiting HTTP tool client, excluding model time.
+    # Windows monotonic() can round one whole interaction down to zero.
+    samples = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for i in range(12):
+            future = pool.submit(listen, 3+i)
+            mouse("mousePressed", 18+i*5, 65)
+            assert not future.done()
+            start = time.perf_counter_ns()
+            mouse("mouseReleased", 18+i*5, 65)
+            events, received = future.result()
+            assert len(events) == 1 and events[0]["id"] == 4+i and len(events[0]["points"]) == 1, events
+            samples.append((received - start) / 1e6)
+    print(f"Canvas pin release to listener, {len(samples)} samples, "
+          f"median {statistics.median(samples):.2f} ms, max {max(samples):.2f} ms", flush=True)
+    call("activate_tab", tab_id=original)
+    call("close_tab", tab_id=tab)
+    print("Canvas background open, routing, pause, feedback, reload and sketch passed", flush=True)
 
 
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0):

@@ -339,6 +339,24 @@ impl App {
             Op::Events(enabled, clear) => {
                 return Ok(Some(self.mcp_live_view(idx)?.events(enabled, clear)))
             }
+            Op::CanvasRead(expression) => {
+                if !(t.work.canvas && t.work.mine(&who)) {
+                    return Err("Use a Canvas tab opened by this session".into());
+                }
+                let view = t.view.as_ref().ok_or("Canvas unavailable")?;
+                let tx = answer.clone();
+                view.agent_cdp(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression":expression, "returnByValue":true,
+                        "awaitPromise":true, "timeout":65000
+                    }),
+                    move |v| {
+                        let _ = tx.send(v);
+                    },
+                );
+                return Ok(None);
+            }
             Op::Cdp(method, params) => {
                 if method.starts_with("Input.") {
                     t.work.input = Some(Instant::now());

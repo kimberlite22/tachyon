@@ -28,8 +28,8 @@ fn validate(args: &Value) -> Result<(), String> {
     let html = args.get("html").and_then(Value::as_str);
     let patch = args.get("patch").and_then(Value::as_object);
     let title = args.get("title").and_then(Value::as_str);
-    if creating && (title.is_none() || html.is_none()) {
-        return Err("Supply title and html to open a canvas, or tab to update one".into());
+    if creating && (title.is_none() || patch.is_some()) {
+        return Err("Supply title to open a canvas, or tab to patch one".into());
     }
     if !creating && (args.get("activate").is_some() || args.get("label").is_some()) {
         return Err("Use activate and label only when opening a canvas".into());
@@ -54,17 +54,51 @@ fn validate(args: &Value) -> Result<(), String> {
             );
         }
     }
+    if let Some(marks) = args["marks"].as_array() {
+        if marks.len() > 64 || !marks.iter().all(valid_mark) {
+            return Err("Use up to 64 marks, each with 1 to 128 [x,y] percent points and an optional short label".into());
+        }
+    }
     if let Some(ms) = args["wait_ms"].as_u64() {
-        if ms > 8000 || title.is_some() || html.is_some() || patch.is_some() {
-            return Err("Use wait_ms up to 8000 only when reading a canvas".into());
+        if ms > 60000 || !read_only(args) {
+            return Err("Use wait_ms up to 60000 only when reading a canvas".into());
         }
     }
     Ok(())
 }
 
+fn read_only(args: &Value) -> bool {
+    ["title", "html", "patch", "marks"]
+        .iter()
+        .all(|k| args.get(k).is_none())
+}
+
+fn valid_mark(mark: &Value) -> bool {
+    mark.as_object()
+        .is_some_and(|obj| obj.keys().all(|k| matches!(k.as_str(), "label" | "points")))
+        && mark
+            .get("label")
+            .is_none_or(|v| v.as_str().is_some_and(|s| s.chars().count() <= 100))
+        && mark["points"].as_array().is_some_and(|points| {
+            (1..=128).contains(&points.len())
+                && points.iter().all(|p| {
+                    p.as_array().is_some_and(|xy| {
+                        xy.len() == 2
+                            && xy
+                                .iter()
+                                .all(|n| n.as_f64().is_some_and(|n| (0.0..=100.0).contains(&n)))
+                    })
+                })
+        })
+}
+
 impl Job<'_> {
     pub(super) fn canvas(&mut self, args: &Value) -> ResultValue {
         validate(args)?;
+        // A listener must not mark the agent busy or redraw the tab strip.
+        if read_only(args) {
+            return self.update_canvas(args, None);
+        }
         if self.tab.is_none() {
             if self.who.label.is_empty() {
                 self.who.label = "Canvas".into();
@@ -80,31 +114,35 @@ impl Job<'_> {
         }
         let start = self.send(Op::Begin("canvas".into()))?;
         self.generation = start["generation"].as_u64();
-        let reply = self.update_canvas(args, &start);
+        let reply = self.update_canvas(args, Some(&start));
         self.send(Op::End)?;
-        let mut reply = reply.map_err(|e| format!("Canvas tab {}: {e}", start["tab"]))?;
-        reply["tab"] = json!(self.tab);
-        Ok(reply)
+        reply.map_err(|e| format!("Canvas tab {}: {e}", start["tab"]))
     }
 
-    fn update_canvas(&self, args: &Value, start: &Value) -> ResultValue {
-        if start["loaded"] != true || start["loading"] == true {
+    fn update_canvas(&self, args: &Value, start: Option<&Value>) -> ResultValue {
+        if start.is_some_and(|s| s["loaded"] != true || s["loading"] == true) {
             self.ready(args)?;
         }
         // Never send the session or agent identity to the page. A navigated-away
         // tab must fail even if the UI has not yet received its address change.
         let request = json!({
             "title":args["title"], "html":args["html"], "patch":args["patch"],
-            "after":args["after"], "wait":args["wait_ms"]
+            "after":args["after"], "wait":args["wait_ms"], "marks":args["marks"]
         });
-        let value = self.eval(&format!(
+        let expression = format!(
             "location.href === {} && window.__tachyonCanvas?.(JSON.parse({}))",
             json!(URL),
             json!(request.to_string())
-        ))?;
+        );
+        let mut value = if start.is_none() {
+            Self::eval_result(self.send(Op::CanvasRead(expression))?)?
+        } else {
+            self.eval(&expression)?
+        };
         if !value.is_object() {
             return Err("Canvas unavailable. Open a new one with title and html.".into());
         }
+        value["tab"] = json!(self.tab);
         Ok(value)
     }
 }
@@ -124,7 +162,12 @@ mod tests {
             json!({"tab":1, "html":"a", "patch":{"price":"42"}}),
             json!({"tab":1, "patch":{"value":true}}),
             json!({"tab":1, "patch":{}}),
-            json!({"tab":1, "wait_ms":8001}),
+            json!({"tab":1, "wait_ms":60001}),
+            json!({"tab":1,"wait_ms":150,"marks":[]}),
+            json!({"title":"Sketch","marks":[{"points":[]}]}),
+            json!({"title":"Sketch","marks":[{"points":[[12,101]]}]}),
+            json!({"title":"Sketch","marks":[{"points":[[12,13,14]]}]}),
+            json!({"title":"Sketch","marks":[{"points":[[12,13]],"label":3}]}),
             json!({"tab":1, "activate":true}),
             json!({"tab":1, "html":"hello", "wait_ms":10}),
         ] {
