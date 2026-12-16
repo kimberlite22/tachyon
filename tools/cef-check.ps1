@@ -1,3 +1,18 @@
+function Set-CefCheckEnvironment {
+    param($Variables, [string]$Target, [int]$Jobs)
+    if (-not $Variables['CEF_PATH']) {
+        $Variables['CEF_PATH'] = Join-Path $Target 'cef-cache'
+    }
+    if (-not $Variables['CMAKE_BUILD_PARALLEL_LEVEL']) {
+        $Variables['CMAKE_BUILD_PARALLEL_LEVEL'] = "$Jobs"
+    }
+    # Existing terminal sessions can still have the PATH from before CMake was installed.
+    if (-not $Variables['CMAKE'] -and -not (Get-Command cmake.exe -ErrorAction SilentlyContinue)) {
+        $cmake = Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
+        if (Test-Path -LiteralPath $cmake -PathType Leaf) { $Variables['CMAKE'] = $cmake }
+    }
+}
+
 # Keep the compiler choice inside the Cargo child process. Other projects may depend on GNU.
 function Get-CefRustToolchain {
     param([string]$Active, [string[]]$Installed)
