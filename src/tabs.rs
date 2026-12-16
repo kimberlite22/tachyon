@@ -77,6 +77,10 @@ impl TabSnapshot {
     fn keep_loaded(&self, now_ms: u64) -> bool {
         self.pinned || self.unsaved || self.agent || self.playing(now_ms)
     }
+
+    fn discardable(&self, now_ms: u64) -> bool {
+        !self.active && self.residency != Residency::Discarded && !self.keep_loaded(now_ms)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +114,20 @@ pub struct MemoryState {
     pub browser_bytes: u64,
 }
 
+/// Measuring the whole process tree cannot affect the budget decision while
+/// every candidate fits in the grace period. Start one sample early so CEF
+/// can rank pages as soon as the first one leaves grace.
+pub fn needs_budget(tabs: &[TabSnapshot], now_ms: u64, policy: &Policy, interval_ms: u64) -> bool {
+    tabs.iter()
+        .filter(|t| t.discardable(now_ms))
+        .enumerate()
+        .any(|(i, t)| {
+            i >= GRACE_TABS
+                || now_ms.saturating_sub(t.last_active_ms)
+                    >= policy.grace_ms.saturating_sub(interval_ms)
+        })
+}
+
 /// Only rank individual pages when the browser is approaching its budget
 /// and has a choice of pages to discard. Allow time for the first sample.
 pub fn needs_task_sizes(
@@ -121,7 +139,7 @@ pub fn needs_task_sizes(
     memory.browser_bytes >= policy.budget_bytes - policy.budget_bytes / 4
         && tabs
             .iter()
-            .filter(|t| !t.active && t.residency != Residency::Discarded && !t.keep_loaded(now_ms))
+            .filter(|t| t.discardable(now_ms))
             .nth(1)
             .is_some()
 }
@@ -262,6 +280,29 @@ mod tests {
     fn active_tab_is_never_touched() {
         let tabs = [tab(1, Live, true, 0)];
         assert!(plan(&tabs, 100 * MIN, browser(u64::MAX), &policy()).is_empty());
+    }
+
+    #[test]
+    fn budget_sampling_starts_before_grace_expires_or_overflows() {
+        let mut tabs = [
+            tab(1, Live, true, 0),
+            tab(2, Live, true, 0),
+            tab(3, Discarded, false, 0),
+            tab(4, Suspended, false, MIN),
+            tab(5, Live, false, 2 * MIN),
+            tab(6, Live, false, 3 * MIN),
+        ];
+        let policy = policy();
+        let due = |tabs: &[TabSnapshot], now| needs_budget(tabs, now, &policy, 2 * SEC);
+        assert!(!due(&tabs[..3], 10 * MIN));
+        assert!(!due(&tabs[..5], 6 * MIN - 2 * SEC - 1));
+        assert!(due(&tabs[..5], 6 * MIN - 2 * SEC));
+        assert!(due(&tabs, 4 * MIN));
+        tabs[5].audible = true;
+        assert!(!due(&tabs, 4 * MIN));
+        tabs[4].unsaved = true;
+        tabs[3].pinned = true;
+        assert!(!due(&tabs, 10 * MIN));
     }
 
     #[test]

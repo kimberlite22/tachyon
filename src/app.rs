@@ -43,6 +43,8 @@ use crate::{crx, devtools, mcp, update};
 
 slint::include_modules!();
 
+const TICK_MS: u64 = 2_000;
+
 mod agent;
 mod agent_groups;
 #[cfg(test)]
@@ -435,7 +437,7 @@ pub fn run() {
     let listener = Rc::downgrade(&instance);
     tick.start(
         slint::TimerMode::Repeated,
-        Duration::from_secs(2),
+        Duration::from_millis(TICK_MS),
         move || {
             #[cfg(unix)]
             if let Some(listener) = listener.upgrade() {
@@ -2901,7 +2903,7 @@ impl App {
         self.session_dirty = true;
         self.show_find_text();
         self.refresh_all();
-        self.apply_policy(None);
+        self.apply_policy(false);
     }
 
     /// Puts the active tab's find text in the bar, when it opens or another tab comes up. Never
@@ -3128,7 +3130,7 @@ impl App {
             }
         }
         self.refresh_all();
-        self.apply_policy(None);
+        self.apply_policy(false);
     }
 
     fn web_shown(&self) -> bool {
@@ -3251,6 +3253,9 @@ impl App {
             .all_tabs()
             .filter(|t| t.residency() != Residency::Discarded)
             .count();
+        if self.usage.at == 0 {
+            self.sample_usage();
+        }
         let tab = &mut self.tabs[idx];
         log!(
             "tab {id}: discarded ({}, {} MB, idle {idle_s}s, {}; {resident} tabs hold pages, browser {} MB, {} MB free)",
@@ -3336,7 +3341,72 @@ impl App {
         self.enter(home);
     }
 
-    fn apply_policy(&mut self, mut memory: Option<MemoryState>) {
+    fn sample_usage(&mut self) {
+        let usage = memory::browser_usage();
+        self.cpu_percent = memory::cpu_percent(&self.usage, &usage, memory::cpu_count());
+        self.usage = usage;
+        let sys = platform::system_memory();
+        self.system_memory_free = sys.free_bytes;
+        self.system_memory_total = sys.total_bytes;
+    }
+
+    fn periodic_memory(
+        &mut self,
+        snapshots: &mut [TabSnapshot],
+        now: u64,
+        policy: &Policy,
+    ) -> Option<MemoryState> {
+        let budget = tabs::needs_budget(snapshots, now, policy, TICK_MS);
+        let reporting = now < self.sample_tasks_until_ms;
+        if budget || reporting || self.cfg.show_status_bar || logging::enabled(Level::Trace) {
+            self.sample_usage();
+            trace!(
+                "memory: browser {} MB in {} processes, CPU {:.2} ms/s, free {} MB; tabs {}",
+                self.usage.bytes >> 20,
+                self.usage.processes,
+                self.cpu_percent.unwrap_or_default() * f64::from(memory::cpu_count()) * 10.0,
+                self.system_memory_free >> 20,
+                self.all_tabs()
+                    .map(|t| format!("{}:{:?}:{}MB", t.id, t.residency(), t.bytes >> 20))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        } else {
+            // Invalidate the previous interval. A one-off report or discard
+            // can still get a fresh measurement on demand.
+            self.usage = memory::Usage::default();
+        }
+
+        let env = self.env.as_mut()?;
+        let usage = MemoryState {
+            browser_bytes: self.usage.bytes,
+        };
+        let rank = budget && tabs::needs_task_sizes(snapshots, now, usage, policy);
+        // A single page only needs the process-tree totals for list_tabs.
+        let track = rank || (reporting && snapshots.len() > 1);
+        if env.track_tasks(track) && rank {
+            // Give the cold sampler one tick before picking the largest page.
+            // The tab cap and timers still run now.
+            return None;
+        }
+        if track {
+            let pages = self
+                .tabs
+                .iter_mut()
+                .chain(self.parked.iter_mut().flat_map(|slot| &mut slot.tabs))
+                .filter(|t| t.view.is_some() || t.creating);
+            for (tab, snapshot) in pages.zip(snapshots) {
+                debug_assert_eq!(tab.id, snapshot.id);
+                if let Some(view) = &tab.view {
+                    tab.bytes = view.task_memory(env).unwrap_or(tab.bytes);
+                    snapshot.bytes = tab.bytes;
+                }
+            }
+        }
+        budget.then_some(usage)
+    }
+
+    fn apply_policy(&mut self, periodic: bool) {
         let now = self.now_ms();
         let policy = Policy::from_config(&self.cfg);
         // One budget for every window; each window's tab on screen counts as active.
@@ -3362,31 +3432,11 @@ impl App {
                     })
             })
             .collect();
-        if let (Some(usage), Some(env)) = (memory, &mut self.env) {
-            // list_tabs reports process-tree usage even with a single
-            // page. Don't start a second Chromium sampler for that case.
-            let rank = tabs::needs_task_sizes(&snapshots, now, usage, &policy);
-            let track = rank || (snapshots.len() > 1 && now < self.sample_tasks_until_ms);
-            if env.track_tasks(track) && rank {
-                // A sudden jump over budget can start a cold sampler.
-                // Wait one tick for sizes rather than guessing which
-                // page is largest. The cap and timers still run now.
-                memory = None;
-            } else if track {
-                let pages = self
-                    .tabs
-                    .iter_mut()
-                    .chain(self.parked.iter_mut().flat_map(|slot| &mut slot.tabs))
-                    .filter(|t| t.view.is_some() || t.creating);
-                for (tab, snapshot) in pages.zip(&mut snapshots) {
-                    debug_assert_eq!(tab.id, snapshot.id);
-                    if let Some(view) = &tab.view {
-                        tab.bytes = view.task_memory(env).unwrap_or(tab.bytes);
-                        snapshot.bytes = tab.bytes;
-                    }
-                }
-            }
-        }
+        let memory = if periodic {
+            self.periodic_memory(&mut snapshots, now, &policy)
+        } else {
+            None
+        };
         if snapshots.iter().all(|t| t.active) {
             return;
         }
@@ -3989,7 +4039,7 @@ impl App {
             }
             (true, false) => "Settings saved",
         });
-        self.apply_policy(None);
+        self.apply_policy(false);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -4179,26 +4229,7 @@ impl App {
         self.horizon.trim_idle();
         self.for_each_window(Self::tick_window);
 
-        let usage = memory::browser_usage();
-        self.cpu_percent = memory::cpu_percent(&self.usage, &usage, memory::cpu_count());
-        self.usage = usage;
-        let sys = platform::system_memory();
-        self.system_memory_free = sys.free_bytes;
-        self.system_memory_total = sys.total_bytes;
-        trace!(
-            "memory: browser {} MB in {} processes, CPU {:.2} ms/s, free {} MB; tabs {}",
-            self.usage.bytes >> 20,
-            self.usage.processes,
-            self.cpu_percent.unwrap_or_default() * f64::from(memory::cpu_count()) * 10.0,
-            sys.free_bytes >> 20,
-            self.all_tabs()
-                .map(|t| format!("{}:{:?}:{}MB", t.id, t.residency(), t.bytes >> 20))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        self.apply_policy(Some(MemoryState {
-            browser_bytes: self.usage.bytes,
-        }));
+        self.apply_policy(true);
         // Every message is a one-off notice ("bookmark added", "private tab: …"); left up, it
         // goes on describing a tab or an action that is long gone.
         if !self.status_message.is_empty()
@@ -5345,6 +5376,9 @@ impl App {
         match call {
             Call::Agent(cmd) => self.agent_command(cmd, answer),
             Call::ListTabs => {
+                if self.usage.at == 0 {
+                    self.sample_usage();
+                }
                 self.sample_tasks_until_ms = self.now_ms() + 6_000;
                 // Every window's tabs, oldest window first; "active" is the tab its window shows.
                 let mut windows: Vec<(WinId, &Vec<Tab>, usize)> =
