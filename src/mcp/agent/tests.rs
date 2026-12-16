@@ -27,6 +27,40 @@ fn catalog_matches_dispatch_and_validates_every_step_before_input() {
 }
 
 #[test]
+fn video_sampling_requires_ownership_and_bounds_the_combined_wait() {
+    let args =
+        json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":4000});
+    assert!(catalog::validate("video_frames", &args).is_ok());
+    assert!(!catalog::batchable("video_frames"));
+    for bad in [
+        json!({"tab":1,"times":[]}),
+        json!({"tab":1,"times":[-1]}),
+        json!({"tab":1,"times":[0,1],"frame_timeout_ms":4001}),
+        json!({"tab":1,"times":[1],"video_id":"https://example.org/"}),
+    ] {
+        assert!(catalog::validate("video_frames", &bad).is_err());
+    }
+    for (mine, important) in [(false, false), (true, true), (true, false)] {
+        let dispatch: Dispatcher = Arc::new(move |call| {
+            let Call::Agent(cmd) = call else { panic!() };
+            match cmd.op {
+                Op::Begin(_) | Op::End => Ok(json!({"mine":mine,"important":important})),
+                Op::Cdp(method, _) if mine && !important && method == "Runtime.evaluate" => {
+                    Ok(json!({"result":{"value":{"frames":[],"jpeg":"YQ=="}}}))
+                }
+                _ => panic!("sample touched another session or a user tab"),
+            }
+        });
+        let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(r["isError"], !mine || important);
+        if mine && !important {
+            assert_eq!(r["content"][2]["mimeType"], "image/jpeg");
+            assert!(!r["content"][1]["text"].as_str().unwrap().contains("YQ=="));
+        }
+    }
+}
+
+#[test]
 fn stable_capture_rejects_moving_targets_without_returning_the_frame() {
     for bad in [
         json!({"padding":4}),

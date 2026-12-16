@@ -10,6 +10,87 @@ const search = source('find.js');
 const ready = source('ready.js');
 const view = source('view.js');
 
+function playerFixture() {
+  const draws = [], labels = [], steps = [];
+  let handler;
+  const player = {id:'sample00001',ad:false,getVideoData(){return {video_id:this.id};},
+    classList:{contains:()=>player.ad}};
+  class Video {
+    closest() { return player; }
+    querySelectorAll() { return [{src:this.currentSrc,type:'video/mp4; codecs="avc1.42E01E, mp4a.40.2"'}]; }
+    canPlayType(type) { return type.includes('vp9') ? 'probably' : ''; }
+    getBoundingClientRect() { return {x:12,y:50,width:640,height:360}; }
+    pause() { this.paused = true; }
+    requestVideoFrameCallback(fn) { handler = fn; return 42; }
+    cancelVideoFrameCallback() { handler = null; }
+    set currentTime(t) {
+      this.clock = t;
+      steps.push(t);
+      if (t===3) return;
+      if (t===4) player.id = 'sample00002';
+      queueMicrotask(()=>{
+        handler?.(0,{mediaTime:t-1});
+        handler?.(0,{mediaTime:t-0.01});
+      });
+    }
+    get currentTime() { return this.clock; }
+  }
+  const el = Object.assign(new Video(),{duration:20,readyState:4,isConnected:true,
+    currentSrc:'https://example.org/secret?token=hidden',videoWidth:640,videoHeight:360});
+  const canvas = {
+    getContext:()=>({fillRect(){},drawImage:(_, ...args)=>draws.push(args),fillText:s=>labels.push(s)}),
+    toDataURL:()=> 'data:image/jpeg;base64,YQ=='
+  };
+  const fn = runInNewContext('('+source('video.js')+')',{
+    HTMLMediaElement:Video,HTMLVideoElement:Video,URL,location:{href:'https://www.youtube.com/watch?v=sample00001'},
+    document:{createElement:()=>canvas,querySelector:()=>el},setTimeout,clearTimeout,
+  });
+  return {el,player,draws,labels,steps,canvas,read:options=>fn(el,options)};
+}
+
+test('media advertises capabilities without reflecting a signed decoder URL', async () => {
+  const {el,read} = playerFixture();
+  el.error = {code:4,message:el.currentSrc};
+  const status = await read({});
+  assert.equal(status.error_code,4);
+  assert.equal(status.error,'unsupported source');
+  assert.deepEqual([...status.declared_codecs],['avc1','mp4a']);
+  assert.equal(status.support.avc,'unsupported');
+  assert.equal(status.support.vp9,'probably');
+  assert.doesNotMatch(JSON.stringify(status),/secret|token/);
+});
+
+test('video frames reject stale callbacks, retain partial results and stop at autoplay', async () => {
+  const {read,el,steps,canvas,draws,labels} = playerFixture();
+  const result = await read({times:[1,3,2,4,5],frame_timeout_ms:100,video_id:'sample00001',frame_width:168});
+  assert.equal(el.paused,true);
+  assert.deepEqual(steps,[1,3,2,4]);
+  assert.equal(draws.length,2);
+  assert.equal(canvas.width,504);
+  assert.equal(result.frames[0].actual,0.99);
+  assert.equal(result.frames[0].player_id,'sample00001');
+  assert.equal(result.frames[2].rect.x,12);
+  assert.equal(result.frames[1].missing,'frame timeout');
+  assert.match(result.frames[3].missing,/mismatch/);
+  assert.deepEqual([...result.missing],[3,4,5]);
+  assert.equal(labels[0],'0.990s');
+  assert.equal(result.jpeg,'YQ==');
+});
+
+test('video frames refuse ads and mismatched players before seeking and honor blocked exports', async () => {
+  const {read,player,steps,canvas} = playerFixture();
+  await assert.rejects(read({times:[1],video_id:'sample00002'}),/mismatch/);
+  player.ad = true;
+  await assert.rejects(read({times:[1]}),/ad playing/);
+  assert.deepEqual(steps,[]);
+  player.ad = false;
+  canvas.toDataURL = ()=>{throw Error('private URL');};
+  const result = await read({times:[1,20]});
+  assert.equal(result.jpeg,undefined);
+  assert.deepEqual([...result.missing],[1,20]);
+  assert.doesNotMatch(JSON.stringify(result),/private URL/);
+});
+
 function control(attrs = {}, fields = {}) {
   return {
     localName:'button', getAttribute:key=>attrs[key] ?? null, querySelector:()=>null,

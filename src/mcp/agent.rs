@@ -200,7 +200,10 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
     let wait_for_content = name == "wait" && args.get("ready").is_some();
-    let output = if !matches!(name, "open" | "mute")
+    let output = if name == "video_frames" && (start["mine"] != true || start["important"] == true)
+    {
+        Err("Only sample video on an untouched tab opened by this session".into())
+    } else if !matches!(name, "open" | "mute")
         && !wait_for_content
         && start["loaded"] == false
         && start["loading"] == true
@@ -308,7 +311,9 @@ impl Job<'_> {
         } else {
             "null"
         };
-        let view = if action == "read" && args.get("view").is_some() {
+        let view = if matches!(action, "media" | "video_frames") {
+            include_str!("agent/video.js")
+        } else if action == "read" && args.get("view").is_some() {
             include_str!("agent/view.js")
         } else {
             ""
@@ -449,6 +454,24 @@ impl Job<'_> {
     }
 
     fn run(&self, name: &str, args: &Value, out: &mut Vec<Value>) -> Result<Option<Value>, String> {
+        if name == "video_frames" {
+            let mut sample = self.page(name, args)?;
+            let image = sample
+                .as_object_mut()
+                .ok_or("Missing video report")?
+                .remove("jpeg");
+            out.push(text(sample));
+            if let Some(data) = image {
+                if data
+                    .as_str()
+                    .is_none_or(|s| s.is_empty() || s.len() > 8_000_000)
+                {
+                    return Err("Invalid or oversized video sheet".into());
+                }
+                out.push(json!({"type":"image","mimeType":"image/jpeg","data":data}));
+            }
+            return Ok(None);
+        }
         if matches!(name, "watch" | "listen") {
             return self.observe(name, args, out).map(|_| None);
         }
