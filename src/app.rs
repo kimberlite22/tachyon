@@ -4212,7 +4212,7 @@ impl App {
                 favicon: t.favicon.clone(),
                 private: t.private,
                 agent: t.agent,
-                agent_summary: t.work.summary(t.agent).into(),
+                agent_summary: t.work.summary(t.agent, &self.task_of(t)).into(),
                 agent_detail: t.work.detail(t.muted).into(),
                 grouped: slot.grouped,
                 group_start: slot.group_start,

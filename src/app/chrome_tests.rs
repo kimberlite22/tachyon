@@ -427,11 +427,15 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     let icon = site_icon(255, 0, 51);
     let label = "YouTube stats";
     // A pinned tab, two of the user's tabs, and one agent's group of three, laid out as
-    // App::refresh_tabs lays them out.
-    let show = |open: bool, active: i32| {
+    // App::refresh_tabs lays them out. A group without a label has no chip slot.
+    let show = |open: bool, active: i32, label: &str| {
         let lanes = [Pinned, Free, Free, Group("a"), Group("a"), Group("a")];
-        ui.set_chip_probe(label.into());
-        let chip = ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA;
+        let chip = if label.is_empty() {
+            0.0
+        } else {
+            ui.set_chip_probe(label.into());
+            ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA
+        };
         let (slots, totals) = agent_groups::slots(&lanes, |_| open, |_| chip);
         let rows: Vec<TabData> = lanes
             .iter()
@@ -477,7 +481,7 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
         ui.set_chips_width(totals.chips);
         chip
     };
-    let chip = show(false, 0);
+    let chip = show(false, 0, label);
     assert!(
         chip > agent_groups::CHIP_EXTRA + 40.0,
         "the label is measured"
@@ -579,14 +583,21 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     assert_eq!(drag(first_icon, first_icon - 200.0), None);
     assert_eq!(drag(49.0 + normal_w / 2.0, 900.0), Some((1, 2)));
 
-    show(false, 4);
+    show(false, 4, label);
     render().save(dump.as_deref(), "agent-groups-active");
-    show(true, 0);
+    show(true, 0, label);
     let open = render();
     open.save(dump.as_deref(), "agent-groups-open");
     // Open, the group's tabs take full slots, so its band reaches further.
     let tinted = |shot: &Shot| (0..960).filter(|&x| shot.at(x, 33) == band).count();
     assert!(tinted(&open) > tinted(&folded) + 150);
+
+    // An agent that cleared its label keeps its band, with no chip in front of it.
+    show(true, 0, "");
+    let bare = render();
+    bare.save(dump.as_deref(), "agent-groups-unlabeled");
+    assert!((0..960).all(|x| !purple(bare.at(x, 19))), "no chip");
+    assert!(tinted(&bare) > tinted(&folded));
 }
 
 #[test]

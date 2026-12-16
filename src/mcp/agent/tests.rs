@@ -59,6 +59,32 @@ fn batch_uses_one_tab_stops_on_failure_and_reports_human_activity() {
 }
 
 #[test]
+fn label_renames_or_clears_the_group_without_touching_a_tab() {
+    let dispatch: Dispatcher = Arc::new(|c| match c {
+        Call::Agent(Command {
+            who,
+            tab: None,
+            op: Op::Label,
+            ..
+        }) => Ok(json!({ "label": who.label })),
+        _ => panic!("label touched a tab"),
+    });
+    let meta = json!({"tachyon/session":"session-1"});
+    let r = call(
+        "label",
+        &json!({"label":" Switch card\n to Revolut "}),
+        &meta,
+        &dispatch,
+    )
+    .unwrap();
+    assert!(r.to_string().contains("Switch card to Revolut"));
+    let r = call("label", &json!({"label":""}), &meta, &dispatch).unwrap();
+    assert!(r.to_string().contains(r#"\"label\":\"\""#));
+    assert!(call("label", &json!({}), &meta, &dispatch).is_err());
+    assert!(!catalog::batchable("label"));
+}
+
+#[test]
 fn request_summaries_do_not_include_headers_or_bodies() {
     let v=diagnostic("Network.requestWillBeSent",br#"{"requestId":"5","request":{"method":"POST","url":"https://example.com","headers":{"Authorization":"secret"},"postData":"secret"}}"#).unwrap();
     assert_eq!(v["id"], "5");

@@ -55,16 +55,12 @@ impl Activity {
         self.running > 0
     }
 
-    pub(super) fn summary(&self, agent: bool) -> String {
+    /// The hover card's first line: who is doing what, then the group's current `label`.
+    pub(super) fn summary(&self, agent: bool, label: &str) -> String {
         if !agent && !self.busy() {
             return String::new();
         }
         let owner = self.owner(agent);
-        let label = self
-            .owner
-            .as_ref()
-            .map(|o| o.label.as_str())
-            .unwrap_or_default();
         let activity = if self.busy() {
             let action = match self.action.as_str() {
                 "read" | "snapshot" => "Reading",
@@ -138,11 +134,11 @@ impl Activity {
         self.action = action;
     }
 
-    fn status(&self, tab: &Tab, who: &Identity) -> Value {
+    fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
         json!({
             "tab":tab.id, "owner":self.owner(tab.agent), "mine":self.mine(who),
             "session":self.owner.as_ref().map(|o| &o.session),
-            "task":self.owner.as_ref().map(|o| &o.label),
+            "task":(!task.is_empty()).then_some(task),
             "important":self.important,
             "user_interacted_ms_ago":self.last_user.map(|t| t.elapsed().as_millis()),
             "actor":self.actor.as_ref().map(|a| &a.name),
@@ -216,7 +212,7 @@ impl App {
                     .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active)))
                 {
                     for (i, t) in list.iter().enumerate() {
-                        let mut v = t.work.status(t, &who);
+                        let mut v = t.work.status(t, &who, &self.task_of(t));
                         v["active"] = json!(i == selected);
                         v["window"] = json!(id);
                         v["focused"] = json!(id == self.focused && i == selected);
@@ -256,6 +252,10 @@ impl App {
                     self.close_tab(i);
                 }
                 return Ok(Some(json!({"closed":ids,"kept_important_or_busy":kept})));
+            }
+            Op::Label => {
+                let label = self.label_group(&who.session, &who.label);
+                return Ok(Some(json!({"label":label,"chip":!label.is_empty()})));
             }
             Op::Open {
                 url,
@@ -331,7 +331,7 @@ impl App {
             _ => unreachable!(),
         }
         let t = &self.tabs[idx];
-        let mut status = t.work.status(t, &who);
+        let mut status = t.work.status(t, &who, &self.task_of(t));
         let important: Vec<_> = self
             .all_tabs()
             .filter(|p| p.work.mine(&who) && p.work.important)
@@ -369,7 +369,8 @@ mod tests {
         w.interrupt();
         assert!(!w.busy() && w.generation != generation);
         w.begin(a.clone(), "listen".into());
-        assert!(w.summary(true).contains("listening"));
+        assert!(w.summary(true, "").ends_with("listening"));
+        assert!(w.summary(true, "Pick a card").ends_with("   Pick a card"));
         w.important = true;
         assert!(!w.popup().cleanup(&a));
         assert!(id_base() < i32::MAX as u64);

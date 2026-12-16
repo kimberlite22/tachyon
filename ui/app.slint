@@ -830,10 +830,12 @@ component TabItem inherits Rectangle {
 }
 
 // An agent's tab group: a band in the agent tint under its tabs, and in front of them a chip with
-// the label the agent gave. Clicking the chip folds the group to its tabs' icons or opens it again.
+// the label the agent gave, if it gave one. Clicking the chip folds the group to its tabs' icons
+// or opens it again.
 component AgentGroup inherits Rectangle {
     in property <string> label;
-    // The chip's slot: the chip and the room round it, from 3px left of the band.
+    // The chip's slot: the chip and the room round it, from 3px left of the band. None without a
+    // label.
     in property <length> chip-w;
     callback toggle;
     callback context-menu;
@@ -842,7 +844,7 @@ component AgentGroup inherits Rectangle {
     border-top-right-radius: 8px;
     background: Theme.agent-bg;
 
-    Rectangle {
+    if root.label != "": Rectangle {
         x: 4px;
         // A little above the middle, as the tabs center their contents.
         y: (parent.height - self.height) / 2 - 1px;

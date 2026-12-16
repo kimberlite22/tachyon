@@ -1,14 +1,14 @@
 //! Agent tab groups: the unpinned tabs one agent session opened sit together at the end of the
-//! strip, behind a chip with the word or two the agent gave for what it is doing. A group starts
-//! open, as in Chrome; clicking the chip folds it to its tabs' icons and opens it again.
+//! strip, behind a chip with the few words the agent gave: what it is doing, or what Tim should
+//! do in its tabs. The agent can change them at any time or clear them; a group without words
+//! shows no chip. A group starts open, as in Chrome; clicking the chip folds it to its tabs'
+//! icons and opens it again.
 
 use super::menu::GroupAction;
 use super::*;
 
-/// The most characters a label keeps; agents are asked for a word or two.
-const LABEL_MAX: usize = 20;
-/// A group's label while its agent has given none.
-const DEFAULT_LABEL: &str = "Agent";
+/// The most characters a label keeps: a short task, or a short note to Tim.
+const LABEL_MAX: usize = 32;
 /// A chip's slot besides its label's text, in logical pixels, as app.slint's AgentGroup lays it
 /// out: 3px to the band's edge, 4px into the band, 8px padding, the label, 8px padding, and 4px
 /// before the first tab's slot.
@@ -186,13 +186,30 @@ impl App {
         self.index_of(id).unwrap_or(idx)
     }
 
+    /// The group's label; empty while its agent has given none or cleared it.
     pub(super) fn group_label(&self, key: &str) -> String {
         self.agent_groups
             .get(key)
-            .map(|g| g.label.as_str())
-            .filter(|l| !l.is_empty())
-            .unwrap_or(DEFAULT_LABEL)
-            .to_string()
+            .map(|g| g.label.clone())
+            .unwrap_or_default()
+    }
+
+    /// What the hover card says a tab is for: its group's label, for an agent's tab.
+    pub(super) fn task_of(&self, tab: &Tab) -> String {
+        if tab.agent {
+            self.group_label(&tab.group)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Sets the label of the agent session `key`'s group, even before it has tabs; an empty one
+    /// takes the chip away. Returns the label as the chip shows it.
+    pub(super) fn label_group(&mut self, key: &str, label: &str) -> String {
+        let label = clean_label(label);
+        self.agent_groups.entry(key.to_string()).or_default().label = label.clone();
+        self.for_each_window(|app| app.refresh_tabs());
+        label
     }
 
     /// A chip's slot for `label`: the label measured once by the UI, at the chip's font.
@@ -211,13 +228,21 @@ impl App {
         w
     }
 
-    /// Where this window's tabs sit among its agent groups.
+    /// Where this window's tabs sit among its agent groups. A group without a label has no chip
+    /// to unfold it by, so it stays open.
     pub(super) fn group_slots(&self) -> (Vec<Slot>, Totals) {
         let lanes: Vec<Lane> = self.tabs.iter().map(Tab::lane).collect();
         slots(
             &lanes,
-            |key| !self.agent_groups.get(key).is_some_and(|g| g.folded),
-            |key| self.chip_width(&self.group_label(key)),
+            |key| {
+                self.agent_groups
+                    .get(key)
+                    .is_none_or(|g| !g.folded || g.label.is_empty())
+            },
+            |key| match self.group_label(key) {
+                label if label.is_empty() => 0.0,
+                label => self.chip_width(&label),
+            },
         )
     }
 
@@ -264,7 +289,11 @@ impl App {
             GroupAction::Close => {
                 let label = self.group_label(key);
                 let closed = self.close_agent_tabs(Some(key));
-                self.set_status(&format!("Closed {closed} tab(s) of {label}"));
+                self.set_status(&if label.is_empty() {
+                    format!("Closed {closed} agent tab(s)")
+                } else {
+                    format!("Closed {closed} tab(s) of {label}")
+                });
             }
         }
     }
@@ -290,12 +319,12 @@ mod tests {
     fn labels_stay_a_short_single_line() {
         assert_eq!(clean_label("  Site\n deploy  "), "Site deploy");
         assert_eq!(
-            clean_label("Price check for the new plans"),
-            "Price check for the"
+            clean_label("Switch every card to my Revolut card, please"),
+            "Switch every card to my Revolut"
         );
         assert_eq!(
-            clean_label("Supercalifragilisticexpialidocious"),
-            "Supercalifragilistic"
+            clean_label("Supercalifragilisticexpialidocious!!"),
+            "Supercalifragilisticexpialidocio"
         );
         assert_eq!(clean_label("Tab\u{7}groups"), "Tabgroups");
         assert_eq!(clean_label(" \t "), "");

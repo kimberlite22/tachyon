@@ -48,6 +48,8 @@ pub enum Op {
     Tabs,
     Downloads,
     Cleanup,
+    /// Sets the session's group label to `who.label`; empty clears it.
+    Label,
     Open {
         url: String,
         activate: bool,
@@ -110,6 +112,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     match name {
         "tabs" => return job.send(Op::Tabs).map(result),
         "cleanup" => return job.send(Op::Cleanup).map(result),
+        "label" => return job.send(Op::Label).map(result),
         "downloads" => return job.downloads(args).map(result),
         "open" => {
             let opened = job.send(Op::Open {
