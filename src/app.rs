@@ -38,7 +38,7 @@ use crate::webview::{
     self, CefEnvironment, DownloadState, EngineEvent, ExtensionChange, ExtensionInfo,
     NewWindowRequest, WebView,
 };
-use crate::win::{self, Bounds, NativeWindow};
+use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use crate::{crx, devtools, mcp, update};
 
 slint::include_modules!();
@@ -1593,7 +1593,7 @@ impl App {
     fn detach_tab(&mut self, idx: usize) -> Tab {
         let tab = self.tabs.remove(idx);
         if let Some(view) = &tab.view {
-            view.set_visible(false);
+            view.set_visibility(PageVisibility::Covered);
         }
         self.session_dirty = true;
         if !self.tabs.is_empty() {
@@ -2688,6 +2688,13 @@ impl App {
     /// suggestion list needs that space), hides the others, and positions the DevTools view.
     fn layout_views(&mut self) {
         let show = self.web_shown();
+        let visibility = if show {
+            PageVisibility::Shown
+        } else if self.minimized {
+            PageVisibility::Background
+        } else {
+            PageVisibility::Covered
+        };
         let bounds = self.web_view_bounds();
         let mut active_host = None;
         for (i, tab) in self.tabs.iter().enumerate() {
@@ -2699,10 +2706,14 @@ impl App {
                     (bounds.left, bounds.top, bounds.right, bounds.bottom)
                 );
                 view.set_bounds(bounds);
-                view.set_visible(show);
+                view.set_visibility(visibility);
                 active_host = view.host();
             } else {
-                view.set_visible(false);
+                view.set_visibility(if tab.agent {
+                    PageVisibility::Covered
+                } else {
+                    PageVisibility::Background
+                });
             }
         }
         if let Some(hwnd) = self.hwnd {
@@ -2711,7 +2722,7 @@ impl App {
 
         if let Some(view) = &self.devtools_view {
             view.set_bounds(self.devtools_bounds());
-            view.set_visible(show);
+            view.set_visibility(visibility);
         }
     }
 
@@ -2806,7 +2817,7 @@ impl App {
                 tab.site(),
                 tab.sound(now)
             );
-            view.set_visible(false);
+            view.set_visibility(PageVisibility::Background);
             view.try_suspend(id);
             tab.suspending = true;
         }

@@ -105,12 +105,29 @@ def detach_windows_tab(pid, index, count, wait_for, call):
 
     # Minimize and restore the existing tab without recreating the renderer.
     # Check the browser's page visibility signal, not just the parent HWND.
+    def frames():
+        return int(call("execute_js", script="window.framesDrawn")["text"])
+
+    call("execute_js", script="""
+        window.framesDrawn = 0;
+        function draw() { window.framesDrawn++; window.frame = requestAnimationFrame(draw); }
+        window.frame = requestAnimationFrame(draw);
+    """)
+    wait_for("the animation to start", lambda: frames() >= 2, 6)
     assert user.PostMessageW(window, 0x0112, 0xF020, 0)  # SC_MINIMIZE
+    time.sleep(.5)
+    print("Minimized page", width(child), call("execute_js", script=
+          "({state: document.visibilityState, width: innerWidth, frames: framesDrawn})")["text"], flush=True)
     wait_for("the minimized page to hide", lambda: call(
         "execute_js", script="document.visibilityState")["text"] == "hidden", 6)
+    paused = frames()
+    time.sleep(.5)
+    assert frames() == paused, "Animation kept drawing while minimized"
     assert user.PostMessageW(window, 0x0112, 0xF120, 0)  # SC_RESTORE
     wait_for("the restored page to resume", lambda: call(
         "execute_js", script="document.visibilityState")["text"] == "visible", 6)
+    wait_for("animation after restore", lambda: frames() > paused, 6)
+    call("execute_js", script="cancelAnimationFrame(window.frame)")
     assert call("execute_js", script="window.detachMarker")["text"] == "81"
     print("Minimize hid the page and restore retained its state", flush=True)
 

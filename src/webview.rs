@@ -22,7 +22,7 @@ use crate::devtools;
 use crate::logging::{debug, log};
 use crate::shortcuts::{self, Modifiers, Shortcut};
 use crate::tabs::TabId;
-use crate::win::{self, Bounds, NativeWindow};
+use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 
 mod profiles;
 pub use profiles::{purge_removed_profiles, Profile};
@@ -770,7 +770,7 @@ wrap_life_span_handler! {
                 cdp: self.cdp.clone(),
                 _cdp_reg: registration,
                 bounds: Cell::new(Bounds::default()),
-                visible: Cell::new(None),
+                visibility: Cell::new(None),
             };
             if let Some(cb) = self.on_created.borrow_mut().take() {
                 cb(Ok(view));
@@ -1267,7 +1267,7 @@ pub struct WebView {
     cdp: Rc<RefCell<CdpState>>,
     _cdp_reg: Option<Registration>,
     bounds: Cell<Bounds>,
-    visible: Cell<Option<bool>>,
+    visibility: Cell<Option<PageVisibility>>,
 }
 
 impl Drop for WebView {
@@ -1424,17 +1424,19 @@ impl WebView {
     }
 
     pub fn set_bounds(&self, bounds: Bounds) {
-        if self.bounds.replace(bounds) != bounds && self.visible.get() == Some(true) {
+        if self.bounds.replace(bounds) != bounds
+            && self.visibility.get() == Some(PageVisibility::Shown)
+        {
             if let Some(host) = self.browser.host() {
-                win::position_child_window(host.window_handle(), bounds, true);
+                win::position_child_window(host.window_handle(), bounds, PageVisibility::Shown);
             }
         }
     }
 
-    pub fn set_visible(&self, visible: bool) {
-        if self.visible.replace(Some(visible)) != Some(visible) {
+    pub fn set_visibility(&self, visibility: PageVisibility) {
+        if self.visibility.replace(Some(visibility)) != Some(visibility) {
             if let Some(host) = self.browser.host() {
-                win::position_child_window(host.window_handle(), self.bounds.get(), visible);
+                win::position_child_window(host.window_handle(), self.bounds.get(), visibility);
             }
         }
     }

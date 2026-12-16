@@ -17,6 +17,14 @@ pub struct Bounds {
     pub bottom: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PageVisibility {
+    Shown,
+    /// Keep a full-size viewport for temporary overlays and live agent pages.
+    Covered,
+    Background,
+}
+
 impl Bounds {
     pub fn width(self) -> i32 {
         (self.right - self.left).max(0)
@@ -449,14 +457,14 @@ mod imp {
     pub fn position_child_window(
         child: cef::sys::cef_window_handle_t,
         bounds: Bounds,
-        visible: bool,
+        visibility: PageVisibility,
     ) {
         if child.0.is_null() {
             return;
         }
         let hwnd = HWND(child.0.cast());
         unsafe {
-            if visible {
+            if visibility == PageVisibility::Shown {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -468,6 +476,22 @@ mod imp {
                 );
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
             } else {
+                if visibility == PageVisibility::Background {
+                    // Hiding the outer HWND alone leaves Alloy's inner
+                    // Chromium widget active. CEF's windowed client sends
+                    // a zero-size WM_SIZE to hide that widget as well.
+                    if let Err(e) = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE,
+                    ) {
+                        log!("Could not shrink background page: {e}");
+                    }
+                }
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -1147,8 +1171,9 @@ mod imp {
     pub fn position_child_window(
         child: cef::sys::cef_window_handle_t,
         bounds: Bounds,
-        visible: bool,
+        visibility: PageVisibility,
     ) {
+        let visible = visibility == PageVisibility::Shown;
         // CEF owns the native handle. All calls are made from the CEF UI thread.
         let (w, h) = (bounds.width().max(1), bounds.height().max(1));
         #[cfg(target_os = "linux")]
