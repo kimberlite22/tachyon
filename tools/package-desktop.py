@@ -52,7 +52,7 @@ def app_bundle(parent, name, suffix=""):
         "LSFileQuarantineEnabled": True,
         "NSSupportsAutomaticGraphicsSwitching": True,
         "CFBundleExecutable": name,
-        "CFBundleIdentifier": "com.paramythion.tachyon" + suffix,
+        "CFBundleIdentifier": "tachyon" + suffix,
         "CFBundlePackageType": "APPL",
         "CFBundleVersion": version,
         "NSHighResolutionCapable": True,
