@@ -275,8 +275,6 @@ global Icons {
     // Material's "tab": a window with a raised tab at its top left.
     out property <string> tab: "M 3.5 5 L 20.5 5 L 20.5 19 L 3.5 19 Z M 11 5 L 11 9 L 20.5 9";
     out property <string> private: "M 2 9 L 22 9 M 3 9 A 4.5 4.5 0 0 0 10 15 L 14 15 A 4.5 4.5 0 0 0 21 9 M 7 9 L 9 5 L 15 5 L 17 9";
-    // A four-pointed spark, filled: the mark of an agent's tab group.
-    out property <string> agent: "M 12 2 C 12.8 8.6 15.4 11.2 22 12 C 15.4 12.8 12.8 15.4 12 22 C 11.2 15.4 8.6 12.8 2 12 C 8.6 11.2 11.2 8.6 12 2 Z";
     // Caption glyphs, drawn in a 10x10 box.
     out property <string> caption-minimize: "M 0 5 L 10 5";
     out property <string> caption-maximize: "M 0.5 0.5 L 9.5 0.5 L 9.5 9.5 L 0.5 9.5 Z";
@@ -703,28 +701,15 @@ component AgentGroup inherits Rectangle {
             }
         }
 
-        HorizontalLayout {
-            alignment: center;
-            spacing: 5px;
-            VerticalLayout {
-                alignment: center;
-                Path {
-                    width: 10px;
-                    height: 10px;
-                    viewbox-width: 24;
-                    viewbox-height: 24;
-                    commands: Icons.agent;
-                    fill: Theme.agent-badge-fg;
-                }
-            }
-
-            Text {
-                text: root.label;
-                font-size: 11px;
-                font-weight: 600;
-                color: Theme.agent-badge-fg;
-                vertical-alignment: center;
-            }
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.agent-badge-fg;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 }

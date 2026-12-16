@@ -40,7 +40,7 @@ pub struct ThemeConfig {
     pub agent_accent: String,
     /// An agent tab group's chip.
     pub agent_badge_bg: String,
-    /// The label and spark on an agent tab group's chip.
+    /// The label on an agent tab group's chip.
     pub agent_badge_fg: String,
     /// Tab strip height in logical pixels (28..52).
     pub tab_height: i32,

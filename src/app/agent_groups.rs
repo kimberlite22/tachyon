@@ -10,9 +10,9 @@ const LABEL_MAX: usize = 20;
 /// A group's label while its agent has given none.
 const DEFAULT_LABEL: &str = "Agent";
 /// A chip's slot besides its label's text, in logical pixels, as app.slint's AgentGroup lays it
-/// out: 3px to the band's edge, 4px into the band, 8px padding, the 10px spark and its 5px gap,
-/// the label, 8px padding, and 4px before the first tab's slot.
-pub(super) const CHIP_EXTRA: f32 = 42.0;
+/// out: 3px to the band's edge, 4px into the band, 8px padding, the label, 8px padding, and 4px
+/// before the first tab's slot.
+pub(super) const CHIP_EXTRA: f32 = 27.0;
 
 /// An agent's tab group, shared by every window it has tabs in.
 #[derive(Clone, Debug, Default)]
