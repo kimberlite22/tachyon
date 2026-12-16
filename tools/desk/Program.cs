@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -11,9 +12,10 @@ using System.Threading.Tasks;
 
 namespace TachyonDesk;
 
-record Pair(string operatorSid, string workerSid, string pipe)
+record Pair(string operatorSid, string workerSid, string pipe, int slot = 1, string? client = null, string? linkHash = null)
 {
     internal string Name => "TachyonDesk-" + Guid.ParseExact(pipe, "N").ToString("N");
+    internal bool SameLogin => operatorSid == workerSid && !string.IsNullOrWhiteSpace(client);
 
     internal PipeSecurity Permissions()
     {
@@ -40,13 +42,24 @@ static class Program
         {
             if (args is ["check"]) return Checks.Run();
             if (args is ["mcp"]) return Mcp.Run();
-            var pair = Load();
-            if (args is ["status"])
+            if (args is ["sign-out"])
             {
-                Console.WriteLine(Call(new { tool = "status" }));
+                SignIn.Forget();
                 return 0;
             }
-            if (args.Length != 0) throw new ArgumentException("Expected mcp or status.");
+            if (args is ["sign-in"] or ["sign-in", _])
+            {
+                SignIn.Save(args.Length == 2 ? args[1] : null);
+                return 0;
+            }
+            if (args is ["link", var slot]) return LocalLink.Run(Load(int.Parse(slot))).GetAwaiter().GetResult();
+            if (args is ["status"])
+            {
+                Console.WriteLine(new Pool().Send(new { tool = "status" }));
+                return 0;
+            }
+            if (args.Length != 0) throw new ArgumentException("Expected mcp, sign-in, sign-out or status.");
+            var pair = Pairs().Single(p => p.SameLogin ? string.Equals(Desktop.CurrentClient(), p.client, StringComparison.OrdinalIgnoreCase) : WindowsIdentity.GetCurrent().User?.Value == p.workerSid);
             Desktop.CheckSession(pair);
             Serve(pair).GetAwaiter().GetResult();
             return 0;
@@ -58,19 +71,35 @@ static class Program
         }
     }
 
-    static Pair Load() => JsonSerializer.Deserialize<Pair>(
-        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "pair.json")))
-        ?? throw new InvalidDataException("Missing desktop pairing.");
+    static string PairFile(int slot)
+    {
+        if (slot is < 1 or > 4) throw new ArgumentException("Invalid desktop number.");
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "TachyonDesk");
+        return Path.Combine(root, slot == 1 ? "pair.json" : $"pair{slot}.json");
+    }
 
-    internal static JsonObject Call(object request) => Call(Load(), request);
+    internal static Pair Load(int slot)
+    {
+        var p = JsonSerializer.Deserialize<Pair>(File.ReadAllText(PairFile(slot)))
+            ?? throw new InvalidDataException("Missing desktop pairing.");
+        if (p.slot != slot || (p.operatorSid == p.workerSid && !p.SameLogin))
+            throw new InvalidDataException("Wrong desktop pairing.");
+        return p;
+    }
 
-    internal static JsonObject Call(Pair pair, object request)
+    internal static System.Collections.Generic.IEnumerable<Pair> Pairs()
+    {
+        for (int i = 1; i <= 4; i++) if (File.Exists(PairFile(i))) yield return Load(i);
+    }
+
+    internal static JsonObject Call(Pair pair, object request, int connectMs = 2000)
     {
         if (WindowsIdentity.GetCurrent().User?.Value != pair.operatorSid)
             throw new UnauthorizedAccessException("This desktop belongs to another Windows user.");
         using var pipe = new NamedPipeClientStream(".", pair.Name, PipeDirection.InOut,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
-        pipe.Connect(2000);
+        pipe.Connect(connectMs);
+        if (pair.SameLogin) Desktop.ValidateServer(pipe, pair);
         if (pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value != pair.workerSid)
             throw new UnauthorizedAccessException("Unexpected desktop worker.");
         using var timeout = new CancellationTokenSource(35000);
@@ -84,7 +113,11 @@ static class Program
         var response = new byte[n];
         pipe.ReadExactlyAsync(response, timeout.Token).AsTask().GetAwaiter().GetResult();
         var result = JsonNode.Parse(response)!.AsObject();
-        if (result["error"] is JsonValue error) throw new InvalidOperationException(error.ToString());
+        if (result["error"] is JsonValue error)
+        {
+            if (result["busy"]?.GetValue<bool>() == true) throw new DeskBusy();
+            throw new InvalidOperationException(error.ToString());
+        }
         return result;
     }
 
@@ -93,6 +126,7 @@ static class Program
     static async Task Serve(Pair pair)
     {
         var worker = new Desktop(pair);
+        worker.StartIdleWatch();
         var limits = new SemaphoreSlim(8);
         var acl = pair.Permissions();
         while (true)
@@ -115,14 +149,15 @@ static class Program
                         {
                             var op = JsonNode.Parse(input)!.AsObject();
                             Desktop.CheckSession(pair);
+                            int caller = Desktop.OperatorProcess(pipe);
                             object result = op["viewer"] != null
-                                ? worker.View(op, out frame) : worker.Agent(op);
+                                ? worker.View(op, out frame) : worker.Agent(op, caller);
                             reply = JsonSerializer.SerializeToUtf8Bytes(result);
                         }
                         catch (Exception e)
                         {
                             frame = null;
-                            reply = JsonSerializer.SerializeToUtf8Bytes(new { error = e.Message });
+                            reply = JsonSerializer.SerializeToUtf8Bytes(new { error = e.Message, busy = e is DeskBusy });
                         }
                         await pipe.WriteAsync(BitConverter.GetBytes(reply.Length), deadline.Token);
                         await pipe.WriteAsync(reply, deadline.Token);

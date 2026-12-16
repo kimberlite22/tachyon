@@ -1,0 +1,118 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+
+namespace TachyonDesk;
+
+sealed class DeskBusy() : InvalidOperationException("The desktop is busy or paused.");
+
+sealed class Pool
+{
+    Pair? held;
+    internal bool Owns => held != null;
+    internal static string Url(int slot) => slot == 1 ? "tachyon://desk" : $"tachyon://desk/{slot}";
+
+    internal static IEnumerable<Pair> Candidates(Pair[] entries, int? number)
+    {
+        if (number is < 1 or > 4) throw new ArgumentException("Desktop must be between 1 and 4.");
+        foreach (var p in entries)
+            if (number == null || p.slot == number) yield return p;
+    }
+
+    static JsonObject? Running(Pair p, string? client = null)
+    {
+        try { return Program.Call(p, new { tool = "status", client }, 80); }
+        catch (TimeoutException) { return null; }
+    }
+
+    static void Start(Pair p)
+    {
+        if (!p.SameLogin) throw new InvalidOperationException("Start the existing helper desktop manually.");
+        Desktop.RequireOperator(p);
+        var start = new ProcessStartInfo(Environment.ProcessPath!, $"link {p.slot}")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = true
+        };
+        using var link = Process.Start(start) ?? throw new IOException("Could not start the local connection.");
+        link.StandardInput.Close();
+        var greeting = link.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(55)).GetAwaiter().GetResult();
+        if (greeting != "ready") throw new IOException(greeting ?? "The local desktop failed to start.");
+    }
+
+    internal JsonObject Send(object request)
+    {
+        var message = JsonSerializer.SerializeToNode(request)!.AsObject();
+        string op = message["tool"]!.ToString();
+        int? number = message["args"]?["desktop"]?.GetValue<int>();
+        if (held != null && number != null && number != held.slot && op != "desktops")
+            throw new InvalidOperationException("Release your current desktop before switching.");
+        if (op == "desktops" || (op == "status" && held == null))
+        {
+            var list = new JsonArray();
+            foreach (var p in Candidates(Program.Pairs().ToArray(), number))
+            {
+                var state = Running(p, message["client"]?.ToString()) ?? new JsonObject { ["mode"] = "offline", ["mine"] = false };
+                state["desktop"] = p.slot;
+                state["url"] = Url(p.slot);
+                list.Add(state);
+            }
+            if (list.Count == 0) throw new InvalidOperationException("No matching desktop has been set up.");
+            return new JsonObject { ["desktops"] = list };
+        }
+        if (op == "claim" && held == null)
+        {
+            var entries = Candidates(Program.Pairs().ToArray(), number).ToArray();
+            if (entries.Length == 0) throw new InvalidOperationException("No matching desktop has been set up.");
+            Desktop.RequireOperator(entries[0]);
+            _ = new Turn().Claim(message["client"]!.ToString(), message["args"]?["label"]?.ToString() ?? "");
+            using var guard = new Mutex(false, @"Local\TachyonDesk-allocate-" + entries[0].operatorSid);
+            try { if (!guard.WaitOne(TimeSpan.FromSeconds(65))) throw new TimeoutException("Another desktop is starting."); }
+            catch (AbandonedMutexException) { }
+            try { return Allocate(entries, request); }
+            finally { guard.ReleaseMutex(); }
+        }
+        if (held == null) throw new InvalidOperationException("Claim a desktop first.");
+        var current = held;
+        try
+        {
+            var result = Program.Call(current, request);
+            result["desktop"] = current.slot;
+            if (op == "status" && result["mine"]?.GetValue<bool>() == false) held = null;
+            return result;
+        }
+        finally { if (op == "release") held = null; }
+    }
+
+    JsonObject Allocate(Pair[] entries, object request)
+    {
+        var cold = new List<Pair>();
+        JsonObject Claim(Pair p)
+        {
+            var reply = Program.Call(p, request);
+            held = p;
+            reply["desktop"] = p.slot;
+            reply["url"] = Url(p.slot);
+            return reply;
+        }
+        foreach (var p in entries)
+        {
+            var state = Running(p);
+            if (state == null) { cold.Add(p); continue; }
+            if (state["mode"]?.ToString() != "agent" || state["occupied"]?.GetValue<bool>() == true) continue;
+            try { return Claim(p); } catch (DeskBusy) { }
+        }
+        if (cold.Count == 0) throw new DeskBusy();
+        var chosen = cold[0];
+        Start(chosen);
+        return Claim(chosen);
+    }
+}
