@@ -94,6 +94,9 @@ fn page_of(url: &str) -> Page {
     if url.is_empty() {
         return Page::NewTab;
     }
+    if desk::slot(url).is_some() {
+        return Page::Desk;
+    }
     INTERNAL_PAGES
         .iter()
         .find(|p| p.1 == url)
@@ -2833,7 +2836,8 @@ impl App {
             }
         }
         // An internal page loads its data as it comes on screen, when its fields start out empty.
-        if page != self.ui.get_page() {
+        let desk_slot = desk::slot(&tab.url);
+        if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
             if self.ui.get_page() == Page::History
                 && !self
                     .parked
@@ -2851,7 +2855,10 @@ impl App {
             self.ui.set_page(page);
             match page {
                 Page::Desk => {
-                    self.ui.set_desk_name(desk::saved_name().into());
+                    let number = desk_slot.unwrap_or(1);
+                    self.ui.set_desk_slot(number);
+                    self.ui.set_desk_error(SharedString::new());
+                    self.ui.set_desk_name(desk::saved_name(number));
                     if !self.minimized {
                         self.ui.invoke_desk_action("view".into(), 0., 0., "".into());
                     }
@@ -4311,8 +4318,8 @@ impl App {
             .iter()
             .zip(slots)
             .map(|(t, slot)| TabData {
-                title: if t.url == "tachyon://desk" {
-                    self.ui.get_desk_name()
+                title: if let Some(number) = desk::slot(&t.url) {
+                    desk::saved_name(number)
                 } else {
                     t.title.clone().into()
                 },

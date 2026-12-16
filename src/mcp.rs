@@ -252,7 +252,7 @@ pub fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
                 .to_string();
             Ok(json!({
                 "protocolVersion": protocol,
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": {}, "experimental": { "tachyon/deskSlots": {} } },
                 "serverInfo": { "name": SERVER_NAME, "version": crate::update::VERSION },
             }))
         }

@@ -458,6 +458,28 @@ fn desktop_tab_controls_and_empty_state() {
     assert_ne!(live.at(480, 330), empty.at(480, 330));
     press(&window, 480., 330.);
     assert_eq!(clicked.borrow().as_str(), "up");
+    assert_eq!(page_of("tachyon://desk/2"), Page::Desk);
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![
+        TabData {
+            title: "Tachyon Desk".into(),
+            url: "tachyon://desk".into(),
+            page: Page::Desk,
+            agent: true,
+            ..Default::default()
+        },
+        TabData {
+            title: "Tachyon Desk 2".into(),
+            url: "tachyon://desk/2".into(),
+            page: Page::Desk,
+            agent: true,
+            ..Default::default()
+        },
+    ])));
+    ui.set_active_tab(1);
+    ui.set_desk_slot(2);
+    ui.set_desk_name("Tachyon Desk 2".into());
+    ui.set_desk_task("Reviewing changes".into());
+    draw(&window, 1., (960., 600.)).save(dump.as_deref(), "desk-numbered");
 }
 
 #[test]
