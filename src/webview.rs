@@ -1622,9 +1622,10 @@ impl WebView {
         ))
     }
 
-    pub fn set_muted(&self, muted: bool) {
+    pub fn set_muted(&self, muted: bool, agent: bool) {
         if let Ok(mut tap) = self.cdp.borrow().audio.lock() {
-            tap.set_muted(muted);
+            // A normal mute on a personal tab must not attach a loopback.
+            tap.set_muted(muted && agent);
         }
         if let Some(host) = self.browser.host() {
             host.set_audio_muted(i32::from(muted));
