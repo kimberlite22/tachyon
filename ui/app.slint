@@ -23,7 +23,7 @@ export { HorizonView }
 // Characters it lacks (CJK, Arabic, emoji) still come from the system fonts.
 import "../assets/fonts/TachyonInter.ttf";
 
-export enum Page { web, new-tab, bookmarks, history, extensions, settings, import, passwords }
+export enum Page { web, new-tab, bookmarks, history, extensions, settings, import, passwords, desk }
 
 // Where docked DevTools sit beside the page.
 export enum DockSide { bottom, left, right }
@@ -2089,6 +2089,18 @@ export component AppWindow inherits Window {
         account-list.content-y = 0px;
     }
     in property <Page> page: Page.new-tab;
+    in-out property <string> desk-name: "Tachyon Desk";
+    in-out property <bool> editing-desk;
+    in property <string> desk-task;
+    in property <string> desk-mode;
+    in property <image> desk-image;
+    in property <string> desk-error: "Connecting to the desktop…";
+    callback desk-action(string, float, float, string);
+    Timer {
+        running: root.page == Page.desk && root.desk-mode != "";
+        interval: 125ms;
+        triggered => { root.desk-action("view", 0, 0, ""); }
+    }
     in property <bool> suggestions-open;
     in property <[SuggestionData]> suggestions;
     in-out property <int> selected-suggestion: -1;
@@ -2373,6 +2385,16 @@ export component AppWindow inherits Window {
         // Browser shortcuts while a Slint element has focus. (When the web page has focus, the
         // same shortcuts come from CEF's keyboard handler instead.)
         capture-key-pressed(e) => {
+            if (root.page == Page.desk && root.editing-desk) { return reject; }
+            if (root.page == Page.desk && root.desk-mode == "human" && !address-input.has-focus) {
+                if (e.text == Key.Escape) {
+                    root.desk-action("pause", 0, 0, "");
+                } else {
+                    root.desk-action("key", 0, 0, (e.modifiers.control ? "Ctrl+" : "")
+                        + (e.modifiers.alt ? "Alt+" : "") + (e.modifiers.shift ? "Shift+" : "") + e.text);
+                }
+                return accept;
+            }
             if (root.accounts-open && e.text == Key.Escape) {
                 root.close-accounts();
                 return accept;
@@ -3492,6 +3514,137 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                if root.page == Page.desk: Rectangle {
+                    background: Theme.page;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 14px;
+                        HorizontalLayout {
+                            height: 34px;
+                            spacing: 10px;
+                            TextInput {
+                                text <=> root.desk-name;
+                                color: Theme.strong;
+                                font-size: 17px;
+                                font-weight: 600;
+                                single-line: true;
+                                selection-background-color: Theme.agent-badge-bg;
+                                selection-foreground-color: Theme.agent-badge-fg;
+                                width: max(115px, min(200px, self.preferred-width + 4px));
+                                vertical-alignment: center;
+                                accepted => { root.focus-shortcuts(); }
+                                changed has-focus => {
+                                    root.editing-desk = self.has-focus;
+                                    if (!self.has-focus) { root.desk-action("rename", 0, 0, self.text); }
+                                }
+                            }
+                            if root.desk-mode != "": Rectangle {
+                                width: state-label.preferred-width + 24px;
+                                height: 26px;
+                                y: 4px;
+                                background: Theme.agent-bg;
+                                border-radius: 13px;
+                                state-label := Text {
+                                    text: root.desk-mode == "human" ? "You have control"
+                                        : root.desk-mode == "paused" ? "Paused"
+                                        : root.desk-mode == "stopped" ? "Stopped" : "Live";
+                                    color: Theme.agent-accent;
+                                    font-weight: 600;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Text {
+                                text: root.desk-task;
+                                color: Theme.hover-text;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                font-size: 13px;
+                            }
+                            if root.desk-mode != "": Button {
+                                text: root.desk-mode == "agent" ? "Pause" : "Resume";
+                                clicked => { root.desk-action(root.desk-mode == "agent" ? "pause" : "resume", 0, 0, ""); }
+                            }
+                            if root.desk-mode == "": Button {
+                                text: "Reconnect";
+                                clicked => { root.desk-action("view", 0, 0, ""); }
+                            }
+                            if root.desk-mode != "" && root.desk-mode != "human": Button {
+                                text: "Take control";
+                                primary: true;
+                                clicked => { root.focus-shortcuts(); root.desk-action("take", 0, 0, ""); }
+                            }
+                            if root.desk-mode != "" && root.desk-mode != "stopped": TextButton {
+                                text: "Stop agent";
+                                danger: true;
+                                clicked => { root.desk-action("stop", 0, 0, ""); }
+                            }
+                        }
+                        stage := Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.field;
+                            border-radius: 12px;
+                            clip: true;
+                            if root.desk-mode == "": VerticalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                Text {
+                                    text: "No desktop connected";
+                                    font-size: 20px;
+                                    font-weight: 600;
+                                    color: Theme.strong;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: root.desk-error;
+                                    wrap: word-wrap;
+                                    font-size: 14px;
+                                    color: Theme.hover-text;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                            if root.desk-mode != "": Rectangle {
+                                width: min(stage.width, stage.height * 16 / 9);
+                                height: self.width * 9 / 16;
+                                x: (stage.width - self.width) / 2;
+                                y: (stage.height - self.height) / 2;
+                                Image { source: root.desk-image; width: 100%; height: 100%; image-fit: contain; }
+                                touch := TouchArea {
+                                    property <float> u: max(0, min(1, self.mouse-x / self.width));
+                                    property <float> v: max(0, min(1, self.mouse-y / self.height));
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down) {
+                                            root.focus-shortcuts();
+                                            root.desk-action("down", self.u, self.v, e.button == PointerEventButton.right ? "right" : "left");
+                                        } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                                            root.desk-action("up", self.u, self.v, "");
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed) { root.desk-action("move", self.u, self.v, ""); }
+                                    }
+                                    scroll-event(e) => {
+                                        root.desk-action("wheel", self.u, self.v, e.delta-y > 0px ? "up" : "down");
+                                        return accept;
+                                    }
+                                }
+                            }
+                        }
+                        if root.desk-mode != "": Text {
+                            text: root.desk-error != "" ? root.desk-error
+                                : root.desk-mode == "human" ? "Press Esc to pause. Resume gives control back to the agent."
+                                : root.desk-mode == "stopped" ? "Agent access is off. Your apps are still open."
+                                : "Click inside the desktop to take control.";
+                            font-size: 13px;
+                            color: root.desk-error == "" ? Theme.hover-text : Theme.danger;
+                            horizontal-alignment: center;
+                            overflow: elide;
                         }
                     }
                 }
