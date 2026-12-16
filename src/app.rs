@@ -3757,9 +3757,11 @@ impl App {
         // the continuous orbit until Windows activates this window again.
         #[cfg(windows)]
         if self.page() == Page::NewTab {
-            let inactive = self
-                .hwnd
-                .is_some_and(|hwnd| hwnd != win::foreground_window());
+            // EXPERIMENT: TACHYON_BENCH_ACTIVE keeps the orbit running behind other windows.
+            let inactive = std::env::var_os("TACHYON_BENCH_ACTIVE").is_none()
+                && self
+                    .hwnd
+                    .is_some_and(|hwnd| hwnd != win::foreground_window());
             let landed = self
                 .tabs
                 .get(self.active)
