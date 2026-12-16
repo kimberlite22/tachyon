@@ -17,6 +17,7 @@ param(
     [string]$Ref = 'main',
     [string]$RunId = '',
     [switch]$Desktop,
+    [switch]$Benchmark,
     [switch]$NoWait
 )
 
@@ -78,6 +79,7 @@ if ($RunId) {
 $runKey = "build-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-" + ([Guid]::NewGuid().ToString('N').Substring(0, 6))
 $dispatch = @('workflow', 'run', $workflow, '--repo', $repo, '--ref', $Ref, '-f', "run_key=$runKey")
 if ($Desktop) { $dispatch += @('-f', 'desktop=true') }
+if ($Benchmark) { $dispatch += @('-f', 'benchmark=true') }
 & gh @dispatch
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Failed to dispatch $workflow on ref $Ref." -ForegroundColor Red

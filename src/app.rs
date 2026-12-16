@@ -3606,9 +3606,10 @@ impl App {
         self.system_memory_free = sys.free_bytes;
         self.system_memory_total = sys.total_bytes;
         trace!(
-            "memory: browser {} MB in {} processes, free {} MB; tabs {}",
+            "memory: browser {} MB in {} processes, CPU {:.2} ms/s, free {} MB; tabs {}",
             self.usage.bytes >> 20,
             self.usage.processes,
+            self.cpu_percent.unwrap_or_default() * f64::from(memory::cpu_count()) * 10.0,
             sys.free_bytes >> 20,
             self.all_tabs()
                 .map(|t| format!("{}:{:?}:{}MB", t.id, t.residency(), t.bytes >> 20))

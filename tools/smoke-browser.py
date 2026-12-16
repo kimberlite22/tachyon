@@ -215,16 +215,17 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
 
     def sample(label):
         if benchmark:
-            # The legacy WebView2 build and the CEF build use the same OS counter
-            # and process-tree walk. Avoid counting shared DLL pages per process.
+            # Keep complete two-second intervals only. Skip the first two ticks
+            # so startup, navigation and renderer teardown don't count as idle.
             def measurements():
                 text = (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
-                return re.findall(r"memory: browser (\d+) MB in (\d+) processes", text)
+                return re.findall(r"memory: browser (\d+) MB in (\d+) processes, CPU ([\d.]+) ms/s", text)
             before = len(measurements())
-            wait_for("memory samples", lambda: len(measurements()) >= before + 5)
+            wait_for("resource samples", lambda: len(measurements()) >= before + 7)
             readings = measurements()[-5:]
             info = state()
-            print(f"{label}: {statistics.median(int(mb) for mb, _ in readings)} MiB median "
+            print(f"{label}: {statistics.median(int(mb) for mb, _, _ in readings)} MiB median, "
+                  f"{statistics.mean(float(cpu) for _, _, cpu in readings):.2f} CPU ms/s mean "
                   f"with {sum(t['loaded'] for t in info['tabs'])} views over 5 samples {readings}", flush=True)
             return info
         time.sleep(2.5)
