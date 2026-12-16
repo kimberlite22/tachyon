@@ -115,9 +115,7 @@ sealed class Desktop(Pair pair)
             switch (verb)
             {
                 case "view":
-                    frame = Input.Frame();
-                    stamp = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(frame));
-                    if (stamp == op["stamp"]?.ToString()) frame = null;
+                    frame = Input.Frame(op["stamp"]?.ToString(), out stamp);
                     break;
                 case "leave": if (turn.Mode != "human") break; goto case "pause";
                 case "stop":

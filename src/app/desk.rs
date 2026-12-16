@@ -7,6 +7,7 @@ use std::io::Read;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
 struct Reply {
@@ -21,9 +22,11 @@ struct Reply {
     stamp: Option<String>,
 }
 
+type Frame = SharedPixelBuffer<Rgba8Pixel>;
+type Update = Result<(Reply, Option<Frame>), String>;
 const FRAME: usize = 1280 * 720 * 4;
 
-fn receive(mut pipe: impl Read) -> Result<(Reply, Vec<u8>), String> {
+fn receive(mut pipe: impl Read) -> Update {
     let mut size = [0; 4];
     pipe.read_exact(&mut size).map_err(|e| e.to_string())?;
     let size = u32::from_le_bytes(size) as usize;
@@ -36,14 +39,19 @@ fn receive(mut pipe: impl Read) -> Result<(Reply, Vec<u8>), String> {
     if reply.pixels != 0 && reply.pixels != FRAME {
         return Err("Unexpected desktop size".into());
     }
-    let mut pixels = vec![0; reply.pixels];
-    pipe.read_exact(&mut pixels).map_err(|e| e.to_string())?;
+    let pixels = if reply.pixels == 0 {
+        None
+    } else {
+        let mut frame = Frame::new(1280, 720);
+        pipe.read_exact(frame.make_mut_bytes())
+            .map_err(|e| e.to_string())?;
+        Some(frame)
+    };
     Ok((reply, pixels))
 }
 
 #[cfg(windows)]
-fn call(request: &str) -> Result<(Reply, Vec<u8>), String> {
-    use std::os::windows::fs::OpenOptionsExt;
+fn endpoint() -> Result<String, String> {
     let root = std::env::var_os("ProgramFiles").ok_or("Windows program folder unavailable")?;
     let pair = std::path::PathBuf::from(root).join(r"TachyonDesk\pair.json");
     let file = std::fs::read(pair).map_err(|_| "Set up the Windows desktop companion first.")?;
@@ -52,18 +60,29 @@ fn call(request: &str) -> Result<(Reply, Vec<u8>), String> {
         .as_str()
         .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
         .ok_or("The desktop pairing is invalid.")?;
+    Ok(format!(r"\\.\pipe\TachyonDesk-{key}"))
+}
+
+#[cfg(windows)]
+fn call(pipe_name: &str, request: &str) -> Update {
+    use std::os::windows::fs::OpenOptionsExt;
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .security_qos_flags(0x10000) // SECURITY_IDENTIFICATION, never let the worker impersonate us
-        .open(format!(r"\\.\pipe\TachyonDesk-{key}"))
+        .open(pipe_name)
         .map_err(|e| format!("Start the paired Windows session. {e}"))?;
     writeln!(pipe, "{request}").map_err(|e| e.to_string())?;
     receive(pipe)
 }
 
 #[cfg(not(windows))]
-fn call(_: &str) -> Result<(Reply, Vec<u8>), String> {
+fn endpoint() -> Result<String, String> {
+    Err("Desktop control requires Windows.".into())
+}
+
+#[cfg(not(windows))]
+fn call(_: &str, _: &str) -> Update {
     Err("Desktop control requires Windows.".into())
 }
 
@@ -86,111 +105,182 @@ pub(super) fn saved_name() -> String {
     display_name(&std::fs::read_to_string(file).unwrap_or_default())
 }
 
-pub(super) fn connect(ui: &AppWindow) {
-    use std::cell::RefCell;
-    let weak = ui.as_weak();
-    let pending = Arc::new(AtomicBool::new(false));
-    let epoch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let queue = RefCell::new(None::<mpsc::SyncSender<(String, bool)>>);
-    ui.on_desk_action(move |verb, x, y, key| {
-        let view = verb == "view";
-        let Some(ui) = weak.upgrade() else { return };
-        if verb == "rename" {
-            let label = display_name(&key);
-            let file = super::Paths::detect().root.join("desk-name.txt");
-            if let Err(e) = std::fs::write(file, &label) {
-                ui.set_desk_error(format!("Could not rename the desktop. {e}").into());
+pub(super) fn hide(ui: &AppWindow) {
+    ui.invoke_desk_action("leave".into(), 0., 0., "".into());
+    ui.set_desk_image(Image::default());
+    ui.set_desk_mode("".into());
+    ui.set_desk_task("".into());
+}
+
+// One reader per visible viewer. Cancel also invalidates replies queued on the UI thread.
+struct Viewer {
+    commands: mpsc::SyncSender<String>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+fn cadence(still: u32) -> Duration {
+    Duration::from_millis(125u64 << (still / 4).min(3))
+}
+
+fn stream(ui: slint::Weak<AppWindow>) -> Viewer {
+    let (commands, rx) = mpsc::sync_channel::<String>(48);
+    let viewer = Viewer {
+        commands,
+        closed: Arc::new(AtomicBool::new(false)),
+    };
+    let closed = viewer.closed.clone();
+    std::thread::spawn(move || {
+        let pipe = endpoint();
+        let mut stamp = None::<String>;
+        let mut last: Option<(String, String)> = None;
+        let mut still = 0u32;
+        let mut next = Instant::now();
+        let mut earliest = next;
+        let awaiting_draw = Arc::new(AtomicBool::new(false));
+        // Input interrupts the frame interval. A static picture drops from 8 to 1 fps.
+        loop {
+            let now = Instant::now();
+            let command = if next <= now && !awaiting_draw.load(Ordering::Acquire) {
+                None
+            } else {
+                match rx.recv_timeout(next.saturating_duration_since(now)) {
+                    Ok(command) => Some(command),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                }
+            };
+            if closed.load(Ordering::Acquire) {
+                break;
             }
-            ui.set_desk_name(label.into());
-            return;
-        }
-        if view
-            && ((!ui.get_desk_mode().is_empty() && ui.window().is_minimized())
-                || pending.swap(true, Ordering::Relaxed))
-        {
-            return;
-        }
-        let mut channel = queue.borrow_mut();
-        if verb == "leave" {
-            epoch.fetch_add(1, Ordering::Relaxed);
-            pending.store(false, Ordering::Relaxed);
-            if ui.get_desk_mode() != "human" {
-                channel.take();
-                return;
+            let view = command.is_none();
+            if view && awaiting_draw.load(Ordering::Acquire) {
+                next = Instant::now() + cadence(0);
+                continue;
             }
-        }
-        let tx = channel.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::sync_channel::<(String, bool)>(48);
-            let weak = weak.clone();
-            let pending = pending.clone();
-            let epoch = epoch.clone();
-            let generation = epoch.load(Ordering::Relaxed);
-            std::thread::spawn(move || {
-                let mut stamp = None::<String>;
-                for (request, view) in rx {
-                    let result = if view {
-                        call(&serde_json::json!({"viewer":"view","stamp":stamp}).to_string())
+            let request = command
+                .unwrap_or_else(|| serde_json::json!({"viewer":"view","stamp":stamp}).to_string());
+            let result = match &pipe {
+                Ok(path) => call(path, &request),
+                Err(message) => Err(message.clone()),
+            };
+            if closed.load(Ordering::Acquire) {
+                break;
+            }
+            let failed = match &result {
+                Ok((state, pixels)) => {
+                    let failed = state.mode.is_empty();
+                    if view {
+                        stamp.clone_from(&state.stamp);
+                        still = if pixels.is_none() {
+                            still.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        earliest = now + cadence(0);
+                        next = now + cadence(still);
                     } else {
-                        call(&request)
-                    };
-                    if generation != epoch.load(Ordering::Relaxed) {
+                        still = 0;
+                        next = earliest;
+                    }
+                    if !failed
+                        && pixels.is_none()
+                        && last
+                            .as_ref()
+                            .is_some_and(|(mode, task)| mode == &state.mode && task == &state.task)
+                    {
                         continue;
                     }
-                    if view {
-                        stamp = result
-                            .as_ref()
-                            .ok()
-                            .and_then(|(state, _)| state.stamp.clone());
-                        pending.store(false, Ordering::Relaxed);
-                    }
-                    let epoch = epoch.clone();
-                    if weak
-                        .upgrade_in_event_loop(move |ui| {
-                            if ui.get_page() != Page::Desk
-                                || generation != epoch.load(Ordering::Relaxed)
-                            {
-                                return;
-                            }
-                            match result {
-                                Ok((state, pixels)) => {
-                                    ui.set_desk_mode(state.mode.into());
-                                    ui.set_desk_task(state.task.into());
-                                    ui.set_desk_error(state.error.into());
-                                    if !pixels.is_empty() {
-                                        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                                            &pixels, 1280, 720,
-                                        );
-                                        ui.set_desk_image(Image::from_rgba8(buf));
-                                    }
-                                }
-                                Err(e) => {
-                                    ui.set_desk_mode("".into());
-                                    ui.set_desk_image(Image::default());
-                                    ui.set_desk_task("".into());
-                                    ui.set_desk_error(e.into());
-                                }
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
+                    last = Some((state.mode.clone(), state.task.clone()));
+                    failed
                 }
-            });
-            tx
-        });
-        if verb == "move" && pending.load(Ordering::Relaxed) {
-            return;
-        }
-        let request = serde_json::json!({"viewer":verb.as_str(),"x":x,"y":y,"key":key.as_str()});
-        if tx.try_send((request.to_string(), view)).is_err() {
+                Err(_) => true,
+            };
+            let cancelled = closed.clone();
+            let drawing = awaiting_draw.clone();
             if view {
-                pending.store(false, Ordering::Relaxed);
+                drawing.store(true, Ordering::Release);
             }
-            ui.set_desk_error("Desktop input queue full. Pause and try again.".into());
+            if ui
+                .upgrade_in_event_loop(move |ui| {
+                    if cancelled.load(Ordering::Acquire) || ui.get_page() != Page::Desk {
+                        return;
+                    }
+                    if failed {
+                        hide(&ui);
+                        let message = match result {
+                            Ok((state, _)) => state.error,
+                            Err(error) => error,
+                        };
+                        ui.set_desk_error(message.into());
+                    } else if let Ok((state, pixels)) = result {
+                        ui.set_desk_mode(state.mode.into());
+                        ui.set_desk_task(state.task.into());
+                        ui.set_desk_error(state.error.into());
+                        if let Some(frame) = pixels {
+                            ui.set_desk_image(Image::from_rgba8(frame));
+                        }
+                    }
+                    if view {
+                        drawing.store(false, Ordering::Release);
+                    }
+                })
+                .is_err()
+                || failed
+            {
+                break;
+            }
         }
-        if verb == "leave" {
-            channel.take();
+        // If the operator left mid-drag, release the pointer and leave the agent paused.
+        if let (Some((mode, _)), Ok(path)) = (last, pipe) {
+            if mode == "human" {
+                if let Err(error) = call(&path, r#"{"viewer":"leave"}"#) {
+                    eprintln!("Could not release desktop input: {error}");
+                }
+            }
+        }
+    });
+    viewer
+}
+
+pub(super) fn connect(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    let viewer = std::cell::RefCell::new(None::<Viewer>);
+    ui.on_desk_action(move |verb, x, y, key| {
+        let Some(ui) = weak.upgrade() else { return };
+        match verb.as_str() {
+            "rename" => {
+                let label = display_name(&key);
+                let file = super::Paths::detect().root.join("desk-name.txt");
+                if let Err(e) = std::fs::write(file, &label) {
+                    ui.set_desk_error(format!("Could not rename the desktop. {e}").into());
+                }
+                ui.set_desk_name(label.into());
+            }
+            "view" => {
+                viewer
+                    .borrow_mut()
+                    .get_or_insert_with(|| stream(weak.clone()));
+            }
+            "leave" => {
+                viewer.borrow_mut().take();
+            }
+            _ => {
+                let current = viewer.borrow();
+                let Some(v) = current.as_ref() else {
+                    return;
+                };
+                let request =
+                    serde_json::json!({"viewer":verb.as_str(),"x":x,"y":y,"key":key.as_str()});
+                if v.commands.try_send(request.to_string()).is_err() {
+                    ui.set_desk_error("Desktop input queue full. Pause and try again.".into());
+                }
+            }
         }
     });
 }
@@ -198,6 +288,13 @@ pub(super) fn connect(ui: &AppWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_changing_picture_needs_full_cadence() {
+        assert_eq!(cadence(0).as_millis(), 125);
+        assert_eq!(cadence(4).as_millis(), 250);
+        assert_eq!(cadence(u32::MAX).as_millis(), 1000);
+    }
+
     #[test]
     fn name_is_optional_and_bounded() {
         assert_eq!(display_name(" \t"), "Tachyon Desk");
