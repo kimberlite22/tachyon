@@ -172,11 +172,11 @@ def detach_windows_tab(pid, index, count, wait_for, call):
 
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
     settings = "mcp_port = 0\ncdp_port = 0\n"
+    if not defaults:
+        settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
     if not benchmark and not profile_case:
         # Exercise sound in the first script, before any agent can interact.
         settings += 'extra_browser_args = "--autoplay-policy=no-user-gesture-required"\n'
-    if not defaults:
-        settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
     settings += 'log_level = "trace"\n' if benchmark else 'log_level = "info"\n'
     (root / "config.toml").write_text(settings, encoding="utf-8")
     if not benchmark:
