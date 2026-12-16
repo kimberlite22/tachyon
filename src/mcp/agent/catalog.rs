@@ -1,5 +1,4 @@
 use serde_json::{json, Value};
-use std::sync::LazyLock;
 
 struct Tool {
     name: &'static str,
@@ -84,9 +83,8 @@ fn describe(tool: &Tool) -> Value {
     json!({"name":tool.name,"description":tool.desc,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
 }
 
-static CATALOG: LazyLock<Vec<Value>> = LazyLock::new(|| TOOLS.iter().map(describe).collect());
 pub fn tools() -> Vec<Value> {
-    CATALOG.clone()
+    TOOLS.iter().map(describe).collect()
 }
 
 pub fn validate(name: &str, args: &Value) -> Result<(), String> {

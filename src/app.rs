@@ -501,12 +501,6 @@ fn start_mcp_server() {
             let url = format!("http://{bound}/mcp/{token}");
             log!("MCP endpoint listening on {bound}");
             // The token is new on every run, so write the current URL out for client config.
-            if let Ok(catalog) = serde_json::to_vec(&mcp::tool_definitions()) {
-                let path = paths.mcp_url().with_file_name("mcp-tools.json");
-                if let Err(e) = crate::paths::write_atomic(&path, &catalog) {
-                    log!("Cannot cache MCP tools: {e}");
-                }
-            }
             let _ = crate::paths::write_atomic(&paths.mcp_url(), url.as_bytes());
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {

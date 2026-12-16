@@ -93,6 +93,17 @@ export async function nativeServer(readEndpoint, cache) {
     if (!response.ok) throw Error('Tachyon MCP returned HTTP ' + response.status);
     const reply = await response.json();
     if (message.method === 'tools/list' && reply.result?.tools) {
+      // Only a live tools/list should pay for discovery. Cache no request data.
+      const schema = JSON.stringify(reply.result.tools);
+      const temp = cache + '.' + process.pid;
+      try {
+        if (!fs.existsSync(cache) || fs.readFileSync(cache, 'utf8') !== schema) {
+          fs.writeFileSync(temp, schema, {flag:'wx'});
+          fs.renameSync(temp, cache);
+        }
+      } catch (error) {
+        process.stderr.write('Could not cache Tachyon tools: ' + error.message + '\n');
+      }
       reply.result.tools = catalog(reply.result.tools);
     }
     output(reply);

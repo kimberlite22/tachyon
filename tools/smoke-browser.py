@@ -257,7 +257,13 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         tab = info["tab"]
         second = first("second", "new_page", url=pages[0], label="Test B")["tab"]
         assert second != tab
-        assert first("second", "tabs")["tabs"][-1]["mine"]
+        # Groups can insert a newer tab before another group. Use browser IDs
+        # on both sides, including after each launcher has been restarted.
+        for session, mine, other in [("first", tab, second), ("second", second, tab)]:
+            listing = first(session, "tabs")
+            by_id = {row["tab"]: row for row in listing["tabs"]}
+            assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
+            assert by_id[mine]["session"] == listing["session"], listing
         request("first", "diagnostics", tab=tab, enabled=True)
         request("first", "evaluate", tab=tab, script="console.log('example-log');true")
         entries = json.loads(request("first", "diagnostics", tab=tab, enabled=False)[1]["text"])
