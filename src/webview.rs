@@ -194,7 +194,7 @@ const RESIDENCY_SCRIPT: &str = r#"(() => {
   document.addEventListener('visibilitychange', report);
 })();"#;
 
-/// `window.open()` / target=_blank / middle-click from a page.
+/// `window.open()` / target=_blank / a middle, Ctrl or Shift click on a link in a page.
 pub struct NewWindowRequest {
     pub uri: String,
     /// Ctrl/middle click: open in a background tab without loading it yet.
@@ -1057,6 +1057,40 @@ wrap_request_handler! {
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
             self.blocker.clone()
+        }
+
+        // A link clicked with the middle button or Ctrl (Shift for a window) asks here for a tab
+        // of its own; only one that targets a new window itself reaches on_before_popup. CEF's
+        // default loads it in this tab instead, so open it the way Chrome does. Without a click or
+        // key press behind it, the page gets CEF's default: no tabs it opened on its own.
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            let new_window = target_disposition == WindowOpenDisposition::NEW_WINDOW;
+            let new_tab = background
+                || new_window
+                || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
+                || target_disposition == WindowOpenDisposition::NEW_POPUP;
+            if !new_tab || user_gesture == 0 {
+                return 0;
+            }
+            let uri = target_url.map(|u| u.to_string()).unwrap_or_default();
+            post_engine(
+                self.tab,
+                EngineEvent::NewWindow(NewWindowRequest {
+                    uri,
+                    background,
+                    new_window,
+                }),
+            );
+            // Keep this tab where it is.
+            1
         }
 
         fn on_render_process_terminated(
