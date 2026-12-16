@@ -2300,9 +2300,10 @@ export component AppWindow inherits Window {
         if (pinned) {
             return clamp(Math.floor((x - tab-strip.start) / tab-strip.pin-w), 0, root.pinned-count);
         }
-        // A tab from another window lands among the user's tabs, before any agent group.
+        // A tab from another window lands among the user's tabs, before any agent group. It draws
+        // as the active tab, so it is the one that keeps the wide slot.
         return clamp(root.pinned-count + Math.floor((x - tab-strip.start - root.pinned-count * tab-strip.pin-w)
-            / tab-strip.pitch(root.tabs.length + 1, root.pinned-count)), root.pinned-count, root.tabs.length - root.grouped-count);
+            / tab-strip.pitch(root.tabs.length + 1, root.pinned-count, true)), root.pinned-count, root.tabs.length - root.grouped-count);
     }
 
     public function focus-address() {
@@ -2507,20 +2508,40 @@ export component AppWindow inherits Window {
                 // Tabs are laid out in slots: pinned tabs (always the first `pinned-count`) get a
                 // compact slot, and so do the tabs of a folded agent group; each group's chip takes
                 // a slot of its own, and the rest share the space up to Chrome's 238px pitch.
+                // Squeezed, they shrink as in Chrome: a background tab down to just its icon, while
+                // the active one keeps room for its icon and close button. Tabs that still do not
+                // fit stay hidden past the end of the row, clear of the "+" and caption buttons.
                 property <length> pin-w: 44px;
+                property <length> min-w: 24px;
+                property <length> active-min: 76px;
                 property <length> start: 5px;
+                // Where the row of tabs has to stop: the caption buttons, plus room for "+".
+                property <length> row-end: self.width - caption-buttons.width - 48px;
                 property <bool> incoming: root.incoming-index >= 0;
                 property <int> count: root.tabs.length + (self.incoming ? 1 : 0);
                 property <int> pins: root.pinned-count + (self.incoming && root.incoming-tab.pinned ? 1 : 0);
-                // Caption buttons plus room for the "+" button.
-                function pitch(count: int, pins: int) -> length {
-                    return clamp((self.width - self.start - caption-buttons.width - 48px
-                        - (pins + root.folded-count) * self.pin-w - root.chips-width)
-                        / max(1, count - pins - root.folded-count), 48px, 238px);
+                function room(pins: int) -> length {
+                    return self.row-end - self.start - (pins + root.folded-count) * self.pin-w - root.chips-width;
                 }
-                property <length> normal-w: self.pitch(self.count, self.pins);
+                // The width of a plain slot when `count` tabs share the row; `wide` when one of them
+                // is the active tab, which takes `active-min` once an even share gets narrower.
+                function pitch(count: int, pins: int, wide: bool) -> length {
+                    return clamp(
+                        !wide || count - pins - root.folded-count <= 1
+                            || self.room(pins) / (count - pins - root.folded-count) >= self.active-min
+                            ? self.room(pins) / max(1, count - pins - root.folded-count)
+                            : (self.room(pins) - self.active-min) / (count - pins - root.folded-count - 1),
+                        self.min-w, 238px);
+                }
+                // The tab that keeps the wide slot: the active one, unless it is pinned or folded, or
+                // a tab held over the strip from another window draws as the active one instead.
+                property <int> wide-tab: self.incoming || root.active-tab < root.pinned-count
+                    || root.active-tab >= root.tabs.length || root.tabs[root.active-tab].folded ? -1 : root.active-tab;
+                property <bool> wide: self.incoming ? !root.incoming-tab.pinned : self.wide-tab >= 0;
+                property <length> normal-w: self.pitch(self.count, self.pins, self.wide);
+                property <length> wide-w: max(self.normal-w, self.active-min);
                 // The slot a tab held over the strip from another window takes.
-                property <length> incoming-w: !self.incoming ? 0px : root.incoming-tab.pinned ? self.pin-w : self.normal-w;
+                property <length> incoming-w: !self.incoming ? 0px : root.incoming-tab.pinned ? self.pin-w : self.wide-w;
                 property <int> hover-index: -1;
 
                 // Where slot i starts in a row of pinned and plain tabs only: the user's tabs,
@@ -2538,11 +2559,21 @@ export component AppWindow inherits Window {
                         + (i < root.tabs.length ? root.tabs[i].icons-before : root.folded-count) * (self.pin-w - self.normal-w)
                         + (i < root.tabs.length ? root.tabs[i].lead : root.chips-width);
                 }
+                // Where tab i's slot starts while the wide slot is slot `wide`; tabs after it move
+                // over by the extra width.
+                function x-at(i: int, wide: int) -> length {
+                    return self.base-x(i) + (self.incoming && i >= root.incoming-index ? self.incoming-w : 0px)
+                        + (wide >= 0 && i > wide ? self.wide-w - self.normal-w : 0px);
+                }
                 function tab-x(i: int) -> length {
-                    return self.base-x(i) + (self.incoming && i >= root.incoming-index ? self.incoming-w : 0px);
+                    return self.x-at(i, self.wide-at);
+                }
+                // The width a tab's neighbours move by when it passes them.
+                function step-w(i: int) -> length {
+                    return i < root.pinned-count || (i < root.tabs.length && root.tabs[i].folded) ? self.pin-w : self.normal-w;
                 }
                 function tab-w(i: int) -> length {
-                    return i < root.pinned-count || (i < root.tabs.length && root.tabs[i].folded) ? self.pin-w : self.normal-w;
+                    return i == self.wide-tab ? self.wide-w : self.step-w(i);
                 }
 
                 // Dragging a tab: it follows the pointer among its own kind (pinned tabs, the
@@ -2565,12 +2596,21 @@ export component AppWindow inherits Window {
                     : self.drag-grouped ? root.tabs[self.drag-index].group-first : root.pinned-count;
                 property <int> drag-last: self.drag-index < root.pinned-count ? root.pinned-count - 1
                     : self.drag-grouped ? root.tabs[self.drag-index].group-last : root.tabs.length - root.grouped-count - 1;
-                property <int> drop-index: clamp(self.drag-index + Math.round(self.drag-dx / self.tab-w(self.drag-index)), self.drag-first, self.drag-last);
+                // The dragged tab stays between its run's first and last slot, and inside the row.
+                property <length> drag-home: self.x-at(self.drag-index, self.wide-tab);
+                property <length> drag-lo: self.x-at(self.drag-first, self.wide-tab);
+                property <length> drag-hi: min(self.row-end - self.tab-w(self.drag-index),
+                    self.x-at(self.drag-last, self.drag-index == self.wide-tab ? self.drag-last : self.wide-tab));
+                property <length> drag-x: clamp(self.drag-home + self.drag-dx, self.drag-lo, max(self.drag-lo, self.drag-hi));
+                property <int> drop-index: clamp(self.drag-index + Math.round((self.drag-x - self.drag-home) / self.step-w(self.drag-index)),
+                    self.drag-first, self.drag-last);
+                // The wide slot moves along with the active tab while it is dragged.
+                property <int> wide-at: self.dragging && self.drag-index == self.wide-tab ? self.drop-index : self.wide-tab;
 
                 function slot-x(i: int) -> length {
                     if (self.dragging) {
                         if (i == self.drag-index) {
-                            return clamp(self.tab-x(i) + self.drag-dx, self.tab-x(self.drag-first), self.tab-x(self.drag-last));
+                            return self.drag-x;
                         }
                         if (self.drag-index < i && i <= self.drop-index) {
                             return self.tab-x(i - 1);
@@ -2596,10 +2636,11 @@ export component AppWindow inherits Window {
 
                 // Under the tabs, so the active one and a hovered one draw over the band.
                 for t[i] in root.tabs: Rectangle {
-                    if t.group-start: AgentGroup {
+                    // Shown while its chip fits in the row; its band stops where the row does.
+                    if t.group-start && tab-strip.tab-x(i) <= tab-strip.row-end + 0.5px: AgentGroup {
                         x: tab-strip.tab-x(i) - t.chip-w + 3px;
                         y: 4px;
-                        width: tab-strip.tab-x(t.group-last) + tab-strip.tab-w(t.group-last) - 3px - self.x;
+                        width: min(tab-strip.tab-x(t.group-last) + tab-strip.tab-w(t.group-last), tab-strip.row-end) - 3px - self.x;
                         height: parent.height - 4px;
                         label: t.group-label;
                         chip-w: t.chip-w;
@@ -2616,13 +2657,15 @@ export component AppWindow inherits Window {
                     x: tab-strip.slot-x(i) + 3px;
                     z: i == tab-strip.drag-index ? 1 : 0;
                     y: 4px;
-                    width: (t.pinned || t.folded ? tab-strip.pin-w : tab-strip.normal-w) - 6px;
+                    width: tab-strip.tab-w(i) - 6px;
                     height: parent.height - 4px;
+                    // As in Chrome, a tab that would run past the end of the row is left out whole.
+                    visible: i == tab-strip.drag-index || tab-strip.slot-x(i) + tab-strip.tab-w(i) <= tab-strip.row-end + 0.5px;
                     reach-up: root.window-maximized ? self.y : 0px;
                     tab: t;
                     active: i == root.active-tab;
-                    compact: t.pinned || t.folded || (tab-strip.normal-w < 56px && i != root.active-tab);
-                    closable: i == root.active-tab || tab-strip.normal-w >= 96px;
+                    compact: t.pinned || t.folded || tab-strip.tab-w(i) < 56px;
+                    closable: tab-strip.tab-w(i) >= (i == root.active-tab ? tab-strip.active-min : 96px);
                     // None inside an agent group's band, nor at its edge.
                     separator: i != root.active-tab && i + 1 != root.active-tab && i != tab-strip.hover-index && i + 1 != tab-strip.hover-index
                         && !t.grouped && !(i + 1 < root.tabs.length && root.tabs[i + 1].grouped);
@@ -2686,14 +2729,14 @@ export component AppWindow inherits Window {
                     x: (tab-strip.incoming ? tab-strip.plain-x(root.incoming-index) : tab-strip.tab-x(tab-strip.drop-index)) + 9px;
                     y: 4px;
                     z: 2;
-                    width: (tab-strip.incoming ? tab-strip.incoming-w : tab-strip.tab-w(tab-strip.drop-index)) - 18px;
+                    width: (tab-strip.incoming ? tab-strip.incoming-w : tab-strip.tab-w(tab-strip.drag-index)) - 18px;
                     height: 2px;
                     border-radius: 1px;
                     background: Theme.accent;
                 }
 
                 IconButton {
-                    x: min(tab-strip.tab-x(root.tabs.length) + 3px, parent.width - caption-buttons.width - self.width - 8px);
+                    x: min(tab-strip.tab-x(root.tabs.length), tab-strip.row-end) + 3px;
                     y: (parent.height - self.height) / 2;
                     size: 28px;
                     icon-size: 18px;

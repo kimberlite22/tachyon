@@ -461,6 +461,103 @@ fn desktop_tab_controls_and_empty_state() {
 }
 
 #[test]
+fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let icon = site_icon(255, 0, 51);
+    // A pinned tab and 40 of the user's tabs at 960px: even at Chrome's narrowest only 28 fit.
+    let tabs: Vec<TabData> = (0..41)
+        .map(|i| TabData {
+            title: format!("Tab {i}").into(),
+            page: Page::Web,
+            favicon: icon.clone(),
+            pinned: i == 0,
+            ..Default::default()
+        })
+        .collect();
+    ui.set_tabs(ModelRc::new(VecModel::from(tabs)));
+    ui.set_pinned_count(1);
+    ui.set_active_tab(20);
+    ui.show().unwrap();
+    let render = || draw(&window, 1.0, (960., 540.));
+    let shot = render();
+    shot.save(dump.as_deref(), "many-tabs");
+
+    // The background tabs keep 24px slots, just their icons; the active one keeps 76px, room for
+    // its icon and close button. Its body is the only black on the strip.
+    let red = |p: Rgb8Pixel| p.r > 200 && p.g < 80;
+    let black = Rgb8Pixel { r: 0, g: 0, b: 0 };
+    let body: Vec<usize> = (0..960).filter(|&x| shot.at(x, 10) == black).collect();
+    assert!(
+        (66..=70).contains(&body.len()),
+        "active tab body {} px wide",
+        body.len()
+    );
+    // Its slot starts after the pinned tab's 44px and 19 slots of 24px; the body 3px in.
+    assert!(
+        (508..=509).contains(&body[0]),
+        "active tab body starts at {}",
+        body[0]
+    );
+    let icons = (0..body[0])
+        .filter(|&x| red(shot.at(x, 19)) && !red(shot.at(x - 1, 19)))
+        .count();
+    assert_eq!(
+        icons, 20,
+        "the pinned tab and 19 narrow tabs show their icons"
+    );
+    assert!(
+        (body[0]..body[0] + 70).any(|x| red(shot.at(x, 19))),
+        "the active tab shows its icon"
+    );
+
+    // The tabs that do not fit stay out whole: nothing reaches under "+" or the caption buttons,
+    // and "+" sits right after the row.
+    let row_end = 960 - 138 - 48;
+    assert!((row_end..960).all(|x| !red(shot.at(x, 19))));
+    let last = (0..row_end).rev().find(|&x| red(shot.at(x, 19))).unwrap();
+    assert!(last > row_end - 24, "the row runs up to its end");
+    let frame = shot.at(30, 1);
+    assert!(
+        (row_end + 10..row_end + 24).any(|x| shot.at(x, 19) != frame),
+        "+ shows"
+    );
+
+    // The active tab moves by its narrow neighbours' slots.
+    let moved = Rc::new(Cell::new(None));
+    ui.on_move_tab({
+        let moved = moved.clone();
+        move |i, j| moved.set(Some((i, j)))
+    });
+    let drag = |by: f32| {
+        let button = PointerEventButton::Left;
+        let from = LogicalPosition::new(body[0] as f32 + 20.0, 20.);
+        let to = LogicalPosition::new(from.x + by, 20.);
+        window.dispatch_event(WindowEvent::PointerMoved { position: from });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: from,
+            button,
+        });
+        window.dispatch_event(WindowEvent::PointerMoved { position: to });
+        let held = render();
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: to,
+            button,
+        });
+        ui.invoke_end_tab_drag();
+        render();
+        (moved.take(), held)
+    };
+    assert_eq!(drag(26.).0, Some((20, 21)));
+    assert_eq!(drag(-50.).0, Some((20, 18)));
+    // Held over the caption buttons, it stops at the last slot that fits.
+    let (to_end, held) = drag(300.);
+    assert_eq!(to_end, Some((20, 28)));
+    assert!((row_end..960).all(|x| !red(held.at(x, 19))));
+}
+
+#[test]
 fn agent_groups_fold_to_icons_behind_their_chip() {
     use agent_groups::Lane::{Free, Group, Pinned};
     let (screen, dump) = setup();
