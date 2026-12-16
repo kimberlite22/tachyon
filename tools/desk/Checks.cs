@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.IO.Pipes;
+using System.Security.Principal;
+using System.Threading.Tasks;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -21,46 +24,78 @@ static class Checks
         throw new InvalidDataException("Unsafe action allowed.");
     }
 
+    // Test the Windows ACL, identity check, framing and Unicode over a real local pipe.
+    // Same-user pairing is for this echo only and must be rejected by the desktop worker.
+    static void CheckPipe()
+    {
+        string sid = WindowsIdentity.GetCurrent().User!.Value;
+        var pair = new Pair(sid, sid, Guid.NewGuid().ToString("N"));
+        try {
+            Desktop.CheckSession(pair);
+            throw new InvalidDataException("Worker accepted the console account.");
+        } catch (UnauthorizedAccessException) { }
+        using var server = NamedPipeServerStreamAcl.Create(pair.Name, PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 65536, pair.Permissions());
+        var echo = Task.Run(() => {
+            server.WaitForConnection();
+            using var reader = new StreamReader(server);
+            var line = reader.ReadLine()!;
+            var bytes = System.Text.Encoding.UTF8.GetBytes(line);
+            server.Write(BitConverter.GetBytes(bytes.Length));
+            server.Write(bytes);
+        });
+        var result = Program.Call(pair, new { test = "Desk \u03a9" });
+        Require(result["test"]!.ToString() == "Desk \u03a9");
+        Require(echo.Wait(4000));
+    }
+
     internal static int Run()
     {
-        var t=new Turn();
-        Require(t.Claim("a","One"));
-        int revision=t.Revision;
-        t.Check("a",revision);
-        Refuses(()=>t.Claim("b","Two"));
+        CheckPipe();
+        var t = new Turn();
+        Require(t.Claim("a", "One"));
+        int revision = t.Revision;
+        t.Check("a", revision);
+        Refuses(() => t.Claim("b", "Two"));
         t.Switch("human");
-        Refuses(()=>t.Check("a",revision));
+        Refuses(() => t.Check("a", revision));
         t.Switch("agent");
-        Refuses(()=>t.Check("a",revision));
-        t.Check("a",t.Revision);
+        Refuses(() => t.Check("a", revision));
+        t.Check("a", t.Revision);
         t.Switch("stopped");
-        Refuses(()=>t.Claim("a","One"));
+        Refuses(() => t.Claim("a", "One"));
         t.Switch("agent");
-        Require(t.Claim("b","Two"));
+        Require(t.Claim("b", "Two"));
         t.Release("a");
-        t.Check("b",t.Revision);
+        t.Check("b", t.Revision);
         t.Release("b");
-        Require(t.Owner==null);
-        Require(Input.Code("Ctrl")==17 && Input.Code("Enter")==13);
-        Require(Input.ViewerKey("Ctrl+\uf702")=="Ctrl+Left");
-        Require(Input.ViewerKey("Shift+\x10")=="");
-        Require(Input.ViewerKey("\n")=="Enter");
-        Require(Input.ViewerKey("Shift+A")=="A");
-        Refuses(()=>Input.Code("0x10"));
-        Refuses(()=>Input.Validate(1280,0));
-        Refuses(()=>Input.Validate(0,-1));
-        foreach (var tool in Mcp.Tools.Keys) {
-            var schema=JsonSerializer.SerializeToNode(Mcp.Schema(tool))!;
-            Require(schema["name"]!.ToString()=="desk_"+tool);
+        Require(t.Owner == null);
+        Require(Input.Code("Ctrl") == 17 && Input.Code("Enter") == 13);
+        Require(Input.ViewerKey("Ctrl+\uf702") == "Ctrl+Left");
+        Require(Input.ViewerKey("Shift+\x10") == "");
+        Require(Input.ViewerKey("\n") == "Enter");
+        Require(Input.ViewerKey("Shift+A") == "A");
+        Refuses(() => Input.Code("0x10"));
+        Refuses(() => Input.Validate(1280, 0));
+        Refuses(() => Input.Validate(0, -1));
+        Exchange.Validate("report.txt");
+        Refuses(() => Exchange.Validate(@"..\secret.txt"));
+        Refuses(() => Exchange.Validate("NUL.png"));
+        Refuses(() => Exchange.Validate("other:stream"));
+        foreach (var tool in Mcp.Tools.Keys)
+        {
+            var schema = JsonSerializer.SerializeToNode(Mcp.Schema(tool))!;
+            Require(schema["name"]!.ToString() == "desk_" + tool);
         }
-        var request=JsonNode.Parse("""{"method":"tools/call","params":{"name":"desk_capture","arguments":{"viewer":"take"}}}""")!.AsObject();
-        object Mock(object op) {
-            var json=JsonSerializer.SerializeToNode(op)!;
-            Require(json["viewer"]==null && json["client"]!.ToString()=="owner");
-            return new {png="YWJj"};
+        var request = JsonNode.Parse("""{"method":"tools/call","params":{"name":"desk_capture","arguments":{"viewer":"take"}}}""")!.AsObject();
+        object Mock(object op)
+        {
+            var json = JsonSerializer.SerializeToNode(op)!;
+            Require(json["viewer"] == null && json["client"]!.ToString() == "owner");
+            return new { png = "YWJj" };
         }
-        var result=Mcp.Invoke(request,"owner",op=>JsonSerializer.SerializeToNode(Mock(op))!.AsObject());
-        Require(JsonSerializer.SerializeToNode(result)!["content"]![0]!["type"]!.ToString()=="image");
+        var result = Mcp.Invoke(request, "owner", op => JsonSerializer.SerializeToNode(Mock(op))!.AsObject());
+        Require(JsonSerializer.SerializeToNode(result)!["content"]![0]!["type"]!.ToString() == "image");
         Console.WriteLine("Desktop protocol, takeover, ownership and input checks passed.");
         return 0;
     }

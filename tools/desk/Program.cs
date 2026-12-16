@@ -18,6 +18,7 @@ record Pair(string operatorSid, string workerSid, string pipe)
     internal PipeSecurity Permissions()
     {
         var acl = new PipeSecurity();
+        acl.SetOwner(new SecurityIdentifier(workerSid));
         acl.SetAccessRuleProtection(true, false);
         acl.AddAccessRule(new(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
             PipeAccessRights.FullControl, AccessControlType.Deny));
@@ -35,11 +36,13 @@ static class Program
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         Console.InputEncoding = new UTF8Encoding(false);
-        try {
+        try
+        {
             if (args is ["check"]) return Checks.Run();
             if (args is ["mcp"]) return Mcp.Run();
             var pair = Load();
-            if (args is ["status"]) {
+            if (args is ["status"])
+            {
                 Console.WriteLine(Call(new { tool = "status" }));
                 return 0;
             }
@@ -47,7 +50,9 @@ static class Program
             Desktop.CheckSession(pair);
             Serve(pair).GetAwaiter().GetResult();
             return 0;
-        } catch (Exception e) {
+        }
+        catch (Exception e)
+        {
             Console.Error.WriteLine(e.Message);
             return 1;
         }
@@ -57,9 +62,10 @@ static class Program
         File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "pair.json")))
         ?? throw new InvalidDataException("Missing desktop pairing.");
 
-    internal static JsonObject Call(object request)
+    internal static JsonObject Call(object request) => Call(Load(), request);
+
+    internal static JsonObject Call(Pair pair, object request)
     {
-        var pair = Load();
         if (WindowsIdentity.GetCurrent().User?.Value != pair.operatorSid)
             throw new UnauthorizedAccessException("This desktop belongs to another Windows user.");
         using var pipe = new NamedPipeClientStream(".", pair.Name, PipeDirection.InOut,
@@ -89,32 +95,40 @@ static class Program
         var worker = new Desktop(pair);
         var limits = new SemaphoreSlim(8);
         var acl = pair.Permissions();
-        while (true) {
+        while (true)
+        {
             await limits.WaitAsync();
             var pipe = NamedPipeServerStreamAcl.Create(pair.Name, PipeDirection.InOut, 10,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 65536, acl);
             await pipe.WaitForConnectionAsync();
-            _ = Task.Run(async () => {
+            _ = Task.Run(async () =>
+            {
                 using (pipe)
-                using (var deadline = new CancellationTokenSource(35000)) {
-                    try {
+                using (var deadline = new CancellationTokenSource(35000))
+                {
+                    try
+                    {
                         var input = await ReadLine(pipe, deadline.Token);
                         byte[]? frame = null;
                         byte[] reply;
-                        try {
+                        try
+                        {
                             var op = JsonNode.Parse(input)!.AsObject();
                             Desktop.CheckSession(pair);
                             object result = op["viewer"] != null
                                 ? worker.View(op, out frame) : worker.Agent(op);
                             reply = JsonSerializer.SerializeToUtf8Bytes(result);
-                        } catch (Exception e) {
+                        }
+                        catch (Exception e)
+                        {
                             frame = null;
                             reply = JsonSerializer.SerializeToUtf8Bytes(new { error = e.Message });
                         }
                         await pipe.WriteAsync(BitConverter.GetBytes(reply.Length), deadline.Token);
                         await pipe.WriteAsync(reply, deadline.Token);
                         if (frame != null) await pipe.WriteAsync(frame, deadline.Token);
-                    } catch (Exception e) { Console.Error.WriteLine(e.Message); }
+                    }
+                    catch (Exception e) { Console.Error.WriteLine(e.Message); }
                     finally { limits.Release(); }
                 }
             });
@@ -125,7 +139,8 @@ static class Program
     {
         using var bytes = new MemoryStream();
         var chunk = new byte[4096];
-        while (bytes.Length < 256 * 1024) {
+        while (bytes.Length < 256 * 1024)
+        {
             var n = await stream.ReadAsync(chunk, token);
             if (n == 0) throw new EndOfStreamException();
             int end = Array.IndexOf(chunk, (byte)10, 0, n);
