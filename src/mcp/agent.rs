@@ -56,7 +56,7 @@ pub enum Op {
         activate: bool,
         muted: bool,
         private: bool,
-        canvas: bool,
+        canvas: Option<Box<Value>>,
     },
     Begin(String),
     End,
@@ -64,6 +64,7 @@ pub enum Op {
     Audio(bool),
     Mute(bool),
     Events(Option<bool>, bool),
+    CanvasLibrary(Option<String>),
     CanvasRead(String),
     Cdp(String, Value),
 }
@@ -150,14 +151,30 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         "cleanup" => return job.send(Op::Cleanup).map(result),
         "label" => return job.send(Op::Label).map(result),
         "downloads" => return job.downloads(args).map(result),
-        "canvas" => return job.canvas(args).map(result),
+        "canvas" => {
+            let state = job.canvas(args)?;
+            let mut answer = result(state.clone());
+            if args["crop"] == true {
+                let area = state["selection"]["region"]
+                    .as_object()
+                    .ok_or("Select an area on Canvas first")?;
+                if state["selection"]["revision"] != state["revision"] {
+                    return Err(
+                        "Selection belongs to an earlier revision. Select the area again.".into(),
+                    );
+                }
+                let image = job.capture(&json!({"region":area}))?;
+                answer["content"].as_array_mut().unwrap().push(image);
+            }
+            return Ok(answer);
+        }
         "open" => {
             let opened = job.send(Op::Open {
                 url: string(args, "url")?.into(),
                 activate: args["activate"] == true,
                 muted: args["muted"] != false,
                 private: args["private"] == true,
-                canvas: false,
+                canvas: None,
             })?;
             job.tab = opened["tab"].as_u64();
         }
@@ -174,6 +191,14 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         } else {
             job.run(name, args, &mut blocks)
         };
+    if output.is_ok() && name == "snapshot" && start["own_canvas"] == true {
+        let board = job.canvas(&json!({"tab":job.tab,"after":9007199254740991u64}));
+        if let Ok(board) = board {
+            blocks.push(text(
+                json!({"canvas":board["health"],"selection":board["selection"]}),
+            ));
+        }
+    }
     let status = job.send(Op::End);
     let mut errors = Vec::new();
     if let Err(e) = output {

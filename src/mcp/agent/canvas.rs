@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 // the sandboxed srcdoc frame. Commit a real, local document before mounting.
 pub(crate) const URL: &str = "data:text/html,%3C!doctype%20html%3E#tachyon-canvas";
 
-pub(crate) fn shell(theme: &ThemeConfig) -> String {
+pub(crate) fn shell(theme: &ThemeConfig, token: &str) -> String {
     format!(
-        "({})({}, {}, {})",
+        "({})({}, {}, {}, {}, {})",
         include_str!("canvas.js"),
         json!(URL),
         json!(include_str!("canvas.html")),
@@ -19,7 +19,9 @@ pub(crate) fn shell(theme: &ThemeConfig) -> String {
             "text":theme.text, "icon":theme.icon, "border":theme.border,
             "purple":theme.agent_accent, "badge":theme.agent_badge_bg,
             "badgeText":theme.agent_badge_fg, "danger":theme.danger,
-        })
+        }),
+        include_str!("canvas-content.js"),
+        json!(token)
     )
 }
 
@@ -28,11 +30,33 @@ fn validate(args: &Value) -> Result<(), String> {
     let html = args.get("html").and_then(Value::as_str);
     let patch = args.get("patch").and_then(Value::as_object);
     let title = args.get("title").and_then(Value::as_str);
-    if creating && (title.is_none() || patch.is_some()) {
+    if args["recent"] == true {
+        if args
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| !matches!(k.as_str(), "session" | "recent"))
+        {
+            return Err("Use recent alone to list kept canvases".into());
+        }
+        return Ok(());
+    }
+    let restoring = args.get("restore").is_some();
+    if restoring && (!creating || !read_only(args) || args.get("wait_ms").is_some()) {
+        return Err("Use restore with a saved Canvas ID and optional display or activate".into());
+    }
+    if args["crop"] == true && (creating || !read_only(args)) {
+        return Err("Use crop on a Canvas read".into());
+    }
+    if creating && !restoring && (title.is_none() || patch.is_some()) {
         return Err("Supply title to open a canvas, or tab to patch one".into());
     }
-    if !creating && (args.get("activate").is_some() || args.get("label").is_some()) {
-        return Err("Use activate and label only when opening a canvas".into());
+    if !creating
+        && (args["activate"] == true
+            || args.get("display").is_some()
+            || args.get("label").is_some())
+    {
+        return Err("Use a display, activate=true and label only when opening a canvas".into());
     }
     if title.is_some_and(|s| s.trim().is_empty() || s.chars().count() > 100) {
         return Err("Use a canvas title of 1 to 100 characters".into());
@@ -96,9 +120,17 @@ impl Job<'_> {
     pub(super) fn canvas(&mut self, args: &Value) -> ResultValue {
         validate(args)?;
         // A listener must not mark the agent busy or redraw the tab strip.
-        if read_only(args) {
-            return self.update_canvas(args, None);
+        if args["recent"] == true {
+            return self.send(Op::CanvasLibrary(None));
         }
+        if self.tab.is_some() && read_only(args) {
+            return self.update_canvas(args, None, &Value::Null);
+        }
+        let mut saved = if let Some(key) = args["restore"].as_str() {
+            self.send(Op::CanvasLibrary(Some(key.to_owned())))?
+        } else {
+            Value::Null
+        };
         if self.tab.is_none() {
             if self.who.label.is_empty() {
                 self.who.label = "Canvas".into();
@@ -108,25 +140,31 @@ impl Job<'_> {
                 activate: args["activate"] == true,
                 muted: true,
                 private: true,
-                canvas: true,
+                canvas: Some(Box::new(
+                    json!({"display":args["display"],"restore":args["restore"],
+                    "previous_tab":saved["previous_tab"],"window":saved["window"]}),
+                )),
             })?;
             self.tab = opened["tab"].as_u64();
+            if opened["existing"] == true {
+                saved = Value::Null;
+            }
         }
         let start = self.send(Op::Begin("canvas".into()))?;
         self.generation = start["generation"].as_u64();
-        let reply = self.update_canvas(args, Some(&start));
+        let reply = self.update_canvas(args, Some(&start), &saved["snapshot"]);
         self.send(Op::End)?;
         reply.map_err(|e| format!("Canvas tab {}: {e}", start["tab"]))
     }
 
-    fn update_canvas(&self, args: &Value, start: Option<&Value>) -> ResultValue {
+    fn update_canvas(&self, args: &Value, start: Option<&Value>, saved: &Value) -> ResultValue {
         if start.is_some_and(|s| s["loaded"] != true || s["loading"] == true) {
             self.ready(args)?;
         }
         // Never send the session or agent identity to the page. A navigated-away
         // tab must fail even if the UI has not yet received its address change.
         let request = json!({
-            "title":args["title"], "html":args["html"], "patch":args["patch"],
+            "saved":saved, "title":args["title"], "html":args["html"], "patch":args["patch"],
             "after":args["after"], "wait":args["wait_ms"], "marks":args["marks"]
         });
         let expression = format!(
@@ -141,6 +179,9 @@ impl Job<'_> {
         };
         if !value.is_object() {
             return Err("Canvas unavailable. Open a new one with title and html.".into());
+        }
+        if let Some(geometry) = start.and_then(|s| s.get("window")) {
+            value["window"] = geometry.clone();
         }
         value["tab"] = json!(self.tab);
         Ok(value)
@@ -196,7 +237,7 @@ mod tests {
                 canvas,
             } = op
             {
-                assert!(private && muted && canvas && !activate);
+                assert!(private && muted && canvas.is_some() && !activate);
                 assert_eq!(url, URL);
                 return Ok(json!({"tab":7}));
             }

@@ -15,6 +15,7 @@ pub(super) fn id_base() -> u64 {
 pub(super) struct Activity {
     pub owner: Option<Identity>,
     pub canvas: bool,
+    pub board: Option<Box<canvas::Board>>,
     pub important: bool,
     pub load_error: Option<String>,
     pub previous_tab: Option<TabId>,
@@ -279,6 +280,10 @@ impl App {
                 }
                 return Ok(Some(json!({"closed":ids,"kept_important_or_busy":kept})));
             }
+            Op::CanvasLibrary(key) => {
+                self.read_canvas(who.session, key, answer.clone())?;
+                return Ok(None);
+            }
             Op::Label => {
                 let label = self.label_group(&who.session, &who.label);
                 return Ok(Some(json!({"label":label,"chip":!label.is_empty()})));
@@ -292,15 +297,35 @@ impl App {
             } => {
                 let url = url_input::to_url_with_bangs(&url, &self.cfg.search_url, &self.cfg.bangs)
                     .ok_or("Invalid URL")?;
+                let board = canvas
+                    .as_ref()
+                    .map(|options| canvas::Board::new(options["restore"].as_str()))
+                    .transpose()?;
+                if let Some(key) = canvas.as_ref().and_then(|v| v["restore"].as_str()) {
+                    if let Some(open) = self.all_tabs().find(|t| {
+                        t.work.canvas
+                            && t.work.mine(&who)
+                            && t.work.board.as_ref().is_some_and(|b| b.id == key)
+                    }) {
+                        return Ok(Some(json!({"tab":open.id,"existing":true})));
+                    }
+                }
+                let separate = if let Some(options) = &canvas {
+                    self.canvas_place(options)?
+                } else {
+                    false
+                };
                 let idx = self.insert_agent_tab(url, &who.session, Some(&who.label));
                 let t = &mut self.tabs[idx];
                 t.private = private;
                 t.muted = muted;
                 t.work.owner = Some(who);
-                t.work.canvas = canvas;
+                t.work.canvas = canvas.is_some();
+                t.work.board = board.map(Box::new);
+                t.work.previous_tab = canvas.as_ref().and_then(|v| v["previous_tab"].as_u64());
                 t.work.started = Some(Instant::now());
                 let id = t.id;
-                if activate {
+                if activate || separate {
                     self.activate(idx);
                 } else {
                     self.ensure_view(idx);
@@ -311,6 +336,14 @@ impl App {
             _ => {}
         }
         let idx = self.mcp_tab_index(Some(tab.ok_or("Provide tab from tabs or open")?))?;
+        let geometry = if self.tabs[idx].work.canvas
+            && self.tabs[idx].work.mine(&who)
+            && matches!(&op, Op::CanvasRead(_) | Op::Begin(_) | Op::End)
+        {
+            Some(self.canvas_window())
+        } else {
+            None
+        };
         let t = &mut self.tabs[idx];
         if generation.is_some_and(|g| g != t.work.generation) {
             return Err("Stopped by Tim. Observe the tab again before continuing.".into());
@@ -365,7 +398,12 @@ impl App {
                         "expression":expression, "returnByValue":true,
                         "awaitPromise":true, "timeout":65000
                     }),
-                    move |v| {
+                    move |mut v| {
+                        if let Ok(reply) = &mut v {
+                            if let Some(obj) = reply["result"]["value"].as_object_mut() {
+                                obj.insert("window".into(), json!(geometry));
+                            }
+                        }
                         let _ = tx.send(v);
                     },
                 );
@@ -392,6 +430,10 @@ impl App {
         }
         let t = &self.tabs[idx];
         let mut status = t.work.status(t, &who, &self.task_of(t));
+        if let Some(geometry) = geometry {
+            status["own_canvas"] = json!(true);
+            status["window"] = geometry;
+        }
         let important: Vec<_> = self
             .all_tabs()
             .filter(|p| p.work.mine(&who) && p.work.important)
