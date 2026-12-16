@@ -213,7 +213,7 @@ export function nativeHandler(readEndpoint, cache, output, clientName) {
         serverInfo:{name:'tachyon',version:'offline'}
       }});
       if (message.method === 'ping') return output({jsonrpc:'2.0',id:message.id,result:{}});
-      throw Error('Tachyon is closed. Open it to reconnect.');
+      throw Error('Tachyon MCP is unavailable. Open Tachyon if needed. If it is already running, check that its agent server is enabled and started successfully.');
     }
     // Some clients keep the initial declarations even after list_changed.
     // Refresh on first use after rotation, never poll or replay an action.
