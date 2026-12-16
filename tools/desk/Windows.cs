@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Automation;
+using Microsoft.Win32;
 
 namespace TachyonDesk;
 
@@ -59,6 +60,26 @@ sealed partial class Desktop
         app.Equals("calc.exe", StringComparison.OrdinalIgnoreCase) ||
         app.Equals(CalculatorPath, StringComparison.OrdinalIgnoreCase);
 
+    int calculatorShellPid;
+
+    void StartCalculatorShell()
+    {
+        // This is a secondary desktop for an already signed-in user. Explorer
+        // must not replay the user's Run entries or Startup folder. Scope its
+        // normal startup markers to this RDP session only, never the console.
+        CheckSession(pair);
+        using var sessions = Registry.CurrentUser.OpenSubKey(
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo", writable: true)
+            ?? throw new InvalidOperationException("Windows shell session information is unavailable.");
+        using var current = sessions.CreateSubKey(Session.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            true, RegistryOptions.Volatile);
+        using var run = current.CreateSubKey("RunStuffHasBeenRun", true, RegistryOptions.Volatile);
+        using var startup = current.CreateSubKey("StartupHasBeenRun", true, RegistryOptions.Volatile);
+        using var shell = StartLocal(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
+        calculatorShellPid = shell.Id;
+    }
+
     // The Desk worker is the session's shell. The Windows Calculator launcher
     // starts a process but its packaged app cannot activate without Explorer.
     object OpenCalculator(string client, int revision)
@@ -95,11 +116,7 @@ sealed partial class Desktop
             {
                 turn.Check(client, revision);
                 CheckSession(pair);
-                if (GetShellWindow() == IntPtr.Zero)
-                {
-                    using var shell = StartLocal(Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"));
-                }
+                if (GetShellWindow() == IntPtr.Zero) StartCalculatorShell();
             }
             WaitForWindow(GetShellWindow, 5000, "The Windows desktop is not ready for Calculator.");
             int started;

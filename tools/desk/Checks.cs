@@ -103,7 +103,12 @@ static class Checks
         var tab = rpc["arguments"]!;
         Require(tab["url"]!.ToString() == "tachyon://desk" && !tab["activate"]!.GetValue<bool>() && !tab["wait"]!.GetValue<bool>());
         var t = new Turn();
+        Require(Desktop.OwnsIdleShell(123, 123, t, false));
+        Require(!Desktop.OwnsIdleShell(0, 0, t, false));
+        Require(!Desktop.OwnsIdleShell(123, 124, t, false));
+        Require(!Desktop.OwnsIdleShell(123, 123, t, true));
         Require(t.Claim("a", "One"));
+        Require(!Desktop.OwnsIdleShell(123, 123, t, false));
         int revision = t.Revision;
         t.Check("a", revision);
         Refuses(() => t.Claim("b", "Two"));
@@ -120,6 +125,10 @@ static class Checks
         t.Check("b", t.Revision);
         t.Release("b");
         Require(t.Owner == null);
+        t.Switch("human");
+        Require(!Desktop.OwnsIdleShell(123, 123, t, false));
+        t.Switch("paused");
+        Require(!Desktop.OwnsIdleShell(123, 123, t, false));
         Require(Input.Code("Ctrl") == 17 && Input.Code("Enter") == 13);
         Require(Input.ViewerKey("Ctrl+\uf702") == "Ctrl+Left");
         Require(Input.ViewerKey("Shift+\x10") == "");
