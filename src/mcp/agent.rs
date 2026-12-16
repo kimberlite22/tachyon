@@ -46,7 +46,11 @@ pub struct Command {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    Tabs,
+    Tabs {
+        mine: bool,
+        details: bool,
+    },
+    Review(bool),
     Downloads,
     Cleanup,
     /// Sets the session's group label to `who.label`; empty clears it.
@@ -150,7 +154,15 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         deadline: Instant::now() + Duration::from_secs(90),
     };
     match name {
-        "tabs" => return job.send(Op::Tabs).map(result),
+        "tabs" => {
+            return job
+                .send(Op::Tabs {
+                    mine: args["mine"] == true,
+                    details: args["details"] == true,
+                })
+                .map(result)
+        }
+        "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
         "cleanup" => return job.send(Op::Cleanup).map(result),
         "label" => return job.send(Op::Label).map(result),
         "downloads" => return job.downloads(args).map(result),

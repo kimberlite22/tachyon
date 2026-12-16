@@ -29,6 +29,7 @@ pub(super) struct Activity {
     pub important: bool,
     pub load_error: Option<String>,
     pub previous_tab: Option<TabId>,
+    review: Option<Box<str>>,
     last_user: Option<Instant>,
     input: Option<Instant>,
     started: Option<Instant>,
@@ -62,7 +63,15 @@ impl Activity {
     }
 
     fn cleanup(&self, who: &Identity) -> bool {
-        self.mine(who) && !self.canvas && !self.important && !self.busy()
+        self.mine(who) && self.review.is_none() && !self.canvas && !self.important && !self.busy()
+    }
+
+    fn set_review(&mut self, who: &Identity, keep: bool) -> Result<(), String> {
+        if !self.mine(who) {
+            return Err("Only the session that opened this tab can change its review hold".into());
+        }
+        self.review = keep.then(|| who.label.as_str().into());
+        Ok(())
     }
 
     pub fn busy(&self) -> bool {
@@ -253,12 +262,16 @@ impl App {
             op,
         } = cmd;
         match op {
-            Op::Tabs => {
+            Op::Tabs { mine, details } => {
                 let mut tabs = Vec::new();
-                for (id, list, selected) in std::iter::once((self.win, &self.tabs, self.active))
-                    .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active)))
+                for (id, list, selected, ui) in
+                    std::iter::once((self.win, &self.tabs, self.active, &self.ui))
+                        .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active, &s.ui)))
                 {
                     for (i, t) in list.iter().enumerate() {
+                        if mine && !t.work.mine(&who) {
+                            continue;
+                        }
                         let mut v = t.work.status(t, &who, &self.task_of(t));
                         v["active"] = json!(i == selected);
                         v["suspended"] = json!(t.suspended);
@@ -270,10 +283,42 @@ impl App {
                         if t.work.canvas {
                             v["canvas"] = json!(true);
                         }
+                        if details {
+                            v["position"] = json!(i + 1);
+                            v["unsaved_input"] = json!(t.unsaved);
+                            v["review_label"] = json!(t.work.review);
+                            v["restart"] = json!(t.restart_scope(self.forget_session));
+                            if t.agent && !t.pinned {
+                                v["group_expanded"] = json!(self
+                                    .agent_groups
+                                    .get(&t.group)
+                                    .is_none_or(|g| !g.folded || g.label.is_empty()));
+                            }
+                            if let Some(slot) = desk::slot(&t.url) {
+                                let active = i == selected && ui.get_desk_slot() == slot;
+                                v["desk"] = json!({
+                                    "slot":slot,
+                                    "name":desk::saved_name(slot).to_string(),
+                                    "viewer":if active {ui.get_desk_mode().to_string()} else {"inactive".to_owned()},
+                                    "viewer_error":active && !ui.get_desk_error().is_empty(),
+                                    "capture":"Use desk_capture for this native viewer"
+                                });
+                            }
+                        }
                         tabs.push(v);
                     }
                 }
                 return Ok(Some(json!({"session":who.session, "tabs":tabs})));
+            }
+            Op::Review(keep) => {
+                let t = self
+                    .all_tabs_mut()
+                    .find(|t| Some(t.id) == tab && t.agent)
+                    .ok_or("Choose an existing agent tab")?;
+                t.work.set_review(&who, keep)?;
+                return Ok(Some(
+                    json!({"tab":t.id,"kept_for_review":keep,"review_label":t.work.review,"unsaved_input":t.unsaved}),
+                ));
             }
             Op::Downloads => {
                 return Ok(Some(json!(self
@@ -284,6 +329,7 @@ impl App {
             }
             Op::Cleanup => {
                 let mut kept = Vec::new();
+                let mut reviews = Vec::new();
                 let ids: Vec<_> = self
                     .all_tabs()
                     .filter_map(|t| {
@@ -293,6 +339,11 @@ impl App {
                         if t.work.cleanup(&who) {
                             Some(t.id)
                         } else {
+                            if let Some(label) = &t.work.review {
+                                reviews.push(
+                                    json!({"tab":t.id,"label":label,"unsaved_input":t.unsaved}),
+                                );
+                            }
                             kept.push(t.id);
                             None
                         }
@@ -305,7 +356,9 @@ impl App {
                     }
                     self.close_tab(i);
                 }
-                return Ok(Some(json!({"closed":ids,"kept_important_or_busy":kept})));
+                return Ok(Some(
+                    json!({"closed":ids,"kept_important_or_busy":kept,"kept_for_review":reviews}),
+                ));
             }
             Op::CanvasLibrary(key) => {
                 self.read_canvas(who.session, key, answer.clone())?;
@@ -589,6 +642,14 @@ mod tests {
         };
         assert!(w.popup().cleanup(&a));
         assert!(!w.cleanup(&b));
+        w.set_review(&a, true).unwrap();
+        assert_eq!(w.review.as_deref(), Some("Research"));
+        assert!(!w.cleanup(&a));
+        assert!(w.set_review(&b, false).is_err());
+        assert!(!w.cleanup(&a));
+        w.set_review(&a, false).unwrap();
+        assert!(w.cleanup(&a));
+        assert!(!w.important);
         w.canvas = true;
         assert!(!w.cleanup(&a));
         w.canvas = false;

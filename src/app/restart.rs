@@ -27,17 +27,39 @@ struct PendingTab {
     profile: u64,
 }
 
+impl Tab {
+    fn can_handoff_url(&self) -> bool {
+        self.agent
+            && !self.private
+            && !self.work.important
+            && self.work.owner.is_some()
+            && ["https://", "http://", "file://"]
+                .iter()
+                .any(|prefix| self.url.starts_with(prefix))
+    }
+
+    pub(super) fn restart_scope(&self, forget: bool) -> &'static str {
+        if self.work.canvas {
+            if !forget && self.work.board.as_ref().is_some_and(|b| b.kept) {
+                return "saved canvas";
+            }
+            return "temporary canvas";
+        }
+        if self.can_handoff_url() {
+            return "URL only on live restart";
+        }
+        if !self.private && !forget && (!self.agent || self.work.important) {
+            return "session URL only";
+        }
+        "temporary"
+    }
+}
+
 impl PendingTab {
     fn capture(tab: &Tab, group: Option<&AgentGroup>) -> Option<Self> {
         // Kept pages already come back as personal tabs. A blob or script
         // cannot be resumed by navigating a new document to its URL.
-        if !tab.agent
-            || tab.private
-            || tab.work.important
-            || !["https://", "http://", "file://"]
-                .iter()
-                .any(|prefix| tab.url.starts_with(prefix))
-        {
+        if !tab.can_handoff_url() {
             return None;
         }
         let mut owner = tab.work.owner.clone()?;
@@ -150,10 +172,14 @@ mod tests {
         tab.agent = true;
         assert!(PendingTab::capture(&tab, None).is_none());
         tab.work.owner = Some(Identity::new("one", "Agent", "Old"));
+        assert_eq!(tab.restart_scope(false), "URL only on live restart");
         tab.private = true;
+        assert_eq!(tab.restart_scope(false), "temporary");
         assert!(PendingTab::capture(&tab, None).is_none());
         tab.private = false;
         tab.work.important = true;
+        assert_eq!(tab.restart_scope(false), "session URL only");
+        assert_eq!(tab.restart_scope(true), "temporary");
         assert!(PendingTab::capture(&tab, None).is_none());
         tab.work.important = false;
         tab.opener = Some(11);

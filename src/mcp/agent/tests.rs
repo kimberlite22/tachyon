@@ -118,6 +118,36 @@ fn content_conditions_work_during_load_and_reject_invalid_batches() {
 }
 
 #[test]
+fn review_and_tab_inventory_do_not_wake_the_page() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Tabs {
+                mine: true,
+                details: true,
+            } => Ok(json!({"tabs":[]})),
+            Op::Review(true) => {
+                assert_eq!(cmd.tab, Some(4));
+                assert_eq!(cmd.who.label, "Video");
+                Ok(json!({"kept_for_review":true}))
+            }
+            _ => panic!("inventory must not activate a page"),
+        }
+    });
+    let meta = json!({"tachyon/session":"one"});
+    let args = json!({"tab":4,"keep":true,"label":"Video"});
+    assert!(call("review_tab", &args, &meta, &dispatch).is_ok());
+    assert!(call(
+        "tabs",
+        &json!({"mine":true,"details":true}),
+        &meta,
+        &dispatch
+    )
+    .is_ok());
+    assert!(!catalog::batchable("review_tab"));
+}
+
+#[test]
 fn label_renames_or_clears_the_group_without_touching_a_tab() {
     let dispatch: Dispatcher = Arc::new(|c| match c {
         Call::Agent(Command {
