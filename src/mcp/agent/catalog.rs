@@ -17,7 +17,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_tab explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
-    Tool{name:"read",desc:"Read visible text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset to continue. All positions are zero-based UTF-16 offsets in the original text, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured?"},
+    Tool{name:"read",desc:"Read text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset with the same view. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask?"},
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit?"},
     Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab.",fields:"tab selector? element? region?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport x,y. Optionally wait for the resulting panel before returning changes.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
@@ -67,7 +67,7 @@ fn kind(field: &str) -> &'static str {
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
-        | "details" | "keep" => "boolean",
+        | "details" | "keep" | "collapsed" | "mask" => "boolean",
         "params" | "region" | "patch" | "ready" => "object",
         "marks" | "actions" => "array",
         _ => "string",
@@ -86,6 +86,16 @@ fn describe(tool: &Tool) -> Value {
             required.push(key);
         }
         properties[key] = match key {
+            "view" => {
+                json!({"type":"string","enum":["article","links","tables","sections"],
+                "description":"Article reads the main content. Links groups destinations by URL. Tables gives one JSON row per line with cell boundaries. Sections includes headings and section links with each paragraph."})
+            }
+            "collapsed" => {
+                json!({"type":"boolean","description":"Include hidden rows and their labels only in the tables view. Does not expand controls."})
+            }
+            "mask" => {
+                json!({"type":"boolean","description":"Replace email addresses and URL queries in returned page text. This does not hide arbitrary names or tab metadata."})
+            }
             "structured" => {
                 json!({"type":"boolean","description":"Also return the text and positions as structuredContent.result with separate metadata."})
             }
@@ -236,6 +246,17 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         }
     }
     if name == "read" {
+        if let Some(view) = args.get("view") {
+            if !matches!(
+                view.as_str(),
+                Some("article" | "links" | "tables" | "sections")
+            ) {
+                return Err("Unknown read view".into());
+            }
+        }
+        if args["collapsed"] == true && args["view"] != "tables" {
+            return Err("Use collapsed with the tables view".into());
+        }
         if let Some(query) = args.get("find").and_then(Value::as_str) {
             if query.trim_matches(['\u{200b}', '\u{ad}']).is_empty() || query.chars().count() > 256
             {

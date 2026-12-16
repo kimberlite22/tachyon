@@ -27,6 +27,15 @@ fn catalog_matches_dispatch_and_validates_every_step_before_input() {
 }
 
 #[test]
+fn read_views_require_explicit_table_context_for_hidden_rows() {
+    let table = json!({"tab":4, "view":"tables", "collapsed":true,"mask":true});
+    assert!(catalog::validate("read", &table).is_ok());
+    assert!(catalog::validate_step("read", &json!({"view":"typo"})).is_err());
+    assert!(catalog::validate_step("read", &json!({"view":"article","collapsed":true})).is_err());
+    assert!(catalog::validate_step("read", &json!({"view":"tables","collapsed":"yes"})).is_err());
+}
+
+#[test]
 fn read_search_is_validated_before_batch_input() {
     let args = json!({"tab":1,"find":"a.b","context":0,"offset":12});
     assert!(catalog::validate("read", &args).is_ok());
