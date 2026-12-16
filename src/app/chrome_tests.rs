@@ -1262,6 +1262,7 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
         None,
         Ok(Config::default()),
         Horizon::default(),
+        restart::Handoff::default(),
     );
     assert_eq!(app.models.bookmarks.row_count(), 0);
     assert_eq!(app.models.bar.row_count(), 0);
