@@ -410,6 +410,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             # wait on frames. Its completion must stop drawing again.
             call("execute_js", tab_id=tab, script=animation)
             for attempt in range(2):
+                print("Agent before wake", attempt + 1, call("execute_js", tab_id=tab,
+                      script="({state: document.visibilityState, frames: window.draws})")["text"], flush=True)
                 wait_for("idle agent hidden", lambda: call(
                     "execute_js", tab_id=tab, script="document.hidden")["text"] == "true", 6)
                 paused = background_frames(tab)
