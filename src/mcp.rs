@@ -52,10 +52,24 @@ pub type Dispatcher = Arc<dyn Fn(Call) -> Result<Value, String> + Send + Sync>;
 pub const SERVER_NAME: &str = "tachyon";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
-/// Starts the server on `addr` (port 0 picks a free one) and returns the address it actually bound.
+/// The previous process may still own the preferred port during an update.
+/// Let the OS choose and reserve a replacement in one operation on the same
+/// interface. Do not mask permission, invalid address or other bind failures.
+fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(addr) {
+        Err(e) if addr.port() != 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+            let mut fallback = addr;
+            fallback.set_port(0);
+            TcpListener::bind(fallback)
+        }
+        result => result,
+    }
+}
+
+/// Starts the server, preferring `addr`, and returns the address it actually bound.
 /// The listener thread runs until the process exits.
 pub fn serve(addr: SocketAddr, token: String, dispatch: Dispatcher) -> std::io::Result<SocketAddr> {
-    let listener = TcpListener::bind(addr)?;
+    let listener = bind_listener(addr)?;
     let bound = listener.local_addr()?;
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -588,6 +602,23 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn busy_mcp_port_recovers_without_changing_the_listen_address() {
+        let previous = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let preferred = previous.local_addr().unwrap();
+        let replacement = bind_listener(preferred).unwrap();
+        let actual = replacement.local_addr().unwrap();
+        assert_eq!(actual.ip(), preferred.ip());
+        assert_ne!(actual.port(), preferred.port());
+        assert_ne!(actual.port(), 0);
+        TcpStream::connect(actual).unwrap();
+        drop(previous);
+        assert_eq!(
+            bind_listener(preferred).unwrap().local_addr().unwrap(),
+            preferred
+        );
     }
 
     #[test]

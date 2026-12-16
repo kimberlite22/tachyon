@@ -67,6 +67,11 @@ for (const mode of ['native', 'offline', 'legacy']) {
     const init=await request('initialize',{clientInfo:{name:'Sample'}});
     assert.equal(init.capabilities.tools.listChanged,true);
     assert.equal((await request('tools/list')).tools[0].name,mode);
+    if (mode === 'offline') {
+      const missing = await request('tools/call',{name:'tabs',arguments:{}});
+      assert.equal(missing.isError,true);
+      assert.match(missing.content[0].text,/Tachyon MCP is unavailable/);
+    }
     for(const name of ['version2','version3']) {
       // First launch from the offline catalog has no old endpoint. Also
       // exercise atomic replacement without an intervening delete.
