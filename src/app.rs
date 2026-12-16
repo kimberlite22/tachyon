@@ -381,7 +381,7 @@ pub fn run() {
     });
 
     let config = Config::load(&paths.config());
-    let horizon = match win::select_backend(config.as_ref().is_ok_and(|cfg| cfg.disable_gpu)) {
+    let horizon = match win::select_backend(config.as_ref().is_ok_and(|cfg| cfg.disable_gpu) || std::env::var_os("TACHYON_UI_SOFTWARE").is_some()) {
         #[cfg(windows)]
         Ok(Some(slint::wgpu_30::WGPUConfiguration::Manual { device, queue, .. })) => {
             Horizon::gpu(device, queue)
