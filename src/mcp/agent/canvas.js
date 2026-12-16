@@ -59,7 +59,22 @@ function mount(url, toolbar, colors) {
     addEventListener('DOMContentLoaded', () => {
       try {
         apply(replay);
-        if (live) parent.postMessage('canvas-ready', '*', [channel.port2]);
+        if (!live) return;
+        // A visible replacement can parse before Chromium has committed its
+        // new hit targets. Give it a paint before an agent can click. Hidden
+        // tabs have no frame clock, and incremental patches never wait here.
+        let connected = false;
+        function ready() {
+          if (connected) return;
+          connected = true;
+          removeEventListener('visibilitychange', ready);
+          parent.postMessage('canvas-ready', '*', [channel.port2]);
+        }
+        if (document.hidden) ready();
+        else {
+          addEventListener('visibilitychange', ready, {once:true});
+          requestAnimationFrame(() => requestAnimationFrame(ready));
+        }
       } catch (e) {
         if (live) parent.postMessage({error: e.message}, '*');
         else throw e;

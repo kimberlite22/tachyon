@@ -253,6 +253,7 @@ def check_canvas(call, state, wait_for, pid):
         <script>const b=document.querySelector('button'); b.click();
         b.onclick=()=>b.value=String(Number(b.value)+1)</script>""")
     y = int(float(js("document.querySelector('iframe').getBoundingClientRect().top"))) + 25
+    assert js(f"document.elementFromPoint(50,{y}) === document.querySelector('iframe')") == "true"
     for i in range(2):
         canvas(tab=tab, patch={"item": str(i)})
         call("click", session="display", tab=tab, x=50, y=y, snapshot=False)
