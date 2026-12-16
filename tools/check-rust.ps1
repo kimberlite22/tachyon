@@ -26,6 +26,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$cefToolchain = ''
 
 if ($Fmt -and $NoFmt) { throw 'Pass either -Fmt or -NoFmt, not both.' }
 if ($FmtCheck -and $NoFmt) { throw 'Pass either -FmtCheck or -NoFmt, not both.' }
@@ -69,6 +70,7 @@ function Invoke-CargoStep {
     $psi.Arguments = ($quoted -join ' ')
     if ($SetTarget) {
         $psi.EnvironmentVariables['CARGO_TARGET_DIR'] = $targetDir
+        if ($cefToolchain) { $psi.EnvironmentVariables['RUSTUP_TOOLCHAIN'] = $cefToolchain }
     }
     $proc = [Diagnostics.Process]::Start($psi)
     try { $proc.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
@@ -93,6 +95,37 @@ if ($Fmt) {
 }
 
 if ($fmtOnly) { exit 0 }
+
+if ($env:OS -eq 'Windows_NT') {
+    . (Join-Path $PSScriptRoot 'cef-check.ps1')
+    try {
+        $hostLine = & rustc -vV | Where-Object { $_ -like 'host: *' }
+        if (-not $hostLine) { throw 'Could not identify the Windows Rust compiler.' }
+        $triple = $hostLine.Substring(6).Trim()
+        $installed = @()
+        if ($triple -notmatch '-windows-msvc$' -and (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $installed = @(& rustup toolchain list | ForEach-Object { ($_ -split '\s+')[0] })
+        }
+        $cefToolchain = Get-CefRustToolchain $triple $installed
+        if ($cefToolchain) { Write-Host "Using $cefToolchain for this CEF check." }
+        $target = if ($env:CARGO_BUILD_TARGET) { $env:CARGO_BUILD_TARGET } else { $triple }
+        if ($env:CARGO_BUILD_TARGET -and $target -notmatch '-windows-msvc$') {
+            throw "CARGO_BUILD_TARGET points to $target. CEF on Windows needs MSVC."
+        }
+        $arch = if ($target -like 'aarch64-*') { 'arm64' } else { 'x64' }
+        $roots = @($env:WindowsSdkDir, $env:UniversalCRTSdkDir, "$([Environment]::GetFolderPath('ProgramFilesX86'))\Windows Kits\10")
+        foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots') {
+            $roots += (Get-ItemProperty -LiteralPath $key -Name KitsRoot10 -ErrorAction SilentlyContinue).KitsRoot10
+        }
+        if (-not (Test-CefSdk $arch $roots $env:LIB)) {
+            throw "Incomplete Windows SDK for $arch. Missing kernel32.lib or ucrt.lib."
+        }
+    } catch {
+        $reason = "$_ Run tools\test.ps1 -Only lint for GitHub lint."
+        if ($DryRun) { Write-Warning $reason }
+        else { Write-Host $reason -ForegroundColor Red; exit 1 }
+    }
+}
 
 $mutex = [Threading.Mutex]::new($false, 'Local\TachyonRustCheck')
 $acquired = $false

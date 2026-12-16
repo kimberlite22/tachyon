@@ -120,9 +120,11 @@ jobs:
       - name: Check MCP discovery and page reads
         run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs
 
-      - name: Check cloud failure reporting
+      - name: Check cloud failure reporting and local compiler selection
         shell: powershell
-        run: ./tools/test-results.tests.ps1
+        run: |
+          ./tools/test-results.tests.ps1
+          ./tools/cef-check.tests.ps1
 
       - uses: dtolnay/rust-toolchain@stable
 
