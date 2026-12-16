@@ -559,12 +559,22 @@ mod tests {
         tabs[0].agent = true;
         tabs[1].audible = true;
         tabs[2].unsaved = true;
-        let actions = plan(&tabs, 8 * SEC, None, &policy);
+        let actions = plan(&tabs, 8 * SEC - 1, None, &policy);
         assert_eq!(
             actions,
             vec![Action::Discard(4), Action::Suspend(5), Action::Suspend(6)]
         );
-        assert_eq!(policy.suspend_after_ms, 15 * SEC);
-        assert_eq!(policy.unload_after_ms, Some(5 * MIN));
+        // The draft can freeze at five seconds but must keep its renderer.
+        assert_eq!(
+            plan(&tabs, 8 * SEC, None, &policy),
+            vec![
+                Action::Suspend(3),
+                Action::Discard(4),
+                Action::Suspend(5),
+                Action::Suspend(6)
+            ]
+        );
+        assert_eq!(policy.suspend_after_ms, 5 * SEC);
+        assert_eq!(policy.unload_after_ms, Some(2 * MIN));
     }
 }
