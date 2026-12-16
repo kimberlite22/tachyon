@@ -54,10 +54,9 @@ external services, and local models. Manually drawn graphics in code are fine : 
 - **Merging:** A PR merges only after the repo's test command passes on its final head. When main
   moved on meanwhile, merge the tested head if GitHub reports no conflict; rebase and test again
   only on a conflict. A red main comes first: fixing or reverting it beats your own work.
-- **Tim owns design.** A PR that changes UI, or needs a decision only Tim can make, waits for him:
-  draw a box around what changed on every screenshot, then run
-  `C:\Dev\Kimberlites-Macro-Menu\tools\review.ps1 add -Pr <number> -Why "<one plain sentence>" -Shot <png>`.
-  Merge it only once `C:\Dev\Kimberlites-Macro-Menu\tools\review.ps1 check -Pr <number>` passes.
+- **Tim owns design.** Show UI changes inline in chat. Draw a box around what changed on every
+  screenshot. Wait for Tim to approve the merge in chat. If a PR needs another decision only Tim
+  can make, ask him in chat and wait for his answer.
 - **Feedback:** At the end of a task, log what slowed you down with
   `C:\Dev\Kimberlites-Macro-Menu\tools\feedback.ps1 add`, framed as `reality * x = best case`.
 
