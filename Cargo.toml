@@ -2,7 +2,7 @@
 name = "tachyon"
 version = "0.1.0"
 edition = "2021"
-description = "Tachyon: fast, lightweight, customizable cross-platform Rust browser (Slint + stripped CEF)"
+description = "Tachyon"
 license = "GPL-3.0-only"
 publish = false
 

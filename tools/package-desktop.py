@@ -119,10 +119,10 @@ Version: {version}
 Section: web
 Priority: optional
 Architecture: amd64
-Maintainer: Paramythion
+Maintainer: Tachyon
 Installed-Size: {size_kib}
 Depends: libc6 (>= 2.39), libstdc++6, libgtk-3-0t64, libasound2t64, libcups2t64, libnss3, libgbm1, libxkbcommon-x11-0, libx11-xcb1, libxcomposite1, libxdamage1, libxfixes3, libxrandr2, libxss1, libxtst6, libdrm2, xdg-utils
-Description: Tachyon web browser with a native Slint interface and Chromium
+Description: Tachyon
 """)
 else:
     raise SystemExit("Expected Linux or macOS")
