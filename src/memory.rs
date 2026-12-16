@@ -20,11 +20,15 @@ pub struct CpuTime {
     pub used: u64,
 }
 
+#[cfg(windows)]
+pub use imp::browser_usage;
+
+#[cfg(unix)]
 pub fn browser_usage() -> Usage {
     let at = imp::sample_time();
     let pids = imp::process_tree(std::process::id());
     Usage {
-        bytes: pids.iter().map(|&pid| private_memory(pid)).sum(),
+        bytes: pids.iter().map(|&pid| imp::private_memory(pid)).sum(),
         processes: pids.len(),
         at,
         cpu: pids.iter().filter_map(|&pid| imp::cpu_time(pid)).collect(),
@@ -115,34 +119,40 @@ fn stat_cpu_time(pid: u32, stat: &str) -> Option<CpuTime> {
 /// `root` plus every process descended from it. A child only counts if it started after its
 /// parent: OS PIDs are reused, and a parent PID is never updated when that parent exits.
 #[cfg(any(windows, test))]
-fn descendants(root: u32, pairs: &[(u32, u32)], started: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
-    let mut tree = vec![root];
+fn descendants(
+    root: u32,
+    pairs: &[(u32, u32)],
+    sample: impl Fn(u32) -> Option<(CpuTime, u64)>,
+) -> Usage {
+    let mut usage = Usage::default();
+    let Some((cpu, bytes)) = sample(root) else {
+        return usage;
+    };
+    usage.cpu.push(cpu);
+    usage.bytes = bytes;
     let mut i = 0;
-    while i < tree.len() {
-        let parent = tree[i];
-        let parent_started = started(parent);
+    while i < usage.cpu.len() {
+        let parent = usage.cpu[i];
         for &(pid, ppid) in pairs {
-            if ppid == parent
-                && pid != parent
-                && pid != 0
-                && !tree.contains(&pid)
-                && matches!((parent_started, started(pid)), (Some(p), Some(c)) if c >= p)
-            {
-                tree.push(pid);
+            if ppid != parent.pid || pid == 0 || usage.cpu.iter().any(|p| p.pid == pid) {
+                continue;
+            }
+            if let Some((cpu, bytes)) = sample(pid) {
+                if cpu.started >= parent.started {
+                    usage.cpu.push(cpu);
+                    usage.bytes += bytes;
+                }
             }
         }
         i += 1;
     }
-    tree
-}
-
-pub fn private_memory(pid: u32) -> u64 {
-    imp::private_memory(pid)
+    usage.processes = usage.cpu.len();
+    usage
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::{descendants, CpuTime};
+    use super::{descendants, CpuTime, Usage};
     use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
     pub fn cpu_count() -> u32 {
@@ -165,7 +175,8 @@ mod imp {
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
     };
 
-    pub fn process_tree(root: u32) -> Vec<u32> {
+    pub fn browser_usage() -> Usage {
+        let at = sample_time();
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
         unsafe {
             if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
@@ -184,26 +195,9 @@ mod imp {
                 let _ = CloseHandle(snapshot);
             }
         }
-        descendants(root, &pairs, started)
-    }
-
-    /// Process creation time as a FILETIME tick count, or `None` if the process can't be opened.
-    fn started(pid: u32) -> Option<u64> {
-        cpu_time(pid).map(|t| t.started)
-    }
-
-    pub fn cpu_time(pid: u32) -> Option<CpuTime> {
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
-            let ok =
-                GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
-            let _ = CloseHandle(handle);
-            ok.then(|| CpuTime {
-                pid,
-                started: filetime_ticks(created),
-                used: filetime_ticks(kernel) + filetime_ticks(user),
-            })
+        Usage {
+            at,
+            ..descendants(std::process::id(), &pairs, sample)
         }
     }
 
@@ -211,18 +205,20 @@ mod imp {
         (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
     }
 
-    pub fn private_memory(pid: u32) -> u64 {
+    // One handle per process for ancestry, CPU and memory. Reopening the
+    // PID for each counter also risked charging a different process on reuse.
+    fn sample(pid: u32) -> Option<(CpuTime, u64)> {
         unsafe {
-            let handle = match OpenProcess(
+            let handle = OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
                 false,
                 pid,
             )
             .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
-            {
-                Ok(h) => h,
-                Err(_) => return 0,
-            };
+            .ok()?;
+            let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+            let ok =
+                GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
             let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2::default();
             let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
             let bytes = if GetProcessMemoryInfo(
@@ -250,7 +246,16 @@ mod imp {
                 }
             };
             let _ = CloseHandle(handle);
-            bytes as u64
+            ok.then(|| {
+                (
+                    CpuTime {
+                        pid,
+                        started: filetime_ticks(created),
+                        used: filetime_ticks(kernel) + filetime_ticks(user),
+                    },
+                    bytes as u64,
+                )
+            })
         }
     }
 }
@@ -402,16 +407,33 @@ mod tests {
     #[test]
     fn a_reused_parent_pid_does_not_adopt_older_processes() {
         let pairs = [(10, 1), (20, 10), (30, 20), (40, 30), (50, 20)];
-        let started = |pid: u32| {
-            Some(match pid {
+        let sampled = std::cell::RefCell::new(Vec::new());
+        let sample = |pid: u32| {
+            sampled.borrow_mut().push(pid);
+            let started = match pid {
                 30 | 40 => 5,
                 10 => 100,
                 20 => 110,
                 50 => 120,
                 _ => return None,
-            })
+            };
+            Some((
+                CpuTime {
+                    pid,
+                    started,
+                    used: 0,
+                },
+                u64::from(pid),
+            ))
         };
-        assert_eq!(descendants(10, &pairs, started), vec![10, 20, 50]);
+        let usage = descendants(10, &pairs, sample);
+        assert_eq!(sampled.into_inner(), [10, 20, 30, 50]);
+        assert_eq!(usage.processes, 3);
+        assert_eq!(usage.bytes, 80);
+        assert_eq!(
+            usage.cpu.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [10, 20, 50]
+        );
     }
 
     #[test]
@@ -473,9 +495,17 @@ mod tests {
     #[test]
     fn processes_we_cannot_open_are_left_out() {
         let pairs = [(10, 1), (20, 10)];
-        assert_eq!(
-            descendants(10, &pairs, |pid| (pid == 10).then_some(100)),
-            vec![10]
-        );
+        let usage = descendants(10, &pairs, |pid| {
+            (pid == 10).then_some((
+                CpuTime {
+                    pid,
+                    started: 100,
+                    used: 0,
+                },
+                42,
+            ))
+        });
+        assert_eq!(usage.processes, 1);
+        assert_eq!(usage.bytes, 42);
     }
 }

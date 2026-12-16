@@ -110,6 +110,16 @@ pub struct MemoryState {
     pub browser_bytes: u64,
 }
 
+/// Comparing footprints can only change a decision when multiple
+/// background pages could be discarded. Include pages still in grace so
+/// Chromium can finish its first sample before the grace period expires.
+pub fn needs_task_sizes(tabs: &[TabSnapshot], now_ms: u64) -> bool {
+    tabs.iter()
+        .filter(|t| !t.active && t.residency != Residency::Discarded && !t.keep_loaded(now_ms))
+        .nth(1)
+        .is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Suspend(TabId),
@@ -249,6 +259,28 @@ mod tests {
     }
 
     #[test]
+    fn task_sampling_needs_two_discardable_background_pages() {
+        let mut tabs = [
+            tab(1, Live, true, 0),
+            tab(2, Live, true, 0),
+            tab(3, Suspended, false, 0),
+            tab(4, Discarded, false, 0),
+            TabSnapshot {
+                unsaved: true,
+                ..tab(5, Live, false, 0)
+            },
+            TabSnapshot {
+                sound_stopped_ms: Some(0),
+                ..tab(6, Live, false, 0)
+            },
+        ];
+        assert!(!needs_task_sizes(&tabs, 1000));
+        assert!(needs_task_sizes(&tabs, SOUND_GRACE_MS));
+        tabs[5].agent = true;
+        assert!(!needs_task_sizes(&tabs, SOUND_GRACE_MS));
+    }
+
+    #[test]
     fn background_tab_is_suspended_then_discarded() {
         let now = 100 * MIN;
         let tabs = [tab(1, Live, true, now), tab(2, Live, false, now - 10 * SEC)];
@@ -287,15 +319,19 @@ mod tests {
     }
 
     #[test]
-    fn default_settings_unload_after_five_minutes() {
+    fn default_settings_freeze_after_five_seconds_and_unload_after_two_minutes() {
         let now = 100 * MIN;
         let policy = Policy::from_config(&crate::config::Config::default());
         let tabs = [
             tab(1, Live, true, now),
-            tab(2, Suspended, false, now - 4 * MIN),
-            tab(3, Suspended, false, now - 5 * MIN),
+            tab(2, Suspended, false, now - MIN),
+            tab(3, Suspended, false, now - 2 * MIN),
+            tab(4, Live, false, now - 5 * SEC),
         ];
-        assert_eq!(plan(&tabs, now, None, &policy), vec![Action::Discard(3)]);
+        assert_eq!(
+            plan(&tabs, now, None, &policy),
+            vec![Action::Discard(3), Action::Suspend(4)]
+        );
     }
 
     #[test]

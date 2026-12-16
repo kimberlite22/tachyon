@@ -8,11 +8,18 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 use crate::url_input;
 
+// Decoded pixels are much larger than the on-disk PNGs. Tabs and visible
+// lists hold their own image references, so eviction never blanks an icon.
+const MAX_PIXELS: usize = 1024 * 1024;
+const MAX_HOSTS: usize = 512;
+
 pub struct FaviconCache {
     dir: PathBuf,
-    by_host: HashMap<String, Image>,
+    by_host: HashMap<String, (Image, u64)>,
+    pixels: usize,
+    clock: u64,
     /// Hosts we already tried and failed, so we don't retry decoding every frame.
-    missing: HashMap<String, ()>,
+    missing: HashSet<String>,
 }
 
 impl FaviconCache {
@@ -21,7 +28,9 @@ impl FaviconCache {
         Self {
             dir,
             by_host: HashMap::new(),
-            missing: HashMap::new(),
+            pixels: 0,
+            clock: 0,
+            missing: HashSet::new(),
         }
     }
 
@@ -38,10 +47,12 @@ impl FaviconCache {
     /// The icon for a URL's host, loading from disk on first use. `None` until one is known.
     pub fn get(&mut self, url: &str) -> Option<Image> {
         let host = url_input::host_of(url)?;
-        if let Some(img) = self.by_host.get(&host) {
+        self.clock += 1;
+        if let Some((img, last)) = self.by_host.get_mut(&host) {
+            *last = self.clock;
             return Some(img.clone());
         }
-        if self.missing.contains_key(&host) {
+        if self.missing.contains(&host) {
             return None;
         }
         match std::fs::read(self.file(&host))
@@ -49,13 +60,36 @@ impl FaviconCache {
             .and_then(|bytes| decode_png(&bytes))
         {
             Some(img) => {
-                self.by_host.insert(host, img.clone());
+                self.remember(host, img.clone());
                 Some(img)
             }
             None => {
-                self.missing.insert(host, ());
+                if self.missing.len() >= MAX_HOSTS {
+                    self.missing.clear();
+                }
+                self.missing.insert(host);
                 None
             }
+        }
+    }
+
+    fn remember(&mut self, host: String, image: Image) {
+        let pixels = |img: &Image| img.size().width as usize * img.size().height as usize;
+        self.clock += 1;
+        self.pixels += pixels(&image);
+        if let Some((old, _)) = self.by_host.insert(host, (image, self.clock)) {
+            self.pixels -= pixels(&old);
+        }
+        while self.pixels > MAX_PIXELS || self.by_host.len() > MAX_HOSTS {
+            let oldest = self
+                .by_host
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .expect("over-budget cache is nonempty")
+                .0
+                .clone();
+            let (old, _) = self.by_host.remove(&oldest).unwrap();
+            self.pixels -= pixels(&old);
         }
     }
 
@@ -65,7 +99,7 @@ impl FaviconCache {
         let img = decode_png(png_bytes)?;
         let _ = crate::paths::write_atomic(&self.file(&host), png_bytes);
         self.missing.remove(&host);
-        self.by_host.insert(host, img.clone());
+        self.remember(host, img.clone());
         Some(img)
     }
 
@@ -93,6 +127,10 @@ pub fn decode_png(bytes: &[u8]) -> Option<Image> {
     // output is always 8-bit RGB(A) or gray(+alpha).
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    let (w, h) = reader.info().size();
+    if w == 0 || h == 0 || w > 512 || h > 512 {
+        return None;
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
@@ -101,7 +139,11 @@ pub fn decode_png(bytes: &[u8]) -> Option<Image> {
     }
     let src = &buf[..info.buffer_size()];
     let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgba => src.to_vec(),
+        png::ColorType::Rgba => {
+            return Some(Image::from_rgba8(
+                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(src, w, h),
+            ))
+        }
         png::ColorType::Rgb => src
             .as_chunks::<3>()
             .0
@@ -138,6 +180,28 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         out
+    }
+
+    #[test]
+    fn large_icons_evict_by_last_use_and_reload_from_disk() {
+        let dir = crate::import::test_dir("bounded-icons");
+        let mut cache = FaviconCache::new(dir.clone());
+        let bytes = png(512);
+        for i in 0..4 {
+            cache
+                .store(&format!("https://{i}.example"), &bytes)
+                .unwrap();
+        }
+        cache.get("https://0.example").unwrap();
+        cache.store("https://4.example", &bytes).unwrap();
+        assert_eq!(cache.pixels, MAX_PIXELS);
+        assert!(cache.by_host.contains_key("0.example"));
+        assert!(!cache.by_host.contains_key("1.example"));
+        assert_eq!(cache.get("https://1.example").unwrap().size().width, 512);
+        cache.store("https://1.example", &png(16)).unwrap();
+        assert_eq!(cache.pixels, 3 * 512 * 512 + 16 * 16);
+        assert!(decode_png(&png(513)).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
