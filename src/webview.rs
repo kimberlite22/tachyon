@@ -227,6 +227,29 @@ const MAX_PUMP_DELAY: Duration = if cfg!(windows) {
 };
 static POSTED_PUMP: Mutex<Option<Instant>> = Mutex::new(None);
 
+// EXPERIMENT: wakeup counters, logged every 10 s.
+pub static WAKE_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+fn wake_count(i: usize) {
+    WAKE_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+}
+pub fn log_wake_counts() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    let now = Instant::now();
+    let since = last.get_or_insert(now);
+    let secs = now.duration_since(*since).as_secs_f64();
+    if secs < 10.0 {
+        return;
+    }
+    *since = now;
+    let c: Vec<f64> = WAKE_COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64 / secs).collect();
+    log!(
+        "wakes/s: pumps {:.1} (cef asked {:.1}, safety {:.1}); schedule 0ms {:.1}, <34ms {:.1}, <250ms {:.1}, later {:.1}; app events {:.1}",
+        c[0], c[1], c[0] - c[1], c[2], c[3], c[4], c[5], c[6]
+    );
+}
+
 fn queue_wake(pending: &mut Option<Instant>, deadline: Instant) -> bool {
     let first = pending.is_none();
     *pending = Some(pending.map_or(deadline, |prev| prev.min(deadline)));
@@ -234,6 +257,12 @@ fn queue_wake(pending: &mut Option<Instant>, deadline: Instant) -> bool {
 }
 
 fn schedule_pump(delay_ms: i64) {
+    wake_count(match delay_ms {
+        ..=0 => 2,
+        1..34 => 3,
+        34..250 => 4,
+        _ => 5,
+    });
     let delay = Duration::from_millis(delay_ms.max(0) as u64);
     if delay >= MAX_PUMP_DELAY {
         return; // The safety timer will run first.
@@ -282,10 +311,16 @@ fn arm_timer(deadline: Instant) {
 }
 
 fn pump_once() {
+    let asked = PUMP_DEADLINE.get().is_some() && PUMP_INTERVAL.get() == BUSY_PUMP_DELAY;
     PUMP_DEADLINE.set(None);
     if !ENGINE_INITIALIZED.get() {
         return;
     }
+    wake_count(0);
+    if asked {
+        wake_count(1);
+    }
+    log_wake_counts();
     PUMP_RUNNING.set(true);
     let interval = PUMP_INTERVAL.get();
     PUMP_INTERVAL.set((interval * 2).min(MAX_PUMP_DELAY));

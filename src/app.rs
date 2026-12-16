@@ -279,6 +279,7 @@ fn schedule(delay: Duration) {
 }
 
 fn process_queue() {
+    crate::webview::WAKE_COUNTS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     SCHEDULED.with(|s| s.set(false));
     while let Some(event) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
         let leftover = APP.with(move |cell| match cell.try_borrow_mut() {
