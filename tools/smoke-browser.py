@@ -278,6 +278,12 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
             by_id = {row["tab"]: row for row in listing["tabs"]}
             assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
             assert by_id[mine]["session"] == listing["session"], listing
+        brief = request("first", "read", tab=tab)
+        full = request("first", "read", tab=tab, verbose=True)
+        assert json.loads(brief[0]["text"]) == {"tab": tab}, brief
+        assert brief[1] == full[1] and json.loads(full[0]["text"])["title"] == "Page 0"
+        print("Read metadata bytes, compact and full", len(brief[0]["text"].encode()),
+              len(full[0]["text"].encode()), flush=True)
         request("first", "diagnostics", tab=tab, enabled=True)
         request("first", "evaluate", tab=tab, script="console.log('example-log');true")
         entries = json.loads(request("first", "diagnostics", tab=tab, enabled=False)[1]["text"])
