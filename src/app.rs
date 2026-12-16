@@ -2947,6 +2947,9 @@ impl App {
         }
         let id = tab.id;
         let Some(hwnd) = self.hwnd else { return };
+        // Don't give Chromium a playable URL until the speaker mute is confirmed.
+        // An empty initial URL creates the view without a provisional navigation.
+        let defer_load = tab.muted;
         let requested = tab.url.clone();
         if let Err(e) = self.roblox.check_account(tab.roblox_profile) {
             self.tabs[idx].loading = false;
@@ -2958,8 +2961,9 @@ impl App {
         self.tabs[idx].loading = true;
         let bounds = self.web_view_bounds();
         let blocklist = self.cfg.adblock.then(|| self.blocklist.clone());
+        let initial_url = if defer_load { "" } else { &self.tabs[idx].url };
         let started = webview::create_view(
-            &self.tabs[idx].url,
+            initial_url,
             hwnd,
             bounds,
             profile,
@@ -2968,7 +2972,7 @@ impl App {
             move |result| {
                 post(Event::ViewCreated {
                     tab: id,
-                    requested,
+                    requested: if defer_load { String::new() } else { requested },
                     result,
                 });
             },
@@ -3000,6 +3004,13 @@ impl App {
             return;
         };
         self.tabs[idx].creating = false;
+        let result = result.and_then(|view| {
+            let tab = &self.tabs[idx];
+            if tab.muted {
+                view.set_muted(true, tab.agent)?;
+            }
+            Ok(view)
+        });
         match result {
             Ok(view) => {
                 log!("tab {id}: page view created ({})", self.tabs[idx].site());
@@ -3018,13 +3029,10 @@ impl App {
                 if self.tabs[idx].agent || self.tabs[idx].work.busy() {
                     view.observe_dialogs();
                 }
-                if self.tabs[idx].muted {
-                    view.set_muted(true, self.tabs[idx].agent);
-                }
                 view.set_dark(self.cfg.dark_mode);
                 let tab = &mut self.tabs[idx];
-                // CEF loaded the requested URL directly. Navigate again only if
-                // the user changed destinations while the view was being created.
+                // Navigate muted tabs for the first time here. Other tabs only
+                // need this when the URL changed while creating the view.
                 if tab.url != requested {
                     view.navigate(&tab.url);
                 }
@@ -3039,6 +3047,7 @@ impl App {
             }
             Err(e) => {
                 log!("tab {id}: cannot create WebView: {e}");
+                self.tabs[idx].work.load_error = Some(e.clone());
                 self.tabs[idx].loading = false;
                 self.show_view_error(idx, &e);
             }
@@ -4582,11 +4591,21 @@ impl App {
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
-        tab.muted = !tab.muted;
-        if let Some(view) = &tab.view {
-            view.set_muted(tab.muted, tab.agent);
+        let muted = !tab.muted;
+        if let Err(message) = self.set_tab_muted(idx, muted) {
+            log!("Cannot change speaker mute: {message}");
+            self.set_status(&message);
         }
+    }
+
+    fn set_tab_muted(&mut self, idx: usize, muted: bool) -> Result<(), String> {
+        let tab = &mut self.tabs[idx];
+        if let Some(view) = &tab.view {
+            view.set_muted(muted, tab.agent)?;
+        }
+        tab.muted = muted;
         self.refresh_tabs();
+        Ok(())
     }
 
     fn bookmark_menu(&mut self, idx: usize) {

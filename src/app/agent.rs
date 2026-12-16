@@ -149,6 +149,7 @@ impl Activity {
             "action":self.action, "working":self.busy(),
             "opened_seconds_ago":self.started.map(|t| t.elapsed().as_secs()),
             "opener":tab.opener, "url":tab.url, "title":tab.title, "muted":tab.muted,
+            "speaker_muted":tab.view.as_ref().and_then(WebView::speaker_muted),
             "playing":tab.audible, "loaded":tab.view.is_some(), "loading":tab.loading || tab.creating,
             "dialog":tab.view.as_ref().and_then(WebView::dialog),
             "error":self.load_error, "generation":self.generation
@@ -307,11 +308,7 @@ impl App {
                 t.work.running = t.work.running.saturating_sub(1);
                 self.refresh_tabs();
             }
-            Op::Mute(muted) => {
-                if t.muted != muted {
-                    self.toggle_mute(idx);
-                }
-            }
+            Op::Mute(muted) => self.set_tab_muted(idx, muted)?,
             Op::Status => {}
             Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),
             Op::Events(enabled, clear) => {
@@ -321,11 +318,17 @@ impl App {
                 if method.starts_with("Input.") {
                     t.work.input = Some(Instant::now());
                 }
+                // Check the actual host immediately before inputs, navigation
+                // and scripts, even on a long-lived or re-created page.
+                let (muted, agent) = (t.muted, t.agent);
+                let view = self.mcp_live_view(idx)?;
+                if muted && view.speaker_muted() != Some(true) {
+                    view.set_muted(true, agent)?;
+                }
                 let tx = answer.clone();
-                self.mcp_live_view(idx)?
-                    .agent_cdp(&method, params, move |v| {
-                        let _ = tx.send(v);
-                    });
+                view.agent_cdp(&method, params, move |v| {
+                    let _ = tx.send(v);
+                });
                 return Ok(None);
             }
             _ => unreachable!(),

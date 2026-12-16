@@ -35,7 +35,9 @@ async ({start, seconds, selector, token}) => {
     return new Uint8Array(samples.buffer,0,length*2);
   }
   try {
-    ctx = new AudioContext({sampleRate:16000});
+    // Never open a speaker output for the capture graph. On pages without
+    // sink selection, terminate the graph at a private, unplayed stream.
+    ctx = new AudioContext({sampleRate:16000, sinkId:{type:'none'}});
     const source = ctx.createMediaStreamSource(stream);
     // ScriptProcessor also works for non-secure pages where worklets are unavailable.
     node = ctx.createScriptProcessor(1024,1,1);
@@ -45,7 +47,8 @@ async ({start, seconds, selector, token}) => {
         samples[length++] = Math.round(Math.max(-1,Math.min(1,input[i]))*32767);
       e.outputBuffer.getChannelData(0).fill(0);
     };
-    source.connect(node).connect(ctx.destination);
+    const sink = ctx.sinkId?.type === 'none' ? ctx.destination : ctx.createMediaStreamDestination();
+    source.connect(node).connect(sink);
     window[key] = {token,finish};
     timer = setTimeout(finish, (seconds+10)*1000);
     await ctx.resume();

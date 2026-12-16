@@ -1770,14 +1770,24 @@ impl WebView {
         ))
     }
 
-    pub fn set_muted(&self, muted: bool, agent: bool) {
-        if let Ok(mut tap) = self.cdp.borrow().audio.lock() {
-            // A normal mute on a personal tab must not attach a loopback.
-            tap.set_muted(muted && agent);
+    pub fn speaker_muted(&self) -> Option<bool> {
+        self.host().map(|host| host.is_audio_muted() != 0)
+    }
+
+    pub fn set_muted(&self, muted: bool, agent: bool) -> Result<(), String> {
+        let host = self.host().ok_or("Browser host unavailable")?;
+        host.set_audio_muted(i32::from(muted));
+        if (host.is_audio_muted() != 0) != muted {
+            return Err("Chromium did not confirm the speaker mute state".into());
         }
-        if let Some(host) = self.browser.host() {
-            host.set_audio_muted(i32::from(muted));
-        }
+        // A normal mute on a personal tab must not attach a loopback.
+        self.cdp
+            .borrow()
+            .audio
+            .lock()
+            .map_err(|_| "Audio capture unavailable")?
+            .set_muted(muted && agent);
+        Ok(())
     }
 
     /// Evaluates JavaScript in the page via in-process CDP and returns its JSON-encoded value.
