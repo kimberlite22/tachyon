@@ -151,6 +151,34 @@ fn request_summaries_do_not_include_headers_or_bodies() {
 }
 
 #[test]
+fn evaluation_keeps_exact_types_and_takeover_notice() {
+    for (value, kind) in [
+        (Value::Null, "null"),
+        (json!("null"), "string"),
+        (json!(false), "boolean"),
+        (json!(42), "number"),
+        (json!([1]), "array"),
+        (json!({"n":1}), "object"),
+    ] {
+        let answer = value.clone();
+        let dispatch: Dispatcher = Arc::new(move |c| {
+            let Call::Agent(cmd) = c else { panic!() };
+            match cmd.op {
+                Op::Cdp(_, _) => Ok(json!({"result":{"value":answer}})),
+                Op::Begin(_) | Op::End => Ok(json!({"tab":4,"important":true})),
+                _ => panic!(),
+            }
+        });
+        let args = json!({"session":"a","tab":4,"script":"example"});
+        let r = call("evaluate", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(r["structuredContent"]["type"], kind);
+        assert_eq!(r["structuredContent"].get("result"), Some(&value));
+        assert!(r["structuredContent"]["metadata"]["notice"].is_string());
+        assert_eq!(r["content"][1], text(value));
+    }
+}
+
+#[test]
 fn routine_reads_keep_ids_and_content_with_optional_full_details() {
     let dispatch: Dispatcher = Arc::new(|c| {
         let Call::Agent(cmd) = c else { panic!() };
@@ -175,6 +203,11 @@ fn routine_reads_keep_ids_and_content_with_optional_full_details() {
     let full = call("read", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(brief["content"][0]["text"], r#"{"tab":842788125}"#);
     assert_eq!(brief["content"][1], full["content"][1]);
+    assert!(brief.get("structuredContent").is_none());
+    args["structured"] = json!(true);
+    let named = call("read", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(named["structuredContent"]["result"]["text"], "sample");
+    assert_eq!(named["content"], full["content"]);
     assert!(full["content"][0]["text"]
         .as_str()
         .unwrap()
