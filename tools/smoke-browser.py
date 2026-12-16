@@ -489,6 +489,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                         print("The live tab rejoined the original window with its draft intact", flush=True)
                     call("close_tab", tab_id=ids[2])
                     wait_for("closing the moved tab", lambda: len(state()["tabs"]) == 3)
+                if sys.platform == "win32":
+                    check_windows_page_input(process.pid, pages, activate, call, wait_for, state)
         if sys.platform == "win32":
             subprocess.run(["pwsh", "-NoProfile", "-Command",
                             f"if (-not (Get-Process -Id {process.pid}).CloseMainWindow()) {{ exit 1 }}"],
@@ -513,6 +515,89 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
             for line in [line for line in lines if "mcp ListTabs" not in line][-70:]:
                 if not any(key in line.lower() for key in ["token", "cookie", "mcp/", "password", "config {"]):
                     print(line)
+
+
+def check_windows_page_input(pid, pages, activate, call, wait_for, state):
+    """Keys a page leaves alone, and the mouse's back and forward buttons, reach the browser."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    window = int(subprocess.check_output([
+        "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
+    ]))
+    assert window
+    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    def width(hwnd):
+        bounds = wintypes.RECT()
+        assert user.GetClientRect(hwnd, ctypes.byref(bounds))
+        return bounds.right
+
+    def page_widget():
+        """Chromium's window for the page on screen, which takes its keys and clicks."""
+        found = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def record(hwnd, _):
+            name = ctypes.create_unicode_buffer(64)
+            user.GetClassNameW(hwnd, name, 64)
+            if (name.value == "Chrome_WidgetWin_0" and user.IsWindowVisible(hwnd)
+                    and width(hwnd) > width(window) // 2):
+                found.append(hwnd)
+            return True
+
+        user.EnumChildWindows(wintypes.HWND(window), record, 0)
+        assert found, "No visible Chromium widget for the page"
+        return found[0]
+
+    def js(script):
+        try:
+            return call("execute_js", script=script)["text"]
+        except RuntimeError:
+            return None  # the page is between documents
+
+    def active_title():
+        return next(t["title"] for t in state()["tabs"] if t["active"])
+
+    def key(vk, scan):
+        widget = page_widget()
+        assert user.PostMessageW(widget, 0x0100, vk, 1 | scan << 16)  # WM_KEYDOWN
+        assert user.PostMessageW(widget, 0x0101, vk, 1 | scan << 16 | 3 << 30)  # WM_KEYUP
+
+    activate(0)
+    # A page that uses F5 itself keeps it, as in Chrome.
+    js("""window.keyMarker = 1; window.sawF5 = 0;
+          addEventListener('keydown', e => { if (e.key === 'F5') { window.sawF5++; e.preventDefault(); } })""")
+    key(0x74, 0x3F)  # F5
+    wait_for("the page to see F5", lambda: js("window.sawF5") == "1", 6)
+    time.sleep(1)
+    assert js("window.keyMarker") == "1", "The browser reloaded a page that kept F5"
+    print("A page kept its own F5", flush=True)
+    # A document that leaves F5 alone gets reloaded by it.
+    call("execute_js", script=f"location.href = {json.dumps(pages[1])}")
+    wait_for("the second page", lambda: active_title() == "Page 1")
+    wait_for("the second document", lambda: js("document.title") == "Page 1")
+    js("window.keyMarker = 2")
+    key(0x74, 0x3F)  # F5
+    wait_for("F5 to reload the page", lambda: js("typeof window.keyMarker") == "undefined", 10)
+    print("An F5 the page left alone reloaded it", flush=True)
+
+    # Mouse back and forward buttons: Chromium leaves them to Windows, which sends a browser
+    # command up to the browser window.
+    def x_button(which):
+        widget = page_widget()
+        at = 40 | 40 << 16
+        assert user.PostMessageW(widget, 0x020B, which << 16 | (0x20 if which == 1 else 0x40), at)
+        assert user.PostMessageW(widget, 0x020C, which << 16, at)
+
+    x_button(1)  # XBUTTON1: back
+    wait_for("the back button", lambda: active_title() == "Page 0", 10)
+    x_button(2)  # XBUTTON2: forward
+    wait_for("the forward button", lambda: active_title() == "Page 1", 10)
+    print("Mouse back and forward buttons navigated the page", flush=True)
 
 
 def check_profiles(executable, root):

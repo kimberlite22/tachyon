@@ -2033,6 +2033,11 @@ export component AppWindow inherits Window {
     // here would sink under the WebView) and answers through address-action().
     callback address-menu();
     callback navigate(string);
+    // Enter in the address bar with modifiers held: what was typed, then Ctrl, Shift and Alt.
+    callback navigate-with(string, bool, bool, bool);
+    // A key typed here (text, Ctrl, Shift, Alt, held down): true when it was a browser shortcut,
+    // which Rust then runs.
+    callback shortcut-key(string, bool, bool, bool, bool) -> bool;
     callback open-url(string);
     callback open-url-new-tab(string);
     // A suggestion for an open tab was picked: that tab's id.
@@ -2130,6 +2135,11 @@ export component AppWindow inherits Window {
         keys.focus();
     }
 
+    // Alt+F, Alt+E and F10: the ⋮ menu, as if its button were clicked.
+    public function open-main-menu() {
+        root.main-menu(more-button.absolute-position.x + more-button.width, more-button.absolute-position.y + more-button.height);
+    }
+
     function open-suggestion(s: SuggestionData) {
         if (s.kind == "tab") {
             root.switch-to-tab(s.tab-id);
@@ -2191,10 +2201,6 @@ export component AppWindow inherits Window {
                 root.close-accounts();
                 return accept;
             }
-            if (e.modifiers.control && e.modifiers.alt && (e.text == "r" || e.text == "R")) {
-                root.reload-theme();
-                return accept;
-            }
             if (address-input.has-focus && root.suggestions-open) {
                 if (e.text == Key.DownArrow) {
                     root.selected-suggestion = min(root.selected-suggestion + 1, root.suggestions.length - 1);
@@ -2204,112 +2210,40 @@ export component AppWindow inherits Window {
                     root.selected-suggestion = max(root.selected-suggestion - 1, -1);
                     return accept;
                 }
+                // Shift+Delete forgets the highlighted history suggestion, as in Chrome.
+                if (e.text == Key.Delete && e.modifiers.shift && root.selected-suggestion >= 0
+                    && root.selected-suggestion < root.suggestions.length
+                    && root.suggestions[root.selected-suggestion].kind == "history") {
+                    root.remove-history(root.suggestions[root.selected-suggestion].url);
+                    root.address-edited(root.address);
+                    return accept;
+                }
+            }
+            // Enter with Ctrl (www. and .com), Alt (new tab) or Shift (new window).
+            if (address-input.has-focus && e.text == Key.Return
+                && (e.modifiers.control || e.modifiers.alt || e.modifiers.shift)) {
+                if (root.suggestions-open && root.selected-suggestion >= 0 && root.selected-suggestion < root.suggestions.length) {
+                    if (root.suggestions[root.selected-suggestion].kind == "tab") {
+                        root.switch-to-tab(root.suggestions[root.selected-suggestion].tab-id);
+                    } else {
+                        root.navigate-with(root.suggestions[root.selected-suggestion].url, false, e.modifiers.shift, e.modifiers.alt);
+                    }
+                } else {
+                    root.navigate-with(address-input.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt);
+                }
+                return accept;
             }
             if (e.text == Key.Escape && (root.suggestions-open || address-input.has-focus)) {
                 root.close-suggestions();
                 return accept;
             }
-            if (e.modifiers.control && e.modifiers.shift && (e.text == "i" || e.text == "I")) {
-                root.toggle-devtools();
-                return accept;
-            }
-            if (e.modifiers.control && !e.modifiers.alt) {
-                if (e.modifiers.shift) {
-                    if (e.text == "t" || e.text == "T") {
-                        root.command("reopen-tab");
-                        return accept;
-                    }
-                    if (e.text == "n" || e.text == "N") {
-                        root.command("new-private-tab");
-                        return accept;
-                    }
-                    if (e.text == "o" || e.text == "O") {
-                        root.command("bookmarks");
-                        return accept;
-                    }
-                    if (e.text == Key.Tab || e.text == Key.Backtab) {
-                        root.command("prev-tab");
-                        return accept;
-                    }
-                    return reject;
-                }
-                if (e.text == "t" || e.text == "T" || e.text == "n" || e.text == "N") {
-                    root.command("new-tab");
-                    return accept;
-                }
-                if (e.text == "w" || e.text == "W" || e.text == Key.F4) {
-                    root.command("close-tab");
-                    return accept;
-                }
-                if (e.text == "l" || e.text == "L") {
-                    root.focus-address();
-                    return accept;
-                }
-                if (e.text == "d" || e.text == "D") {
-                    root.command("bookmark");
-                    return accept;
-                }
-                if (e.text == "h" || e.text == "H") {
-                    root.command("history");
-                    return accept;
-                }
-                if (e.text == "j" || e.text == "J") {
-                    root.command("downloads");
-                    return accept;
-                }
-                if (e.text == "r" || e.text == "R") {
-                    root.command("reload");
-                    return accept;
-                }
-                if (e.text == Key.Tab || e.text == Key.PageDown) {
-                    root.command("next-tab");
-                    return accept;
-                }
-                if (e.text == Key.PageUp) {
-                    root.command("prev-tab");
-                    return accept;
-                }
-                if (e.text == "9") {
-                    root.command("last-tab");
-                    return accept;
-                }
-                if (e.text == "1" || e.text == "2" || e.text == "3" || e.text == "4" || e.text == "5" || e.text == "6" || e.text == "7" || e.text == "8") {
-                    root.command("tab-" + e.text);
-                    return accept;
-                }
-            }
-            if (e.modifiers.alt && !e.modifiers.control) {
-                if (e.text == "d" || e.text == "D") {
-                    root.focus-address();
-                    return accept;
-                }
-                if (e.text == Key.LeftArrow) {
-                    root.go-back();
-                    return accept;
-                }
-                if (e.text == Key.RightArrow) {
-                    root.go-forward();
-                    return accept;
-                }
-            }
-            if (e.text == Key.F6) {
-                root.focus-address();
-                return accept;
-            }
-            if (e.text == Key.F5) {
-                root.command("reload");
-                return accept;
-            }
-            if (e.text == Key.F12) {
-                root.toggle-devtools();
-                return accept;
-            }
-            if (e.text == Key.F11) {
-                root.command("fullscreen");
-                return accept;
-            }
             if (e.text == Key.Escape && root.fullscreen) {
                 root.command("exit-fullscreen");
+                return accept;
+            }
+            // Every other browser shortcut, from the same table (shortcuts.rs) as keys typed in
+            // a web page.
+            if (root.shortcut-key(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, e.repeat)) {
                 return accept;
             }
             reject
@@ -2672,7 +2606,7 @@ export component AppWindow inherits Window {
 
                     VerticalLayout {
                         alignment: center;
-                        IconButton {
+                        more-button := IconButton {
                             icon: Icons.more;
                             solid: true;
                             // Stays lit while its menu is open, as Chrome's does.

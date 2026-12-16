@@ -147,7 +147,7 @@ mod imp {
         GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
         LR_SHARED, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE,
+        SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_APPCOMMAND,
         WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
         WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY,
         WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
@@ -682,6 +682,20 @@ mod imp {
                     }
                 }
             },
+            // The mouse's back and forward buttons, and a keyboard's browser keys. A page passes
+            // the button up unhandled, so Windows turns it into this command and hands it from
+            // the page's window up to ours. Handled, it must say so: unhandled, Windows would pass
+            // it on and the page could go back twice.
+            WM_APPCOMMAND => {
+                let command = ((lparam.0 as usize >> 16) & 0x0FFF) as u32;
+                if let Some(shortcut) = crate::shortcuts::from_app_command(command) {
+                    crate::app::post(crate::app::Event::WindowShortcut(
+                        NativeWindow::from_hwnd(hwnd),
+                        shortcut,
+                    ));
+                    return LRESULT(1);
+                }
+            }
             // A lone Alt (or F10) puts the window into the menu bar's keyboard mode. With no menu bar
             // nothing shows, and the next click only ends the mode: a tab could not be clicked or
             // dragged. Chrome never enters it. Alt+Space (lparam ' ') still opens the system menu.
