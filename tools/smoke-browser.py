@@ -226,6 +226,13 @@ def check_canvas(call, state, wait_for, pid):
         call("click", tab=tab, session="display", selector=selector, snapshot=False)
 
     assert js("document.querySelector('iframe').contentDocument === null") == "true"
+    other = json.loads(call("canvas", session="other", title="Separate task",
+                            html="<span id='count'>0</span>")["text"])["tab"]
+    assert other != tab
+    update = json.loads(call("canvas", session="other", tab=other, patch={"count": "1"})["text"])
+    assert update["revision"] == 2 and canvas(tab=tab)["revision"] == 1
+    assert next(t["tab_id"] for t in state()["tabs"] if t["active"]) == tab
+    call("close_tab", tab_id=other)
     assert canvas(tab=tab, patch={"count": "48"})["revision"] == 2
     click("#pause")
     queued = canvas(tab=tab, patch={"count": "49"}, title="Windows checks")
@@ -278,6 +285,10 @@ def check_canvas(call, state, wait_for, pid):
         assert 'sandbox="allow-scripts"' in exported and "allow-same-origin" not in exported
         assert "still here" in exported and "Content-Security-Policy" in exported
         print("Canvas HTML saved with latest patch and sandbox", flush=True)
+    call("navigate", tab_id=tab, url="data:text/html,Other%20page")
+    wait_for("regular page after Canvas", lambda: js("document.body.innerText") == "Other page")
+    listing = json.loads(call("tabs", session="display")["text"])
+    assert not next(t for t in listing["tabs"] if t["tab"] == tab).get("canvas")
     call("activate_tab", tab_id=original)
     call("close_tab", tab_id=tab)
     print("Canvas background open, routing, pause, feedback and reload passed", flush=True)
@@ -643,6 +654,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
                 check_canvas(call, state, wait_for, process.pid)
+                activate(1)  # Two protected canvases can evict an idle page at the two-view limit.
                 # A script setting input.value is not a trusted edit. Send real input
                 # through the renderer and make this tab the oldest of three.
                 call("execute_js", script="document.querySelector('input').focus(); document.addEventListener('input', e => window.inputTrusted=e.isTrusted)")

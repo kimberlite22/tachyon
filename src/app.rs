@@ -2991,6 +2991,14 @@ impl App {
     fn load(&mut self, idx: usize, url: String) {
         let page = page_of(&url);
         let tab = &mut self.tabs[idx];
+        if tab.work.canvas {
+            if url == mcp::agent::canvas::URL {
+                self.reload_tab(idx, false);
+                return;
+            }
+            // The address bar updates tab.url before SourceChanged arrives.
+            tab.work.canvas = false;
+        }
         // An internal page's title is not the web page's, which brings its own once it loads.
         if page_of(&tab.url) != Page::Web {
             tab.title.clear();
