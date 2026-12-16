@@ -404,9 +404,14 @@ function mount(url, toolbar, colors, content, token) {
     } else render();
   };
 
-  save.onclick = () => {
+  save.onclick = async () => {
+    const current=shown;
+    try {
+      await inspect();
+      if (shown!==current) throw Error('Canvas changed while saving. Try again.');
+    } catch (e) {problem=e.message;render();return}
     const copy = frame.cloneNode(false);
-    copy.srcdoc = source(shown, false);
+    copy.srcdoc = source({...current,controls:health?.controls}, false);
     const link = document.createElement('a');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     link.download = (shown.title.replace(/[^\p{L}\d _-]/gu, '').trim() || 'Tachyon Canvas') + ' ' + stamp + '.html';

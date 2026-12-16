@@ -51,8 +51,10 @@ function content(replay, live, saved) {
     const images = [...document.images];
     const broken = images.filter(i=>i.complete && !i.naturalWidth);
     const pending = images.filter(i=>!i.complete).length;
-    const rendered = images.filter(i=>i.naturalWidth && i.getClientRects().length &&
-      i.checkVisibility({opacityProperty:true,visibilityProperty:true})).length;
+    const visible=n=>n.getClientRects().length &&
+      n.checkVisibility({opacityProperty:true,visibilityProperty:true});
+    const rendered = images.filter(i=>i.naturalWidth && visible(i)).length;
+    const surfaces=[...document.querySelectorAll('canvas,svg')];
     const root = document.documentElement;
     const state = {};
     for (const n of [...document.querySelectorAll('[data-canvas-state]')].slice(0,32)) {
@@ -63,7 +65,7 @@ function content(replay, live, saved) {
     }
     return {ready:!pending && !broken.length && !errors.length,errors,
       layout:{width:root.scrollWidth,height:root.scrollHeight,elements:document.getElementsByTagName('*').length,
-        surfaces:document.querySelectorAll('canvas,svg').length},
+        surfaces:surfaces.length,renderedSurfaces:surfaces.filter(visible).length},
       images:{total:images.length,rendered,pending,failed:broken.length,
         failures:broken.slice(0,6).map(i=>label(i)||'Image '+(images.indexOf(i)+1))},
       controls,controlCount:all.length,state};
@@ -92,8 +94,14 @@ function content(replay, live, saved) {
   // both a screenshot and a hit test. Never keep a message pending forever.
   async function painted() {
     const loading = [...document.images].filter(img=>img.loading!=='lazy' || img.complete);
-    await Promise.race([Promise.allSettled([document.fonts.ready,...loading.map(i=>i.decode())]),
-      new Promise(resolve=>setTimeout(resolve,2000))]);
+    const decoded=loading.map(i=>i.decode().catch(()=>{
+      if (i.currentSrc && i.naturalWidth && errors.length<6) errors.push('Could not decode '+(label(i)||'image'));
+    }));
+    let deadline;
+    try {
+      await Promise.race([Promise.allSettled([document.fonts.ready,...decoded]),
+        new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error('Timed out waiting for fonts or images')),2500)})]);
+    } finally {clearTimeout(deadline)}
     if (document.hidden) return;
     await new Promise(resolve=>{
       const done = () => {clearTimeout(timer);removeEventListener('visibilitychange',done);resolve()};

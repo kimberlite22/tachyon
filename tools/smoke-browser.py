@@ -391,11 +391,17 @@ def check_canvas(call, state, wait_for, pid):
     top = float(js("document.querySelector('main').getBoundingClientRect().top"))
     width, height = state_after["viewport"]
     click("#pick")
+    # Give the compositor a frame to hand input from the embedded document
+    # to the drawing layer before dispatching the very first pointer event.
+    assert js("document.querySelector('#pick').getAttribute('aria-pressed')") == "true"
+    js("requestAnimationFrame(()=>requestAnimationFrame(()=>window.selectionPainted=true));true")
+    wait_for("the selection overlay to paint",lambda: js("window.selectionPainted === true") == "true",4)
+    assert js(f"document.elementFromPoint({width*.6},{top+height*.25}).id") == "ink"
     mouse("mousePressed", 60, 25)
     mouse("mouseMoved", 88, 48)
     mouse("mouseReleased", 88, 48)
     picked = canvas(tab=tab, after=1, wait_ms=2500)
-    assert picked["selection"]["target"]["id"] == "Moonlight", picked
+    assert picked.get("selection", {}).get("target", {}).get("id") == "Moonlight", picked
     assert picked["selection"]["revision"] == 1 and picked["selection"]["region"]["width"] > 10
     assert js("document.querySelector('#focus rect') !== null") == "true"
     blocks = call("canvas",session="display",tab=tab,crop=True,all_blocks=True)
