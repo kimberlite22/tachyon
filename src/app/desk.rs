@@ -50,12 +50,32 @@ fn receive(mut pipe: impl Read) -> Update {
     Ok((reply, pixels))
 }
 
+pub(super) fn slot(url: &str) -> Option<i32> {
+    match url {
+        "tachyon://desk" => Some(1),
+        "tachyon://desk/2" => Some(2),
+        "tachyon://desk/3" => Some(3),
+        "tachyon://desk/4" => Some(4),
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
-fn endpoint() -> Result<String, String> {
+fn endpoint(number: i32) -> Result<String, String> {
     let root = std::env::var_os("ProgramFiles").ok_or("Windows program folder unavailable")?;
-    let pair = std::path::PathBuf::from(root).join(r"TachyonDesk\pair.json");
+    let filename = if number == 1 {
+        "pair.json".into()
+    } else {
+        format!("pair{number}.json")
+    };
+    let pair = std::path::PathBuf::from(root)
+        .join("TachyonDesk")
+        .join(filename);
     let file = std::fs::read(pair).map_err(|_| "Set up the Windows desktop companion first.")?;
     let pair: serde_json::Value = serde_json::from_slice(&file).map_err(|e| e.to_string())?;
+    if pair["slot"].as_i64().unwrap_or(1) != i64::from(number) {
+        return Err("The desktop number doesn't match its pairing.".into());
+    }
     let key = pair["pipe"]
         .as_str()
         .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -77,7 +97,7 @@ fn call(pipe_name: &str, request: &str) -> Update {
 }
 
 #[cfg(not(windows))]
-fn endpoint() -> Result<String, String> {
+fn endpoint(_: i32) -> Result<String, String> {
     Err("Desktop control requires Windows.".into())
 }
 
@@ -100,9 +120,40 @@ fn display_name(name: &str) -> String {
     }
 }
 
-pub(super) fn saved_name() -> String {
-    let file = super::Paths::detect().root.join("desk-name.txt");
-    display_name(&std::fs::read_to_string(file).unwrap_or_default())
+fn name_file(number: i32) -> std::path::PathBuf {
+    let root = super::Paths::detect().root;
+    if number == 1 {
+        root.join("desk-name.txt")
+    } else {
+        root.join(format!("desk-name-{number}.txt"))
+    }
+}
+
+fn label(number: i32, name: &str) -> String {
+    if number != 1 && name.trim().is_empty() {
+        format!("Tachyon Desk {number}")
+    } else {
+        display_name(name)
+    }
+}
+
+thread_local! {
+    static NAMES: std::cell::RefCell<std::collections::BTreeMap<i32, slint::SharedString>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+pub(super) fn saved_name(number: i32) -> slint::SharedString {
+    NAMES.with_borrow_mut(|names| {
+        names
+            .entry(number)
+            .or_insert_with(|| {
+                label(
+                    number,
+                    &std::fs::read_to_string(name_file(number)).unwrap_or_default(),
+                )
+                .into()
+            })
+            .clone()
+    })
 }
 
 pub(super) fn hide(ui: &AppWindow) {
@@ -128,7 +179,7 @@ fn cadence(still: u32) -> Duration {
     Duration::from_millis(125u64 << (still / 4).min(3))
 }
 
-fn stream(ui: slint::Weak<AppWindow>) -> Viewer {
+fn stream(ui: slint::Weak<AppWindow>, number: i32) -> Viewer {
     let (commands, rx) = mpsc::sync_channel::<String>(48);
     let viewer = Viewer {
         commands,
@@ -136,7 +187,7 @@ fn stream(ui: slint::Weak<AppWindow>) -> Viewer {
     };
     let closed = viewer.closed.clone();
     std::thread::spawn(move || {
-        let pipe = endpoint();
+        let pipe = endpoint(number);
         let mut stamp = None::<String>;
         let mut last: Option<(String, String)> = None;
         let mut still = 0u32;
@@ -208,7 +259,10 @@ fn stream(ui: slint::Weak<AppWindow>) -> Viewer {
             }
             if ui
                 .upgrade_in_event_loop(move |ui| {
-                    if cancelled.load(Ordering::Acquire) || ui.get_page() != Page::Desk {
+                    if cancelled.load(Ordering::Acquire)
+                        || ui.get_page() != Page::Desk
+                        || ui.get_desk_slot() != number
+                    {
                         return;
                     }
                     if failed {
@@ -255,17 +309,21 @@ pub(super) fn connect(ui: &AppWindow) {
         let Some(ui) = weak.upgrade() else { return };
         match verb.as_str() {
             "rename" => {
-                let label = display_name(&key);
-                let file = super::Paths::detect().root.join("desk-name.txt");
+                let number = ui.get_desk_slot();
+                let label = label(number, &key);
+                let file = name_file(number);
                 if let Err(e) = std::fs::write(file, &label) {
                     ui.set_desk_error(format!("Could not rename the desktop. {e}").into());
+                    ui.set_desk_name(saved_name(number));
+                    return;
                 }
+                NAMES.with_borrow_mut(|names| names.insert(number, label.as_str().into()));
                 ui.set_desk_name(label.into());
             }
             "view" => {
                 viewer
                     .borrow_mut()
-                    .get_or_insert_with(|| stream(weak.clone()));
+                    .get_or_insert_with(|| stream(weak.clone(), ui.get_desk_slot()));
             }
             "leave" => {
                 viewer.borrow_mut().take();
@@ -288,6 +346,17 @@ pub(super) fn connect(ui: &AppWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numbered_desks_have_distinct_local_routes_and_names() {
+        assert_eq!(slot("tachyon://desk"), Some(1));
+        assert_eq!(slot("tachyon://desk/2"), Some(2));
+        assert_eq!(slot("tachyon://desk/5"), None);
+        assert_eq!(slot("tachyon://desk/../2"), None);
+        assert_eq!(slot("https://desk/2"), None);
+        assert_eq!(label(2, ""), "Tachyon Desk 2");
+        assert_eq!(label(2, "Studio"), "Studio");
+    }
+
     #[test]
     fn only_a_changing_picture_needs_full_cadence() {
         assert_eq!(cadence(0).as_millis(), 125);
