@@ -214,7 +214,7 @@ impl App {
         let target = target.id;
         // Move the live page before destroying its previous parent window.
         if let Some(view) = &held.view {
-            view.set_visible(false);
+            view.set_visibility(PageVisibility::Covered);
             if let Err(e) = view.set_parent(hwnd) {
                 log!("cannot drop tab {tab} into window {target}: {e}");
                 self.layout_views();

@@ -24,8 +24,7 @@ pub struct Config {
     /// Unload (discard) background tabs that sit unused for `unload_after_mins`. They keep their
     /// place in the tab strip and reload when opened.
     pub unload_idle_tabs: bool,
-    /// Minutes a background tab may sit unused before it is unloaded. Replaces the old
-    /// `discard_after_mins` (20 by default), so existing configs move to the new 5 minutes.
+    /// Minutes a background tab may sit unused before it is unloaded.
     pub unload_after_mins: u64,
     /// When the whole browser uses more than this, the largest background tab is discarded.
     pub memory_budget_mb: u64,
@@ -91,9 +90,9 @@ impl Default for Config {
         Self {
             search_url: "https://www.google.com/search?q={}".into(),
             max_live_tabs: 3,
-            suspend_after_secs: 15,
+            suspend_after_secs: 5,
             unload_idle_tabs: true,
-            unload_after_mins: 5,
+            unload_after_mins: 2,
             memory_budget_mb: 600,
             discard_grace_mins: 1,
             adblock: true,

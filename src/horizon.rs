@@ -4,10 +4,10 @@
 #[cfg(windows)]
 use slint::wgpu_30::wgpu;
 use slint::{Color, Image, Rgb8Pixel, SharedPixelBuffer};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f32::consts::{PI, TAU};
-#[cfg(windows)]
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod gpu;
@@ -26,15 +26,45 @@ type Pixels = SharedPixelBuffer<Rgb8Pixel>;
 /// but give each window its own frame so two visible tabs can animate independently.
 #[derive(Default)]
 pub struct Horizon {
+    software: Rc<Cache<Scene>>,
     #[cfg(windows)]
     gpu: Option<Rc<SharedGpu>>,
+}
+
+// Keep rapid tab switches warm, but don't keep several MiB per window for
+// the rest of the session after opening a single new tab.
+struct Cache<T> {
+    last_frame: Cell<Instant>,
+    value: RefCell<Option<T>>,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self {
+            last_frame: Cell::new(Instant::now()),
+            value: RefCell::default(),
+        }
+    }
+}
+
+impl<T> Cache<T> {
+    fn frame(&self) -> std::cell::RefMut<'_, Option<T>> {
+        self.last_frame.set(Instant::now());
+        self.value.borrow_mut()
+    }
+
+    fn trim(&self, now: Instant) {
+        if now.duration_since(self.last_frame.get()) >= Duration::from_secs(8) {
+            self.value.take();
+        }
+    }
 }
 
 #[cfg(windows)]
 struct SharedGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    renderer: RefCell<Option<gpu::Renderer>>,
+    renderer: Cache<gpu::Renderer>,
 }
 
 impl Horizon {
@@ -44,8 +74,18 @@ impl Horizon {
             gpu: Some(Rc::new(SharedGpu {
                 device,
                 queue,
-                renderer: RefCell::default(),
+                renderer: Cache::default(),
             })),
+            ..Self::default()
+        }
+    }
+
+    pub fn trim_idle(&self) {
+        let now = Instant::now();
+        self.software.trim(now);
+        #[cfg(windows)]
+        if let Some(gpu) = &self.gpu {
+            gpu.renderer.trim(now);
         }
     }
 
@@ -58,7 +98,7 @@ impl Horizon {
             ui.on_release_home_frame(move || *previous.borrow_mut() = None);
             ui.on_home_frame(move |ms, page, view| {
                 // Leave the shader and artwork unallocated until a new tab actually needs them.
-                let mut renderer = gpu.renderer.borrow_mut();
+                let mut renderer = gpu.renderer.frame();
                 let renderer = renderer.get_or_insert_with(|| {
                     gpu::Renderer::new(gpu.device.clone(), gpu.queue.clone())
                 });
@@ -66,9 +106,9 @@ impl Horizon {
             });
             return;
         }
-        let software = RefCell::new(None::<Scene>);
+        let software = self.software.clone();
         ui.on_home_frame(move |ms, page, _| {
-            let mut scene = software.borrow_mut();
+            let mut scene = software.frame();
             if scene.as_ref().is_some_and(|s| s.page != page) {
                 *scene = None;
             }
@@ -77,11 +117,22 @@ impl Horizon {
     }
 }
 
+#[test]
+fn idle_frames_are_released_without_evicting_a_busy_window() {
+    let cache = Cache::default();
+    *cache.frame() = Some(42);
+    let last = cache.last_frame.get();
+    cache.trim(last + Duration::from_secs(7));
+    assert_eq!(*cache.value.borrow(), Some(42));
+    cache.trim(last + Duration::from_secs(8));
+    assert!(cache.value.borrow().is_none());
+}
+
 struct Scene {
     page: Color,
     light: bool,
     backdrop: Pixels,
-    mark: Vec<Rgb8Pixel>,
+    sky_center: Vec<Rgb8Pixel>,
     ignition: Vec<u16>,
 }
 
@@ -172,7 +223,7 @@ impl Scene {
     // Precompose the background, dust and mark once per theme. Keeping the
     // image opaque avoids blending a large translucent layer on every repaint.
     fn new(page: Color) -> Self {
-        let (backdrop, light) = Self::sky(page);
+        let (mut backdrop, light) = Self::sky(page);
         let pixels = crate::favicon::decode_png(include_bytes!("../assets/icon-512.png"))
             .and_then(|image| image.to_rgba8_premultiplied())
             .expect("bundled Horizon PNG");
@@ -180,16 +231,21 @@ impl Scene {
             (pixels.width(), pixels.height()),
             (SIZE as u32, SIZE as u32)
         );
-        let mark = pixels
+        // Store the finished mark directly in the backdrop. Only the
+        // opening needs the original sky underneath it.
+        let frame = backdrop.make_mut_slice();
+        let sky_center = pixels
             .as_slice()
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let bg = backdrop.as_slice()[i / SIZE * WIDTH + (WIDTH - SIZE) / 2 + i % SIZE];
+                let center = &mut frame[i / SIZE * WIDTH + (WIDTH - SIZE) / 2 + i % SIZE];
+                let bg = *center;
                 let over = |v: u8, b: u8| {
                     v.saturating_add(((255 - u16::from(p.a)) * u16::from(b) / 255) as u8)
                 };
-                Rgb8Pixel::new(over(p.r, bg.r), over(p.g, bg.g), over(p.b, bg.b))
+                *center = Rgb8Pixel::new(over(p.r, bg.r), over(p.g, bg.g), over(p.b, bg.b));
+                bg
             })
             .collect();
         let ignition = Self::ignition().collect();
@@ -197,7 +253,7 @@ impl Scene {
             page,
             light,
             backdrop,
-            mark,
+            sky_center,
             ignition,
         }
     }
@@ -205,20 +261,26 @@ impl Scene {
     fn draw(&self, ms: i32) -> Image {
         let mut pixels = self.backdrop.clone();
         let out = pixels.make_mut_slice();
+        if ms < 1200 {
+            self.reveal(out, ms);
+        }
+        let mut sky = Sky {
+            out,
+            light: self.light,
+        };
+        sky.animate(ms);
+        Image::from_rgb8(pixels)
+    }
+
+    fn reveal(&self, out: &mut [Rgb8Pixel], ms: i32) {
         let shadow = ramp(ms as f32, 90., 320.);
         let radius = 48. * (1. - (1. - shadow).powi(3));
-        for (y, row) in self.mark.as_chunks::<SIZE>().0.iter().enumerate() {
+        for (y, row) in self.sky_center.as_chunks::<SIZE>().0.iter().enumerate() {
             let offset = y * WIDTH + (WIDTH - SIZE) / 2;
             let dest = &mut out[offset..offset + SIZE];
-            if ms >= 1200 {
-                dest.copy_from_slice(row);
-                continue;
-            }
-            for (x, (p, src)) in dest.iter_mut().zip(row).enumerate() {
+            for (x, (p, bg)) in dest.iter_mut().zip(row).enumerate() {
                 let age = ms - i32::from(self.ignition[y * SIZE + x]);
-                if age >= 128 {
-                    *p = *src;
-                } else {
+                if age < 128 {
                     let dx = (x as f32 - 255.5) * 0.5;
                     let dy = (y as f32 - CY) * 0.5;
                     let core = shadow * ramp(radius * radius - dx * dx - dy * dy, 0., 215.);
@@ -227,19 +289,13 @@ impl Scene {
                         ((bg as f32 * (1. - core) + base * core) * (1. - f) + v as f32 * f) as u8
                     };
                     *p = Rgb8Pixel::new(
-                        fade(p.r, 2., src.r),
-                        fade(p.g, 4., src.g),
-                        fade(p.b, 12., src.b),
+                        fade(bg.r, 2., p.r),
+                        fade(bg.g, 4., p.g),
+                        fade(bg.b, 12., p.b),
                     );
                 }
             }
         }
-        let mut sky = Sky {
-            out,
-            light: self.light,
-        };
-        sky.animate(ms);
-        Image::from_rgb8(pixels)
     }
 }
 

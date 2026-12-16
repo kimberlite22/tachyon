@@ -38,7 +38,7 @@ use crate::webview::{
     self, CefEnvironment, DownloadState, EngineEvent, ExtensionChange, ExtensionInfo,
     NewWindowRequest, WebView,
 };
-use crate::win::{self, Bounds, NativeWindow};
+use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use crate::{crx, devtools, mcp, update};
 
 slint::include_modules!();
@@ -971,6 +971,8 @@ struct App {
     address_edited: bool,
     history_query: String,
     usage: memory::Usage,
+    /// Keep per-page measurements warm briefly for agents polling list_tabs.
+    sample_tasks_until_ms: u64,
     started: Instant,
     last_save_ms: u64,
     session_dirty: bool,
@@ -1118,6 +1120,7 @@ impl App {
             address_edited: false,
             history_query: String::new(),
             usage: memory::Usage::default(),
+            sample_tasks_until_ms: 0,
             started: Instant::now(),
             last_save_ms: 0,
             session_dirty: false,
@@ -1292,7 +1295,11 @@ impl App {
             Event::Engine(tab, e) => self.handle_engine(tab, e),
             Event::RobloxName(tab, name) => self.remember_roblox_name(tab, name),
             Event::InitNative | Event::WindowNative(_) => self.on_window_native(),
-            Event::WindowActivated(_) => self.focused = self.win,
+            Event::WindowActivated(_) => {
+                self.focused = self.win;
+                #[cfg(windows)]
+                self.ui.set_home_paused(false);
+            }
             Event::DropTab(_, tab, target, at) => self.drop_tab(tab, target, at),
             Event::EnvironmentReady(result) => self.on_environment(result),
             Event::ViewCreated {
@@ -1323,7 +1330,13 @@ impl App {
             Event::Download { id, state, path } => self.on_download(id, state, path),
             Event::Update(step) => self.on_update(step),
             Event::RepaintAll(_) => self.ui.set_repaint(!self.ui.get_repaint()),
-            Event::HomePaused(_, paused) => self.ui.set_home_paused(paused),
+            Event::HomePaused(_, paused) => {
+                self.ui.set_home_paused(paused);
+                // On Windows this is WM_SIZE, so the CEF child can stop
+                // painting immediately and reappear as soon as we restore.
+                #[cfg(windows)]
+                self.set_minimized(paused);
+            }
             Event::Tick => self.tick(),
         }
     }
@@ -1580,7 +1593,7 @@ impl App {
     fn detach_tab(&mut self, idx: usize) -> Tab {
         let tab = self.tabs.remove(idx);
         if let Some(view) = &tab.view {
-            view.set_visible(false);
+            view.set_visibility(PageVisibility::Covered);
         }
         self.session_dirty = true;
         if !self.tabs.is_empty() {
@@ -2400,6 +2413,14 @@ impl App {
         }
         // An internal page loads its data as it comes on screen, when its fields start out empty.
         if page != self.ui.get_page() {
+            if self.ui.get_page() == Page::History
+                && !self
+                    .parked
+                    .iter()
+                    .any(|slot| slot.ui.get_page() == Page::History)
+            {
+                self.models.history.set_vec(Vec::new());
+            }
             if self.ui.get_page() == Page::Passwords {
                 self.forget_passwords();
             }
@@ -2667,6 +2688,13 @@ impl App {
     /// suggestion list needs that space), hides the others, and positions the DevTools view.
     fn layout_views(&mut self) {
         let show = self.web_shown();
+        let visibility = if show {
+            PageVisibility::Shown
+        } else if self.minimized {
+            PageVisibility::Background
+        } else {
+            PageVisibility::Covered
+        };
         let bounds = self.web_view_bounds();
         let mut active_host = None;
         for (i, tab) in self.tabs.iter().enumerate() {
@@ -2677,11 +2705,17 @@ impl App {
                     tab.id,
                     (bounds.left, bounds.top, bounds.right, bounds.bottom)
                 );
-                view.set_bounds(bounds);
-                view.set_visible(show);
+                if !self.minimized {
+                    view.set_bounds(bounds);
+                }
+                view.set_visibility(visibility);
                 active_host = view.host();
             } else {
-                view.set_visible(false);
+                view.set_visibility(if tab.agent {
+                    PageVisibility::Covered
+                } else {
+                    PageVisibility::Background
+                });
             }
         }
         if let Some(hwnd) = self.hwnd {
@@ -2689,8 +2723,10 @@ impl App {
         }
 
         if let Some(view) = &self.devtools_view {
-            view.set_bounds(self.devtools_bounds());
-            view.set_visible(show);
+            if !self.minimized {
+                view.set_bounds(self.devtools_bounds());
+            }
+            view.set_visibility(visibility);
         }
     }
 
@@ -2785,7 +2821,7 @@ impl App {
                 tab.site(),
                 tab.sound(now)
             );
-            view.set_visible(false);
+            view.set_visibility(PageVisibility::Background);
             view.try_suspend(id);
             tab.suspending = true;
         }
@@ -2829,33 +2865,61 @@ impl App {
         self.enter(home);
     }
 
-    fn apply_policy(&mut self, memory: Option<MemoryState>) {
+    fn apply_policy(&mut self, mut memory: Option<MemoryState>) {
+        let now = self.now_ms();
+        let policy = Policy::from_config(&self.cfg);
         // One budget for every window; each window's tab on screen counts as active.
         let windows = std::iter::once((&self.tabs, self.active))
             .chain(self.parked.iter().map(|s| (&s.tabs, s.active)));
-        let snapshots: Vec<TabSnapshot> = windows
+        let mut snapshots: Vec<TabSnapshot> = windows
             .flat_map(|(list, active)| {
-                list.iter().enumerate().map(move |(i, t)| TabSnapshot {
-                    id: t.id,
-                    residency: t.residency(),
-                    active: i == active,
-                    pinned: t.pinned,
-                    agent: t.agent,
-                    unsaved: t.unsaved,
-                    // Muting is how the user says the sound may go.
-                    audible: t.audible && !t.muted,
-                    sound_stopped_ms: t.sound_stopped_ms.filter(|_| !t.muted),
-                    last_active_ms: t.last_active_ms,
-                    bytes: t.bytes,
-                })
+                list.iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.view.is_some() || t.creating)
+                    .map(move |(i, t)| TabSnapshot {
+                        id: t.id,
+                        residency: t.residency(),
+                        active: i == active,
+                        pinned: t.pinned,
+                        agent: t.agent,
+                        unsaved: t.unsaved,
+                        // Muting is how the user says the sound may go.
+                        audible: t.audible && !t.muted,
+                        sound_stopped_ms: t.sound_stopped_ms.filter(|_| !t.muted),
+                        last_active_ms: t.last_active_ms,
+                        bytes: t.bytes,
+                    })
             })
             .collect();
-        let actions = tabs::plan(
-            &snapshots,
-            self.now_ms(),
-            memory,
-            &Policy::from_config(&self.cfg),
-        );
+        if let (Some(usage), Some(env)) = (memory, &mut self.env) {
+            // list_tabs reports process-tree usage even with a single
+            // page. Don't start a second Chromium sampler for that case.
+            let rank = tabs::needs_task_sizes(&snapshots, now, usage, &policy);
+            let track = rank || (snapshots.len() > 1 && now < self.sample_tasks_until_ms);
+            if env.track_tasks(track) && rank {
+                // A sudden jump over budget can start a cold sampler.
+                // Wait one tick for sizes rather than guessing which
+                // page is largest. The cap and timers still run now.
+                memory = None;
+            } else if track {
+                let pages = self
+                    .tabs
+                    .iter_mut()
+                    .chain(self.parked.iter_mut().flat_map(|slot| &mut slot.tabs))
+                    .filter(|t| t.view.is_some() || t.creating);
+                for (tab, snapshot) in pages.zip(&mut snapshots) {
+                    debug_assert_eq!(tab.id, snapshot.id);
+                    if let Some(view) = &tab.view {
+                        tab.bytes = view.task_memory(env).unwrap_or(tab.bytes);
+                        snapshot.bytes = tab.bytes;
+                    }
+                }
+            }
+        }
+        if snapshots.iter().all(|t| t.active) {
+            return;
+        }
+        let actions = tabs::plan(&snapshots, now, memory, &policy);
         if actions.is_empty() {
             return;
         }
@@ -3125,8 +3189,9 @@ impl App {
                     {
                         self.refresh_bookmarks();
                     }
-                    if matches!(self.page(), Page::History | Page::NewTab) {
+                    if self.page() == Page::History {
                         self.refresh_history();
+                    } else if self.page() == Page::NewTab {
                         self.refresh_top_sites();
                     }
                 }
@@ -3356,6 +3421,16 @@ impl App {
             ui.set_settings(settings.clone());
             ui.set_search_hint(hint.clone().into());
         });
+        if old.minimal_new_tab != self.cfg.minimal_new_tab {
+            if self.cfg.minimal_new_tab {
+                self.models.top_sites.set_vec(Vec::new());
+            } else {
+                self.refresh_top_sites();
+            }
+        }
+        if !old.show_status_bar && self.cfg.show_status_bar {
+            self.for_each_window(|app| app.refresh_status());
+        }
         if old.log_level != self.cfg.log_level {
             let was_debug = logging::enabled(Level::Debug);
             logging::set_level(Level::from_name(&self.cfg.log_level));
@@ -3579,26 +3654,9 @@ impl App {
             );
         }
         self.last_tick_ms = now;
+        self.horizon.trim_idle();
         self.for_each_window(Self::tick_window);
 
-        // Rank background pages across all windows, but only bill each OS process once.
-        let track = self
-            .all_tabs()
-            .filter(|tab| tab.view.is_some())
-            .nth(1)
-            .is_some();
-        if let Some(env) = &mut self.env {
-            env.track_tasks(track);
-            for tab in self
-                .tabs
-                .iter_mut()
-                .chain(self.parked.iter_mut().flat_map(|slot| &mut slot.tabs))
-            {
-                if let Some(view) = &tab.view {
-                    tab.bytes = view.task_memory(env).unwrap_or(tab.bytes);
-                }
-            }
-        }
         let usage = memory::browser_usage();
         self.cpu_percent = memory::cpu_percent(&self.usage, &usage, memory::cpu_count());
         self.usage = usage;
@@ -3606,9 +3664,10 @@ impl App {
         self.system_memory_free = sys.free_bytes;
         self.system_memory_total = sys.total_bytes;
         trace!(
-            "memory: browser {} MB in {} processes, free {} MB; tabs {}",
+            "memory: browser {} MB in {} processes, CPU {:.2} ms/s, free {} MB; tabs {}",
             self.usage.bytes >> 20,
             self.usage.processes,
+            self.cpu_percent.unwrap_or_default() * f64::from(memory::cpu_count()) * 10.0,
             sys.free_bytes >> 20,
             self.all_tabs()
                 .map(|t| format!("{}:{:?}:{}MB", t.id, t.residency(), t.bytes >> 20))
@@ -3657,6 +3716,28 @@ impl App {
         }
 
         let minimized = self.ui.window().is_minimized();
+        // Let the opening finish on a second monitor, then stop drawing
+        // the continuous orbit until Windows activates this window again.
+        #[cfg(windows)]
+        if self.page() == Page::NewTab {
+            let inactive = self
+                .hwnd
+                .is_some_and(|hwnd| hwnd != win::foreground_window());
+            let landed = self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| self.now_ms().saturating_sub(t.last_active_ms) >= 2_000);
+            self.ui.set_home_paused(minimized || (inactive && landed));
+        }
+        self.set_minimized(minimized);
+
+        let maximized = self.ui.window().is_maximized();
+        if maximized != self.ui.get_window_maximized() {
+            self.ui.set_window_maximized(maximized);
+        }
+    }
+
+    fn set_minimized(&mut self, minimized: bool) {
         if minimized != self.minimized {
             self.minimized = minimized;
             #[cfg(unix)]
@@ -3677,11 +3758,6 @@ impl App {
                     win::restore_page_focus(hwnd);
                 }
             }
-        }
-
-        let maximized = self.ui.window().is_maximized();
-        if maximized != self.ui.get_window_maximized() {
-            self.ui.set_window_maximized(maximized);
         }
     }
 
@@ -3766,6 +3842,9 @@ impl App {
     }
 
     fn refresh_status(&self) {
+        if !self.cfg.show_status_bar {
+            return;
+        }
         let resident = self
             .tabs
             .iter()
@@ -3883,6 +3962,9 @@ impl App {
     }
 
     fn refresh_top_sites(&mut self) {
+        if self.cfg.minimal_new_tab {
+            return;
+        }
         let mut top: Vec<(String, String)> = self
             .history
             .top_sites(8)
@@ -4680,6 +4762,7 @@ impl App {
         };
         match call {
             Call::ListTabs => {
+                self.sample_tasks_until_ms = self.now_ms() + 6_000;
                 // Every window's tabs, oldest window first; "active" is the tab its window shows.
                 let mut windows: Vec<(WinId, &Vec<Tab>, usize)> =
                     std::iter::once((self.win, &self.tabs, self.active))

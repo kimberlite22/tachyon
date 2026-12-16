@@ -77,7 +77,7 @@ def rejoin_linux_tab(original, wait_for):
                     "mouseup", "1"], check=True, timeout=10)
 
 
-def detach_windows_tab(pid, index, count, wait_for):
+def detach_windows_tab(pid, index, count, wait_for, call):
     """Drag a live tab in the runner's isolated window and track its native child."""
     import ctypes
     from ctypes import wintypes
@@ -102,6 +102,37 @@ def detach_windows_tab(pid, index, count, wait_for):
     while child and (not user.IsWindowVisible(child) or width(child) < parent_width // 2):
         child = user.GetWindow(child, 2)  # GW_HWNDNEXT
     assert child, "No visible Chromium page window"
+
+    # Minimize and restore the existing tab without recreating the renderer.
+    # Check the browser's page visibility signal, not just the parent HWND.
+    def frames():
+        return int(call("execute_js", script="window.framesDrawn")["text"])
+
+    call("execute_js", script="""
+        window.framesDrawn = 0;
+        function draw() { window.framesDrawn++; window.frame = requestAnimationFrame(draw); }
+        window.frame = requestAnimationFrame(draw);
+    """)
+    wait_for("the animation to start", lambda: frames() >= 2, 6)
+    assert user.PostMessageW(window, 0x0112, 0xF020, 0)  # SC_MINIMIZE
+    time.sleep(.5)
+    print("Minimized page", width(child), call("execute_js", script=
+          "({state: document.visibilityState, width: innerWidth, frames: framesDrawn})")["text"], flush=True)
+    if call("execute_js", script="document.visibilityState")["text"] != "hidden":
+        time.sleep(.5)
+        print("Minimized frame count after another half second", frames(), flush=True)
+    wait_for("the minimized page to hide", lambda: call(
+        "execute_js", script="document.visibilityState")["text"] == "hidden", 6)
+    paused = frames()
+    time.sleep(.5)
+    assert frames() == paused, "Animation kept drawing while minimized"
+    assert user.PostMessageW(window, 0x0112, 0xF120, 0)  # SC_RESTORE
+    wait_for("the restored page to resume", lambda: call(
+        "execute_js", script="document.visibilityState")["text"] == "visible", 6)
+    wait_for("animation after restore", lambda: frames() > paused, 6)
+    call("execute_js", script="cancelAnimationFrame(window.frame)")
+    assert call("execute_js", script="window.detachMarker")["text"] == "81"
+    print("Minimize hid the page and restore retained its state", flush=True)
 
     def popup():
         found = []
@@ -215,16 +246,17 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
 
     def sample(label):
         if benchmark:
-            # The legacy WebView2 build and the CEF build use the same OS counter
-            # and process-tree walk. Avoid counting shared DLL pages per process.
+            # Keep complete two-second intervals only. Skip the first two ticks
+            # so startup, navigation and renderer teardown don't count as idle.
             def measurements():
                 text = (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
-                return re.findall(r"memory: browser (\d+) MB in (\d+) processes", text)
+                return re.findall(r"memory: browser (\d+) MB in (\d+) processes, CPU ([\d.]+) ms/s", text)
             before = len(measurements())
-            wait_for("memory samples", lambda: len(measurements()) >= before + 5)
+            wait_for("resource samples", lambda: len(measurements()) >= before + 7)
             readings = measurements()[-5:]
             info = state()
-            print(f"{label}: {statistics.median(int(mb) for mb, _ in readings)} MiB median "
+            print(f"{label}: {statistics.median(int(mb) for mb, _, _ in readings)} MiB median, "
+                  f"{statistics.mean(float(cpu) for _, _, cpu in readings):.2f} CPU ms/s mean "
                   f"with {sum(t['loaded'] for t in info['tabs'])} views over 5 samples {readings}", flush=True)
             return info
         time.sleep(2.5)
@@ -265,6 +297,34 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                 if index in (0, 1, 2, 7):
                     sample(f"{index+1} pages with default settings")
             assert len(state()["tabs"]) == len(ids)
+
+            # Use touched, reachable buffers so a garbage collection alone
+            # cannot free the pages. Observe real default freeze/unload timers.
+            for index in (5, 6):
+                activate(index)
+                assert call("execute_js", script="""
+                    window.payload = new Uint8Array(64 * 1024 * 1024).fill(37);
+                    window.payload.byteLength
+                """)["text"] == "67108864"
+            activate(7)
+            call("execute_js", script="window.activeMarker = 81")
+            heavy = sample("Two frozen tabs holding 64 MiB each")
+            assert all(heavy["tabs"][i + 1]["suspended"] for i in (5, 6))
+            time.sleep(100)
+            wait_for("default idle unload", lambda: sum(t["loaded"] for t in state()["tabs"]) == 1, 35)
+            after = sample("Same tabs after idle unload")
+            assert [tab["tab_id"] for tab in after["tabs"]] == ids
+            assert after["tabs"][-1]["active"]
+            start = time.monotonic()
+            assert call("execute_js", script="window.activeMarker")["text"] == "81"
+            print(f"Active page response after idle: {(time.monotonic() - start) * 1000:.1f} ms",
+                  flush=True)
+            # Same-site tabs can share a renderer, which releases its heap
+            # gradually even after the views have closed.
+            time.sleep(60)
+            sample("One minute after idle unload")
+            activate(5)
+            assert call("execute_js", script="typeof window.payload")["text"] == "undefined"
         else:
             activate(0)
             if not benchmark:
@@ -336,7 +396,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                 if sys.platform in ("win32", "linux"):
                     call("execute_js", script="window.detachMarker = 81")
                     if sys.platform == "win32":
-                        detach_windows_tab(process.pid, 2, len(ids), wait_for)
+                        detach_windows_tab(process.pid, 2, len(ids), wait_for, call)
                     else:
                         original = detach_linux_tab(2, len(ids), wait_for)
                     wait_for("the detached tab", lambda: len({t["window"] for t in state()["tabs"]}) == 2)

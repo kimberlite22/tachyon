@@ -7,6 +7,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      benchmark:
+        description: 'Measure steady-state Windows CPU and memory with default settings'
+        type: boolean
+        default: false
       desktop:
         description: 'Also package and smoke-test Linux and macOS'
         type: boolean
@@ -109,6 +113,11 @@ jobs:
       - name: Exercise packaged browser and measure process-tree memory
         timeout-minutes: 4
         run: python tools/smoke-browser.py dist/tachyon.exe
+
+      - name: Measure process-tree CPU and private working set
+        if: inputs.benchmark
+        timeout-minutes: 6
+        run: python tools/smoke-browser.py dist/tachyon.exe --benchmark-defaults
 
       - name: Capture the isolated settings and extensions pages
         run: ./tools/capture-shell.ps1

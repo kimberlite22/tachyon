@@ -17,6 +17,14 @@ pub struct Bounds {
     pub bottom: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PageVisibility {
+    Shown,
+    /// Keep a full-size viewport for temporary overlays and live agent pages.
+    Covered,
+    Background,
+}
+
 impl Bounds {
     pub fn width(self) -> i32 {
         (self.right - self.left).max(0)
@@ -449,14 +457,21 @@ mod imp {
     pub fn position_child_window(
         child: cef::sys::cef_window_handle_t,
         bounds: Bounds,
-        visible: bool,
+        visibility: PageVisibility,
     ) {
         if child.0.is_null() {
             return;
         }
         let hwnd = HWND(child.0.cast());
         unsafe {
-            if visible {
+            // Alloy wraps the Chromium widget in a CefBrowserWindow. Hiding
+            // or shrinking only the wrapper leaves requestAnimationFrame
+            // running in the inner widget. Keep both windows at page size.
+            // This wrapper has one direct child. Chromium varies the
+            // Chrome_WidgetWin class suffix between builds.
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_CHILD};
+            let widget = GetWindow(hwnd, GW_CHILD);
+            if visibility == PageVisibility::Shown {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -467,7 +482,18 @@ mod imp {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
+                if let Ok(widget) = widget {
+                    let _ = ShowWindow(widget, SW_SHOWNA);
+                }
             } else {
+                if visibility == PageVisibility::Background {
+                    match widget {
+                        Ok(widget) => {
+                            let _ = ShowWindow(widget, SW_HIDE);
+                        }
+                        Err(_) => log!("Chromium page has no child widget to hide"),
+                    }
+                }
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -1147,8 +1173,9 @@ mod imp {
     pub fn position_child_window(
         child: cef::sys::cef_window_handle_t,
         bounds: Bounds,
-        visible: bool,
+        visibility: PageVisibility,
     ) {
+        let visible = visibility == PageVisibility::Shown;
         // CEF owns the native handle. All calls are made from the CEF UI thread.
         let (w, h) = (bounds.width().max(1), bounds.height().max(1));
         #[cfg(target_os = "linux")]

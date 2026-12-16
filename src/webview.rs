@@ -22,7 +22,7 @@ use crate::devtools;
 use crate::logging::{debug, log};
 use crate::shortcuts::{self, Modifiers, Shortcut};
 use crate::tabs::TabId;
-use crate::win::{self, Bounds, NativeWindow};
+use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 
 mod profiles;
 pub use profiles::{purge_removed_profiles, Profile};
@@ -52,6 +52,7 @@ thread_local! {
     static BROWSER_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     static ENGINE_INITIALIZED: Cell<bool> = const { Cell::new(false) };
     static PUMP_RUNNING: Cell<bool> = const { Cell::new(false) };
+    static PUMP_INTERVAL: Cell<Duration> = const { Cell::new(BUSY_PUMP_DELAY) };
     static PUMP_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static PUMP_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
     static ENV_READY_CB: RefCell<Option<ReadyCallback>> =
@@ -80,12 +81,15 @@ pub struct CefEnvironment {
 impl CefEnvironment {
     // Every GetTaskManager creates a sampling observer. Keep one long enough
     // for a refresh, and release it when there is no discard choice to make.
-    pub fn track_tasks(&mut self, enabled: bool) {
+    // Returns true only on the first tick of a new sampling session.
+    pub fn track_tasks(&mut self, enabled: bool) -> bool {
         if enabled && self.tasks.is_none() {
             self.tasks = task_manager_get();
+            return self.tasks.is_some();
         } else if !enabled {
             self.tasks = None;
         }
+        false
     }
 }
 
@@ -140,17 +144,28 @@ const RESIDENCY_SCRIPT: &str = r#"(() => {
   }
   for (const event of ['playing','pause','ended','volumechange','emptied'])
     document.addEventListener(event, mediaChanged, true);
+  // Editors often replace the entire input subtree. Never keep a detached
+  // editor (and its document data) alive just to check the next keystroke.
   const typed = new Set();
+  const watched = new WeakMap();
   const skip = /^(search|password|hidden|checkbox|radio|file|range|color|button|submit|reset|image)$/;
   addEventListener('input', (e) => {
     const el = e.composedPath()[0];
     if (!e.isTrusted || !(el instanceof HTMLElement) || /^(combobox|searchbox)$/.test(el.getAttribute('role') || '')) return;
-    if (el.isContentEditable || el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !skip.test(el.type))) typed.add(el);
+    if (el.isContentEditable || el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !skip.test(el.type))) {
+      if (!watched.has(el)) watched.set(el, new WeakRef(el));
+      typed.add(watched.get(el));
+    }
   }, true);
   let dirty = false;
   function report() {
-    for (const el of typed) if (!el.isConnected) typed.delete(el);
-    const unsaved = [...typed].some((el) => ('value' in el ? el.value : el.innerText).trim() !== '');
+    let unsaved = false;
+    for (const ref of typed) {
+      const el = ref.deref();
+      if (!el?.isConnected) typed.delete(ref);
+      // Reading innerText forces synchronous style and layout in rich editors.
+      else if (!unsaved && /\S/.test('value' in el ? el.value : el.textContent)) unsaved = true;
+    }
     if (unsaved !== dirty && typeof window.__tachyonUnsaved === "function") {
       dirty = unsaved;
       window.__tachyonUnsaved?.(dirty ? '1' : '0');
@@ -201,21 +216,60 @@ pub fn early_init(args: cef::args::Args, sandbox: *mut u8) -> Option<i32> {
     None
 }
 
-// CEF can post from any thread. Keep one deadline on the UI thread, bounded
-// like CEF's external-pump sample: not all native/IPC work schedules a wake.
-const MAX_PUMP_DELAY: Duration = Duration::from_millis(1000 / 30);
+// Some native/IPC work doesn't schedule a wake. Keep the 30 Hz safety
+// timer while busy. On Windows, back off after successive quiet pumps.
+// GLib and Cocoa still need frequent servicing on the other platforms.
+const BUSY_PUMP_DELAY: Duration = Duration::from_millis(1000 / 30);
+const MAX_PUMP_DELAY: Duration = if cfg!(windows) {
+    Duration::from_millis(250)
+} else {
+    BUSY_PUMP_DELAY
+};
+static POSTED_PUMP: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn queue_wake(pending: &mut Option<Instant>, deadline: Instant) -> bool {
+    let first = pending.is_none();
+    *pending = Some(pending.map_or(deadline, |prev| prev.min(deadline)));
+    first
+}
 
 fn schedule_pump(delay_ms: i64) {
-    let delay = Duration::from_millis(delay_ms.max(0) as u64).min(MAX_PUMP_DELAY);
+    let delay = Duration::from_millis(delay_ms.max(0) as u64);
+    if delay >= MAX_PUMP_DELAY {
+        return; // The safety timer will run first.
+    }
     let deadline = Instant::now() + delay;
-    let _ = slint::invoke_from_event_loop(move || arm_pump(deadline));
+    // This thread-local flag is only set on the UI thread. Avoid a trip
+    // through winit for requests made while draining Chromium itself.
+    if ENGINE_INITIALIZED.get() {
+        arm_pump(deadline);
+        return;
+    }
+    if queue_wake(&mut POSTED_PUMP.lock().unwrap(), deadline) {
+        let _ = slint::invoke_from_event_loop(|| {
+            let deadline = POSTED_PUMP.lock().unwrap().take();
+            if let Some(deadline) = deadline {
+                arm_pump(deadline);
+            }
+        });
+    }
 }
 
 fn arm_pump(deadline: Instant) {
+    PUMP_INTERVAL.set(BUSY_PUMP_DELAY);
+    arm_timer(deadline);
+}
+
+fn arm_timer(deadline: Instant) {
     if !ENGINE_INITIALIZED.get() || PUMP_DEADLINE.get().is_some_and(|next| next <= deadline) {
         return;
     }
     PUMP_DEADLINE.set(Some(deadline));
+    // CEF can request its next pump from inside DoMessageLoopWork, even
+    // while a nested native message loop is running. Arm only on return.
+    if PUMP_RUNNING.get() {
+        return;
+    }
     PUMP_TIMER.with(|slot| {
         let mut slot = slot.borrow_mut();
         let timer = slot.get_or_insert_with(slint::Timer::default);
@@ -232,13 +286,13 @@ fn pump_once() {
     if !ENGINE_INITIALIZED.get() {
         return;
     }
-    if PUMP_RUNNING.replace(true) {
-        schedule_pump(0);
-        return;
-    }
+    PUMP_RUNNING.set(true);
+    let interval = PUMP_INTERVAL.get();
+    PUMP_INTERVAL.set((interval * 2).min(MAX_PUMP_DELAY));
     drain_cef();
     PUMP_RUNNING.set(false);
-    arm_pump(Instant::now() + MAX_PUMP_DELAY);
+    let fallback = Instant::now() + interval;
+    arm_timer(PUMP_DEADLINE.take().unwrap_or(fallback).min(fallback));
 }
 
 fn drain_cef() {
@@ -647,6 +701,10 @@ fn send_cdp(
         if let Some(cb) = callback {
             cb(Err("Could not send CDP message to CEF browser".into()));
         }
+    } else {
+        // Agent requests and tab lifecycle changes should never wait for
+        // the idle safety timer, even if Chromium sends no wake request.
+        arm_pump(Instant::now());
     }
 }
 
@@ -715,7 +773,7 @@ wrap_life_span_handler! {
                 cdp: self.cdp.clone(),
                 _cdp_reg: registration,
                 bounds: Cell::new(Bounds::default()),
-                visible: Cell::new(None),
+                visibility: Cell::new(None),
             };
             if let Some(cb) = self.on_created.borrow_mut().take() {
                 cb(Ok(view));
@@ -1212,7 +1270,7 @@ pub struct WebView {
     cdp: Rc<RefCell<CdpState>>,
     _cdp_reg: Option<Registration>,
     bounds: Cell<Bounds>,
-    visible: Cell<Option<bool>>,
+    visibility: Cell<Option<PageVisibility>>,
 }
 
 impl Drop for WebView {
@@ -1369,17 +1427,19 @@ impl WebView {
     }
 
     pub fn set_bounds(&self, bounds: Bounds) {
-        if self.bounds.replace(bounds) != bounds && self.visible.get() == Some(true) {
+        if self.bounds.replace(bounds) != bounds
+            && self.visibility.get() == Some(PageVisibility::Shown)
+        {
             if let Some(host) = self.browser.host() {
-                win::position_child_window(host.window_handle(), bounds, true);
+                win::position_child_window(host.window_handle(), bounds, PageVisibility::Shown);
             }
         }
     }
 
-    pub fn set_visible(&self, visible: bool) {
-        if self.visible.replace(Some(visible)) != Some(visible) {
+    pub fn set_visibility(&self, visibility: PageVisibility) {
+        if self.visibility.replace(Some(visibility)) != Some(visibility) {
             if let Some(host) = self.browser.host() {
-                win::position_child_window(host.window_handle(), self.bounds.get(), visible);
+                win::position_child_window(host.window_handle(), self.bounds.get(), visibility);
             }
         }
     }
@@ -1399,6 +1459,7 @@ impl WebView {
     pub fn focus(&self) {
         if let Some(host) = self.browser.host() {
             host.set_focus(1);
+            arm_pump(Instant::now());
         }
     }
 
@@ -1732,6 +1793,17 @@ fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_burst_posts_once_and_keeps_the_earliest_deadline() {
+        let now = Instant::now();
+        let mut pending = None;
+        assert!(queue_wake(&mut pending, now + BUSY_PUMP_DELAY));
+        assert!(!queue_wake(&mut pending, now));
+        assert!(!queue_wake(&mut pending, now + MAX_PUMP_DELAY));
+        assert_eq!(pending.take(), Some(now));
+        assert!(queue_wake(&mut pending, now));
+    }
 
     #[test]
     fn reloading_nested_extensions_preserves_disabled_state() {
