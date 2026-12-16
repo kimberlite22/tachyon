@@ -289,7 +289,8 @@ fn direct3d_draws_horizon_at_display_resolution() {
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter = spin_on::spin_on(instance.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = spin_on::spin_on(adapter.request_device(&Default::default())).unwrap();
+    let (device, queue) =
+        spin_on::spin_on(adapter.request_device(&crate::win::ui_device(&adapter))).unwrap();
     let horizon = Horizon::gpu(device.clone(), queue.clone());
     let renderer = FemtoVGWGPURenderer::new(instance, device, queue).unwrap();
     let window = Rc::new_cyclic(|weak: &std::rc::Weak<Offscreen>| Offscreen {
