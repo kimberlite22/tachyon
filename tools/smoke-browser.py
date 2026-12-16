@@ -315,26 +315,30 @@ def check_canvas(call, state, wait_for, pid):
              params={"type": kind, "button": "left", "buttons": int(kind != "mouseReleased"),
                      "clickCount": 1, "x": x * width / 100, "y": top + y * height / 100})
 
+    def listen(after):
+        events = canvas(tab=tab, after=after, wait_ms=9000)["events"]
+        return events, time.perf_counter_ns()
+
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(canvas, tab=tab, after=0, wait_ms=9000)
+        future = pool.submit(listen, 0)
         mouse("mousePressed", 54, 45)
         for x, y in [(55, 33), (59, 29), (72, 29), (75, 35), (74, 44), (66, 48)]:
             mouse("mouseMoved", x, y)
         assert not future.done()
-        start = time.monotonic()
+        start = time.perf_counter_ns()
         mouse("mouseReleased", 54, 45)
-        events = future.result()["events"]
-        print("Canvas release to listener %.1f ms" % ((time.monotonic() - start) * 1000), flush=True)
+        events, received = future.result()
+        print("Canvas stroke release to listener %.2f ms" % ((received - start) / 1e6), flush=True)
         assert len(events) == 1 and events[0]["name"] == "ink", events
         points = events[0]["points"]
         assert len(points) > 2 and abs(points[0][0] - 54) < 1 and abs(points[-1][1] - 45) < 1, points
     assert js("document.querySelectorAll('#agent circle').length") == "2"
     assert js("document.querySelector('#mine polyline').points.numberOfItems > 2") == "true"
     if sys.platform == "win32":
-        js("""for (const selector of ['#pen', '#undo', 'main']) {
+        js("""for (const selector of ['#pen', '#undo', '#ink']) {
           const s = document.querySelector(selector).style;
           s.outline = '2px solid #ff615f';
-          s.outlineOffset = selector === 'main' ? '-3px' : '2px';
+          s.outlineOffset = selector === '#ink' ? '-3px' : '2px';
         }""")
         (previews / "canvas-sketch.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
     click("#pause")
@@ -351,6 +355,21 @@ def check_canvas(call, state, wait_for, pid):
     pin = canvas(tab=tab, after=2)["events"]
     assert len(pin) == 1 and len(pin[0]["points"]) == 1, pin
     assert js("document.querySelectorAll('#mine circle').length") == "1"
+    # Measure delivery to the waiting HTTP tool client, excluding model time.
+    # Windows monotonic() can round one whole interaction down to zero.
+    samples = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for i in range(12):
+            future = pool.submit(listen, 3+i)
+            mouse("mousePressed", 18+i*5, 65)
+            assert not future.done()
+            start = time.perf_counter_ns()
+            mouse("mouseReleased", 18+i*5, 65)
+            events, received = future.result()
+            assert len(events) == 1 and events[0]["id"] == 4+i and len(events[0]["points"]) == 1, events
+            samples.append((received - start) / 1e6)
+    print(f"Canvas pin release to listener, {len(samples)} samples, "
+          f"median {statistics.median(samples):.2f} ms, max {max(samples):.2f} ms", flush=True)
     call("activate_tab", tab_id=original)
     call("close_tab", tab_id=tab)
     print("Canvas background open, routing, pause, feedback, reload and sketch passed", flush=True)
