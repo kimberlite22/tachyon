@@ -316,6 +316,7 @@ component IconButton inherits Rectangle {
     in property <length> icon-size: 18px;
     in property <color> icon-color: Theme.icon;
     callback clicked;
+    callback right-clicked;
 
     property <color> glyph: !root.enabled ? Theme.disabled
         : root.highlighted ? Theme.accent
@@ -328,6 +329,11 @@ component IconButton inherits Rectangle {
 
     touch := TouchArea {
         enabled: root.enabled;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+                root.right-clicked();
+            }
+        }
         clicked => {
             root.clicked();
         }
@@ -2213,6 +2219,7 @@ export component AppWindow inherits Window {
     callback open-url-new-tab(string);
     // A suggestion for an open tab was picked: that tab's id.
     callback switch-to-tab(int);
+    callback navigation-menu(bool);
     callback go-back();
     callback go-forward();
     callback reload();
@@ -2702,6 +2709,7 @@ export component AppWindow inherits Window {
                         IconButton {
                             icon: Icons.back;
                             enabled: root.can-go-back;
+                            right-clicked => { root.navigation-menu(false); }
                             clicked => {
                                 root.go-back();
                             }
@@ -2713,6 +2721,7 @@ export component AppWindow inherits Window {
                         IconButton {
                             icon: Icons.forward;
                             enabled: root.can-go-forward;
+                            right-clicked => { root.navigation-menu(true); }
                             clicked => {
                                 root.go-forward();
                             }

@@ -640,6 +640,21 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
 
     // The ⋮ button sits at the toolbar's right end and hands Rust its bottom-right corner.
     let toolbar_middle = 36.0 + 21.0;
+    ui.set_can_go_back(true);
+    ui.set_can_go_forward(true);
+    let direction = Rc::new(Cell::new(None));
+    ui.on_navigation_menu({
+        let direction = direction.clone();
+        move |forward| direction.set(Some(forward))
+    });
+    draw(&browser, 1.0, (WIDTH, HEIGHT));
+    for (x, forward) in [(24., false), (58., true)] {
+        click(&browser, x, toolbar_middle, PointerEventButton::Right);
+        assert_eq!(direction.take(), Some(forward));
+    }
+    ui.set_can_go_back(false);
+    ui.set_can_go_forward(false);
+
     for x in (1230..1280).rev().step_by(4) {
         press(&browser, x as f32, toolbar_middle);
         if main_at.get().is_some() {
@@ -893,6 +908,31 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
             4,
         ),
     ));
+    let history = serde_json::json!({
+        "currentIndex": 3,
+        "entries": [
+            {"id": 2, "title": "", "url": "https://www.rust-lang.org/"},
+            {"id": 9, "title": "Learn Rust"},
+            {"id": 12, "title": "The Rust Programming Language"},
+            {"id": 17, "title": "Getting Started"},
+            {"id": 25, "title": "Installation"},
+            {"id": 31, "title": "Learn Rust"}
+        ]
+    });
+    for (forward, expected, name) in [
+        (false, vec![17, 12, 9, 2], "back"),
+        (true, vec![17, 25, 31], "forward"),
+    ] {
+        let rows = menu::navigation_entries(&history, forward);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
+        assert!(!rows[0].enabled && rows[1..].iter().all(|r| r.enabled));
+        if !forward {
+            assert_eq!(rows[3].label, "https://www.rust-lang.org/");
+        }
+        let history_menu = open(&windows, rows);
+        history_menu.hover_line(2);
+        history_menu.draw(1.0).save(dump.as_deref(), name);
+    }
     let address = open(&windows, address_menu_entries());
     address.hover_line(4);
     let address_shot = address.draw(1.0);

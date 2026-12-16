@@ -184,6 +184,8 @@ pub enum UiEvent {
     SwitchToTab(TabId),
     Back,
     Forward,
+    NavigationMenu(bool),
+    NavigationReady(TabId, (i32, i32), Vec<MenuEntry>),
     Reload,
     Stop,
     AddressEdited(String),
@@ -645,6 +647,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_open_url(move |url| ui_post(UiEvent::OpenUrl(url.into())));
     ui.on_open_url_new_tab(move |url| ui_post(UiEvent::OpenUrlNewTab(url.into())));
     ui.on_switch_to_tab(move |id| ui_post(UiEvent::SwitchToTab(id.max(0) as TabId)));
+    ui.on_navigation_menu(move |forward| ui_post(UiEvent::NavigationMenu(forward)));
     ui.on_go_back(move || ui_post(UiEvent::Back));
     ui.on_go_forward(move || ui_post(UiEvent::Forward));
     ui.on_reload(move || ui_post(UiEvent::Reload));
@@ -2048,7 +2051,7 @@ impl App {
     // UI events
 
     fn log_ui_event(&self, event: &UiEvent) {
-        if !logging::enabled(Level::Debug) {
+        if !logging::enabled(Level::Debug) || matches!(event, UiEvent::NavigationReady(..)) {
             return;
         }
         // What the user typed or which page they asked for: only at trace, never in private.
@@ -2150,6 +2153,37 @@ impl App {
                 }
                 if let Some(idx) = self.index_of(id) {
                     self.activate(idx);
+                }
+            }
+            UiEvent::NavigationMenu(forward) => {
+                let Some(tab) = self.tabs.get(self.active) else {
+                    return;
+                };
+                let (win, id, point) = (self.win, tab.id, win::cursor_pos());
+                self.with_active_view(|view| {
+                    view.agent_cdp(
+                        "Page.getNavigationHistory",
+                        serde_json::json!({}),
+                        move |result| match result {
+                            Ok(history) => {
+                                let entries = menu::navigation_entries(&history, forward);
+                                post(Event::Ui(win, UiEvent::NavigationReady(id, point, entries)));
+                            }
+                            Err(err) => log!("Could not read tab history: {err}"),
+                        },
+                    );
+                });
+            }
+            UiEvent::NavigationReady(id, point, entries) => {
+                if entries.len() > 1
+                    && self.tabs.get(self.active).is_some_and(|t| t.id == id)
+                    && !self.menu.is_open()
+                {
+                    self.open_menu(
+                        MenuKind::Navigation(id),
+                        Anchor::Pointer(point),
+                        Line::flat(entries),
+                    );
                 }
             }
             UiEvent::Back => self.with_active_view(WebView::go_back),
@@ -5616,6 +5650,21 @@ impl App {
             MenuKind::Main => {
                 if let Some(action) = MainAction::from_id(id) {
                     self.main_menu_picked(action);
+                }
+            }
+            MenuKind::Navigation(tab) => {
+                if self.tabs.get(self.active).is_some_and(|t| t.id == tab) {
+                    self.with_active_view(|view| {
+                        view.agent_cdp(
+                            "Page.navigateToHistoryEntry",
+                            serde_json::json!({"entryId": id}),
+                            |result| {
+                                if let Err(err) = result {
+                                    log!("Could not jump to history entry: {err}");
+                                }
+                            },
+                        );
+                    });
                 }
             }
             MenuKind::Tab(tab) => {
