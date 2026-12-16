@@ -20,7 +20,7 @@ pub struct Bounds {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PageVisibility {
     Shown,
-    /// Keep a full-size viewport for temporary overlays and live agent pages.
+    /// Keep drawing behind temporary overlays or during an agent command.
     Covered,
     Background,
 }
@@ -479,7 +479,9 @@ mod imp {
             // running in the inner widget. Keep both windows at page size.
             // This wrapper has one direct child. Chromium varies the
             // Chrome_WidgetWin class suffix between builds.
-            use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_CHILD};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindow, GW_CHILD, SWP_HIDEWINDOW, SWP_SHOWWINDOW,
+            };
             let widget = GetWindow(hwnd, GW_CHILD);
             if visibility == PageVisibility::Shown {
                 let _ = SetWindowPos(
@@ -496,13 +498,29 @@ mod imp {
                     let _ = ShowWindow(widget, SW_SHOWNA);
                 }
             } else {
-                if visibility == PageVisibility::Background {
-                    match widget {
-                        Ok(widget) => {
-                            let _ = ShowWindow(widget, SW_HIDE);
+                // ShowWindow can skip the position-change notification when
+                // the wrapper is already hidden. Chromium needs it on both
+                // edges of an agent command, without showing the wrapper.
+                match widget {
+                    Ok(widget) => {
+                        let flag = if visibility == PageVisibility::Covered {
+                            SWP_SHOWWINDOW
+                        } else {
+                            SWP_HIDEWINDOW
+                        };
+                        if let Err(e) = SetWindowPos(
+                            widget,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | flag,
+                        ) {
+                            log!("Cannot update Chromium page visibility: {e}");
                         }
-                        Err(_) => log!("Chromium page has no child widget to hide"),
                     }
+                    Err(_) => log!("Chromium page has no child widget to update"),
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }

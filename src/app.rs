@@ -934,6 +934,16 @@ impl Tab {
             Residency::Live
         }
     }
+
+    fn background_visibility(&self) -> PageVisibility {
+        // Native tools bracket their work with Begin/End. A legacy CDP client
+        // drives its own pages directly, so we can't tell when it needs frames.
+        if self.agent && (self.work.busy() || self.work.owner.is_none()) {
+            PageVisibility::Covered
+        } else {
+            PageVisibility::Background
+        }
+    }
 }
 
 /// The UI's lists. `tabs` and `suggestions` are each window's own; every window shows the rest.
@@ -3226,11 +3236,7 @@ impl App {
                 view.set_visibility(visibility);
                 active_host = view.host();
             } else {
-                view.set_visibility(if tab.agent {
-                    PageVisibility::Covered
-                } else {
-                    PageVisibility::Background
-                });
+                view.set_visibility(tab.background_visibility());
             }
         }
         if let Some(hwnd) = self.hwnd {
@@ -4754,7 +4760,7 @@ impl App {
                         }
                     }
                     tab.work.interrupt();
-                    self.refresh_tabs();
+                    self.refresh_agent_activity(idx);
                 }
             }
             TabAction::Pin => self.toggle_pin(idx),

@@ -1,4 +1,4 @@
-//! Ownership describes provenance. Only automatic cleanup consults it.
+//! Agent activity and ownership. Any session can work in a tab.
 use super::*;
 use crate::mcp::agent::{Command, Identity, Op};
 use serde_json::{json, Value};
@@ -139,6 +139,10 @@ impl Activity {
         self.action = action;
     }
 
+    fn end(&mut self) {
+        self.running = self.running.saturating_sub(1);
+    }
+
     fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
         json!({
             "tab":tab.id, "owner":self.owner(tab.agent), "mine":self.mine(who),
@@ -159,6 +163,16 @@ impl Activity {
 }
 
 impl App {
+    pub(super) fn refresh_agent_activity(&self, idx: usize) {
+        let tab = &self.tabs[idx];
+        if idx != self.active && tab.agent {
+            if let Some(view) = &tab.view {
+                view.set_visibility(tab.background_visibility());
+            }
+        }
+        self.refresh_tabs();
+    }
+
     pub(super) fn user_touch(&mut self, idx: usize) {
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
@@ -317,11 +331,11 @@ impl App {
                 } else if page_of(&t.url) == Page::Web {
                     self.ensure_view(idx);
                 }
-                self.refresh_tabs();
+                self.refresh_agent_activity(idx);
             }
             Op::End => {
-                t.work.running = t.work.running.saturating_sub(1);
-                self.refresh_tabs();
+                t.work.end();
+                self.refresh_agent_activity(idx);
             }
             Op::Mute(muted) => {
                 self.set_tab_muted(idx, muted)?;
@@ -398,6 +412,28 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_agent_draws_until_the_last_command_ends_or_is_stopped() {
+        let mut tab = Tab::new(1, String::new(), String::new());
+        assert!(tab.background_visibility() == PageVisibility::Background);
+        tab.agent = true;
+        // Direct CDP pages have no native command lifetime.
+        assert!(tab.background_visibility() == PageVisibility::Covered);
+        let who = Identity::new("one", "Codex", "Research");
+        tab.work.owner = Some(who.clone());
+        assert!(tab.background_visibility() == PageVisibility::Background);
+        tab.work.begin(who.clone(), "watch".into());
+        tab.work.begin(who.clone(), "read".into());
+        tab.work.end();
+        assert!(tab.background_visibility() == PageVisibility::Covered);
+        tab.work.end();
+        assert!(tab.background_visibility() == PageVisibility::Background);
+        tab.work.begin(who, "capture".into());
+        tab.work.interrupt();
+        assert!(tab.background_visibility() == PageVisibility::Background);
+    }
+
     #[test]
     fn only_idle_untouched_tabs_of_this_session_are_cleaned_up() {
         let a = Identity::new("one", "Codex", "Research");
