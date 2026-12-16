@@ -1,7 +1,9 @@
 // The browser owns tab IDs, cleanup and tool execution.
 // Resolve the endpoint on each call so a browser restart also rotates its token.
 import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 export function identity(env, name) {
@@ -25,6 +27,22 @@ const toolInfo = {
   inputSchema:{type:'object',properties:{name:{type:'string'}},additionalProperties:false},
   annotations:{readOnlyHint:true}
 };
+const connectionInfo = {
+  name:'connection_status',
+  description:'Check the agent connection again without opening a window. Reports this client, session, endpoint generation and last successful response. Never retries an action.',
+  inputSchema:{type:'object',properties:{},additionalProperties:false},
+  annotations:{readOnlyHint:true}
+};
+
+// Only diagnose the local process after a failed connection, never during discovery.
+function processRunning() {
+  if (process.platform !== 'win32' || !process.env.SystemRoot) return null;
+  return new Promise(resolve => {
+    const tasklist = path.join(process.env.SystemRoot, 'System32', 'tasklist.exe');
+    execFile(tasklist,['/FI','IMAGENAME eq tachyon.exe','/FO','CSV','/NH'],
+      {windowsHide:true,timeout:1500},(err,out)=>resolve(err ? null : /^"tachyon\.exe",/im.test(out)));
+  });
+}
 
 export function catalog(tools) {
   const result = tools.filter(tool => !legacy.has(tool.name));
@@ -51,7 +69,7 @@ export function catalog(tools) {
     }
     result.push(tool);
   }
-  result.push(toolInfo);
+  result.push(toolInfo,connectionInfo);
   return result;
 }
 
@@ -83,6 +101,7 @@ const levels = ['debug','info','notice','warning','error','critical','alert','em
 // upgrade. The browser publishes its URL only after binding the new listener.
 export function connection(directory, readEndpoint, initial, output) {
   let previous = initial, restarted, watcher, watching = false, log = true;
+  let generation = initial ? 1 : 0;
   const waiting = new Map();
   const lifetime = new AbortController();
   function read() {
@@ -96,6 +115,7 @@ export function connection(directory, readEndpoint, initial, output) {
           params:{level:'notice',logger:'tachyon',data:restartMessage}});
       }
       previous = current;
+      generation++;
       output({jsonrpc:'2.0',method:'notifications/tools/list_changed'});
       for (const resume of waiting.values()) resume(current);
     }
@@ -118,6 +138,7 @@ export function connection(directory, readEndpoint, initial, output) {
   }
   return {
     read, watch, signal:lifetime.signal,
+    get generation() { return generation; },
     canvasNotice(data) {
       if (log) output({jsonrpc:'2.0',method:'notifications/message',
         params:{level:'notice',logger:'tachyon.canvas',data}});
@@ -207,9 +228,23 @@ function reportChanges(content, fields) {
   content.push({type:'text',text:JSON.stringify(fields)});
 }
 
-export function nativeHandler(link, cache, output, clientName) {
+export function nativeHandler(link, cache, output, clientName, running = processRunning) {
   const who = identity(process.env, clientName);
-  let last, pending, notice;
+  let last, pending, notice, discoveryFailed = false;
+  let lastSuccess = null;
+  function status(state) {
+    return {state, generation:link.generation, last_success:lastSuccess,
+      session:who['tachyon/session'], client:who['tachyon/agent'].replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,64)};
+  }
+  async function unavailable(endpoint) {
+    const active = await running();
+    const state = endpoint ? 'unreachable' : 'missing_endpoint';
+    const reason = endpoint ? 'The published agent server did not respond.' : 'No agent endpoint was published.';
+    const hint = active === true ? 'Tachyon is running. Check that the agent server is enabled and started successfully.' :
+      active === false ? 'No Tachyon process was found.' : 'Check that Tachyon and its agent server are running.';
+    return {...status(state),process_running:active,
+      message:'Tachyon MCP is unavailable. '+reason+' '+hint+' Use connection_status to check again without restarting.'};
+  }
   // One outstanding read per live sketch. A gesture wakes it immediately.
   // New shells stay connected through successive gestures. The normal lease
   // ends on a quiet minute. Only an explicit follow renews it when idle.
@@ -281,6 +316,7 @@ export function nativeHandler(link, cache, output, clientName) {
       if (!Array.isArray(tools)) throw Error('Tachyon did not return a tool list');
       // An old browser's slow response must not overwrite a newer catalog.
       if (!sameEndpoint(endpoint,link.read())) throw Error('Tachyon restarted during discovery');
+      lastSuccess = new Date().toISOString();
       const schema = JSON.stringify(tools);
       const temp = cache + '.' + process.pid;
       try {
@@ -319,7 +355,8 @@ export function nativeHandler(link, cache, output, clientName) {
       who['tachyon/agent'] = process.env.TACHYON_AGENT || message.params?.clientInfo?.name || 'Agent';
     }
     const call = message.method === 'tools/call';
-    const endpoint = call && message.params?.name !== toolInfo.name ? await link.ready(message.id) : link.read();
+    const local = [toolInfo.name,connectionInfo.name].includes(message.params?.name);
+    const endpoint = call && !local ? await link.ready(message.id) : link.read();
     if (endpoint === undefined) return; // Cancelled while waiting for the browser.
     const respond = result => {
       if (call && Array.isArray(result?.content)) {
@@ -342,7 +379,33 @@ export function nativeHandler(link, cache, output, clientName) {
       }
       output({jsonrpc:'2.0',id:message.id,result});
     };
-    if (message.method === 'tools/list') return respond({tools:await list(endpoint)});
+    if (message.method === 'tools/list') {
+      try {
+        const tools = await list(endpoint);
+        discoveryFailed = false;
+        return respond({tools});
+      }
+      catch {
+        // A stale endpoint must not hide the local recovery tool on a fresh connection.
+        discoveryFailed = true;
+        return respond({tools:[connectionInfo]});
+      }
+    }
+    if (call && message.params?.name === connectionInfo.name) {
+      let info;
+      if (endpoint) {
+        try {
+          await list(endpoint);
+          info = status('connected');
+          if (discoveryFailed) {
+            discoveryFailed = false;
+            output({jsonrpc:'2.0',method:'notifications/tools/list_changed'});
+          }
+        } catch { /* Do not forward transport errors or the authenticated endpoint. */ }
+      }
+      info ??= await unavailable(endpoint);
+      return respond({content:[{type:'text',text:JSON.stringify(info)}]});
+    }
     if (call && message.params?.name === toolInfo.name) {
       const tools = await list(endpoint);
       const name = message.params.arguments?.name;
@@ -352,15 +415,19 @@ export function nativeHandler(link, cache, output, clientName) {
       return respond({isError:!!info.error,content:[{type:'text',
         text:JSON.stringify({source:endpoint?'live':'offline',...info})}]});
     }
-    if (!endpoint) {
-      // Only negotiation and tool discovery work offline. A later call will
-      // automatically read the new authenticated URL after a launch.
-      if (message.method === 'initialize') return output({jsonrpc:'2.0',id:message.id,result:{
+    function initializeOffline() {
+      return output({jsonrpc:'2.0',id:message.id,result:{
         protocolVersion:message.params?.protocolVersion ?? '2025-06-18', capabilities:{tools:{listChanged:true},logging:{}},
         serverInfo:{name:'tachyon',version:'offline'}
       }});
+    }
+    if (!endpoint) {
+      // Only negotiation and tool discovery work offline. A later call will
+      // automatically read the new authenticated URL after a launch.
+      if (message.method === 'initialize') return initializeOffline();
       if (message.method === 'ping') return output({jsonrpc:'2.0',id:message.id,result:{}});
-      throw Error('Tachyon MCP is unavailable. Open Tachyon if needed. If it is already running, check that its agent server is enabled and started successfully.');
+      if (call) return respond({isError:true,content:[{type:'text',text:JSON.stringify(await unavailable(null))}]});
+      throw Error('Tachyon MCP is unavailable.');
     }
     // Some clients keep the initial declarations even after list_changed.
     // Refresh on first use after rotation, never poll or replay an action.
@@ -373,11 +440,15 @@ export function nativeHandler(link, cache, output, clientName) {
     }
     const request = translate(message,who);
     let reply;
-    try { reply = await post(endpoint,request); }
+    try { reply = await post(endpoint,request, message.method === 'initialize' ? 5000 : undefined); }
     catch (error) {
+      if (message.method === 'initialize') return initializeOffline();
       if (call && !sameEndpoint(endpoint,link.read())) {
         throw Error('Tachyon disconnected during this action. Its outcome is unknown. Check the page before retrying.');
       }
+      if (call) return respond({isError:true,content:[{type:'text',text:JSON.stringify({
+        ...await unavailable(endpoint),outcome:'unknown',hint:'Check the page before retrying.'
+      })}]});
       throw error;
     }
     if (message.method === 'initialize' && reply.result?.capabilities?.tools) {
@@ -385,6 +456,11 @@ export function nativeHandler(link, cache, output, clientName) {
       reply.result.capabilities.logging = {};
     }
     if (reply.error) return output(reply);
+    if (sameEndpoint(endpoint,link.read())) lastSuccess = new Date().toISOString();
+    if (call && request.params.name === 'tabs' && Array.isArray(reply.result?.content)) {
+      const current = sameEndpoint(endpoint,link.read());
+      reportChanges(reply.result.content,{connection:status(current ? 'connected' : 'changed_during_list')});
+    }
     if (call && request.params.name === 'canvas') trackCanvas(endpoint, request, reply.result,message.params.arguments?.follow);
     respond(reply.result);
   }

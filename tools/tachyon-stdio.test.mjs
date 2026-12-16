@@ -12,6 +12,68 @@ import { connection, nativeHandler } from './tachyon-stdio.mjs';
 const bridge = fileURLToPath(new URL('./tachyon-mcp-bridge.mjs', import.meta.url));
 const tool = name => ({ name, inputSchema: { type:'object', properties:{} } });
 
+test('connection diagnostics handle absent, stale and rotated endpoints without replaying calls', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-status-'));
+  let endpoint = null, reachable = false, running = true;
+  const messages = [], actions = [];
+  const server = createServer(async (req,res) => {
+    if (!reachable) return res.writeHead(503).end();
+    let input = '';
+    for await (const chunk of req) input += chunk;
+    const request = JSON.parse(input);
+    if (request.method === 'tools/call') actions.push(request.params.name);
+    const result = request.method === 'tools/list' ? {tools:[tool('tabs')]} :
+      {content:[{type:'text',text:'{"tabs":[]}'}]};
+    res.end(JSON.stringify({id:request.id,result}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const output = message=>messages.push(message);
+  const link = connection(dir,()=>endpoint,endpoint,output);
+  const handle = nativeHandler(link,path.join(dir,'cache'),output,'Fixture',()=>running);
+  t.after(()=>{
+    link.close();
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  const call = async (name='connection_status') => {
+    await handle({id:1,method:'tools/call',params:{name,arguments:{}}});
+    const text = messages.at(-1).result.content[0].text;
+    assert.doesNotMatch(text,/127\.0\.0\.1|test-token|\/mcp\//);
+    return JSON.parse(text);
+  };
+  const missing = await call();
+  assert.equal(missing.state,'missing_endpoint');
+  assert.equal(missing.generation,0);
+  assert.equal(missing.last_success,null);
+  assert.equal(missing.process_running,true);
+  assert.match(missing.message,/is running/);
+  running = false;
+  assert.equal((await call()).process_running,false);
+  endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'test-token'};
+  await handle({id:2,method:'initialize',params:{clientInfo:{name:'Fixture'}}});
+  assert.equal(messages.at(-1).result.serverInfo.version,'offline');
+  await handle({id:3,method:'tools/list'});
+  assert.equal(messages.at(-1).result.tools[0].name,'connection_status');
+  assert.equal((await call()).state,'unreachable');
+  reachable = true;
+  const online = await call();
+  assert.equal(online.state,'connected');
+  assert.ok(Date.parse(online.last_success));
+  assert.equal(online.generation,1);
+  assert.match(online.session,/^[a-f0-9]{24}$/);
+  assert.equal(online.client,process.env.TACHYON_AGENT || 'Fixture');
+  const empty = await call('list_pages');
+  assert.deepEqual(empty.tabs,[]);
+  assert.equal(empty.connection.session,online.session);
+  assert.equal(empty.connection.generation,1);
+  endpoint = null;
+  assert.equal((await call()).last_success,empty.connection.last_success);
+  endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'test-token2'};
+  assert.equal((await call()).generation,2);
+  assert.deepEqual(actions,['tabs']);
+});
+
 test('each live bridge waits through the gap and recognizes a changed port only once', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-reconnect-'));
   const old = {origin:'http://127.0.0.1:1234',token:'old'};
