@@ -255,6 +255,13 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         info = json.loads(a[0]["text"])
         assert info["muted"] and info["mine"] and "Tachyon page 0" in a[1]["text"], a
         tab = info["tab"]
+        def output_muted():
+            return next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)["speaker_muted"]
+        assert output_muted() is True
+        request("first", "mute", tab=tab, muted=False)
+        assert output_muted() is False
+        request("first", "mute", tab=tab, muted=True)
+        assert output_muted() is True
         second = first("second", "new_page", url=pages[0], label="Test B")["tab"]
         assert second != tab
         # Groups can insert a newer tab before another group. Use browser IDs
@@ -276,7 +283,15 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         assert request("second", "evaluate", tab=tab, script="document.querySelector('input').value")[1]["text"] == "first only"
         assert request("first", "evaluate", tab=second, script="document.querySelector('input').value")[1]["text"] == ""
         # Exercise media calls on the isolated Windows runner without playing to a speaker.
-        if sys.platform == "win32":
+        if sys.platform == "win32" or os.getenv("PULSE_SINK") == "tachyon_trial":
+            # Sample real output from before playback, including its first quantum.
+            if sys.platform == "win32":
+                from speaker_meter import SpeakerMeter
+                meter = SpeakerMeter()
+            else:
+                from virtual_speaker import VirtualSpeaker
+                meter = VirtualSpeaker(request, second)
+            meter.start()
             request("first", "evaluate", tab=tab, script="""(async () => {
                 const ctx = window.tone = new AudioContext();
                 const osc = ctx.createOscillator(), sink = ctx.createMediaStreamDestination();
@@ -295,8 +310,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
             assert live[1]["text"] == "live", live
             images = [b for b in watch if b["type"] == "image"]
             assert len(images) == 2 and base64.b64decode(images[0]["data"])[:2] == b"\xff\xd8"
-            assert next(t for t in first("first", "tabs")["tabs"] if t["tab"]==tab)["muted"]
-            print("Silent WAV capture and timed background frames passed", flush=True)
+            assert output_muted() is True
+            meter.finish()
+            print("Confirmed Chromium speaker mute, live WAV capture and timed background frames", flush=True)
         assert first("first", "close_all_pages")["closed"] == [tab]
         assert first("second", "cleanup")["closed"] == [second]
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
