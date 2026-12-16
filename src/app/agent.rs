@@ -1,0 +1,289 @@
+//! Ownership describes provenance. Only automatic cleanup consults it.
+use super::*;
+use crate::mcp::agent::{Command, Identity, Op};
+use serde_json::{json, Value};
+
+pub(super) fn id_base() -> u64 {
+    // Don't retarget old tool calls after a restart. Keep IDs exact in JavaScript.
+    let mut bytes = [0; 4];
+    getrandom::getrandom(&mut bytes).expect("tab ID entropy");
+    // Slint suggestion rows carry signed 32-bit IDs.
+    u64::from(u32::from_ne_bytes(bytes) & 0x3fff_ffff) + 1
+}
+
+#[derive(Default)]
+pub(super) struct Activity {
+    pub owner: Option<Identity>,
+    pub important: bool,
+    pub load_error: Option<String>,
+    last_user: Option<Instant>,
+    input: Option<Instant>,
+    started: Option<Instant>,
+    actor: Option<Identity>,
+    action: String,
+    generation: u64,
+    running: usize,
+}
+
+impl Activity {
+    pub fn popup(&self) -> Self {
+        Self {
+            owner: self.owner.clone(),
+            important: self.important,
+            started: Some(Instant::now()),
+            ..Default::default()
+        }
+    }
+
+    pub fn owner(&self, agent: bool) -> &str {
+        self.owner
+            .as_ref()
+            .map_or(if agent { "unassigned" } else { "Tim" }, |o| &o.name)
+    }
+
+    fn mine(&self, who: &Identity) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|o| o.session == who.session)
+    }
+
+    fn cleanup(&self, who: &Identity) -> bool {
+        self.mine(who) && !self.important && !self.busy()
+    }
+
+    pub fn busy(&self) -> bool {
+        self.running > 0
+    }
+
+    pub fn injecting(&self) -> bool {
+        self.input
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+    }
+
+    fn begin(&mut self, who: Identity, action: String) {
+        self.running += 1;
+        self.actor = Some(who);
+        self.action = action;
+    }
+
+    fn status(&self, tab: &Tab, who: &Identity) -> Value {
+        json!({
+            "tab":tab.id, "owner":self.owner(tab.agent), "mine":self.mine(who),
+            "session":self.owner.as_ref().map(|o| &o.session),
+            "task":self.owner.as_ref().map(|o| &o.label),
+            "important":self.important,
+            "user_interacted_ms_ago":self.last_user.map(|t| t.elapsed().as_millis()),
+            "actor":self.actor.as_ref().map(|a| &a.name),
+            "action":self.action, "working":self.busy(),
+            "opened_seconds_ago":self.started.map(|t| t.elapsed().as_secs()),
+            "opener":tab.opener, "url":tab.url, "title":tab.title, "muted":tab.muted,
+            "playing":tab.audible, "loaded":tab.view.is_some(), "loading":tab.loading || tab.creating,
+            "error":self.load_error, "generation":self.generation
+        })
+    }
+}
+
+impl App {
+    pub(super) fn user_touch(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        tab.work.last_user = Some(Instant::now());
+        if tab.agent && !tab.work.important {
+            tab.work.important = true;
+            self.session_dirty = true;
+            self.refresh_tabs();
+        }
+    }
+
+    pub(super) fn record_download(
+        &mut self,
+        id: u64,
+        state: DownloadState,
+        path: &str,
+        tab: TabId,
+        received: i64,
+        total: i64,
+    ) {
+        let previous = self
+            .download_history
+            .iter()
+            .position(|v| v["id"] == id)
+            .and_then(|i| self.download_history.remove(i));
+        let path = if path.is_empty() {
+            previous
+                .as_ref()
+                .and_then(|v| v["path"].as_str())
+                .unwrap_or_default()
+        } else {
+            path
+        };
+        self.download_history.push_front(json!({"id":id,"tab":tab,"state":format!("{state:?}"),"path":path,"received":received,"total":total}));
+        self.download_history.truncate(100);
+    }
+
+    pub(super) fn agent_command(&mut self, cmd: Command, answer: McpAnswer) {
+        let result = self.agent_op(cmd, &answer);
+        if let Some(result) = result.transpose() {
+            let _ = answer.send(result);
+        }
+    }
+
+    fn agent_op(&mut self, cmd: Command, answer: &McpAnswer) -> Result<Option<Value>, String> {
+        let Command {
+            who,
+            tab,
+            generation,
+            op,
+        } = cmd;
+        match op {
+            Op::Tabs => {
+                let mut tabs = Vec::new();
+                for (id, list, selected) in std::iter::once((self.win, &self.tabs, self.active))
+                    .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active)))
+                {
+                    for (i, t) in list.iter().enumerate() {
+                        let mut v = t.work.status(t, &who);
+                        v["active"] = json!(i == selected);
+                        v["window"] = json!(id);
+                        v["focused"] = json!(id == self.focused && i == selected);
+                        tabs.push(v);
+                    }
+                }
+                return Ok(Some(json!({"session":who.session, "tabs":tabs})));
+            }
+            Op::Downloads => {
+                return Ok(Some(json!(self
+                    .download_history
+                    .iter()
+                    .filter(|v| tab.is_none_or(|t| v["tab"] == t))
+                    .collect::<Vec<_>>())))
+            }
+            Op::Cleanup => {
+                let mut kept = Vec::new();
+                let ids: Vec<_> = self
+                    .all_tabs()
+                    .filter_map(|t| {
+                        if !t.agent || !t.work.mine(&who) {
+                            return None;
+                        }
+                        if t.work.cleanup(&who) {
+                            Some(t.id)
+                        } else {
+                            kept.push(t.id);
+                            None
+                        }
+                    })
+                    .collect();
+                for &id in &ids {
+                    let i = self.mcp_tab_index(Some(id))?;
+                    if self.tabs.len() == 1 && self.parked.is_empty() {
+                        self.push_tab(String::new(), String::new());
+                    }
+                    self.close_tab(i);
+                }
+                return Ok(Some(json!({"closed":ids,"kept_important_or_busy":kept})));
+            }
+            Op::Open {
+                url,
+                activate,
+                muted,
+                private,
+            } => {
+                let url = url_input::to_url_with_bangs(&url, &self.cfg.search_url, &self.cfg.bangs)
+                    .ok_or("Invalid URL")?;
+                let idx = self.insert_tab(self.tabs.len(), url, String::new(), None);
+                let idx = self.join_group(idx, &who.session, Some(&who.label));
+                let t = &mut self.tabs[idx];
+                t.private = private;
+                t.muted = muted;
+                t.work.owner = Some(who);
+                t.work.started = Some(Instant::now());
+                let id = t.id;
+                if activate {
+                    self.activate(idx);
+                } else {
+                    self.ensure_view(idx);
+                    self.refresh_all();
+                }
+                return Ok(Some(json!({"tab":id})));
+            }
+            _ => {}
+        }
+        let idx = self.mcp_tab_index(Some(tab.ok_or("Provide tab from tabs or open")?))?;
+        let t = &mut self.tabs[idx];
+        if generation.is_some_and(|g| g != t.work.generation) {
+            return Err("Stopped by Tim. Observe the tab again before continuing.".into());
+        }
+        match op {
+            Op::Begin(action) => {
+                t.work.begin(who.clone(), action);
+                if let Some(view) = &t.view {
+                    if t.suspended || t.suspending {
+                        view.resume();
+                        t.suspended = false;
+                        t.suspending = false;
+                    }
+                } else if page_of(&t.url) == Page::Web {
+                    self.ensure_view(idx);
+                }
+                self.refresh_tabs();
+            }
+            Op::End => {
+                t.work.running = t.work.running.saturating_sub(1);
+                self.refresh_tabs();
+            }
+            Op::Mute(muted) => {
+                if t.muted != muted {
+                    self.toggle_mute(idx);
+                }
+            }
+            Op::Status => {}
+            Op::Events(enabled, clear) => {
+                return Ok(Some(self.mcp_live_view(idx)?.events(enabled, clear)))
+            }
+            Op::Cdp(method, params) => {
+                if method.starts_with("Input.") {
+                    t.work.input = Some(Instant::now());
+                }
+                let tx = answer.clone();
+                self.mcp_live_view(idx)?
+                    .agent_cdp(&method, params, move |v| {
+                        let _ = tx.send(v);
+                    });
+                return Ok(None);
+            }
+            _ => unreachable!(),
+        }
+        let t = &self.tabs[idx];
+        let mut status = t.work.status(t, &who);
+        status["popups"] = json!(self
+            .all_tabs()
+            .filter(|p| p.opener == Some(t.id))
+            .map(|p| p.id)
+            .collect::<Vec<_>>());
+        Ok(Some(status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_idle_untouched_tabs_of_this_session_are_cleaned_up() {
+        let a = Identity::new("one", "Codex", "Research");
+        let b = Identity::new("two", "Codex", "Research");
+        let mut w = Activity {
+            owner: Some(a.clone()),
+            ..Default::default()
+        };
+        assert!(w.popup().cleanup(&a));
+        assert!(!w.cleanup(&b));
+        w.begin(b, "read".into());
+        assert!(!w.cleanup(&a));
+        assert!(w.mine(&a));
+        w.important = true;
+        assert!(!w.popup().cleanup(&a));
+        assert!(id_base() < i32::MAX as u64);
+    }
+}

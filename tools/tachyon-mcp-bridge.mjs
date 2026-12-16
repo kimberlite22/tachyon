@@ -187,6 +187,26 @@ async function closeAgentTabs() {
   };
 }
 
+// Discovery must never open a window. A native install leaves a token-free
+// catalog for agents that connect before the user launches the browser.
+const endpoint = readTachyonEndpoint();
+const cache = path.join(TACHYON_DATA, 'mcp-tools.json');
+const health = endpoint && process.env.TACHYON_MCP !== 'devtools'
+  ? await fetch(endpoint.origin + '/health', {
+      signal: AbortSignal.timeout(1500), redirect: 'error'
+    }).then(r => r.json()).catch(() => null)
+  : null;
+if (process.env.TACHYON_MCP !== 'devtools' &&
+    (health?.agent_mcp >= 1 || (!health && fs.existsSync(cache)))) {
+  const { nativeServer } = await import('./tachyon-stdio.mjs');
+  await nativeServer(readTachyonEndpoint, cache);
+} else if (process.env.TACHYON_MCP === 'native') {
+  throw Error('This Tachyon version does not expose native agent tools.');
+} else {
+  startLegacy();
+}
+
+function startLegacy() {
 if (!fs.existsSync(MCP_BIN)) {
   warn(`chrome-devtools-mcp not found at ${MCP_BIN}`);
   process.exit(1);
@@ -332,4 +352,6 @@ async function fromClient(line) {
     }
   }
   child.stdin.write(JSON.stringify(msg) + '\n');
+}
+
 }

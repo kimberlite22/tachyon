@@ -43,6 +43,7 @@ use crate::{crx, devtools, mcp, update};
 
 slint::include_modules!();
 
+mod agent;
 mod agent_groups;
 #[cfg(test)]
 mod chrome_tests;
@@ -135,6 +136,9 @@ pub enum Event {
         id: u64,
         state: DownloadState,
         path: String,
+        tab: TabId,
+        received: i64,
+        total: i64,
     },
     /// The background update check moved on.
     Update(UpdateStep),
@@ -497,6 +501,12 @@ fn start_mcp_server() {
             let url = format!("http://{bound}/mcp/{token}");
             log!("MCP endpoint listening on {bound}");
             // The token is new on every run, so write the current URL out for client config.
+            if let Ok(catalog) = serde_json::to_vec(&mcp::tool_definitions()) {
+                let path = paths.mcp_url().with_file_name("mcp-tools.json");
+                if let Err(e) = crate::paths::write_atomic(&path, &catalog) {
+                    log!("Cannot cache MCP tools: {e}");
+                }
+            }
             let _ = crate::paths::write_atomic(&paths.mcp_url(), url.as_bytes());
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
@@ -762,6 +772,7 @@ struct Tab {
     roblox_profile: u64,
     /// Opened by an AI agent (MCP / CDP): tinted in the tab bar and kept out of session save.
     agent: bool,
+    work: agent::Activity,
     /// The agent session that opened it, which its tab group is keyed by; empty for an agent that
     /// gave none.
     group: String,
@@ -799,6 +810,7 @@ impl Tab {
             private: false,
             roblox_profile: 0,
             agent: false,
+            work: agent::Activity::default(),
             group: String::new(),
             bytes: 0,
             unsaved: false,
@@ -1063,6 +1075,7 @@ struct App {
     restart_when_checked: bool,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
+    download_history: VecDeque<serde_json::Value>,
     /// Where the last finished download was saved.
     last_download: Option<PathBuf>,
 }
@@ -1138,7 +1151,7 @@ impl App {
             env: None,
             tabs: Vec::new(),
             active: 0,
-            next_id: 1,
+            next_id: agent::id_base(),
             closed: Vec::new(),
             suggestions_open: false,
             address_focused: false,
@@ -1186,6 +1199,7 @@ impl App {
             update_checking: false,
             restart_when_checked: false,
             downloads_running: HashSet::new(),
+            download_history: VecDeque::new(),
             last_download: None,
         };
         if let Some(e) = cfg_error {
@@ -1354,7 +1368,17 @@ impl App {
                     self.on_devtools_view_created(result);
                 }
             }
-            Event::Download { id, state, path } => self.on_download(id, state, path),
+            Event::Download {
+                id,
+                state,
+                path,
+                tab,
+                received,
+                total,
+            } => {
+                self.record_download(id, state, &path, tab, received, total);
+                self.on_download(id, state, path)
+            }
             Event::Update(step) => self.on_update(step),
             Event::RepaintAll(_) => self.ui.set_repaint(!self.ui.get_repaint()),
             Event::HomePaused(_, paused) => {
@@ -1926,7 +1950,7 @@ impl App {
     /// The window in hand as the session keeps it. New tab pages come back too, like Chrome's;
     /// private and temporary agent tabs never do.
     fn session_window(&self) -> SessionWindow {
-        let kept = |t: &&Tab| !t.private && !t.agent;
+        let kept = |t: &&Tab| !t.private && (!t.agent || t.work.important);
         SessionWindow {
             tabs: self
                 .tabs
@@ -2011,6 +2035,14 @@ impl App {
 
     fn handle_ui(&mut self, event: UiEvent) {
         self.log_ui_event(&event);
+        match &event {
+            UiEvent::SelectTab(i)
+            | UiEvent::ToggleMute(i)
+            | UiEvent::MoveTab(i, _)
+            | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
+            UiEvent::Navigate(_) | UiEvent::Command(_) => self.user_touch(self.active),
+            _ => {}
+        }
         match event {
             UiEvent::Command(s) => self.run_shortcut(s),
             UiEvent::Roblox(action) => self.roblox_action(action),
@@ -2227,6 +2259,13 @@ impl App {
     fn run_shortcut(&mut self, shortcut: Shortcut) {
         let count = self.tabs.len();
         match shortcut {
+            Shortcut::NextTab => self.user_touch((self.active + 1) % count),
+            Shortcut::PrevTab => self.user_touch((self.active + count - 1) % count),
+            Shortcut::SelectTab(i) => self.user_touch(i),
+            Shortcut::LastTab => self.user_touch(count - 1),
+            _ => {}
+        }
+        match shortcut {
             Shortcut::NewTab => {
                 let idx = self.insert_tab(count, String::new(), String::new(), None);
                 self.activate(idx);
@@ -2382,6 +2421,8 @@ impl App {
             tab.private = parent.private;
             tab.agent = parent.agent;
             tab.group = parent.group.clone();
+            tab.work = parent.work.popup();
+            tab.muted = parent.muted;
         }
         tab.opener = opener;
         tab.last_active_ms = self.now_ms();
@@ -2919,7 +2960,7 @@ impl App {
                         residency: t.residency(),
                         active: i == active,
                         pinned: t.pinned,
-                        agent: t.agent,
+                        agent: t.agent || t.work.busy(),
                         unsaved: t.unsaved,
                         // Muting is how the user says the sound may go.
                         audible: t.audible && !t.muted,
@@ -3035,7 +3076,13 @@ impl App {
                     self.refresh_toolbar();
                 }
             }
+            EngineEvent::HumanInput => {
+                if is_active && self.focused == self.win && !self.tabs[idx].work.injecting() {
+                    self.user_touch(idx);
+                }
+            }
             EngineEvent::NavigationStarting => {
+                self.tabs[idx].work.load_error = None;
                 if let Some(view) = &self.tabs[idx].view {
                     view.apply_page_hooks(self.user_css_script.as_deref());
                 }
@@ -3051,6 +3098,9 @@ impl App {
                 }
             }
             EngineEvent::NavigationCompleted(error) => {
+                if error.is_some() {
+                    self.tabs[idx].work.load_error = error.clone();
+                }
                 if error.is_none() && self.tabs[idx].roblox_profile != 0 {
                     self.read_roblox_name(idx);
                 }
@@ -3247,7 +3297,7 @@ impl App {
         };
         // insert_tab keeps it in the opener's private or agent session.
         let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(id));
-        if req.background {
+        if req.background || agent {
             if agent {
                 self.ensure_view(idx);
             }
@@ -4812,6 +4862,7 @@ impl App {
             let _ = answer.send(value);
         };
         match call {
+            Call::Agent(cmd) => self.agent_command(cmd, answer),
             Call::ListTabs => {
                 self.sample_tasks_until_ms = self.now_ms() + 6_000;
                 // Every window's tabs, oldest window first; "active" is the tab its window shows.
@@ -4833,6 +4884,9 @@ impl App {
                                 "window": win,
                                 "pinned": t.pinned,
                                 "agent": t.agent,
+                                "owner": t.work.owner(t.agent),
+                                "important": t.work.important,
+                                "muted": t.muted,
                                 "group": t.agent.then(|| this.group_label(&t.group)),
                                 "loaded": t.view.is_some(),
                                 "suspended": t.suspended,
@@ -4866,6 +4920,7 @@ impl App {
                     .or_else(|| label.as_deref().map(agent_groups::clean_label))
                     .unwrap_or_default();
                 let idx = self.join_group(idx, &key, label.as_deref());
+                self.tabs[idx].muted = true;
                 let id = self.tabs[idx].id;
                 if activate {
                     self.activate(idx);

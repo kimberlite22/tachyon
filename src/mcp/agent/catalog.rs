@@ -1,0 +1,128 @@
+use serde_json::{json, Value};
+use std::sync::LazyLock;
+
+struct Tool {
+    name: &'static str,
+    desc: &'static str,
+    fields: &'static str,
+}
+
+// A trailing ? denotes an optional argument. The same catalog drives validation,
+// tool discovery and the list of supported actions in a batch.
+const TOOLS:&[Tool]=&[
+    Tool{name:"tabs",desc:"List all tabs across windows with owner, session, user activity, current work and popup opener. Any tab can be used.",fields:""},
+    Tool{name:"open",desc:"Open in the background, silent by default. Returns a reusable tab ID, page status and compact snapshot. Give a short task label.",fields:"url label activate? private? muted? wait? timeout? snapshot?"},
+    Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_tab explicitly for a particular tab.",fields:""},
+    Tool{name:"downloads",desc:"List recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
+    Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot?"},
+    Tool{name:"read",desc:"Read visible text, optionally in an element. Page through long documents with offset and limit.",fields:"tab selector? element? offset? limit?"},
+    Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit?"},
+    Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab.",fields:"tab selector? element? region?"},
+    Tool{name:"click",desc:"Click an element ID, CSS selector or viewport x,y. Returns changes.",fields:"tab selector? element? x? y? snapshot?"},
+    Tool{name:"hover",desc:"Hover an element or viewport point without moving the system cursor.",fields:"tab selector? element? x? y? snapshot?"},
+    Tool{name:"fill",desc:"Replace the contents of an input, textarea or editable element.",fields:"tab selector? element? text snapshot?"},
+    Tool{name:"type_text",desc:"Type at the caret, optionally focusing an element first.",fields:"tab selector? element? text snapshot?"},
+    Tool{name:"press",desc:"Send a key or chord like Enter, ArrowDown or Ctrl+A.",fields:"tab key snapshot?"},
+    Tool{name:"select",desc:"Choose an option by value in a select element.",fields:"tab selector? element? value snapshot?"},
+    Tool{name:"scroll",desc:"Scroll by pixels in the document or a scrollable element.",fields:"tab selector? element? x? y? snapshot?"},
+    Tool{name:"wait",desc:"Wait for text, a visible CSS selector or a URL substring. With no condition wait for load.",fields:"tab text? selector? url? timeout?"},
+    Tool{name:"mute",desc:"Set the tab's speaker mute without changing player volume.",fields:"tab muted"},
+    Tool{name:"media",desc:"Inspect media, playback time and captions. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
+    Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the expression result.",fields:"tab script"},
+    Tool{name:"diagnostics",desc:"Set enabled=true to start collecting console, dialogs and network summaries, omit to read, false to stop. Bounded to 150 events.",fields:"tab enabled? clear?"},
+    Tool{name:"devtools",desc:"Advanced Chromium DevTools Protocol call on this exact tab, e.g. Network.getResponseBody or Page.handleJavaScriptDialog.",fields:"tab method params?"},
+    Tool{name:"perform",desc:"Run up to 40 actions in order. Each item takes action plus that tool's arguments, without tab. Stops on failure and returns completed steps.",fields:"tab actions snapshot?"},
+];
+
+pub fn known(name: &str) -> bool {
+    TOOLS.iter().any(|t| t.name == name)
+}
+pub fn batchable(name: &str) -> bool {
+    known(name) && !matches!(name, "open" | "cleanup" | "tabs" | "perform" | "downloads")
+}
+
+fn kind(field: &str) -> &'static str {
+    match field {
+        "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track" => "integer",
+        "x" | "y" | "seek" | "rate" => "number",
+        "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
+        | "enabled" | "clear" => "boolean",
+        "params" | "region" => "object",
+        "actions" => "array",
+        _ => "string",
+    }
+}
+
+fn describe(tool: &Tool) -> Value {
+    let mut properties = json!({"session":{"type":"string","description":"Stable thread identity for direct HTTP clients. Automatically supplied by the stdio launcher."}});
+    let mut required = Vec::new();
+    for field in tool.fields.split_whitespace() {
+        let key = field.trim_end_matches('?');
+        if key == field {
+            required.push(key);
+        }
+        properties[key] = match key {
+            "label" => {
+                json!({"type":"string","description":"One or two words for your task. Reuse this label for the whole session."})
+            }
+            "actions" => {
+                json!({"type":"array","minItems":1,"maxItems":40,"items":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":TOOLS.iter().filter(|t|batchable(t.name)).map(|t|t.name).collect::<Vec<_>>()}}}})
+            }
+            "region" => {
+                json!({"type":"object","description":"Document CSS pixels: x, y, width, height"})
+            }
+            "timeout" => {
+                json!({"type":"integer","description":"Milliseconds, default 10000, max 60000","minimum":1,"maximum":60000})
+            }
+            "element" => {
+                json!({"type":"string","description":"An ID from snapshot, valid until the element is replaced or navigation occurs"})
+            }
+            _ => json!({"type":kind(key)}),
+        };
+    }
+    json!({"name":tool.name,"description":tool.desc,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+}
+
+static CATALOG: LazyLock<Vec<Value>> = LazyLock::new(|| TOOLS.iter().map(describe).collect());
+pub fn tools() -> Vec<Value> {
+    CATALOG.clone()
+}
+
+pub fn validate(name: &str, args: &Value) -> Result<(), String> {
+    check(name, args, false)
+}
+pub fn validate_step(name: &str, args: &Value) -> Result<(), String> {
+    check(name, args, true)
+}
+fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
+    let tool = TOOLS
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or("Unknown tool")?;
+    let fields = || tool.fields.split_whitespace();
+    for key in fields().filter(|k| !k.ends_with('?')) {
+        if (!step || key != "tab") && args.get(key).is_none() {
+            return Err(format!("Missing {key}"));
+        }
+    }
+    for (key, v) in args.as_object().ok_or("Expected arguments")? {
+        if (step && key == "action") || (!step && key == "session" && v.is_string()) {
+            continue;
+        }
+        if (step && key == "tab") || !fields().any(|f| f.trim_end_matches('?') == key) {
+            return Err(format!("Unexpected {key} for {name}"));
+        }
+        let valid = match kind(key) {
+            "integer" => v.is_u64(),
+            "number" => v.is_number(),
+            "boolean" => v.is_boolean(),
+            "array" => v.is_array(),
+            "object" => v.is_object(),
+            _ => v.is_string(),
+        };
+        if !valid {
+            return Err(format!("Invalid {key}, expected {}", kind(key)));
+        }
+    }
+    Ok(())
+}

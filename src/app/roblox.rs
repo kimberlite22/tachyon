@@ -264,6 +264,9 @@ impl App {
         self.next_id += 1;
         next.pinned = tab.pinned;
         next.muted = tab.muted;
+        next.agent = tab.agent;
+        next.group.clone_from(&tab.group);
+        next.work = tab.work.popup();
         next.roblox_profile = profile;
         *tab = next;
         self.activate(self.active);
