@@ -178,10 +178,15 @@ mod imp {
     /// Share one Direct3D device across browser windows, menus and dialogs. Ask for the
     /// device before selecting Slint's backend so a failed driver can fall back cleanly.
     fn gpu() -> Result<WGPUConfiguration, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        let mut descriptor = wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        };
+        // EXPERIMENT: TACHYON_FXC picks the built-in shader compiler over dxcompiler.dll.
+        if std::env::var_os("TACHYON_FXC").is_some() {
+            descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        }
+        let instance = wgpu::Instance::new(descriptor);
         let adapter = spin_on::spin_on(instance.request_adapter(&Default::default()))
             .map_err(|e| e.to_string())?;
         let info = adapter.get_info();
@@ -189,7 +194,14 @@ mod imp {
             return Err("only a software adapter was found".into());
         }
         let (device, queue) = spin_on::spin_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            // EXPERIMENT: TACHYON_VIEW_HEAP sizes wgpu's one shader-visible descriptor heap.
+            required_limits: wgpu::Limits {
+                max_non_sampler_bindings: std::env::var("TACHYON_VIEW_HEAP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1_000_000),
+                ..wgpu::Limits::default().using_resolution(adapter.limits())
+            },
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
