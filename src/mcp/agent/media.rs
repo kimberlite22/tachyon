@@ -46,10 +46,19 @@ impl Job<'_> {
                 })
             ))
         };
+        // A live CEF stream may deliver only zeros when speakers are muted.
+        // Keep a player tap for the same interval. Recapturing after the fact
+        // would pair sound with the wrong video frames.
         let native = audio && args["selector"].is_null() && self.send(Op::Audio(true))? == true;
-        if audio && !native {
-            player(true)?;
-        }
+        let tapped = if audio {
+            match player(true) {
+                Ok(_) => true,
+                Err(_) if native => false,
+                Err(e) => return Err(e),
+            }
+        } else {
+            false
+        };
         let started = Instant::now();
         let end = Duration::from_secs(seconds);
         let mut next = 0;
@@ -93,16 +102,11 @@ impl Job<'_> {
         })();
         // Drain even on frame failure so the next capture can start immediately.
         if audio {
-            let sound = if native {
-                self.send(Op::Audio(false))
-            } else {
-                player(false)
-            };
+            let tab_sound = native.then(|| self.send(Op::Audio(false)));
+            let player_sound = tapped.then(|| player(false));
             record?;
-            let pcm = STANDARD
-                .decode(sound?.as_str().ok_or("Missing PCM")?)
-                .map_err(|_| "Invalid audio bytes")?;
-            out.push(text(json!({"source":if native{"tab"}else{"player"},"duration_ms":pcm.len()/32,"silent":pcm.iter().all(|b|*b==0)})));
+            let (source, pcm) = choose_sound(tab_sound, player_sound)?;
+            out.push(text(json!({"source":source,"duration_ms":pcm.len()/32,"silent":pcm.iter().all(|b|*b==0)})));
             out.push(wav(&pcm)?);
         } else {
             record?;
@@ -111,9 +115,44 @@ impl Job<'_> {
     }
 }
 
+fn choose_sound(
+    tab: Option<ResultValue>,
+    player: Option<ResultValue>,
+) -> Result<(&'static str, Vec<u8>), String> {
+    let mut silent = None;
+    let mut errors = Vec::new();
+    for (name, result) in [("tab", tab), ("player", player)] {
+        let Some(result) = result else { continue };
+        match result.and_then(|v| {
+            STANDARD
+                .decode(v.as_str().ok_or("Missing PCM")?)
+                .map_err(|_| "Invalid audio bytes".to_string())
+        }) {
+            Ok(pcm) if pcm.iter().any(|b| *b != 0) => return Ok((name, pcm)),
+            Ok(pcm) if !pcm.is_empty() => silent = Some((name, pcm)),
+            Ok(_) => errors.push(format!("{name} supplied no samples")),
+            Err(e) => errors.push(format!("{name} capture failed: {e}")),
+        }
+    }
+    silent.ok_or_else(|| errors.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_silent_loopback_uses_simultaneous_player_samples() {
+        let clip = |b: [u8; 2]| Some(Ok(json!(STANDARD.encode(b))));
+        assert_eq!(
+            choose_sound(clip([0, 0]), clip([1, 0])).unwrap(),
+            ("player", vec![1, 0])
+        );
+        assert_eq!(
+            choose_sound(clip([2, 0]), clip([1, 0])).unwrap(),
+            ("tab", vec![2, 0])
+        );
+        assert!(choose_sound(Some(Err("closed".into())), None).is_err());
+    }
     #[test]
     fn wav_is_length_delimited_mono_pcm() {
         assert!(wav(&[]).is_err());

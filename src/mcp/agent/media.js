@@ -16,10 +16,13 @@ async ({start, seconds, selector, token}) => {
   const player = selector ? document.querySelector(selector) :
     [...document.querySelectorAll('audio,video')].find(el=>!el.paused);
   if (!player?.captureStream) throw Error('No live tab audio. Start playback, then retry listen.');
-  const stream = player.captureStream();
-  const tracks = stream.getAudioTracks();
-  const stop = () => stream.getTracks().forEach(track=>track.stop());
-  if (!tracks.length) { stop(); throw Error('Player exposes no audio track'); }
+  // An element playing a MediaStream may return the site's actual tracks.
+  // Never stop those when the clip ends. Own only the cloned audio tracks.
+  const sourceStream = player.srcObject instanceof MediaStream ? player.srcObject : player.captureStream();
+  const tracks = sourceStream.getAudioTracks().map(track=>track.clone());
+  if (!tracks.length) throw Error('Player exposes no audio track');
+  const stream = new MediaStream(tracks);
+  const stop = () => tracks.forEach(track=>track.stop());
   let ctx, node;
   const samples = new Int16Array(seconds*16000);
   let length = 0, timer;

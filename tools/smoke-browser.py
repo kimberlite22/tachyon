@@ -288,8 +288,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
             sound = base64.b64decode(clip[-1]["data"])
             assert sound[:4] == b"RIFF" and len(sound) > 16000 and any(sound[44:]), len(sound)
             watch = request("first", "watch", tab=tab, seconds=2, frames=2, audio=True)
-            assert any(b["type"]=="audio" and any(base64.b64decode(b["data"])[44:]) for b in watch), "No sound in watch"
-            print("Watch audio source", [b["text"] for b in watch if b["type"]=="text" and "duration_ms" in b["text"]])
+            metadata = [b["text"] for b in watch if b["type"] == "text" and "duration_ms" in b["text"]]
+            print("Watch audio source", metadata, flush=True)
+            assert any(b["type"] == "audio" and any(base64.b64decode(b["data"])[44:]) for b in watch), metadata
+            live = request("first", "evaluate", tab=tab, script="document.querySelector('audio').srcObject.getAudioTracks()[0].readyState")
+            assert live[1]["text"] == "live", live
             images = [b for b in watch if b["type"] == "image"]
             assert len(images) == 2 and base64.b64decode(images[0]["data"])[:2] == b"\xff\xd8"
             assert next(t for t in first("first", "tabs")["tabs"] if t["tab"]==tab)["muted"]
