@@ -139,6 +139,8 @@ jobs:
         id: run
         env:
           CEF_PATH: ${{ runner.temp }}\cef-cache
+          # The headless UI tests draw the browser chrome there, for review in result-test.
+          TACHYON_SHOT_DIR: ${{ github.workspace }}\report\shots
         run: |
           $ErrorActionPreference = 'Continue'
           $sw = [Diagnostics.Stopwatch]::StartNew()

@@ -34,8 +34,14 @@ pub enum Shortcut {
     /// Shift+F5, Ctrl+F5, Ctrl+Shift+R: reload without the cache.
     HardReload,
     Stop,
-    /// An Esc nothing else wanted: stops a page that is loading.
+    /// An Esc nothing else wanted: closes the find bar, else stops a page that is loading.
     Escape,
+    /// Ctrl+F: the find bar.
+    Find,
+    /// F3, Ctrl+G (and Enter in the find bar): the next match.
+    FindNext,
+    /// Shift+F3, Ctrl+Shift+G (and Shift+Enter in the find bar): the previous match.
+    FindPrevious,
     ToggleBookmark,
     ToggleBookmarksBar,
     ShowBookmarks,
@@ -94,7 +100,14 @@ impl Shortcut {
         use Shortcut::*;
         matches!(
             self,
-            NextTab | PrevTab | MoveTabLeft | MoveTabRight | ZoomIn | ZoomOut
+            NextTab
+                | PrevTab
+                | MoveTabLeft
+                | MoveTabRight
+                | ZoomIn
+                | ZoomOut
+                | FindNext
+                | FindPrevious
         )
     }
 }
@@ -117,6 +130,7 @@ const VK_DELETE: u32 = 0x2E;
 const VK_NUMPAD0: u32 = 0x60;
 const VK_ADD: u32 = 0x6B;
 const VK_SUBTRACT: u32 = 0x6D;
+const VK_F3: u32 = 0x72;
 const VK_F4: u32 = 0x73;
 const VK_F5: u32 = 0x74;
 const VK_F6: u32 = 0x75;
@@ -154,6 +168,8 @@ pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
             (_, Some('S')) => Some(SavePage),
             (_, Some('P')) => Some(Print),
             (_, Some('U')) => Some(ViewSource),
+            (_, Some('F')) => Some(Find),
+            (_, Some('G')) | (VK_F3, _) => Some(FindNext),
             (VK_TAB, _) | (VK_NEXT, _) => Some(NextTab),
             (VK_PRIOR, _) => Some(PrevTab),
             (_, Some(c @ '1'..='8')) => Some(SelectTab(c as usize - '1' as usize)),
@@ -174,6 +190,7 @@ pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
             (VK_PRIOR, _) => Some(MoveTabLeft),
             (VK_NEXT, _) => Some(MoveTabRight),
             (VK_DELETE, _) => Some(ClearBrowsingData),
+            (_, Some('G')) | (VK_F3, _) => Some(FindPrevious),
             _ => None,
         },
         (true, false, true) if key == Some('R') => Some(ReloadTheme),
@@ -185,9 +202,14 @@ pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
             (VK_HOME, _) => Some(Home),
             _ => None,
         },
-        (false, true, false) if vk == VK_F5 => Some(HardReload),
+        (false, true, false) => match vk {
+            VK_F5 => Some(HardReload),
+            VK_F3 => Some(FindPrevious),
+            _ => None,
+        },
         (false, false, false) => match vk {
             VK_ESCAPE => Some(Escape),
+            VK_F3 => Some(FindNext),
             VK_F5 => Some(Reload),
             VK_F6 => Some(FocusAddress),
             VK_F10 => Some(OpenMainMenu),
@@ -230,6 +252,7 @@ fn virtual_key_of_slint_text(text: &str) -> Option<u32> {
         (Key::LeftArrow, VK_LEFT),
         (Key::RightArrow, VK_RIGHT),
         (Key::Delete, VK_DELETE),
+        (Key::F3, VK_F3),
         (Key::F4, VK_F4),
         (Key::F5, VK_F5),
         (Key::F6, VK_F6),
@@ -398,6 +421,24 @@ mod tests {
     }
 
     #[test]
+    fn find_in_page() {
+        assert_eq!(key('F', CTRL), Some(Find));
+        assert_eq!(from_virtual_key(VK_F3, NONE), Some(FindNext));
+        assert_eq!(key('G', CTRL), Some(FindNext));
+        assert_eq!(from_virtual_key(VK_F3, SHIFT), Some(FindPrevious));
+        assert_eq!(key('G', CTRL_SHIFT), Some(FindPrevious));
+        assert_eq!(from_virtual_key(VK_F3, CTRL_SHIFT), Some(FindPrevious));
+        // Editors and docs have their own find: the page gets Ctrl+F first.
+        assert!(!Find.before_page());
+        assert!(FindNext.repeats(), "holding F3 walks through the matches");
+        assert_eq!(from_slint_key("f", CTRL), Some(Find));
+        assert_eq!(
+            from_slint_key(&char::from(Key::F3).to_string(), SHIFT),
+            Some(FindPrevious)
+        );
+    }
+
+    #[test]
     fn devtools_keys_are_taken_from_the_page() {
         for k in [
             from_virtual_key(VK_F12, NONE),
@@ -498,7 +539,6 @@ mod tests {
 
     #[test]
     fn page_shortcuts_are_left_alone() {
-        assert_eq!(key('F', CTRL), None, "find in page");
         assert_eq!(key('C', CTRL), None, "copy");
         assert_eq!(key('A', CTRL), None, "select all");
         assert_eq!(key('T', NONE), None, "typing");
