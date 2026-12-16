@@ -83,19 +83,24 @@ in its own small PR if safe; otherwise tell Tim.
   icons/assets) unmerged until Tim sees screenshots and approves merge. Draw a box around what
   changed on every screenshot you show him. Read `ui/app.slint`
   and `src/theme.rs` first and reuse shared `Theme` tokens.
-- **Architecture overview:**
+- **Architecture overview:** Tachyon embeds its own Chromium through CEF (Alloy style), not
+  WebView2.
   - `ui/app.slint`: Slint desktop UI.
   - `src/app.rs`: Main UI-thread controller, tab lifecycle, shortcuts, settings sync, MCP dispatch,
     and DevTools docking.
   - `src/theme.rs`: Live-reloadable `theme.toml` color/height config (`Ctrl+Alt+R`) and global
     `user.css` page injection.
-  - `src/config.rs`: `config.toml` defaults.
-  - `src/tabs.rs`: Pure-logic tab residency policy.
-  - `src/mcp.rs` and `src/devtools.rs`: Built-in local MCP server.
-  - `src/webview.rs`: WebView2 COM integration, startup script injection, adblock filtering,
-    extensions, and downloads.
+  - `src/config.rs`: `config.toml` defaults and the Chromium switches CEF starts with.
+  - `src/tabs.rs`: Pure-logic policy for freezing and discarding background tabs.
+  - `src/memory.rs`: CPU time and memory of Tachyon and its CEF child processes.
+  - `src/mcp.rs`: Built-in local MCP server. `src/devtools.rs`: Docked DevTools over Chromium's
+    local debug server.
+  - `src/webview.rs`: CEF engine wrapper with page script injection, ad blocking (list in
+    `src/adblock.rs`), extensions, and downloads; `src/webview/profiles.rs` holds private-tab and
+    account contexts.
+  - `src/win.rs`: Native window glue between the Slint window and CEF child windows.
   - `src/import/`: Direct bookmark/history import from Chrome, Vivaldi, Edge, Brave, and Firefox,
-    plus CSV password import into Tachyon's encrypted WebView2 store.
+    plus CSV password import into Tachyon's own encrypted Chromium password store.
 
 - **Model notes:**
   - Gemini models:
