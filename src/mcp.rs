@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+pub(crate) mod agent;
+
 /// What an LLM asked the browser to do. Executed on the UI thread. `CloseAgentTabs` closes every
 /// agent tab, or with a `group` only that agent session's.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +33,7 @@ pub enum Call {
     ExecuteJs { tab: Option<u64>, script: String },
     Screenshot { tab: Option<u64> },
     CdpInfo,
+    Agent(agent::Command),
 }
 
 /// An agent tab to open. It joins the tab group of its agent session (`group`, or else its
@@ -78,7 +81,7 @@ fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
     };
     let clean_path = request.path.trim_end_matches('/');
     if clean_path == "/health" {
-        let body = serde_json::to_vec(&json!({ "ok": true, "browser": "tachyon" }))
+        let body = serde_json::to_vec(&json!({ "ok": true, "browser": "tachyon", "agent_mcp": 1 }))
             .unwrap_or_else(|_| b"{}".to_vec());
         let _ = write_response(&mut out, 200, "application/json", &body);
         return;
@@ -267,6 +270,11 @@ fn call_tool(params: &Value, dispatch: &Dispatcher) -> Result<Value, (i64, Strin
         .and_then(Value::as_str)
         .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    if agent::known(name) {
+        return Ok(
+            agent::call(name, &args, &params["_meta"], dispatch).unwrap_or_else(|e| tool_error(&e))
+        );
+    }
     let tab = args.get("tab_id").and_then(Value::as_u64);
     let text_arg = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
 
@@ -345,7 +353,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": properties },
         })
     };
-    vec![
+    let mut tools = vec![
         no_args("list_tabs", "List the open tabs with their id, title, URL and which one is active.", false),
         json!({
             "name": "new_tab",
@@ -400,7 +408,9 @@ pub fn tool_definitions() -> Vec<Value> {
             "Capture a PNG screenshot of the tab on screen. Background tabs cannot be captured; activate_tab first.",
             true,
         ),
-    ]
+    ];
+    tools.extend(agent::tools());
+    tools
 }
 
 /// A URL-safe random token for the endpoint path.
@@ -464,7 +474,10 @@ mod tests {
     #[test]
     fn every_advertised_tool_is_dispatchable() {
         let (dispatch, seen) = recorder();
-        let tools = tool_definitions();
+        let tools: Vec<_> = tool_definitions()
+            .into_iter()
+            .filter(|tool| !agent::known(tool["name"].as_str().unwrap()))
+            .collect();
         assert!(!tools.is_empty());
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();

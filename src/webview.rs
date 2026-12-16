@@ -109,6 +109,7 @@ pub enum EngineEvent {
         can_forward: bool,
     },
     NewWindow(NewWindowRequest),
+    HumanInput,
     CloseRequested,
     RendererGone,
     Shortcut(Shortcut),
@@ -130,6 +131,15 @@ const RESIDENCY_SCRIPT: &str = r#"(() => {
   if (window !== window.top) return;
   if (window.__tachyonWatching) { window.__tachyonWatching(); return; }
   window.__tachyonWatching = report;
+  let lastInput = -Infinity;
+  for (const event of ['pointerdown','keydown','wheel','touchstart']) {
+    addEventListener(event, e => {
+      if (e.isTrusted && performance.now() - lastInput > 200) {
+        lastInput = performance.now();
+        window.__tachyonInteraction?.('1');
+      }
+    }, {capture:true, passive:true});
+  }
   const playing = new Set();
   let audible = false;
   function mediaChanged(event) {
@@ -592,7 +602,9 @@ struct CdpState {
     tab: TabId,
     parent: NativeWindow,
     pending: HashMap<i32, CdpCallback>,
+    dialog: Option<serde_json::Value>,
     page_log: bool,
+    events: Option<std::collections::VecDeque<serde_json::Value>>,
     closing: bool,
 }
 
@@ -602,7 +614,9 @@ impl CdpState {
             tab,
             parent,
             pending: HashMap::new(),
+            dialog: None,
             page_log: false,
+            events: None,
             closing: false,
         }
     }
@@ -648,6 +662,20 @@ wrap_dev_tools_message_observer! {
         ) {
             let Some(method) = method else { return };
             let method = method.to_string();
+            if method == "Page.javascriptDialogOpening" {
+                if let Ok(v)=serde_json::from_slice::<serde_json::Value>(params.unwrap_or_default()){
+                    let message:String=v["message"].as_str().unwrap_or_default().chars().take(500).collect();
+                    self.state.borrow_mut().dialog=Some(serde_json::json!({"type":v["type"],"message":message}));
+                }
+            } else if method == "Page.javascriptDialogClosed" {
+                self.state.borrow_mut().dialog=None;
+            }
+            if let Some(events) = self.state.borrow_mut().events.as_mut() {
+                if let Some(event) = crate::mcp::agent::diagnostic(&method,params.unwrap_or_default()) {
+                    if events.len() >= 150 { events.pop_front(); }
+                    events.push_back(event);
+                }
+            }
             if method != "Runtime.bindingCalled" && !self.state.borrow().page_log {
                 return;
             }
@@ -658,6 +686,7 @@ wrap_dev_tools_message_observer! {
                     let on = v.get("payload").and_then(|p| p.as_str()) == Some("1");
                     let tab = self.state.borrow().tab;
                     match v["name"].as_str() {
+                        Some("__tachyonInteraction") => post_engine(tab, EngineEvent::HumanInput),
                         Some("__tachyonUnsaved") => post_engine(tab, EngineEvent::UnsavedInput(on)),
                         Some("__tachyonAudible") => post_engine(tab, EngineEvent::Audible(on)),
                         _ => {}
@@ -1058,6 +1087,7 @@ pub fn default_downloads_dir() -> PathBuf {
 
 wrap_download_handler! {
     struct TachyonDownloadHandler {
+        tab: TabId,
         ids: Arc<Mutex<HashMap<u32, u64>>>,
     }
 
@@ -1098,6 +1128,7 @@ wrap_download_handler! {
                 id,
                 state: DownloadState::InProgress,
                 path: target_str.clone(),
+                tab: self.tab, received: 0, total: item.total_bytes(),
             });
             if let Some(cb) = callback {
                 cb.cont(Some(&CefString::from(target_str.as_str())), 1);
@@ -1133,7 +1164,7 @@ wrap_download_handler! {
                 }
             }
             let path = CefString::from(&item.full_path()).to_string();
-            post(Event::Download { id, state, path });
+            post(Event::Download { id, state, path, tab: self.tab, received: item.received_bytes(), total: item.total_bytes() });
         }
     }
 }
@@ -1309,7 +1340,7 @@ pub fn create_view(
             tab,
             blocklist.map(|list| AdblockResourceHandler::new(tab, list)),
         ),
-        TachyonDownloadHandler::new(Arc::new(Mutex::new(HashMap::new()))),
+        TachyonDownloadHandler::new(tab, Arc::new(Mutex::new(HashMap::new()))),
         TachyonKeyboardHandler::new(tab),
     );
 
@@ -1379,7 +1410,11 @@ impl WebView {
         // OnAfterCreated runs before the first renderer has a JS context.
         // Register with the committed document, including renderer swaps.
         if let Some(host) = self.browser.host() {
-            for name in ["__tachyonUnsaved", "__tachyonAudible"] {
+            for name in [
+                "__tachyonUnsaved",
+                "__tachyonAudible",
+                "__tachyonInteraction",
+            ] {
                 send_cdp(
                     &host,
                     &self.cdp,
@@ -1522,6 +1557,49 @@ impl WebView {
         if let Some(host) = self.browser.host() {
             host.set_zoom_level(factor_to_zoom_level(factor));
         }
+    }
+
+    pub fn observe_dialogs(&self) {
+        if let Some(host) = self.host() {
+            send_cdp(&host, &self.cdp, "Page.enable", serde_json::json!({}), None);
+        }
+    }
+
+    pub fn dialog(&self) -> Option<serde_json::Value> {
+        self.cdp.borrow().dialog.clone()
+    }
+
+    pub fn events(&self, enabled: Option<bool>, clear: bool) -> serde_json::Value {
+        let mut state = self.cdp.borrow_mut();
+        let result = serde_json::json!({"events":state.events, "enabled":enabled.unwrap_or(state.events.is_some())});
+        if enabled == Some(false) {
+            state.events = None;
+        } else if enabled == Some(true) || (clear && state.events.is_some()) {
+            state.events = Some(Default::default());
+        }
+        result
+    }
+
+    pub fn agent_cdp(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
+    ) {
+        let Some(host) = self.host() else {
+            return done(Err("Browser host unavailable".into()));
+        };
+        send_cdp(
+            &host,
+            &self.cdp,
+            method,
+            params,
+            Some(Box::new(move |result| {
+                done(
+                    result.and_then(|body| serde_json::from_str(&body).map_err(|e| e.to_string())),
+                );
+            })),
+        );
     }
 
     pub fn set_muted(&self, muted: bool) {

@@ -230,6 +230,56 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
             raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
         return result["content"][0]
 
+    def check_native_agent():
+        # Use the same stdio launcher as the desktop agents, including reconnects.
+        bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
+        def request(session, name, **args):
+            messages = [
+                {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
+                {"id": 2, "method": "tools/list"},
+                {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
+            ]
+            run = subprocess.run(["node", str(bridge)], text=True, capture_output=True,
+                                 input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
+                                 timeout=35, check=True, env={**os.environ, "TACHYON_DATA": str(root),
+                                 "TACHYON_SESSION": session, "TACHYON_MCP": "native"})
+            replies = {r["id"]: r["result"] for r in map(json.loads, run.stdout.splitlines())}
+            assert {"open", "tabs", "perform", "close_all_pages"} <= {t["name"] for t in replies[2]["tools"]}
+            assert not replies[3].get("isError"), str(replies[3])[:1000]
+            return replies[3]["content"]
+
+        def first(session, name, **args):
+            return json.loads(request(session, name, **args)[0]["text"])
+
+        a = request("first", "open", url=pages[0], label="Test A")
+        info = json.loads(a[0]["text"])
+        assert info["muted"] and info["mine"] and "Tachyon page 0" in a[1]["text"], a
+        tab = info["tab"]
+        second = first("second", "new_page", url=pages[0], label="Test B")["tab"]
+        assert second != tab
+        # Groups can insert a newer tab before another group. Use browser IDs
+        # on both sides, including after each launcher has been restarted.
+        for session, mine, other in [("first", tab, second), ("second", second, tab)]:
+            listing = first(session, "tabs")
+            by_id = {row["tab"]: row for row in listing["tabs"]}
+            assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
+            assert by_id[mine]["session"] == listing["session"], listing
+        request("first", "diagnostics", tab=tab, enabled=True)
+        request("first", "evaluate", tab=tab, script="console.log('example-log');true")
+        entries = json.loads(request("first", "diagnostics", tab=tab, enabled=False)[1]["text"])
+        assert "example-log" in json.dumps(entries)
+        steps = [{"action": "fill", "selector": "input", "text": "first only"},
+                 {"action": "wait", "text": "Tachyon page 0"},
+                 {"action": "evaluate", "script": "document.querySelector('input').value"}]
+        r = request("first", "perform", tab=tab, actions=steps, snapshot=False)
+        assert json.loads(r[-1]["text"])["result"] == "first only", r
+        assert request("second", "evaluate", tab=tab, script="document.querySelector('input').value")[1]["text"] == "first only"
+        assert request("first", "evaluate", tab=second, script="document.querySelector('input').value")[1]["text"] == ""
+        assert first("first", "close_all_pages")["closed"] == [tab]
+        assert first("second", "cleanup")["closed"] == [second]
+        assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
+        print("Native MCP: duplicate URLs, stable IDs, cross-session input, reconnect and cleanup passed", flush=True)
+
     def check_cdp():
         path = root / "cdp-port.txt"
         if not path.is_file():
@@ -365,6 +415,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
                 assert json.loads(call("close_agent_tabs")["text"])["closed"] == 1
                 assert [t["tab_id"] for t in state()["tabs"]] == ids
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
+                check_native_agent()
                 # A script setting input.value is not a trusted edit. Send real input
                 # through the renderer and make this tab the oldest of three.
                 call("execute_js", script="document.querySelector('input').focus(); document.addEventListener('input', e => window.inputTrusted=e.isTrusted)")

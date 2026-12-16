@@ -1,0 +1,493 @@
+//! Native workflows run on the request thread. Only individual browser operations
+//! cross the UI queue, so waits and captures in one tab never stall another.
+use super::{Call, Dispatcher};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+mod catalog;
+#[cfg(test)]
+mod tests;
+pub use catalog::{known, tools};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Identity {
+    pub session: String,
+    pub name: String,
+    pub label: String,
+}
+
+impl Identity {
+    pub fn new(session: &str, name: &str, label: &str) -> Self {
+        let clean = |s: &str| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect()
+        };
+        Self {
+            session: clean(session),
+            name: clean(name),
+            label: clean(label),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub who: Identity,
+    pub tab: Option<u64>,
+    pub generation: Option<u64>,
+    pub op: Op,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Tabs,
+    Downloads,
+    Cleanup,
+    Open {
+        url: String,
+        activate: bool,
+        muted: bool,
+        private: bool,
+    },
+    Begin(String),
+    End,
+    Status,
+    Mute(bool),
+    Events(Option<bool>, bool),
+    Cdp(String, Value),
+}
+
+type ResultValue = Result<Value, String>;
+
+struct Job<'a> {
+    dispatch: &'a Dispatcher,
+    who: Identity,
+    tab: Option<u64>,
+    generation: Option<u64>,
+    deadline: Instant,
+}
+
+fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args[key]
+        .as_str()
+        .ok_or_else(|| format!("Provide {key} as a string"))
+}
+
+fn text(v: Value) -> Value {
+    json!({"type":"text","text":v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string())})
+}
+fn result(v: Value) -> Value {
+    json!({"content":[text(v)]})
+}
+
+pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> ResultValue {
+    catalog::validate(name, args)?;
+    let session = meta["tachyon/session"]
+        .as_str()
+        .or_else(|| args["session"].as_str())
+        .unwrap_or_default();
+    if session.trim().is_empty() {
+        return Err("Use a stable unique session name for this agent thread".into());
+    }
+    let who = Identity::new(
+        session,
+        meta["tachyon/agent"].as_str().unwrap_or("Agent"),
+        args["label"].as_str().unwrap_or(""),
+    );
+    let mut job = Job {
+        dispatch,
+        who,
+        tab: args["tab"].as_u64(),
+        generation: None,
+        deadline: Instant::now() + Duration::from_secs(90),
+    };
+    match name {
+        "tabs" => return job.send(Op::Tabs).map(result),
+        "cleanup" => return job.send(Op::Cleanup).map(result),
+        "downloads" => return job.downloads(args).map(result),
+        "open" => {
+            let opened = job.send(Op::Open {
+                url: string(args, "url")?.into(),
+                activate: args["activate"] == true,
+                muted: args["muted"] != false,
+                private: args["private"] == true,
+            })?;
+            job.tab = opened["tab"].as_u64();
+        }
+        _ => {}
+    }
+    let start = job.send(Op::Begin(name.to_owned()))?;
+    job.generation = start["generation"].as_u64();
+    let mut blocks = Vec::new();
+    let output =
+        if name != "open" && name != "mute" && start["loaded"] == false && start["loading"] == true
+        {
+            job.ready(args)
+                .and_then(|_| job.run(name, args, &mut blocks))
+        } else {
+            job.run(name, args, &mut blocks)
+        };
+    let status = job.send(Op::End);
+    let mut errors = Vec::new();
+    if let Err(e) = output {
+        errors.push(e);
+    }
+    let mut info = match status {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(e);
+            start
+        }
+    };
+    if !errors.is_empty() {
+        info["tool_errors"] = json!(errors);
+    }
+    if info["important"] == true {
+        info["notice"] =
+            json!("Tim interacted with this tab. His changes matter. Cleanup will keep it.");
+    }
+    blocks.insert(0, text(info));
+    Ok(json!({"content":blocks,"isError":!errors.is_empty()}))
+}
+
+impl Job<'_> {
+    fn send(&self, op: Op) -> ResultValue {
+        if !matches!(op, Op::End) && Instant::now() >= self.deadline {
+            return Err("Operation timed out".into());
+        }
+        (self.dispatch)(Call::Agent(Command {
+            who: self.who.clone(),
+            tab: self.tab,
+            generation: self.generation,
+            op,
+        }))
+    }
+
+    fn cdp(&self, method: &str, params: Value) -> ResultValue {
+        self.send(Op::Cdp(method.into(), params))
+    }
+
+    fn eval(&self, expression: &str) -> ResultValue {
+        let response=self.cdp("Runtime.evaluate",json!({"expression":expression, "returnByValue":true,"awaitPromise":true,"userGesture":true,"timeout":10000}))?;
+        if let Some(exc) = response.get("exceptionDetails") {
+            return Err(exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("Script failed")
+                .chars()
+                .take(450)
+                .collect());
+        }
+        Ok(response["result"]["value"].clone())
+    }
+
+    fn page(&self, action: &str, args: &Value) -> ResultValue {
+        let expr = format!(
+            "({})({})",
+            include_str!("agent/page.js"),
+            json!({"op":action,"args":args,"session":self.who.session})
+        );
+        self.eval(&expr)
+    }
+
+    fn until(
+        &self,
+        args: &Value,
+        desc: &str,
+        mut poll: impl FnMut() -> Result<Option<Value>, String>,
+    ) -> ResultValue {
+        let end = Instant::now()
+            + Duration::from_millis(args["timeout"].as_u64().unwrap_or(10000).min(60000));
+        loop {
+            if let Some(v) = poll()? {
+                return Ok(v);
+            }
+            if Instant::now() >= end {
+                return Err(format!("Timed out waiting for {desc}"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn ready(&self, args: &Value) -> ResultValue {
+        self.until(args, "page load", || {
+            let s = self.send(Op::Status)?;
+            if s["dialog"].is_object() {
+                return Ok(Some(s));
+            }
+            if let Some(e) = s["error"].as_str() {
+                return Err(e.into());
+            }
+            if s["loaded"] != true || s["loading"] == true {
+                return Ok(None);
+            }
+            let page = self.eval("({state:document.readyState,url:location.href})")?;
+            Ok((page["state"] != "loading"
+                && (page["url"] != "about:blank" || s["url"] == "about:blank"))
+                .then_some(page))
+        })
+    }
+
+    fn downloads(&self, args: &Value) -> ResultValue {
+        let Some(id) = args["wait_for"].as_u64() else {
+            return self.send(Op::Downloads);
+        };
+        self.until(args, "download completion", || {
+            let list = self.send(Op::Downloads)?;
+            let d = list
+                .as_array()
+                .and_then(|v| v.iter().find(|r| r["id"] == id))
+                .ok_or("Download ID not in recent history")?;
+            Ok((d["state"] != "InProgress").then(|| d.clone()))
+        })
+    }
+
+    fn run(&self, name: &str, args: &Value, out: &mut Vec<Value>) -> Result<(), String> {
+        if name == "open" && args["wait"] == false {
+            return Ok(());
+        }
+        if name == "perform" {
+            let steps = args["actions"].as_array().ok_or("Provide actions")?;
+            if !(1..=40).contains(&steps.len()) {
+                return Err("Use 1 to 40 actions".into());
+            }
+            for (i, step) in steps.iter().enumerate() {
+                let action = string(step, "action")?;
+                if !catalog::batchable(action) {
+                    return Err(format!("Unsupported action {action} at step {}", i + 1));
+                }
+                catalog::validate_step(action, step).map_err(|e| format!("Step {}: {e}", i + 1))?;
+            }
+            for (i, step) in steps.iter().enumerate() {
+                let action = string(step, "action")?;
+                let v = self
+                    .step(action, step)
+                    .map_err(|e| format!("Step {} ({action}) failed: {e}", i + 1))?;
+                out.push(if action == "capture" {
+                    v
+                } else {
+                    text(json!({"step":i+1,"result":v}))
+                });
+            }
+        } else {
+            let v = self.step(name, args)?;
+            if !v.is_null() {
+                out.push(if name == "capture" { v } else { text(v) });
+            }
+        }
+        if matches!(
+            name,
+            "open"
+                | "click"
+                | "fill"
+                | "type_text"
+                | "press"
+                | "go"
+                | "perform"
+                | "scroll"
+                | "hover"
+                | "select"
+        ) && args["snapshot"] != false
+        {
+            if name != "open" {
+                std::thread::sleep(Duration::from_millis(100));
+                if self.send(Op::Status)?["loading"] == true {
+                    self.ready(args)?;
+                }
+            }
+            if self.send(Op::Status)?["dialog"].is_object() {
+                return Ok(());
+            }
+            out.push(text(
+                self.page("snapshot", &json!({"changes":name!="open"}))?,
+            ));
+        }
+        Ok(())
+    }
+
+    fn step(&self, name: &str, args: &Value) -> ResultValue {
+        match name {
+            "open" => {
+                self.ready(args)?;
+                Ok(Value::Null)
+            }
+            "go" => {
+                let url = string(args, "url")?;
+                let response = self.cdp("Page.navigate", json!({"url":url}))?;
+                if let Some(e) = response["errorText"].as_str() {
+                    return Err(e.into());
+                }
+                self.ready(args)
+            }
+            "read" | "snapshot" | "select" | "scroll" | "media" => self.page(name, args),
+            "wait" => self.until(args, "page condition", || {
+                let v = self.page("wait", args)?;
+                Ok((v["matched"] == true).then_some(v))
+            }),
+            "evaluate" => self.eval(string(args, "script")?),
+            "mute" => self.send(Op::Mute(args["muted"].as_bool().ok_or("Provide muted")?)),
+            "capture" => self.capture(args),
+            "click" | "hover" => {
+                let point = self.page("point", args)?;
+                let (x, y) = (&point["x"], &point["y"]);
+                self.cdp(
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseMoved","x":x,"y":y}),
+                )?;
+                if name == "click" {
+                    for kind in ["mousePressed", "mouseReleased"] {
+                        self.cdp(
+                            "Input.dispatchMouseEvent",
+                            json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1}),
+                        )?;
+                    }
+                }
+                Ok(point)
+            }
+            "fill" | "type_text" => {
+                if name == "fill" || args.get("element").is_some() || args.get("selector").is_some()
+                {
+                    self.page(name, args)?;
+                }
+                let text=string(args,"text")?;
+                if name=="fill" && text.is_empty(){self.press("Backspace")}else{
+                    self.cdp("Input.insertText",json!({"text":text}))
+                }
+            }
+            "press" => self.press(string(args, "key")?),
+            "diagnostics" => {
+                let enabled = args["enabled"].as_bool();
+                if let Some(on) = enabled {
+                    if on {
+                        self.send(Op::Events(Some(true), true))?;
+                    }
+                    for domain in ["Runtime", "Network", "Log", "Page"] {
+                        if !on && domain != "Network" {
+                            continue;
+                        }
+                        self.cdp(
+                            &format!("{domain}.{}", if on { "enable" } else { "disable" }),
+                            json!({}),
+                        )?;
+                    }
+                }
+                self.send(Op::Events(enabled.filter(|x| !*x), args["clear"] == true))
+            }
+            "dialog" => self.cdp("Page.handleJavaScriptDialog",json!({"accept":args["accept"],"promptText":args["text"].as_str().unwrap_or_default()})),
+            "devtools" => self.cdp(
+                string(args, "method")?,
+                args.get("params").cloned().unwrap_or(json!({})),
+            ),
+            _ => Err(format!("Unsupported action: {name}")),
+        }
+    }
+
+    fn press(&self, chord: &str) -> ResultValue {
+        let mut parts = chord.split('+');
+        let key = parts.next_back().ok_or("Missing key")?;
+        let mut mods = 0;
+        for modifier in parts {
+            mods |= match modifier.to_lowercase().as_str() {
+                "ctrl" | "control" => 2,
+                "alt" => 1,
+                "shift" => 8,
+                "meta" => 4,
+                _ => return Err(format!("Unknown modifier: {modifier}")),
+            };
+        }
+        let code = match key {
+            "Enter" => 13,
+            "Tab" => 9,
+            "Escape" => 27,
+            "Backspace" => 8,
+            "Delete" => 46,
+            "Space" => 32,
+            "ArrowLeft" => 37,
+            "ArrowUp" => 38,
+            "ArrowRight" => 39,
+            "ArrowDown" => 40,
+            "Home" => 36,
+            "End" => 35,
+            "PageUp" => 33,
+            "PageDown" => 34,
+            s if s.len() == 1 => i32::from(s.as_bytes()[0].to_ascii_uppercase()),
+            _ => {
+                return Err(
+                    "Unknown key. Use a single character, editing or navigation key.".into(),
+                )
+            }
+        };
+        let value = match key {
+            "Enter" => "\r",
+            "Space" => " ",
+            s if s.len() == 1 => s,
+            _ => "",
+        };
+        for kind in ["keyDown", "keyUp"] {
+            self.cdp("Input.dispatchKeyEvent",json!({"type":kind,"key":if key=="Space" {" "} else {key},"modifiers":mods,"windowsVirtualKeyCode":code,
+                "text":if kind=="keyDown" && mods&7==0 {value}else{""}}))?;
+        }
+        Ok(json!({"pressed":chord}))
+    }
+
+    fn capture(&self, args: &Value) -> ResultValue {
+        let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":true});
+        if args.get("selector").is_some()
+            || args.get("element").is_some()
+            || args.get("region").is_some()
+        {
+            params["clip"] = self.page("clip", args)?;
+        }
+        let v = self.cdp("Page.captureScreenshot", params)?;
+        let data = v["data"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("No frame was available")?;
+        Ok(json!({"type":"image","mimeType":"image/png","data":data}))
+    }
+}
+
+pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
+    if !matches!(
+        method,
+        "Network.requestWillBeSent"
+            | "Network.responseReceived"
+            | "Network.loadingFailed"
+            | "Runtime.consoleAPICalled"
+            | "Runtime.exceptionThrown"
+            | "Log.entryAdded"
+            | "Page.javascriptDialogOpening"
+    ) {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(params).ok()?;
+    let short = |v: &Value| {
+        v.as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(512)
+            .collect::<String>()
+    };
+    let detail = match method {
+        "Network.requestWillBeSent" => {
+            json!({"method":v["request"]["method"],"url":short(&v["request"]["url"])})
+        }
+        "Network.responseReceived" => {
+            json!({"status":v["response"]["status"],"url":short(&v["response"]["url"])})
+        }
+        "Network.loadingFailed" => json!(short(&v["errorText"])),
+        "Runtime.consoleAPICalled" => {
+            json!({"level":v["type"],"values":v["args"].as_array()?.iter().take(6).map(|a| short(&a.get("value").map(|v|json!(v.to_string())).unwrap_or_else(||a["description"].clone()))).collect::<Vec<_>>()})
+        }
+        "Runtime.exceptionThrown" => {
+            json!(short(&v["exceptionDetails"]["exception"]["description"]))
+        }
+        "Log.entryAdded" => json!(short(&v["entry"]["text"])),
+        _ => json!(short(&v["message"])),
+    };
+    Some(json!({"event":method,"id":v["requestId"],"detail":detail}))
+}
