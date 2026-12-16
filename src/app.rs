@@ -51,6 +51,7 @@ mod desk;
 #[cfg(test)]
 mod horizon_tests;
 mod menu;
+mod restart;
 mod roblox;
 pub(crate) mod tab_drag;
 
@@ -355,6 +356,7 @@ pub fn run() {
         }
     };
 
+    let handoff = restart::Handoff::receive();
     // Swap only a verified Windows bundle before initializing CEF.
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
@@ -364,10 +366,7 @@ pub fn run() {
                 // Let go of the single-instance mutex first: if the new build got there while we
                 // still held it, it would take itself for a second launch and exit.
                 drop(instance);
-                if let Err(e) = std::process::Command::new(&exe)
-                    .args(std::env::args_os().skip(1))
-                    .spawn()
-                {
+                if let Err(e) = handoff.launch(&exe, std::env::args_os().skip(1)) {
                     log!("could not launch updated Tachyon: {e}");
                 }
                 return;
@@ -429,7 +428,14 @@ pub fn run() {
 
     let _ = std::fs::remove_file(paths.cdp_port());
     let _ = std::fs::remove_file(paths.mcp_url());
-    let app = App::new(ui.clone_strong(), paths, launch_url, config, horizon);
+    let app = App::new(
+        ui.clone_strong(),
+        paths,
+        launch_url,
+        config,
+        horizon,
+        handoff,
+    );
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     start_mcp_server();
 
@@ -461,11 +467,13 @@ pub fn run() {
     }
 
     tick.stop();
-    let mut restart = false;
+    let mut restart = None;
     let mut app = APP.with(|cell| cell.borrow_mut().take());
     if let Some(app) = &mut app {
+        if app.restart {
+            restart = Some(app.agent_handoff());
+        }
         app.shutdown();
-        restart = app.restart;
     }
     QUEUE.with(|q| q.borrow_mut().clear());
     webview::shutdown_engine(&profile_root);
@@ -477,12 +485,10 @@ pub fn run() {
     #[cfg(windows)]
     platform::destroy_singleton_window();
     log!("Tachyon exited");
-    if restart {
+    if let Some(handoff) = restart {
         // The new process installs the staged update. It must find the mutex free, as above.
         drop(instance);
-        if let Err(e) =
-            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
-        {
+        if let Err(e) = std::env::current_exe().and_then(|exe| handoff.launch(&exe, [])) {
             log!("cannot restart: {e}");
         }
     }
@@ -1145,6 +1151,7 @@ impl App {
         launch_url: Option<String>,
         config: Result<Config, String>,
         horizon: Horizon,
+        handoff: restart::Handoff,
     ) -> Self {
         let (cfg, cfg_error) = match config {
             Ok(cfg) => (cfg, None),
@@ -1209,7 +1216,7 @@ impl App {
             env: None,
             tabs: Vec::new(),
             active: 0,
-            next_id: agent::id_base(),
+            next_id: handoff.first_id(),
             closed: Vec::new(),
             suggestions_open: false,
             address_focused: false,
@@ -1319,6 +1326,9 @@ impl App {
             app.activate(active);
         }
         app.enter(FIRST_WINDOW);
+        if app.cfg.mcp_enabled {
+            app.resume_agent_tabs(handoff);
+        }
         if app.cfg.auto_update {
             app.check_for_update();
         }
@@ -1872,6 +1882,13 @@ impl App {
         }
         let active = self.active;
         self.activate(active);
+        // A request can arrive as soon as the endpoint is published, before
+        // the native parent exists. Start only pages requested in that gap.
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].agent && self.tabs[i].loading {
+                self.ensure_view(i);
+            }
+        }
         if let Some(grab) = self.tear_grab.take() {
             self.follow_pointer(grab);
         }
@@ -1922,7 +1939,7 @@ impl App {
                         let active = self.active;
                         self.ensure_view(active);
                         for i in 0..self.tabs.len() {
-                            if self.tabs[i].agent {
+                            if self.tabs[i].agent && self.tabs[i].loading {
                                 self.ensure_view(i);
                             }
                         }
@@ -3019,7 +3036,10 @@ impl App {
         if tab.view.is_some() || tab.creating || page_of(&tab.url) != Page::Web {
             return;
         }
-        if self.env.is_none() {
+        if self.env.is_none() || self.hwnd.is_none() {
+            if tab.agent {
+                self.tabs[idx].loading = true;
+            }
             self.create_environment();
             return;
         }
@@ -5318,8 +5338,13 @@ impl App {
                 if let Some(win) = self.window_of_tab(id) {
                     self.enter(win);
                 }
-                self.index_of(id)
-                    .ok_or_else(|| format!("Tab {id} not found"))
+                self.index_of(id).ok_or_else(|| {
+                    if let Some(tab) = self.all_tabs().find(|t| t.work.previous_tab == Some(id)) {
+                        format!("Tachyon restarted. Tab {id} is now tab {}. Take a fresh snapshot before continuing.", tab.id)
+                    } else {
+                        format!("Tab {id} not found")
+                    }
+                })
             }
             None => (!self.tabs.is_empty())
                 .then_some(self.active)

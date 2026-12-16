@@ -7,9 +7,40 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { connection } from './tachyon-stdio.mjs';
 
 const bridge = fileURLToPath(new URL('./tachyon-mcp-bridge.mjs', import.meta.url));
 const tool = name => ({ name, inputSchema: { type:'object', properties:{} } });
+
+test('each live bridge waits through the gap and recognizes a changed port only once', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-reconnect-'));
+  const old = {origin:'http://127.0.0.1:1234',token:'old'};
+  let endpoint = old;
+  const clients = [[],[]].map(messages => {
+    const link = connection(dir,()=>endpoint,old,m=>messages.push(m));
+    link.watch();
+    return {link,messages};
+  });
+  t.after(()=>{
+    for (const {link} of clients) link.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  endpoint = null;
+  const waiting = clients.map(({link})=>link.ready(1));
+  const cancelled = clients[0].link.ready(2);
+  clients[0].link.cancel(2);
+  endpoint = {...old,origin:'http://127.0.0.1:5678'};
+  for (const {link,messages} of clients) {
+    link.read();
+    link.read();
+    assert.deepEqual(messages.map(m=>m.method),['notifications/message','notifications/tools/list_changed']);
+    assert.equal(link.notice(old),undefined,'a late reply cannot consume the notice');
+    assert.match(link.notice(endpoint),/Tachyon restarted/);
+    assert.equal(link.notice(endpoint),undefined);
+  }
+  assert.deepEqual(await Promise.all(waiting),[endpoint,endpoint]);
+  assert.equal(await cancelled,undefined);
+});
 
 for (const mode of ['native', 'offline', 'legacy']) {
   test('refresh from ' + mode + ' without restarting the client', { timeout:20000 }, async t => {
@@ -27,6 +58,11 @@ for (const mode of ['native', 'offline', 'legacy']) {
       for await (const chunk of req) body += chunk;
       const msg = JSON.parse(body);
       if (req.url !== '/mcp/' + version) return res.writeHead(404).end();
+      if (msg.params?.name === 'interrupted') {
+        sessions.push(msg.params._meta);
+        fs.unlinkSync(file('mcp-url.txt'));
+        return res.destroy();
+      }
       const read = tool('read');
       if (version.startsWith('updated')) read.inputSchema.properties.verbose = {type:'boolean'};
       if (msg.method === 'tools/list') lists++;
@@ -61,6 +97,16 @@ for (const mode of ['native', 'offline', 'legacy']) {
     });
     const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
     const next=async()=>JSON.parse((await lines.next()).value);
+    async function rotation(restart = true) {
+      if (restart) {
+        const event = await next();
+        assert.equal(event.method,'notifications/message');
+        assert.equal(event.params.level,'notice');
+        assert.match(event.params.data,/Tachyon restarted.*tabs.*snapshot/);
+        assert.ok(!JSON.stringify(event).includes(version));
+      }
+      assert.deepEqual(await next(),{jsonrpc:'2.0',method:'notifications/tools/list_changed'});
+    }
     let id=0;
     async function request(method,params={}) {
       child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:++id,method,params})+'\n');
@@ -71,6 +117,7 @@ for (const mode of ['native', 'offline', 'legacy']) {
     }
     const init=await request('initialize',{clientInfo:{name:'Sample'}});
     assert.equal(init.capabilities.tools.listChanged,true);
+    assert.deepEqual(init.capabilities.logging,{});
     assert.equal((await request('tools/list')).tools[0].name,mode);
     if (mode === 'offline') {
       const missing = await request('tools/call',{name:'tabs',arguments:{}});
@@ -81,13 +128,15 @@ for (const mode of ['native', 'offline', 'legacy']) {
       // First launch from the offline catalog has no old endpoint. Also
       // exercise atomic replacement without an intervening delete.
       if(version!=='offline' && name==='version2') fs.unlinkSync(file('mcp-url.txt'));
+      const restart = version !== 'offline';
       version=name;
       publish();
-      assert.deepEqual(await next(),{jsonrpc:'2.0',method:'notifications/tools/list_changed'});
+      await rotation(restart);
       const advertised = (await request('tools/list')).tools;
       assert.equal(advertised[0].name,name);
       assert.ok(advertised.some(t=>t.name==='tool_info'));
       const normal = await request('tools/call',{name,arguments:{}});
+      assert.equal(!!JSON.parse(normal.content[0].text).browser_restart,restart);
       if (name==='version3') assert.deepEqual(JSON.parse(normal.content[0].text).tool_changes.added,[name]);
     }
     assert.equal(sessions.length,2);
@@ -101,13 +150,14 @@ for (const mode of ['native', 'offline', 'legacy']) {
     updated.inputSchema.properties.verbose = {type:'boolean'};
     fs.writeFileSync(file('mcp-tools.json'),JSON.stringify([tool('extra'),updated]));
     publish();
-    assert.equal((await next()).method,'notifications/tools/list_changed');
+    await rotation();
     const read = () => request('tools/call',{name:'read',arguments:{tab:12}});
     const changed = await read();
     assert.equal(changed.content.length,2);
     assert.equal(changed.content[1].text,'page');
     const status = JSON.parse(changed.content[0].text);
     assert.equal(status.tab,12);
+    assert.match(status.browser_restart,/Tachyon restarted/);
     assert.deepEqual(status.tool_changes.added,['extra']);
     assert.deepEqual(status.tool_changes.changed,['read(+verbose)']);
     assert.deepEqual(status.tool_changes.removed,['version3']);
@@ -121,14 +171,27 @@ for (const mode of ['native', 'offline', 'legacy']) {
     assert.equal(sessions.length,4,'tool_info must not execute a browser command');
     version='updated2';
     publish();
-    assert.equal((await next()).method,'notifications/tools/list_changed');
-    assert.equal((await read()).content[0].text,'{"tab":12}','same schema stays quiet');
+    await rotation();
+    const same = JSON.parse((await read()).content[0].text);
+    assert.match(same.browser_restart,/Tachyon restarted/);
+    assert.equal(same.tool_changes,undefined);
     assert.equal(sessions.length,5);
     assert.deepEqual(sessions.at(-1),sessions[0]);
-    fs.unlinkSync(file('mcp-url.txt'));
+    const lost = await request('tools/call',{name:'interrupted'});
+    assert.equal(lost.isError,true);
+    assert.match(lost.content[0].text,/outcome is unknown/);
     const cached=await request('tools/call',{name:'tool_info',arguments:{name:'read'}});
     assert.equal(JSON.parse(cached.content[0].text).source,'offline');
     assert.deepEqual(JSON.parse(cached.content[0].text).tool,detail.tool);
+    await request('logging/setLevel',{level:'warning'});
+    version='updated3';
+    publish();
+    await rotation(false);
+    const resumed = await request('tools/call',{name:'tool_info'});
+    assert.match(JSON.parse(resumed.content[0].text).browser_restart,/Tachyon restarted/);
+    assert.equal((await read()).content[0].text,'{"tab":12}');
+    assert.equal(sessions.length,7,'the interrupted action was never repeated');
+    assert.deepEqual(sessions.at(-1),sessions[0]);
     assert.ok(!fs.readFileSync(file('mcp-tools.json'),'utf8').includes('/mcp/'));
     child.stdin.end();
     assert.equal((await lines.next()).done,true);

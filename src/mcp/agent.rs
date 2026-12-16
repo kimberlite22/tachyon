@@ -9,7 +9,7 @@ mod media;
 mod tests;
 pub use catalog::{known, tools};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
     pub session: String,
     pub name: String,

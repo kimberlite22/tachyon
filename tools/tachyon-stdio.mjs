@@ -71,33 +71,83 @@ export function translate(message, who) {
   return {...message,params:{name:command,arguments:parameters,_meta:meta}};
 }
 
-// A restart replaces mcp-url.txt atomically. Watching the directory survives
-// replacement and avoids an idle timer or periodic connections to the browser.
-export function watchEndpoint(directory, readEndpoint, initial, changed) {
-  let previous = initial;
-  function refresh() {
-    const current = readEndpoint();
-    // Closing the browser does not invalidate the offline schema.
-    if (!current || sameEndpoint(previous,current)) return;
-    previous = current;
-    changed();
-  }
-  const warn = e => process.stderr.write('Tachyon tool refresh unavailable: ' + e.message + '\n');
-  try {
-    if (!fs.existsSync(directory)) fs.mkdirSync(directory,{recursive:true});
-    const watcher = fs.watch(directory, {persistent:false}, (_, name) => {
-      if (!name || name.toLowerCase() === 'mcp-url.txt') refresh();
-    });
-    watcher.on('error', warn);
-    refresh(); // Also cover a restart during initial negotiation.
-    return watcher;
-  } catch (e) {
-    warn(e);
-    return null;
-  }
-}
-
 const sameEndpoint = (a,b) => a?.origin === b?.origin && a?.token === b?.token;
+const restartMessage = 'Tachyon restarted and reconnected. Use tabs to match previous_tab to the new tab ID, then take a fresh snapshot to continue. Check interrupted actions before retrying.';
+const levels = ['debug','info','notice','warning','error','critical','alert','emergency'];
+
+// Keep one connection per stdio client, including across a legacy-to-native
+// upgrade. The browser publishes its URL only after binding the new listener.
+export function connection(directory, readEndpoint, initial, output) {
+  let previous = initial, restarted, watcher, watching = false, log = true;
+  const waiting = new Map();
+  function read() {
+    const current = readEndpoint();
+    // Keep the last live address through the shutdown gap. First launch
+    // from an offline catalog refreshes discovery without reporting a restart.
+    if (watching && current && !sameEndpoint(previous,current)) {
+      if (previous) {
+        restarted = current;
+        if (log) output({jsonrpc:'2.0',method:'notifications/message',
+          params:{level:'notice',logger:'tachyon',data:restartMessage}});
+      }
+      previous = current;
+      output({jsonrpc:'2.0',method:'notifications/tools/list_changed'});
+      for (const resume of waiting.values()) resume(current);
+    }
+    return current;
+  }
+  function watch() {
+    if (watching) return;
+    watching = true;
+    // Watch the directory to survive atomic replacement. Calls also check
+    // the endpoint in case a filesystem event was lost.
+    const warn = e => process.stderr.write('Tachyon tool refresh unavailable: ' + e.message + '\n');
+    try {
+      if (!fs.existsSync(directory)) fs.mkdirSync(directory,{recursive:true});
+      watcher = fs.watch(directory, {persistent:false}, (_, name) => {
+        if (!name || name.toLowerCase() === 'mcp-url.txt') read();
+      });
+      watcher.on('error', warn);
+    } catch (e) { warn(e); }
+    read();
+  }
+  return {
+    read, watch,
+    close() {
+      watcher?.close();
+      for (const resume of waiting.values()) resume();
+    },
+    cancel(id) { waiting.get(id)?.(); },
+    setLevel({id,params}) {
+      const level = levels.indexOf(params?.level);
+      if (level < 0) return output({jsonrpc:'2.0',id,error:{code:-32602,message:'Invalid log level'}});
+      log = level <= levels.indexOf('notice');
+      output({jsonrpc:'2.0',id,result:{}});
+    },
+    // Only wait for a missing endpoint BEFORE sending a tool call. Never
+    // retry a dispatched request, even if its response was lost on shutdown.
+    async ready(id) {
+      const current = read();
+      if (current || !previous || !watcher) return current;
+      return new Promise(resolve => {
+        const resume = endpoint => {
+          clearTimeout(timeout);
+          waiting.delete(id);
+          resolve(endpoint);
+        };
+        const timeout = setTimeout(() => resume(read()), 5000);
+        waiting.set(id,resume);
+      });
+    },
+    // Some hosts hide MCP log messages. Include the notice exactly once
+    // in the first tool result from this browser, even with identical tools.
+    notice(endpoint) {
+      if (!restarted || !sameEndpoint(restarted,endpoint)) return;
+      restarted = undefined;
+      return restartMessage;
+    }
+  };
+}
 
 async function post(endpoint, message, timeout = 125000) {
   const response = await fetch(endpoint.origin + '/mcp/' + endpoint.token, {
@@ -135,18 +185,18 @@ function changes(previous, current) {
 
 // Preserve the position of image, audio and step results. Most calls already
 // have a JSON status block, but some legacy replies only contain plain text.
-function reportChanges(content, notice) {
+function reportChanges(content, fields) {
   const first = content[0];
   if (first?.type === 'text' && first.text.startsWith('{')) {
     try {
-      first.text = JSON.stringify({...JSON.parse(first.text),tool_changes:notice});
+      first.text = JSON.stringify({...JSON.parse(first.text),...fields});
       return;
     } catch { /* Plain text starting with a brace. */ }
   }
-  content.push({type:'text',text:JSON.stringify({tool_changes:notice})});
+  content.push({type:'text',text:JSON.stringify(fields)});
 }
 
-export function nativeHandler(readEndpoint, cache, output, clientName) {
+export function nativeHandler(link, cache, output, clientName) {
   const who = identity(process.env, clientName);
   let last, pending, notice;
 
@@ -157,7 +207,7 @@ export function nativeHandler(readEndpoint, cache, output, clientName) {
       tools = reply.result?.tools;
       if (!Array.isArray(tools)) throw Error('Tachyon did not return a tool list');
       // An old browser's slow response must not overwrite a newer catalog.
-      if (!sameEndpoint(endpoint,readEndpoint())) throw Error('Tachyon restarted during discovery');
+      if (!sameEndpoint(endpoint,link.read())) throw Error('Tachyon restarted during discovery');
       const schema = JSON.stringify(tools);
       const temp = cache + '.' + process.pid;
       try {
@@ -188,14 +238,26 @@ export function nativeHandler(readEndpoint, cache, output, clientName) {
   }
 
   async function handle(message) {
+    if (['notifications/initialized','tools/list','tools/call'].includes(message.method)) link.watch();
+    if (message.method === 'notifications/cancelled') return link.cancel(message.params?.requestId);
     if (message.id === undefined) return;
+    if (message.method === 'logging/setLevel') return link.setLevel(message);
     if (message.method === 'initialize') {
       who['tachyon/agent'] = process.env.TACHYON_AGENT || message.params?.clientInfo?.name || 'Agent';
     }
-    const endpoint = readEndpoint();
-    const respond = result => output({jsonrpc:'2.0',id:message.id,result});
-    if (message.method === 'tools/list') return respond({tools:await list(endpoint)});
     const call = message.method === 'tools/call';
+    const endpoint = call && message.params?.name !== toolInfo.name ? await link.ready(message.id) : link.read();
+    if (endpoint === undefined) return; // Cancelled while waiting for the browser.
+    const respond = result => {
+      if (call && Array.isArray(result?.content)) {
+        const browser_restart = link.notice(endpoint);
+        const tool_changes = sameEndpoint(last?.endpoint,endpoint) ? notice : undefined;
+        if (browser_restart || tool_changes) reportChanges(result.content,{browser_restart,tool_changes});
+        if (tool_changes) notice = undefined;
+      }
+      output({jsonrpc:'2.0',id:message.id,result});
+    };
+    if (message.method === 'tools/list') return respond({tools:await list(endpoint)});
     if (call && message.params?.name === toolInfo.name) {
       const tools = await list(endpoint);
       const name = message.params.arguments?.name;
@@ -209,7 +271,7 @@ export function nativeHandler(readEndpoint, cache, output, clientName) {
       // Only negotiation and tool discovery work offline. A later call will
       // automatically read the new authenticated URL after a launch.
       if (message.method === 'initialize') return output({jsonrpc:'2.0',id:message.id,result:{
-        protocolVersion:message.params?.protocolVersion ?? '2025-06-18', capabilities:{tools:{listChanged:true}},
+        protocolVersion:message.params?.protocolVersion ?? '2025-06-18', capabilities:{tools:{listChanged:true},logging:{}},
         serverInfo:{name:'tachyon',version:'offline'}
       }});
       if (message.method === 'ping') return output({jsonrpc:'2.0',id:message.id,result:{}});
@@ -219,17 +281,26 @@ export function nativeHandler(readEndpoint, cache, output, clientName) {
     // Refresh on first use after rotation, never poll or replay an action.
     if (call && last && !sameEndpoint(last.endpoint,endpoint)) {
       try { await list(endpoint); }
-      catch (error) { process.stderr.write('Tachyon tool refresh failed: ' + error.message + '\n'); }
+      catch (error) {
+        if (!sameEndpoint(endpoint,link.read())) throw Error('Tachyon changed during tool discovery. The action was not sent. Check tabs before continuing.');
+        process.stderr.write('Tachyon tool refresh failed: ' + error.message + '\n');
+      }
     }
-    const reply = await post(endpoint,translate(message,who));
+    const request = translate(message,who);
+    let reply;
+    try { reply = await post(endpoint,request); }
+    catch (error) {
+      if (call && !sameEndpoint(endpoint,link.read())) {
+        throw Error('Tachyon disconnected during this action. Its outcome is unknown. Check the page before retrying.');
+      }
+      throw error;
+    }
     if (message.method === 'initialize' && reply.result?.capabilities?.tools) {
       reply.result.capabilities.tools.listChanged = true;
+      reply.result.capabilities.logging = {};
     }
-    if (call && notice && sameEndpoint(last.endpoint,endpoint) && Array.isArray(reply.result?.content)) {
-      reportChanges(reply.result.content,notice);
-      notice = undefined;
-    }
-    output(reply);
+    if (reply.error) return output(reply);
+    respond(reply.result);
   }
   return message => handle(message).catch(error => {
     const failure = message.method === 'tools/call'
@@ -239,24 +310,18 @@ export function nativeHandler(readEndpoint, cache, output, clientName) {
   });
 }
 
-export const toolsChanged = {jsonrpc:'2.0',method:'notifications/tools/list_changed'};
-
 export async function nativeServer(readEndpoint, cache, directory, initial) {
   const output = message => process.stdout.write(JSON.stringify(message)+'\n');
-  const handle = nativeHandler(readEndpoint, cache, output);
-  let watcher;
+  const link = connection(directory,readEndpoint,initial,output);
+  const handle = nativeHandler(link, cache, output);
   try {
     for await (const line of createInterface({input:process.stdin,crlfDelay:Infinity})) {
       if (!line.trim()) continue;
       let message;
       try { message=JSON.parse(line); }
       catch { output({jsonrpc:'2.0',id:null,error:{code:-32700,message:'Invalid JSON'}}); continue; }
-      // Start after negotiation. Some clients omit notifications/initialized.
-      if (message.method === 'tools/list' && !watcher) {
-        watcher = watchEndpoint(directory,readEndpoint,initial,()=>output(toolsChanged));
-      }
       // Independent requests run in parallel. Each perform stays ordered in Tachyon.
       void handle(message);
     }
-  } finally { watcher?.close(); }
+  } finally { link.close(); }
 }

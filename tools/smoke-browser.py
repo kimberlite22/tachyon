@@ -198,8 +198,18 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         for tab, account in zip(tabs[2:], accounts):
             tab["roblox_profile"] = account["id"]
     (root / "session.json").write_text(json.dumps({"tabs": tabs, "active": 0}), encoding="utf-8")
-    process = subprocess.Popen([executable], cwd=executable.parent,
+    resume = profile_case and restored
+    process = subprocess.Popen([executable, *(["--resume-agent-tabs"] if resume else [])],
+                               cwd=executable.parent, stdin=subprocess.PIPE if resume else None,
                                env={**os.environ, "TACHYON_DATA": str(root)})
+    if resume:
+        # Feed the packaged launcher the pipe the outgoing browser writes.
+        with process.stdin:
+            process.stdin.write(json.dumps({"next_id": 45, "tabs": [
+                {"id": 44, "opener": None, "url": pages[0], "title": "Example",
+                 "owner": {"session": "first", "name": "Smoke", "label": "Research"},
+                 "muted": True, "profile": 0}
+            ]}).encode())
 
     def wait_for(description, check, timeout=30):
         until = time.monotonic() + timeout
@@ -436,6 +446,22 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             print("Authenticated MCP call succeeded on a replacement port", flush=True)
         if not benchmark:
             assert info["processes"] == 1 and not any(t["loaded"] for t in info["tabs"])
+        if resume:
+            listing = json.loads(call("tabs", session="first")["text"])
+            tab, = [t for t in listing["tabs"] if t["mine"]]
+            assert tab["previous_tab"] == 44 and tab["tab"] >= 45
+            assert not tab["active"] and tab["muted"] and tab["task"] == "Research"
+            try:
+                call("close_tab", tab_id=44)
+                raise AssertionError("A stale command closed a restored tab")
+            except RuntimeError as error:
+                assert f"now tab {tab['tab']}" in str(error)
+            assert not json.loads(call("cleanup", session="other")["text"])["closed"]
+            status = json.loads(call("snapshot", session="first", tab=tab["tab"])["text"])
+            assert status["tab"] == tab["tab"]
+            assert json.loads(call("cleanup", session="first")["text"])["closed"] == [tab["tab"]]
+            info = state()
+            print("Agent page resumed on demand with fresh ID and session ownership", flush=True)
         ids = [t["tab_id"] for t in info["tabs"]]
         assert len(ids) == len(pages) + 1
 
