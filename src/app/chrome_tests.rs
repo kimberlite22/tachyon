@@ -1091,6 +1091,86 @@ fn ui_keys_reach_the_shortcut_table() {
     );
 }
 
+#[test]
+fn address_completes_only_the_selected_suffix() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "New Tab".into(),
+        page: Page::NewTab,
+        ..Default::default()
+    }])));
+    ui.set_page(Page::NewTab);
+    let bookmarks = Bookmarks::load(Path::new(""));
+    let mut history = History::load(Path::new(""));
+    history.record("https://x.com/home", "Home / X", 1);
+    history.record("https://www.whatsapp.com/", "WhatsApp", 2);
+    let edits = Rc::new(RefCell::new(Vec::new()));
+    ui.on_address_edited({
+        let edits = edits.clone();
+        move |text| edits.borrow_mut().push(text)
+    });
+    let navigated = Rc::new(RefCell::new(SharedString::new()));
+    ui.on_navigate({
+        let navigated = navigated.clone();
+        move |text| *navigated.borrow_mut() = text
+    });
+    let edit = |text: SharedString| {
+        key(&window, text);
+        let typed = edits.borrow_mut().pop().expect("an address edit");
+        let rows =
+            App::address_suggestions(&ui, &typed, &[], &bookmarks, &history, "https://s/?q={}");
+        ui.set_suggestions(ModelRc::new(VecModel::from(rows)));
+        ui.set_suggestions_open(true);
+        assert!(
+            edits.borrow().is_empty(),
+            "completion must not issue another edit"
+        );
+    };
+    ui.show().unwrap();
+    let size = (960., 540.);
+    draw(&window, 1.0, size);
+    ui.invoke_focus_address();
+    edit("x".into());
+    assert_eq!(ui.get_address(), "x.com");
+    assert_eq!(
+        ui.get_suggestions().row_data(0).unwrap().url,
+        "https://s/?q=x"
+    );
+    draw(&window, 2.0, size).save(dump.as_deref(), "address-x");
+    key(&window, Key::Return);
+    assert_eq!(*navigated.borrow(), "x.com");
+    edit("y".into());
+    assert_eq!(ui.get_address(), "xy", "typing replaces just the suffix");
+
+    ui.invoke_focus_address();
+    edit("w".into());
+    assert_eq!(ui.get_address(), "whatsapp.com");
+    draw(&window, 2.0, size).save(dump.as_deref(), "address-w");
+    edit("h".into());
+    edit(Key::Backspace.into());
+    assert_eq!(ui.get_address(), "wh");
+    edit(Key::Backspace.into());
+    assert_eq!(ui.get_address(), "w");
+    edit("h".into());
+    key(&window, Key::RightArrow);
+    edit("/".into());
+    assert_eq!(ui.get_address(), "whatsapp.com/");
+
+    ui.invoke_focus_address();
+    edit("x".into());
+    edit(Key::Delete.into());
+    assert_eq!(ui.get_address(), "x");
+    key(&window, Key::Home);
+    edit("w".into());
+    assert_eq!(
+        ui.get_address(),
+        "wx",
+        "editing in the middle stays literal"
+    );
+}
+
 /// The find bar opens beside the omnibox, which makes room for it, and stays reachable in full
 /// screen; Enter and Shift+Enter walk the matches and Esc closes it.
 #[test]

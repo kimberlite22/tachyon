@@ -154,15 +154,65 @@ fn is_ipv4(h: &str) -> bool {
 
 fn looks_like_domain(host: &str) -> bool {
     let h = strip_port(host);
-    let labels: Vec<&str> = h.split('.').collect();
-    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+    let Some((_, tld)) = h.rsplit_once('.') else {
         return false;
+    };
+    tld.chars().count() >= 2
+        && tld.chars().all(char::is_alphabetic)
+        && h.split('.')
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-'))
+}
+
+/// Parse the typed prefix once, then borrow matching suffixes directly from saved URLs.
+pub struct HostPrefix<'a> {
+    scheme: Option<&'a str>,
+    host: &'a str,
+}
+
+impl<'a> HostPrefix<'a> {
+    pub fn parse(text: &'a str) -> Option<Self> {
+        let (scheme, host) = match text.split_once("://") {
+            Some((scheme, host)) => (Some(scheme), host),
+            None => (None, text),
+        };
+        // Stick to the ASCII spelling Chromium stores, including punycode for IDNs.
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+        {
+            return None;
+        }
+        Some(Self { scheme, host })
     }
-    let tld = labels[labels.len() - 1];
-    let valid_chars = labels
-        .iter()
-        .all(|l| l.chars().all(|c| c.is_alphanumeric() || c == '-'));
-    valid_chars && tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)
+
+    /// An empty suffix means the user finished a known host. Leave that address alone.
+    pub fn suffix<'u>(&self, url: &'u str) -> Option<&'u str> {
+        let (scheme, rest) = url.split_once("://")?;
+        if !matches!(scheme, "https" | "http")
+            || self.scheme.is_some_and(|s| !s.eq_ignore_ascii_case(scheme))
+        {
+            return None;
+        }
+        // "w" should find whatsapp.com, not every site that happens to start with www.
+        let rest = if self
+            .host
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("www."))
+        {
+            rest
+        } else {
+            rest.strip_prefix("www.").unwrap_or(rest)
+        };
+        if !rest.get(..self.host.len())?.eq_ignore_ascii_case(self.host) {
+            return None;
+        }
+        let host = host_part(rest);
+        if !host.is_ascii() || !looks_like_domain(host) {
+            return None;
+        }
+        Some(&host[self.host.len()..])
+    }
 }
 
 /// Percent-encodes a search query (`application/x-www-form-urlencoded` style).
