@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
 
 def tab_center(width, index, count):
@@ -170,8 +171,8 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     print("Detached page has an independent top-level window", flush=True)
 
 
-def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
-    settings = "mcp_port = 0\ncdp_port = 0\n"
+def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0):
+    settings = f"mcp_port = {mcp_port}\ncdp_port = 0\n"
     if not defaults:
         settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
     if not benchmark and not profile_case:
@@ -429,6 +430,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
         wait_for("the native shell", path.is_file)
         endpoint = path.read_text().strip()
         info = sample("Native new tab")
+        if mcp_port:
+            bound = urlsplit(endpoint)
+            assert bound.hostname == "127.0.0.1" and bound.port and bound.port != mcp_port
+            print("Authenticated MCP call succeeded on a replacement port", flush=True)
         if not benchmark:
             assert info["processes"] == 1 and not any(t["loaded"] for t in info["tabs"])
         ids = [t["tab_id"] for t in info["tabs"]]
@@ -763,7 +768,9 @@ def check_profiles(executable, root):
         try:
             origin = f"http://127.0.0.1:{server.server_port}"
             for restored in (False, True):
-                smoke(executable, root, profile_case=(origin, restored))
+                # On restart the test site still owns the preferred MCP port.
+                smoke(executable, root, profile_case=(origin, restored),
+                      mcp_port=server.server_port if restored else 0)
         finally:
             server.shutdown()
             runner.join()
