@@ -1,7 +1,8 @@
-//! Draw into a texture owned by Slint's device. Only the light positions and
-//! intensities cross the bus each frame, never a readback or a full bitmap.
+//! Draw into a texture owned by Slint's device. The sky and star seeds stay
+//! on the GPU. Only the viewport, clock and disk sparks change each frame.
 
 use super::{Lights, Scene, COS, HEIGHT, SIN, SIZE, WIDTH};
+use crate::app::HorizonView;
 use slint::wgpu_30::wgpu::{self, util::DeviceExt};
 use slint::{Color, Image};
 
@@ -12,7 +13,12 @@ pub(super) struct Renderer {
     artwork: Option<Artwork>,
     instances: Vec<[f32; 4]>,
     buffer: wgpu::Buffer,
+    stars: wgpu::Buffer,
+    frame: wgpu::Buffer,
+    noise: wgpu::TextureView,
 }
+
+const STARS: u32 = 4608;
 
 struct Artwork {
     page: Color,
@@ -72,6 +78,40 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let frame = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Horizon viewport and clock"),
+            size: 48,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Generate the same sky on every replay. The shader samples this small
+        // tile at different scales and moves the stars according to their depth.
+        let mut seed = 0x5bad_f00d_u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let noise: Vec<u32> = (0..256 * 256).map(|_| random()).collect();
+        let noise = device
+            .create_texture_with_data(
+                &queue,
+                &texture(256, 256),
+                Default::default(),
+                bytemuck::cast_slice(&noise),
+            )
+            .create_view(&Default::default());
+        let mut unit = || random() as f32 / u32::MAX as f32;
+        // Radius zero is the page, negative values encode star depth, positive
+        // values are sparks on the original 256-unit disk.
+        let mut seeds = vec![[0.; 4]];
+        seeds.extend((0..STARS).map(|_| [unit(), unit(), -unit() - 0.001, unit()]));
+        let stars = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Horizon star field"),
+            contents: bytemuck::cast_slice(&seeds),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
         let buffer = Self::instance_buffer(&device, 4096);
         Self {
             device,
@@ -80,6 +120,9 @@ impl Renderer {
             artwork: None,
             instances: Vec::new(),
             buffer,
+            stars,
+            frame,
+            noise,
         }
     }
 
@@ -141,6 +184,13 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let repeat = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Horizon artwork"),
             layout: &self.pipeline.get_bind_group_layout(0),
@@ -157,6 +207,18 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.frame.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.noise),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&repeat),
+                },
             ],
         });
         Artwork {
@@ -170,35 +232,68 @@ impl Renderer {
         &mut self,
         ms: i32,
         page: Color,
-        pixels: u32,
+        view: HorizonView,
         target: &mut Option<wgpu::Texture>,
     ) -> Image {
         if self.artwork.as_ref().is_none_or(|a| a.page != page) {
             self.artwork = Some(self.upload(page));
         }
         let art = self.artwork.as_ref().unwrap();
-        let size = pixels.min(self.device.limits().max_texture_dimension_2d / 2);
-        if target.as_ref().is_none_or(|t| t.height() != size) {
-            let mut desc = texture(2 * size, size);
+        let width = view.width.max(1) as u32;
+        let height = view.height.max(1) as u32;
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let scale = (limit as f32 / width.max(height) as f32).min(1.);
+        let width = ((width as f32 * scale).round() as u32).max(1);
+        let height = ((height as f32 * scale).round() as u32).max(1);
+        if target
+            .as_ref()
+            .is_none_or(|t| (t.width(), t.height()) != (width, height))
+        {
+            let mut desc = texture(width, height);
             desc.usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
             *target = Some(self.device.create_texture(&desc));
         }
         let output = target.as_ref().unwrap();
+        let size = view.size.max(0) as f32 * scale;
+        let params = [
+            [
+                width as f32,
+                height as f32,
+                size,
+                view.center_y as f32 * scale,
+            ],
+            [
+                ms as f32,
+                u8::from(art.light) as f32,
+                u8::from(view.compact) as f32,
+                (ms % 24000) as f32 / 24000.,
+            ],
+            [
+                page.red() as f32 / 255.,
+                page.green() as f32 / 255.,
+                page.blue() as f32 / 255.,
+                0.,
+            ],
+        ];
+        self.queue
+            .write_buffer(&self.frame, 0, bytemuck::cast_slice(&params));
         self.instances.clear();
-        // The first quad covers the sky. Each subsequent quad is a light.
-        self.instances.push([ms as f32, size as f32, 0., 0.]);
-        Sparks {
-            instances: &mut self.instances,
-            light: art.light,
-            pixel: 256. / size as f32,
+        if size > 0. {
+            Sparks {
+                instances: &mut self.instances,
+                light: art.light,
+                pixel: 256. / size,
+            }
+            .animate(ms);
         }
-        .animate(ms);
         let bytes = bytemuck::cast_slice(&self.instances);
         if bytes.len() as u64 > self.buffer.size() {
             self.buffer =
                 Self::instance_buffer(&self.device, self.instances.len().next_power_of_two());
         }
-        self.queue.write_buffer(&self.buffer, 0, bytes);
+        if !bytes.is_empty() {
+            self.queue.write_buffer(&self.buffer, 0, bytes);
+        }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -213,8 +308,12 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &art.bindings, &[]);
-            pass.set_vertex_buffer(0, self.buffer.slice(..));
-            pass.draw(0..4, 0..self.instances.len() as u32);
+            pass.set_vertex_buffer(0, self.stars.slice(..));
+            pass.draw(0..4, 0..STARS + 1);
+            if !self.instances.is_empty() {
+                pass.set_vertex_buffer(0, self.buffer.slice(..));
+                pass.draw(0..4, 0..self.instances.len() as u32);
+            }
         }
         self.queue.submit([encoder.finish()]);
         Image::try_from(output.clone()).expect("RGBA8 render target with texture binding")

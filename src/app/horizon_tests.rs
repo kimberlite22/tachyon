@@ -184,6 +184,15 @@ fn orbits_after_the_opening_replays_and_stops_when_hidden() {
         "orbit repainted {frames} frames"
     );
     assert!(screen.pixels[PAGE_TOP * WIDTH..] != landed);
+    assert!(
+        screen.pixels[PAGE_TOP * WIDTH..]
+            .as_chunks::<WIDTH>()
+            .0
+            .iter()
+            .zip(landed.as_chunks::<WIDTH>().0)
+            .any(|(a, b)| a[..100] != b[..100]),
+        "the software star field reaches the window edge"
+    );
     screen.save_log("frames.txt");
     screen.ui.set_home_paused(true);
     screen.run(Duration::from_millis(64), None);
@@ -326,8 +335,34 @@ fn direct3d_draws_horizon_at_display_resolution() {
     ui.set_home_paused(true);
     now.set(now.get() + Duration::from_millis(100));
     let paused = draw(1., "paused");
+    ui.set_home_paused(false);
+    let advance = || {
+        for _ in 0..20 {
+            now.set(now.get() + Duration::from_millis(100));
+            slint::platform::update_timers_and_animations();
+        }
+    };
+    advance();
+    let first = draw(1., "orbit");
+    advance();
+    let second = draw(1., "drift");
+    // All four corners must continue moving well after the opening burst.
+    for y in [PAGE_TOP, 700] {
+        for x in [0, WIDTH - 100] {
+            let changed = (y..y + 100)
+                .filter(|row| {
+                    let i = row * WIDTH + x;
+                    first.as_slice()[i..i + 100] != second.as_slice()[i..i + 100]
+                })
+                .count();
+            assert!(changed > 50, "static sky at {x},{y}");
+        }
+    }
     ui.set_reduced_motion(true);
     let landed = draw(1., "desktop");
+    advance();
+    let still = draw(1., "still");
+    assert!(landed.as_bytes() == still.as_bytes());
     let bright = |pixels: &[slint::Rgba8Pixel]| {
         pixels[WIDTH * PAGE_TOP..]
             .iter()
@@ -337,23 +372,73 @@ fn direct3d_draws_horizon_at_display_resolution() {
     assert!(bright(landed.as_slice()) > bright(start.as_slice()) + 1500);
     let scaled = draw(1.25, "scaled");
     assert_eq!((scaled.width(), scaled.height()), (1600, 1000));
-    let texture = |ms| {
-        ui.invoke_home_frame(ms, Color::from_rgb_u8(0, 0, 0), 560)
+    let texture = |ms, width| {
+        let view = HorizonView {
+            width,
+            height: 900,
+            size: 630,
+            center_y: 398,
+            compact: false,
+        };
+        ui.invoke_home_frame(ms, Color::from_rgb_u8(0, 0, 0), view)
             .to_wgpu_30_texture()
             .expect("Horizon uses the window's GPU")
     };
-    let target = texture(2000);
-    assert_eq!((target.width(), target.height()), (1120, 560));
-    assert_eq!(target, texture(2032), "reuse the frame texture");
+    let target = texture(2000, 1600);
+    assert_eq!((target.width(), target.height()), (1600, 900));
+    assert_eq!(target, texture(2032, 1600), "reuse the frame texture");
+    assert_eq!(texture(2064, 1920).width(), 1920);
     ui.set_settings(SettingsData {
         minimal_new_tab: false,
         ..ui.get_settings()
     });
     let compact = draw(1., "compact");
     assert!(bright(compact.as_slice()) > 300);
+    ui.global::<Theme>()
+        .set_custom_page(Color::from_rgb_u8(243, 246, 251));
+    ui.global::<Theme>().set_use_custom(true);
+    let day = draw(1., "day");
+    assert!(day.as_slice()[PAGE_TOP * WIDTH].r > 140);
+    ui.global::<Theme>().set_use_custom(false);
+    let before_hide = texture(2100, 1920);
+    ui.set_page(Page::Web);
+    // Render the intervening page so the old animation is unmounted.
+    draw(1., "away");
+    assert_ne!(texture(2100, 1920), before_hide);
     // The animation must stop even if a tick was pending. Ignore the toolbar.
     let top = WIDTH * PAGE_TOP;
     assert!(active.as_slice()[top..] == paused.as_slice()[top..]);
+
+    // Optional real-time sequence for reviewing the complete opening and orbit.
+    if std::env::var_os("TACHYON_SKY_FRAMES").is_some()
+        && std::env::var_os("TACHYON_SHOT_DIR").is_some()
+    {
+        ui.set_settings(SettingsData {
+            minimal_new_tab: true,
+            ..ui.get_settings()
+        });
+        ui.set_reduced_motion(false);
+        ui.set_page(Page::NewTab);
+        let size = slint::LogicalSize::new(960., 620.);
+        window.size.set(size.to_physical(1.));
+        window.window.dispatch_event(WindowEvent::Resized { size });
+        slint::platform::update_timers_and_animations();
+        snapshot(&ui, "reopened");
+        // Use the same click-to-replay path as the desktop window.
+        let position = LogicalPosition::new(480., 320.);
+        let button = PointerEventButton::Left;
+        window
+            .window
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        for i in 0..150 {
+            slint::platform::update_timers_and_animations();
+            snapshot(&ui, &format!("sky-{i:03}"));
+            now.set(now.get() + Duration::from_millis(40));
+        }
+    }
 }
 
 fn example_tabs(ui: &AppWindow) {

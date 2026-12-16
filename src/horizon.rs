@@ -52,14 +52,17 @@ impl Horizon {
     pub fn connect(&self, ui: &crate::app::AppWindow) {
         #[cfg(windows)]
         if let Some(gpu) = self.gpu.clone() {
-            let output = RefCell::new(None);
-            ui.on_home_frame(move |ms, page, pixels| {
+            ui.set_gpu_sky(true);
+            let output = Rc::new(RefCell::new(None));
+            let previous = output.clone();
+            ui.on_release_home_frame(move || *previous.borrow_mut() = None);
+            ui.on_home_frame(move |ms, page, view| {
                 // Leave the shader and artwork unallocated until a new tab actually needs them.
                 let mut renderer = gpu.renderer.borrow_mut();
                 let renderer = renderer.get_or_insert_with(|| {
                     gpu::Renderer::new(gpu.device.clone(), gpu.queue.clone())
                 });
-                renderer.frame(ms, page, pixels.max(1) as u32, &mut output.borrow_mut())
+                renderer.frame(ms, page, view, &mut output.borrow_mut())
             });
             return;
         }

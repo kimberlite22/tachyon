@@ -1,6 +1,17 @@
+// Physical pixels, including the origin of the mark in the full page.
+export struct HorizonView {
+    width: int,
+    height: int,
+    size: int,
+    center-y: int,
+    compact: bool,
+}
+
 // The timer only exists while this new tab is on screen.
 export component Horizon inherits Rectangle {
     in property <length> size;
+    in property <length> center-y;
+    in property <bool> gpu-sky;
     in property <color> ink;
     in property <color> sky;
     in property <bool> paused;
@@ -8,7 +19,7 @@ export component Horizon inherits Rectangle {
     in property <bool> reduced-motion;
     in property <bool> lettering;
     in property <int> tab;
-    pure callback render-frame(int, color, int) -> image;
+    pure callback render-frame(int, color, HorizonView) -> image;
 
     property <duration> last-tick;
     property <int> ms;
@@ -16,7 +27,14 @@ export component Horizon inherits Rectangle {
     // Let the wordmark drop out of the repaint region once it has landed.
     property <int> reveal;
     property <length> unit: root.size / 256;
-    property <length> middle: root.height / 2 - (root.lettering ? 21 * root.unit : 0px);
+    property <length> middle: root.center-y - (root.lettering ? 21 * root.unit : 0px);
+    property <HorizonView> view: {
+        width: Math.round(root.width / 1phx),
+        height: Math.round(root.height / 1phx),
+        size: Math.round(root.size / 1phx),
+        center-y: Math.round(root.middle / 1phx),
+        compact: !root.lettering,
+    };
 
     function play() {
         root.last-tick = animation-tick();
@@ -43,28 +61,32 @@ export component Horizon inherits Rectangle {
         }
     }
 
-    // Keep the surrounding sky independent of the animation clock.
-    if root.lettering: Rectangle {
-        for i in 236: Rectangle {
+    // Software mode keeps the expensive bitmap small. Drift the surrounding
+    // stars at different depths on the same clock, including the opening rush.
+    if !root.gpu-sky: Rectangle {
+        property <angle> phase: root.time / 24000 * 360deg;
+        property <float> pull: Math.clamp(root.time / 600, 0, 1) * Math.clamp((1300 - root.time) / 700, 0, 1);
+        for i in 324: Rectangle {
             property <float> u: Math.abs(Math.sin((i + 1) * 31.7deg) * 437.3);
             property <float> v: Math.abs(Math.sin((i + 1) * 113.1deg) * 235.7);
-            x: (self.u - Math.floor(self.u)) * parent.width;
-            y: (self.v - Math.floor(self.v)) * parent.height;
+            property <float> depth: 0.35 + Math.mod(i, 9) * 0.08;
+            property <angle> orbit: parent.phase + i * 77deg;
+            property <float> spread: 1.06 + self.depth * (0.09 * Math.sin(self.orbit) - 0.32 * parent.pull);
+            x: (0.5 + (self.u - Math.floor(self.u) - 0.5) * self.spread) * parent.width;
+            y: (0.5 + (self.v - Math.floor(self.v) - 0.5) * self.spread) * parent.height + self.depth * 15px * Math.cos(self.orbit);
             width: Math.mod(i, 11) == 0 ? 2px : 1px;
             height: self.width;
             border-radius: self.width / 2;
-            background: (root.light ? #3547cf : #c1d9ff).with-alpha(0.13 + Math.mod(i, 7) * 0.055);
+            background: (root.light ? #3547cf : #c1d9ff).with-alpha(self.depth * (0.48 + 0.28 * Math.sin(5 * self.orbit)));
         }
     }
 
-    Image {
-        // Keep texture and destination on the same physical pixel grid at fractional DPI.
-        property <int> pixels: max(1, Math.round(root.size / 1phx));
-        source: root.render-frame(root.time, root.sky, self.pixels);
-        width: self.height * 2;
-        height: self.pixels * 1phx;
-        x: Math.round((parent.width - self.width) / 2 / 1phx) * 1phx;
-        y: Math.round((root.middle - self.height / 2) / 1phx) * 1phx;
+    if root.gpu-sky || root.size > 0px: Image {
+        source: root.render-frame(root.time, root.sky, root.view);
+        width: root.gpu-sky ? parent.width : self.height * 2;
+        height: root.gpu-sky ? parent.height : root.view.size * 1phx;
+        x: root.gpu-sky ? 0px : Math.round((parent.width - self.width) / 2 / 1phx) * 1phx;
+        y: root.gpu-sky ? 0px : Math.round((root.middle - self.height / 2) / 1phx) * 1phx;
         image-fit: fill;
         image-rendering: smooth;
     }

@@ -13,7 +13,8 @@
 // Minimal chrome, live-customizable via theme.toml (Ctrl+Alt+R).
 
 import { ListView, ScrollView, Palette } from "std-widgets.slint";
-import { Horizon } from "horizon.slint";
+import { Horizon, HorizonView } from "horizon.slint";
+export { HorizonView }
 // Inter 4.1 (OFL, assets/fonts/OFL-Inter.txt), cut down with fonttools: optical size fixed at 14,
 // weights 400 to 700 kept variable, Latin, Greek, Cyrillic and Vietnamese, default shaping features
 // only (Slint turns on no optional ones), no hints (the software renderer draws outlines unhinted).
@@ -1905,7 +1906,11 @@ export component AppWindow inherits Window {
     in property <SettingsData> settings;
     in property <bool> reduced-motion;
     in property <bool> home-paused;
-    pure callback home-frame(int, color, int) -> image;
+    in property <bool> gpu-sky;
+    property <bool> show-horizon: root.page == Page.new-tab && root.settings.home-animation;
+    changed show-horizon => { if !root.show-horizon { root.release-home-frame(); } }
+    callback release-home-frame();
+    pure callback home-frame(int, color, HorizonView) -> image;
     in property <string> data-dir;
     in property <string> app-version;
     // Windows opens http/https links from other apps in Tachyon.
@@ -2975,12 +2980,13 @@ export component AppWindow inherits Window {
                         : self.minimal ? self.height : self.height < 416px ? 0px : min(self.height - 336px, 194px);
                     property <length> top: self.minimal ? 0px : max(24px, (self.height - 300px - self.space) * 0.4);
 
-                    if ntp.space >= 80px: Horizon {
+                    if root.show-horizon: Horizon {
                         width: ntp.width;
-                        height: ntp.space;
-                        y: ntp.top;
-                        size: ntp.minimal ? min(448px, self.height * 0.66, self.width * 0.48)
-                            : min(self.height * 0.96, self.width * 0.48);
+                        height: ntp.height;
+                        gpu-sky: root.gpu-sky;
+                        center-y: ntp.space > 0px ? ntp.top + ntp.space / 2 : ntp.height / 2;
+                        size: ntp.minimal ? min(536px, self.height * 0.70, self.width * 0.54)
+                            : min(ntp.space * 0.96, self.width * 0.48);
                         lettering: ntp.minimal;
                         ink: Theme.text;
                         sky: Theme.page;
@@ -2988,7 +2994,7 @@ export component AppWindow inherits Window {
                         light: ntp.light;
                         reduced-motion: root.reduced-motion;
                         tab: root.active-tab;
-                        render-frame(ms, sky, pixels) => { root.home-frame(ms, sky, pixels) }
+                        render-frame(ms, sky, view) => { root.home-frame(ms, sky, view) }
                     }
 
                     if !ntp.minimal: Rectangle {
