@@ -16,6 +16,7 @@ for (const mode of ['native', 'offline', 'legacy']) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-refresh-'));
     const file = name => path.join(dir,name);
     const sessions = [];
+    let lists = 0;
     let version = mode;
     const endpoint = createServer(async (req,res) => {
       res.setHeader('content-type','application/json');
@@ -26,8 +27,12 @@ for (const mode of ['native', 'offline', 'legacy']) {
       for await (const chunk of req) body += chunk;
       const msg = JSON.parse(body);
       if (req.url !== '/mcp/' + version) return res.writeHead(404).end();
+      const read = tool('read');
+      if (version.startsWith('updated')) read.inputSchema.properties.verbose = {type:'boolean'};
+      if (msg.method === 'tools/list') lists++;
       const result = msg.method === 'initialize' ? {capabilities:{tools:{}}} :
-        msg.method === 'tools/list' ? {tools:[tool(version)]} : {content:[]};
+        msg.method === 'tools/list' ? {tools:[tool(version.startsWith('updated')?'extra':version),read]} :
+        {content:[{type:'text',text:'{"tab":12}'},{type:'text',text:'page'}]};
       if (msg.method === 'tools/call') sessions.push(msg.params._meta);
       res.end(JSON.stringify({jsonrpc:'2.0',id:msg.id,result}));
     });
@@ -74,12 +79,51 @@ for (const mode of ['native', 'offline', 'legacy']) {
       version=name;
       publish();
       assert.deepEqual(await next(),{jsonrpc:'2.0',method:'notifications/tools/list_changed'});
-      assert.equal((await request('tools/list')).tools[0].name,name);
-      await request('tools/call',{name,arguments:{}});
+      const advertised = (await request('tools/list')).tools;
+      assert.equal(advertised[0].name,name);
+      assert.ok(advertised.some(t=>t.name==='tool_info'));
+      const normal = await request('tools/call',{name,arguments:{}});
+      if (name==='version3') assert.deepEqual(JSON.parse(normal.content[0].text).tool_changes.added,[name]);
     }
     assert.equal(sessions.length,2);
     assert.equal(sessions[0]['tachyon/agent'],'Sample');
     assert.deepEqual(sessions[0],sessions[1]);
+    // A client that ignores notifications must learn about changed arguments
+    // even if another client has already updated the shared cache.
+    const calls = lists;
+    version='updated1';
+    const updated = tool('read');
+    updated.inputSchema.properties.verbose = {type:'boolean'};
+    fs.writeFileSync(file('mcp-tools.json'),JSON.stringify([tool('extra'),updated]));
+    publish();
+    assert.equal((await next()).method,'notifications/tools/list_changed');
+    const read = () => request('tools/call',{name:'read',arguments:{tab:12}});
+    const changed = await read();
+    assert.equal(changed.content.length,2);
+    assert.equal(changed.content[1].text,'page');
+    const status = JSON.parse(changed.content[0].text);
+    assert.equal(status.tab,12);
+    assert.deepEqual(status.tool_changes.added,['extra']);
+    assert.deepEqual(status.tool_changes.changed,['read(+verbose)']);
+    assert.deepEqual(status.tool_changes.removed,['version3']);
+    assert.equal((await read()).content[0].text,'{"tab":12}');
+    assert.equal(lists,calls+1);
+    assert.equal(sessions.length,4,'no replay of tool calls');
+    const info=await request('tools/call',{name:'tool_info',arguments:{name:'read'}});
+    const detail=JSON.parse(info.content[0].text);
+    assert.equal(detail.source,'live');
+    assert.equal(detail.tool.inputSchema.properties.verbose.type,'boolean');
+    assert.equal(sessions.length,4,'tool_info must not execute a browser command');
+    version='updated2';
+    publish();
+    assert.equal((await next()).method,'notifications/tools/list_changed');
+    assert.equal((await read()).content[0].text,'{"tab":12}','same schema stays quiet');
+    assert.equal(sessions.length,5);
+    assert.deepEqual(sessions.at(-1),sessions[0]);
+    fs.unlinkSync(file('mcp-url.txt'));
+    const cached=await request('tools/call',{name:'tool_info',arguments:{name:'read'}});
+    assert.equal(JSON.parse(cached.content[0].text).source,'offline');
+    assert.deepEqual(JSON.parse(cached.content[0].text).tool,detail.tool);
     assert.ok(!fs.readFileSync(file('mcp-tools.json'),'utf8').includes('/mcp/'));
     child.stdin.end();
     assert.equal((await lines.next()).done,true);

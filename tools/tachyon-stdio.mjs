@@ -1,4 +1,4 @@
-// Stateless MCP transport. The browser owns tab IDs, cleanup and tool execution.
+// The browser owns tab IDs, cleanup and tool execution.
 // Resolve the endpoint on each call so a browser restart also rotates its token.
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -19,6 +19,12 @@ const aliases = { new_page: 'open', close_all_pages: 'cleanup', list_pages: 'tab
 const legacy = new Set(['new_tab', 'close_agent_tabs', 'list_tabs', 'get_page_text',
   'get_page_html', 'execute_js', 'screenshot', 'navigate']);
 const usesId = new Set(['close_tab','activate_tab','go_back','go_forward','reload']);
+const toolInfo = {
+  name:'tool_info',
+  description:'List current Tachyon tools or give a name to see its exact arguments after a browser update.',
+  inputSchema:{type:'object',properties:{name:{type:'string'}},additionalProperties:false},
+  annotations:{readOnlyHint:true}
+};
 
 export function catalog(tools) {
   const result = tools.filter(tool => !legacy.has(tool.name));
@@ -42,6 +48,7 @@ export function catalog(tools) {
     }
     result.push(tool);
   }
+  result.push(toolInfo);
   return result;
 }
 
@@ -71,7 +78,7 @@ export function watchEndpoint(directory, readEndpoint, initial, changed) {
   function refresh() {
     const current = readEndpoint();
     // Closing the browser does not invalidate the offline schema.
-    if (!current || (previous?.token === current.token && previous.origin === current.origin)) return;
+    if (!current || sameEndpoint(previous,current)) return;
     previous = current;
     changed();
   }
@@ -90,39 +97,68 @@ export function watchEndpoint(directory, readEndpoint, initial, changed) {
   }
 }
 
+const sameEndpoint = (a,b) => a?.origin === b?.origin && a?.token === b?.token;
+
+async function post(endpoint, message, timeout = 125000) {
+  const response = await fetch(endpoint.origin + '/mcp/' + endpoint.token, {
+    method:'POST', headers:{'content-type':'application/json'},
+    body:JSON.stringify(message), signal:AbortSignal.timeout(timeout), redirect:'error'
+  });
+  if (!response.ok) throw Error('Tachyon MCP returned HTTP ' + response.status);
+  return response.json();
+}
+
+// Keep only signatures for this client. The shared disk cache may have
+// already been replaced by another agent when this one next calls a tool.
+function signatures(tools) {
+  return new Map(tools.map(tool => [tool.name,{
+    hash:createHash('sha256').update(JSON.stringify(tool)).digest('hex'),
+    args:Object.keys(tool.inputSchema.properties)
+  }]));
+}
+
+function changes(previous, current) {
+  const added = [], changed = [], removed = [];
+  for (const [name, now] of current) {
+    const old = previous.get(name);
+    if (!old) added.push(name);
+    else if (old.hash !== now.hash) {
+      const extra = now.args.filter(arg => !old.args.includes(arg));
+      changed.push(extra.length ? name + '(+' + extra.join(',+') + ')' : name);
+    }
+  }
+  for (const name of previous.keys()) if (!current.has(name)) removed.push(name);
+  if (added.length || changed.length || removed.length) {
+    return {added,changed,removed,hint:'Use tool_info with a tool name for its current arguments.'};
+  }
+}
+
+// Preserve the position of image, audio and step results. Most calls already
+// have a JSON status block, but some legacy replies only contain plain text.
+function reportChanges(content, notice) {
+  const first = content[0];
+  if (first?.type === 'text' && first.text.startsWith('{')) {
+    try {
+      first.text = JSON.stringify({...JSON.parse(first.text),tool_changes:notice});
+      return;
+    } catch { /* Plain text starting with a brace. */ }
+  }
+  content.push({type:'text',text:JSON.stringify({tool_changes:notice})});
+}
+
 export function nativeHandler(readEndpoint, cache, output, clientName) {
   const who = identity(process.env, clientName);
-  async function handle(message) {
-    if (message.id === undefined) return;
-    if (message.method === 'initialize') {
-      who['tachyon/agent'] = process.env.TACHYON_AGENT || message.params?.clientInfo?.name || 'Agent';
-    }
-    const endpoint = readEndpoint();
-    if (!endpoint) {
-      // Only negotiation and tool discovery work offline. A later call will
-      // automatically read the new authenticated URL after a launch.
-      if (message.method === 'initialize') return output({jsonrpc:'2.0',id:message.id,result:{
-        protocolVersion:message.params?.protocolVersion ?? '2025-06-18', capabilities:{tools:{listChanged:true}},
-        serverInfo:{name:'tachyon',version:'offline'}
-      }});
-      if (message.method === 'tools/list') return output({jsonrpc:'2.0',id:message.id,
-        result:{tools:fs.existsSync(cache) ? catalog(JSON.parse(fs.readFileSync(cache,'utf8'))) : []}});
-      if (message.method === 'ping') return output({jsonrpc:'2.0',id:message.id,result:{}});
-      throw Error('Tachyon is closed. Open it to reconnect.');
-    }
-    const response = await fetch(endpoint.origin + '/mcp/' + endpoint.token, {
-      method:'POST', headers:{'content-type':'application/json'},
-      body:JSON.stringify(translate(message,who)),signal:AbortSignal.timeout(125000),
-      redirect:'error'
-    });
-    if (!response.ok) throw Error('Tachyon MCP returned HTTP ' + response.status);
-    const reply = await response.json();
-    if (message.method === 'initialize' && reply.result?.capabilities?.tools) {
-      reply.result.capabilities.tools.listChanged = true;
-    }
-    if (message.method === 'tools/list' && reply.result?.tools) {
-      // Only a live tools/list should pay for discovery. Cache no request data.
-      const schema = JSON.stringify(reply.result.tools);
+  let last, pending, notice;
+
+  async function discover(endpoint) {
+    let tools;
+    if (endpoint) {
+      const reply = await post(endpoint,{jsonrpc:'2.0',id:1,method:'tools/list'},5000);
+      tools = reply.result?.tools;
+      if (!Array.isArray(tools)) throw Error('Tachyon did not return a tool list');
+      // An old browser's slow response must not overwrite a newer catalog.
+      if (!sameEndpoint(endpoint,readEndpoint())) throw Error('Tachyon restarted during discovery');
+      const schema = JSON.stringify(tools);
       const temp = cache + '.' + process.pid;
       try {
         if (!fs.existsSync(cache) || fs.readFileSync(cache, 'utf8') !== schema) {
@@ -132,7 +168,66 @@ export function nativeHandler(readEndpoint, cache, output, clientName) {
       } catch (error) {
         process.stderr.write('Could not cache Tachyon tools: ' + error.message + '\n');
       }
-      reply.result.tools = catalog(reply.result.tools);
+    } else {
+      tools = fs.existsSync(cache) ? JSON.parse(fs.readFileSync(cache,'utf8')) : [];
+    }
+    const result = catalog(tools);
+    const current = signatures(result);
+    if (last) notice = changes(last.signatures,current) ?? notice;
+    last = {endpoint, signatures:current};
+    return result;
+  }
+
+  function list(endpoint) {
+    if (pending && sameEndpoint(pending.endpoint,endpoint)) return pending.promise;
+    const promise = discover(endpoint).finally(() => {
+      if (pending?.promise === promise) pending = undefined;
+    });
+    pending = {endpoint,promise};
+    return promise;
+  }
+
+  async function handle(message) {
+    if (message.id === undefined) return;
+    if (message.method === 'initialize') {
+      who['tachyon/agent'] = process.env.TACHYON_AGENT || message.params?.clientInfo?.name || 'Agent';
+    }
+    const endpoint = readEndpoint();
+    const respond = result => output({jsonrpc:'2.0',id:message.id,result});
+    if (message.method === 'tools/list') return respond({tools:await list(endpoint)});
+    const call = message.method === 'tools/call';
+    if (call && message.params?.name === toolInfo.name) {
+      const tools = await list(endpoint);
+      const name = message.params.arguments?.name;
+      const tool = tools.find(t => t.name === name);
+      const info = name === undefined ? {tools:tools.map(t => t.name)} :
+        tool ? {tool} : {error:'Unknown tool',tools:tools.map(t => t.name)};
+      return respond({isError:!!info.error,content:[{type:'text',
+        text:JSON.stringify({source:endpoint?'live':'offline',...info})}]});
+    }
+    if (!endpoint) {
+      // Only negotiation and tool discovery work offline. A later call will
+      // automatically read the new authenticated URL after a launch.
+      if (message.method === 'initialize') return output({jsonrpc:'2.0',id:message.id,result:{
+        protocolVersion:message.params?.protocolVersion ?? '2025-06-18', capabilities:{tools:{listChanged:true}},
+        serverInfo:{name:'tachyon',version:'offline'}
+      }});
+      if (message.method === 'ping') return output({jsonrpc:'2.0',id:message.id,result:{}});
+      throw Error('Tachyon is closed. Open it to reconnect.');
+    }
+    // Some clients keep the initial declarations even after list_changed.
+    // Refresh on first use after rotation, never poll or replay an action.
+    if (call && last && !sameEndpoint(last.endpoint,endpoint)) {
+      try { await list(endpoint); }
+      catch (error) { process.stderr.write('Tachyon tool refresh failed: ' + error.message + '\n'); }
+    }
+    const reply = await post(endpoint,translate(message,who));
+    if (message.method === 'initialize' && reply.result?.capabilities?.tools) {
+      reply.result.capabilities.tools.listChanged = true;
+    }
+    if (call && notice && sameEndpoint(last.endpoint,endpoint) && Array.isArray(reply.result?.content)) {
+      reportChanges(reply.result.content,notice);
+      notice = undefined;
     }
     output(reply);
   }
