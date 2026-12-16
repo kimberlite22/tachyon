@@ -419,6 +419,48 @@ fn tab_landing_slot_and_tear_off() {
 }
 
 #[test]
+fn desktop_tab_controls_and_empty_state() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    assert_eq!(page_of("tachyon://desk"), Page::Desk);
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Desk".into(),
+        url: "tachyon://desk".into(),
+        page: Page::Desk,
+        agent: true,
+        ..Default::default()
+    }])));
+    ui.set_page(Page::Desk);
+    ui.set_desk_error("Start the paired Windows session.".into());
+    let empty = draw(&window, 1., (960., 600.));
+    empty.save(dump.as_deref(), "desk-offline");
+    ui.set_desk_mode("agent".into());
+    ui.set_desk_task("Checking downloads".into());
+    ui.set_desk_error("".into());
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(1280, 720);
+    for (i, p) in buffer.make_mut_slice().iter_mut().enumerate() {
+        let x = i % 1280;
+        let y = i / 1280;
+        let c = if y > 662 {
+            [21, 25, 38, 255]
+        } else {
+            [24, 36 + (x / 20) as u8, 66 + (y / 7) as u8, 255]
+        };
+        *p = Rgba8Pixel::new(c[0], c[1], c[2], c[3]);
+    }
+    ui.set_desk_image(Image::from_rgba8(buffer));
+    let clicked = Rc::new(RefCell::new(String::new()));
+    let action = clicked.clone();
+    ui.on_desk_action(move |verb, _, _, _| *action.borrow_mut() = verb.into());
+    let live = draw(&window, 1., (960., 600.));
+    live.save(dump.as_deref(), "desk-live");
+    assert_ne!(live.at(480, 330), empty.at(480, 330));
+    press(&window, 480., 330.);
+    assert_eq!(clicked.borrow().as_str(), "up");
+}
+
+#[test]
 fn agent_groups_fold_to_icons_behind_their_chip() {
     use agent_groups::Lane::{Free, Group, Pinned};
     let (screen, dump) = setup();

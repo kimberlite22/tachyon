@@ -47,6 +47,7 @@ mod agent;
 mod agent_groups;
 #[cfg(test)]
 mod chrome_tests;
+mod desk;
 #[cfg(test)]
 mod horizon_tests;
 mod menu;
@@ -61,7 +62,8 @@ use menu::{
 
 /// Internal pages are tabs whose URL names the page, so they open, switch and close like any other
 /// tab (Chrome's chrome:// pages): page, URL, tab title.
-const INTERNAL_PAGES: [(Page, &str, &str); 6] = [
+const INTERNAL_PAGES: [(Page, &str, &str); 7] = [
+    (Page::Desk, "tachyon://desk", "Desk"),
     (Page::Bookmarks, "tachyon://bookmarks", "Bookmarks"),
     (Page::History, "tachyon://history", "History"),
     (Page::Extensions, "tachyon://extensions", "Extensions"),
@@ -606,6 +608,7 @@ fn theme_globals(config: &ThemeConfig, g: &Theme) {
 
 fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     horizon.connect(ui);
+    desk::connect(ui);
 
     let ui_post = move |event: UiEvent| post(Event::Ui(win, event));
     ui.on_command(move |name| {
@@ -2834,8 +2837,19 @@ impl App {
             if self.ui.get_page() == Page::Passwords {
                 self.forget_passwords();
             }
+            if self.ui.get_page() == Page::Desk {
+                self.ui
+                    .invoke_desk_action("leave".into(), 0., 0., "".into());
+                self.ui.set_desk_image(Image::default());
+                self.ui.set_desk_mode("".into());
+                self.ui.set_desk_task("".into());
+            }
             self.ui.set_page(page);
             match page {
+                Page::Desk => {
+                    self.ui.set_desk_name(desk::saved_name().into());
+                    self.ui.invoke_desk_action("view".into(), 0., 0., "".into());
+                }
                 Page::Bookmarks => self.refresh_bookmarks(),
                 Page::History => {
                     self.history_query.clear();
@@ -4267,7 +4281,11 @@ impl App {
             .iter()
             .zip(slots)
             .map(|(t, slot)| TabData {
-                title: t.title.clone().into(),
+                title: if page_of(&t.url) == Page::Desk {
+                    self.ui.get_desk_name()
+                } else {
+                    t.title.clone().into()
+                },
                 url: t.url.clone().into(),
                 loading: t.loading && (t.view.is_some() || t.creating),
                 discarded: t.residency() == Residency::Discarded && page_of(&t.url) == Page::Web,

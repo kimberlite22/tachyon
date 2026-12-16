@@ -1,0 +1,198 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace TachyonDesk;
+
+static class Input
+{
+    // Native INPUT layout for the win-x64 worker. Only the paired remote process calls SendInput.
+    [StructLayout(LayoutKind.Explicit, Size=40)]
+    struct Event {
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(8)] public int x;
+        [FieldOffset(12)] public int y;
+        [FieldOffset(16)] public int wheel;
+        [FieldOffset(20)] public uint mouse;
+        [FieldOffset(8)] public ushort vk;
+        [FieldOffset(10)] public ushort unicode;
+        [FieldOffset(12)] public uint keyboard;
+    }
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern uint SendInput(uint count,Event[] events,int size);
+
+    static void Send(params Event[] events)
+    {
+        if (events.Length>0 && SendInput((uint)events.Length,events,40)!=events.Length)
+            throw new Win32Exception(Marshal.GetLastWin32Error(),"Windows rejected desktop input.");
+    }
+
+    static Bitmap Screen()
+    {
+        var bitmap=new Bitmap(1280,720,PixelFormat.Format32bppArgb);
+        try {
+            using var g=Graphics.FromImage(bitmap);
+            g.CopyFromScreen(0,0,0,0,bitmap.Size);
+            var position=Cursor.Position;
+            Cursors.Default.Draw(g,new Rectangle(position,Cursors.Default.Size));
+            return bitmap;
+        } catch { bitmap.Dispose(); throw; }
+    }
+
+    internal static string Png()
+    {
+        using var bitmap=Screen();
+        using var stream=new MemoryStream();
+        bitmap.Save(stream,ImageFormat.Png);
+        return Convert.ToBase64String(stream.GetBuffer(),0,(int)stream.Length);
+    }
+
+    internal static byte[] Frame()
+    {
+        using var bitmap=Screen();
+        var data=bitmap.LockBits(new Rectangle(0,0,1280,720),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+        try {
+            var bytes=GC.AllocateUninitializedArray<byte>(1280*720*4);
+            Marshal.Copy(data.Scan0,bytes,0,bytes.Length);
+            for (int i=0;i<bytes.Length;i+=4) {
+                (bytes[i],bytes[i+2])=(bytes[i+2],bytes[i]);
+                bytes[i+3]=255;
+            }
+            return bytes;
+        } finally { bitmap.UnlockBits(data); }
+    }
+
+    static uint held;
+    static readonly object pointerLock = new();
+    static readonly System.Threading.Timer releaseAfterDisconnect = new(_ => {
+        try { Release(); } catch (Win32Exception e) { Console.Error.WriteLine(e.Message); }
+    });
+    internal static void Release()
+    {
+        lock (pointerLock) {
+            releaseAfterDisconnect.Change(Timeout.Infinite,Timeout.Infinite);
+            if (held!=0) { Send(new Event{mouse=held}); held=0; }
+        }
+    }
+    static void Down(string button)
+    {
+        Release();
+        uint flag=button switch {"left"=>2u,"right"=>8u,"middle"=>32u,_=>throw new ArgumentException("Unknown button.")};
+        lock (pointerLock) {
+            held=flag*2;
+            Send(new Event{mouse=flag});
+            releaseAfterDisconnect.Change(5000, Timeout.Infinite);
+        }
+    }
+
+    internal static void Validate(int x,int y)
+    {
+        if (x is <0 or >=1280 || y is <0 or >=720) throw new ArgumentOutOfRangeException("Desktop point");
+    }
+    static void Move(int x,int y)
+    {
+        Validate(x,y);
+        Send(new Event{x=(2*x+1)*65536/2560,y=(2*y+1)*65536/1440,mouse=0x8001});
+    }
+    internal static void Click(int x,int y,string button)
+    {
+        Move(x,y);
+        try { Down(button); } finally { Release(); }
+    }
+    internal static void Scroll(int x,int y,int delta)
+    {
+        if (delta is <-100 or >100) throw new ArgumentException("Wheel delta out of range.");
+        Move(x,y);
+        Send(new Event{wheel=120*delta,mouse=0x0800});
+    }
+    internal static void Drag(int x,int y,int endX,int endY)
+    {
+        Validate(endX,endY);
+        Move(x,y);
+        try {
+            Down("left");
+            for (int i=1;i<=16;i++) {
+                Thread.Sleep(12);
+                Move(x+(endX-x)*i/16,y+(endY-y)*i/16);
+            }
+        } finally { Release(); }
+    }
+
+    internal static ushort Code(string key)
+    {
+        key=key.ToUpperInvariant() switch {
+            "CTRL"=>"ControlKey","SHIFT"=>"ShiftKey","ALT"=>"Menu","WIN"=>"LWin",
+            "RETURN"=>"Enter","ESC"=>"Escape","BACKSPACE"=>"Back","SPACE"=>"Space",
+            _ when key.Length==1 && char.IsAsciiDigit(key[0]) => "D"+key, _=>key
+        };
+        if (key.Length==0 || !char.IsAsciiLetter(key[0]) || key.Contains(',') ||
+            !Enum.TryParse<Keys>(key,true,out var value) || !Enum.IsDefined(value) || (int)value is <8 or >254)
+            throw new ArgumentException("Unknown key.");
+        return (ushort)value;
+    }
+    static Event Key(ushort code,bool up) => new() {
+        type=1, vk=code, keyboard=(up?2u:0u) | (code is >=33 and <=40 or 45 or 46 or 91 or 92 ? 1u:0u)
+    };
+    internal static void Chord(string key,int ms)
+    {
+        var codes=key.Split('+').Select(Code).ToArray();
+        if (codes.Length>5 || ms is <0 or >2000) throw new ArgumentException("Chord or hold too long.");
+        try {
+            Send(codes.Select(k=>Key(k,false)).ToArray());
+            if (ms>0) Thread.Sleep(ms);
+        } finally { Send(codes.Reverse().Select(k=>Key(k,true)).ToArray()); }
+    }
+    internal static void Text(string text)
+    {
+        if (text.Length>4096) throw new ArgumentException("Type up to 4096 characters at a time.");
+        var keys=new List<Event>();
+        foreach(char c in text) {
+            keys.Add(new Event{type=1,unicode=c,keyboard=4});
+            keys.Add(new Event{type=1,unicode=c,keyboard=6});
+        }
+        Send(keys.ToArray());
+    }
+    internal static string ViewerKey(string key)
+    {
+        if (key.Length==0) return "";
+        var c=key[^1];
+        if (c is >= '\x10' and <= '\x13') return "";
+        string? code=c switch {
+            '\b'=>"Backspace",'\t' or '\x19'=>"Tab",'\n' or '\r'=>"Enter",'\x7f'=>"Delete",
+            '\uf700'=>"Up",'\uf701'=>"Down",'\uf702'=>"Left",'\uf703'=>"Right",
+            '\uf729'=>"Home",'\uf72b'=>"End",'\uf72c'=>"PageUp",'\uf72d'=>"PageDown",
+            >= '\uf704' and <= '\uf70f'=>"F"+(c-0xf704+1),
+            _=>null
+        };
+        if (code!=null) return key[..^1]+code;
+        if (key.Length==7 && key.StartsWith("Shift+",StringComparison.Ordinal)) return c.ToString();
+        return key;
+    }
+
+    internal static void Viewer(string verb,JsonObject op)
+    {
+        int x=(int)Math.Round(op["x"]!.GetValue<double>()*1279);
+        int y=(int)Math.Round(op["y"]!.GetValue<double>()*719);
+        string key=op["key"]!.ToString();
+        switch (verb) {
+            case "down": Move(x,y); Down(key); break;
+            case "move": if (held!=0) Move(x,y); break;
+            case "up": try { Move(x,y); } finally { Release(); } break;
+            case "wheel": Scroll(x,y,key=="up"?1:-1); break;
+            case "key":
+                key=ViewerKey(key);
+                if (key.Length==0) break;
+                if (key.Length==1 && !char.IsControl(key[0]) && char.GetUnicodeCategory(key[0])!=System.Globalization.UnicodeCategory.PrivateUse) Text(key);
+                else Chord(key,0);
+                break;
+        }
+    }
+}
