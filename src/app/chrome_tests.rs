@@ -443,6 +443,12 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
                 favicon: icon.clone(),
                 pinned: *lane == Pinned,
                 agent: s.grouped,
+                agent_summary: if s.grouped {
+                    "Codex is watching   YouTube stats".into()
+                } else {
+                    SharedString::new()
+                },
+                agent_detail: "Muted   Opened 2 min ago   Right-click to stop".into(),
                 grouped: s.grouped,
                 group_start: s.group_start,
                 group_label: if s.group_start {
@@ -501,6 +507,15 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     assert_eq!(folded.at((first_icon + 3.0 * 44.0) as usize, 33), frame);
     assert_eq!(ui.invoke_tab_drop_index(800., 20., false), 3);
 
+    window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(first_icon, 19.),
+    });
+    let hover = render();
+    hover.save(dump.as_deref(), "agent-activity");
+    assert!(
+        (36..78).any(|y| (160..850).any(|x| hover.at(x, y) != folded.at(x, y))),
+        "hover shows agent activity in the toolbar"
+    );
     let toggled = Rc::new(Cell::new(None));
     ui.on_toggle_group({
         let toggled = toggled.clone();
@@ -779,6 +794,17 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     );
     places.push(("tab", tab_place));
 
+    let agent_menu = open(
+        &windows,
+        tab_menu_entries(&TabMenu {
+            can_keep: true,
+            agent_busy: true,
+            agent_tabs: 2,
+            muted: true,
+            ..Default::default()
+        }),
+    );
+    agent_menu.draw(1.0).save(dump.as_deref(), "agent-controls");
     // A bookmarks folder below its chip, with a folder of its own open beside it.
     let mark = |id: i32, label: &str, image: Option<Image>| {
         let mut line = menu::line(id, label, "", "globe");

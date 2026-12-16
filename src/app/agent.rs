@@ -55,6 +55,78 @@ impl Activity {
         self.running > 0
     }
 
+    pub(super) fn summary(&self, agent: bool) -> String {
+        if !agent && !self.busy() {
+            return String::new();
+        }
+        let owner = self.owner(agent);
+        let label = self
+            .owner
+            .as_ref()
+            .map(|o| o.label.as_str())
+            .unwrap_or_default();
+        let activity = if self.busy() {
+            let action = match self.action.as_str() {
+                "read" | "snapshot" => "Reading",
+                "open" | "go" => "Loading",
+                "watch" => "Watching",
+                "listen" => "Listening",
+                "capture" => "Taking a screenshot",
+                "fill" | "type_text" | "press" => "Typing",
+                "click" => "Clicking",
+                "wait" => "Waiting",
+                "diagnostics" => "Inspecting",
+                _ => "Working",
+            };
+            let actor = self.actor.as_ref().map_or(owner, |a| &a.name);
+            if actor != owner {
+                format!("{actor} is working in {owner}'s tab")
+            } else {
+                format!("{owner} is {}", action.to_ascii_lowercase())
+            }
+        } else {
+            format!("{owner} is idle")
+        };
+        if label.is_empty() {
+            activity
+        } else {
+            format!("{activity}   {label}")
+        }
+    }
+
+    pub(super) fn detail(&self, muted: bool) -> String {
+        if self.owner.is_none() && !self.busy() {
+            return String::new();
+        }
+        let age = self
+            .started
+            .map(|s| {
+                let minutes = s.elapsed().as_secs() / 60;
+                if minutes == 0 {
+                    "Opened just now".to_owned()
+                } else {
+                    format!("Opened {minutes} min ago")
+                }
+            })
+            .unwrap_or_default();
+        let volume = if muted { "Muted" } else { "Sound on" };
+        let note = if self.important {
+            "Kept for you"
+        } else if self.busy() {
+            "Right-click to stop"
+        } else {
+            "Right-click to keep"
+        };
+        format!("{volume}   {age}   {note}")
+    }
+
+    pub(super) fn interrupt(&mut self) {
+        self.generation += 1;
+        self.running = 0;
+        self.input = None;
+        self.action.clear();
+    }
+
     pub fn injecting(&self) -> bool {
         self.input
             .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
@@ -293,6 +365,11 @@ mod tests {
         w.begin(b, "read".into());
         assert!(!w.cleanup(&a));
         assert!(w.mine(&a));
+        let generation = w.generation;
+        w.interrupt();
+        assert!(!w.busy() && w.generation != generation);
+        w.begin(a.clone(), "listen".into());
+        assert!(w.summary(true).contains("listening"));
         w.important = true;
         assert!(!w.popup().cleanup(&a));
         assert!(id_base() < i32::MAX as u64);

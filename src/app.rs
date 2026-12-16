@@ -3874,6 +3874,8 @@ impl App {
                 favicon: t.favicon.clone(),
                 private: t.private,
                 agent: t.agent,
+                agent_summary: t.work.summary(t.agent).into(),
+                agent_detail: t.work.detail(t.muted).into(),
                 grouped: slot.grouped,
                 group_start: slot.group_start,
                 group_label: if slot.group_start {
@@ -4136,6 +4138,8 @@ impl App {
             tabs_to_right: idx + 1 < self.tabs.len(),
             others: self.tabs.len() > 1,
             can_reopen: !self.closed.is_empty(),
+            can_keep: tab.agent && !tab.work.important,
+            agent_busy: tab.work.busy(),
             agent_tabs: self.all_tabs().filter(|t| t.agent).count(),
         });
         let anchor = Anchor::Pointer(win::cursor_pos());
@@ -4147,6 +4151,21 @@ impl App {
             return;
         };
         match action {
+            TabAction::KeepTab => self.user_touch(idx),
+            TabAction::StopAgent => {
+                self.user_touch(idx);
+                let tab = &mut self.tabs[idx];
+                if tab.work.busy() {
+                    if let Some(view) = &tab.view {
+                        view.cancel_capture();
+                        if tab.loading {
+                            view.stop();
+                        }
+                    }
+                    tab.work.interrupt();
+                    self.refresh_tabs();
+                }
+            }
             TabAction::Pin => self.toggle_pin(idx),
             TabAction::Duplicate => self.duplicate_tab(idx),
             TabAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
