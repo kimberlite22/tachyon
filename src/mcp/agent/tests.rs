@@ -75,6 +75,49 @@ fn batch_uses_one_tab_stops_on_failure_and_reports_human_activity() {
 }
 
 #[test]
+fn content_conditions_work_during_load_and_reject_invalid_batches() {
+    let ready = json!({"selector":"main","min_chars":10,"absent":"Loading"});
+    let args = json!({"tab":1,"session":"test","ready":ready});
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Cdp(method, params) => {
+                assert_eq!(method, "Runtime.evaluate");
+                assert!(params["expression"].as_str().unwrap().contains("min_chars"));
+                Ok(
+                    json!({"result":{"value":{"matched":true,"title":"Loaded","url":"https://example.com"}}}),
+                )
+            }
+            Op::Begin(_) | Op::Status | Op::End => {
+                Ok(json!({"loaded":true,"loading":true,"tab":1}))
+            }
+            _ => panic!(),
+        }
+    });
+    let response = call("wait", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(response["isError"], false);
+    assert!(response["content"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Loaded"));
+    for bad in [
+        json!({}),
+        json!({"stable_ms":20000}),
+        json!({"typo":1}),
+        json!({"label":"Missing selector"}),
+    ] {
+        assert!(
+            catalog::validate_step("click", &json!({"selector":"button","ready":bad})).is_err()
+        );
+    }
+    assert!(catalog::validate(
+        "open",
+        &json!({"url":"about:blank","wait":false,"ready":ready})
+    )
+    .is_err());
+}
+
+#[test]
 fn label_renames_or_clears_the_group_without_touching_a_tab() {
     let dispatch: Dispatcher = Arc::new(|c| match c {
         Call::Agent(Command {

@@ -183,14 +183,17 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     let start = job.send(Op::Begin(name.to_owned()))?;
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
-    let output =
-        if name != "open" && name != "mute" && start["loaded"] == false && start["loading"] == true
-        {
-            job.ready(args)
-                .and_then(|_| job.run(name, args, &mut blocks))
-        } else {
-            job.run(name, args, &mut blocks)
-        };
+    let wait_for_content = name == "wait" && args.get("ready").is_some();
+    let output = if !matches!(name, "open" | "mute")
+        && !wait_for_content
+        && start["loaded"] == false
+        && start["loading"] == true
+    {
+        job.ready(args)
+            .and_then(|_| job.run(name, args, &mut blocks))
+    } else {
+        job.run(name, args, &mut blocks)
+    };
     if output.is_ok() && name == "snapshot" && start["own_canvas"] == true {
         let board = job.canvas(&json!({"tab":job.tab,"after":9007199254740991u64}));
         if let Ok(board) = board {
@@ -218,6 +221,9 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     };
     if !errors.is_empty() {
         info["tool_errors"] = json!(errors);
+    }
+    if info["loading"] == true && info.get("title").is_some() {
+        info["title_pending"] = json!(true);
     }
     if info["important"] == true {
         info["notice"] =
@@ -308,10 +314,83 @@ impl Job<'_> {
             if s["loaded"] != true || s["loading"] == true {
                 return Ok(None);
             }
-            let page = self.eval("({state:document.readyState,url:location.href})")?;
+            let page = self.eval("({state:document.readyState,url:location.href,title:document.title,language:document.documentElement?.lang})")?;
             Ok((page["state"] != "loading"
                 && (page["url"] != "about:blank" || s["url"] == "about:blank"))
                 .then_some(page))
+        })
+    }
+
+    fn wait_for_view(&self, args: &Value, previous: Option<&str>) -> ResultValue {
+        let ready = &args["ready"];
+        let stable = Duration::from_millis(ready["stable_ms"].as_u64().unwrap_or(0));
+        let expr = format!("({})({ready})", include_str!("agent/ready.js"));
+        let mut last = Value::Null;
+        let mut since = Instant::now();
+        let mut committed = previous.is_none();
+        let mut reason = "document loading".to_owned();
+        self.until(args, "page content", || {
+            let status = self.send(Op::Status)?;
+            if status["dialog"].is_object() {
+                return Err("A dialog is blocking the requested content".into());
+            }
+            if let Some(error) = status["error"].as_str() {
+                return Err(error.into());
+            }
+            if status["loaded"] != true {
+                last = Value::Null;
+                return Ok(None);
+            }
+            if !committed {
+                let tree = self.cdp("Page.getFrameTree", json!({}))?;
+                if tree["frameTree"]["frame"]["loaderId"].as_str() == previous {
+                    return Ok(None);
+                }
+                committed = true;
+            }
+            let mut view = match self.eval(&expr) {
+                Err(e)
+                    if e.contains("Execution context was destroyed")
+                        || e.contains("Cannot find context") =>
+                {
+                    last = Value::Null;
+                    return Ok(None);
+                }
+                value => value?,
+            };
+            if view["matched"] != true
+                || (view["url"] == "about:blank" && status["url"] != "about:blank")
+            {
+                reason = view["reason"]
+                    .as_str()
+                    .unwrap_or("document loading")
+                    .to_owned();
+                last = Value::Null;
+                return Ok(None);
+            }
+            if !stable.is_zero() {
+                if last != view {
+                    since = Instant::now();
+                    last = view;
+                    reason = "content still changing".into();
+                    return Ok(None);
+                }
+                if since.elapsed() < stable {
+                    return Ok(None);
+                }
+            }
+            if let Some(fields) = view.as_object_mut() {
+                fields.remove("marker");
+            }
+            view["loading"] = status["loading"].clone();
+            Ok(Some(view))
+        })
+        .map_err(|error| {
+            if error == "Timed out waiting for page content" {
+                format!("{error} ({reason})")
+            } else {
+                error
+            }
         })
     }
 
@@ -383,33 +462,46 @@ impl Job<'_> {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let mut state = self.send(Op::Status)?;
-            if name != "open" && state["loading"] == true {
+            if name != "open" && state["loading"] == true && args.get("ready").is_none() {
                 self.ready(args)?;
                 state = self.send(Op::Status)?;
             }
             if state["dialog"].is_object() {
                 return Ok(());
             }
-            out.push(text(
-                self.page("snapshot", &json!({"changes":name!="open"}))?,
-            ));
+            let mut snapshot = json!({"changes":name!="open"});
+            if let Some(selector) = args["ready"].get("selector") {
+                snapshot["selector"] = selector.clone();
+            }
+            out.push(text(self.page("snapshot", &snapshot)?));
         }
         Ok(())
     }
 
     fn step(&self, name: &str, args: &Value) -> ResultValue {
         match name {
+            "open" | "wait" if args.get("ready").is_some() => self.wait_for_view(args, None),
             "open" => {
                 self.ready(args)?;
                 Ok(Value::Null)
             }
             "go" => {
                 let url = string(args, "url")?;
+                let previous = if args.get("ready").is_some() {
+                    self.cdp("Page.getFrameTree", json!({}))?["frameTree"]["frame"]["loaderId"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
                 let response = self.cdp("Page.navigate", json!({"url":url}))?;
                 if let Some(e) = response["errorText"].as_str() {
                     return Err(e.into());
                 }
-                self.ready(args)
+                if args.get("ready").is_some() {
+                    let old = previous.as_deref().filter(|_| response["loaderId"].is_string());
+                    self.wait_for_view(args, old)
+                } else {
+                    self.ready(args)
+                }
             }
             "read" | "snapshot" | "select" | "scroll" | "media" => self.page(name, args),
             "wait" => self.until(args, "page condition", || {
@@ -437,6 +529,11 @@ impl Job<'_> {
                             json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1}),
                         )?;
                     }
+                }
+                if args.get("ready").is_some() {
+                    let mut answer = point;
+                    answer["ready"] = self.wait_for_view(args, None)?;
+                    return Ok(answer);
                 }
                 Ok(point)
             }

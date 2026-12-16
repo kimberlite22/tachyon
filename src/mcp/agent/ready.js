@@ -1,0 +1,38 @@
+// Evaluated only while an agent is waiting for a particular view.
+({selector, text, absent, url, selected, min_chars, label, scroll, stable_ms}) => {
+  const visible = el => el?.checkVisibility({visibilityProperty:true}) && el.getClientRects().length > 0;
+  const root = selector ? document.querySelector(selector) : document.body;
+  const status = {url:location.href, title:document.title, language:document.documentElement?.lang,
+    state:document.readyState, matched:false};
+  if (url && !status.url.includes(url)) return {...status, reason:'URL pending'};
+  if (!root) return {...status, reason:'element missing'};
+  if (scroll) root.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'});
+  if (!visible(root)) return {...status, reason:'element hidden'};
+  if (selected) {
+    const active = document.querySelector(selected);
+    if (!visible(active) || !active.matches(':checked,[aria-checked=true],[aria-pressed=true],[aria-selected=true],[aria-current=page]'))
+      return {...status, reason:'control not selected'};
+  }
+  const content = (root.innerText ?? root.textContent ?? '').trim();
+  status.chars = content.length;
+  if (min_chars && content.length < min_chars)
+    return {...status, reason:content ? 'text too short' : 'element empty'};
+  if (text && !content.includes(text)) return {...status, reason:'text missing'};
+  if (absent && content.includes(absent)) return {...status, reason:'old text still visible'};
+  if (label) {
+    const refs = root.getAttribute('aria-labelledby')?.split(/\s+/).map(key =>
+      document.getElementById(key)?.textContent).join(' ');
+    const name = (refs || root.getAttribute('aria-label') || root.labels?.[0]?.innerText ||
+      root.alt || root.title || content).trim();
+    if (name !== label && content !== label) return {...status, reason:'label pending'};
+    status.label = name.slice(0,240);
+    status.rendered = content.slice(0,240);
+  }
+  if (stable_ms) {
+    // Keep the text in the renderer. Only its change marker crosses the bridge.
+    let hash = 0;
+    for (let i = 0; i < content.length; i++) hash = (Math.imul(hash, 31) + content.charCodeAt(i)) | 0;
+    status.marker = [performance.timeOrigin, hash];
+  }
+  return {...status, matched:true};
+}
