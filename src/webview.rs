@@ -614,6 +614,8 @@ struct CdpState {
     pending: HashMap<i32, CdpCallback>,
     dialog: Option<serde_json::Value>,
     audio: Arc<Mutex<audio::Tap>>,
+    // Per-view intent, independent of whether agent audio capture is enabled.
+    speaker_muted: bool,
     page_log: bool,
     events: Option<std::collections::VecDeque<serde_json::Value>>,
     closing: bool,
@@ -627,6 +629,7 @@ impl CdpState {
             pending: HashMap::new(),
             dialog: None,
             audio: Default::default(),
+            speaker_muted: false,
             page_log: false,
             events: None,
             closing: false,
@@ -947,6 +950,7 @@ wrap_display_handler! {
 wrap_load_handler! {
     struct TachyonLoadHandler {
         tab: TabId,
+        cdp: Rc<RefCell<CdpState>>,
     }
 
     impl LoadHandler {
@@ -971,11 +975,18 @@ wrap_load_handler! {
 
         fn on_load_start(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             transition_type: TransitionType,
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
+                // Chromium can reset the speaker at document commit. Do this
+                // synchronously, even if nobody ever sends a command to this tab.
+                if self.cdp.borrow().speaker_muted {
+                    if let Some(host) = browser.and_then(|b| b.host()) {
+                        restore_speaker_mute(&host);
+                    }
+                }
                 // The low byte is the core transition; TT_RELOAD is 8.
                 let reload = transition_type.get_raw() & 0xFF == 8;
                 post_engine(self.tab, EngineEvent::NavigationStarting { reload });
@@ -1480,7 +1491,7 @@ pub fn create_view(
     let mut client = TachyonClient::new(
         TachyonLifeSpanHandler::new(tab, cdp.clone(), on_created),
         TachyonDisplayHandler::new(tab),
-        TachyonLoadHandler::new(tab),
+        TachyonLoadHandler::new(tab, cdp.clone()),
         TachyonRequestHandler::new(
             tab,
             blocklist.map(|list| AdblockResourceHandler::new(tab, list)),
@@ -1535,6 +1546,15 @@ pub fn zoom_level_to_factor(level: f64) -> f64 {
     1.2_f64.powf(level)
 }
 
+fn restore_speaker_mute(host: &BrowserHost) {
+    if host.is_audio_muted() == 0 {
+        host.set_audio_muted(1);
+        if host.is_audio_muted() == 0 {
+            log!("Chromium did not restore speaker mute after navigation");
+        }
+    }
+}
+
 impl WebView {
     pub fn host(&self) -> Option<BrowserHost> {
         self.browser.host()
@@ -1557,6 +1577,11 @@ impl WebView {
         // OnAfterCreated runs before the first renderer has a JS context.
         // Register with the committed document, including renderer swaps.
         if let Some(host) = self.browser.host() {
+            // Recheck after the other navigation observers and at load finish.
+            // A site setting may have changed since the synchronous callback.
+            if self.cdp.borrow().speaker_muted {
+                restore_speaker_mute(&host);
+            }
             for name in [
                 "__tachyonUnsaved",
                 "__tachyonAudible",
@@ -1815,12 +1840,13 @@ impl WebView {
             return Err("Chromium did not confirm the speaker mute state".into());
         }
         // A normal mute on a personal tab must not attach a loopback.
-        self.cdp
-            .borrow()
+        let mut state = self.cdp.borrow_mut();
+        state
             .audio
             .lock()
             .map_err(|_| "Audio capture unavailable")?
             .set_muted(muted && agent);
+        state.speaker_muted = muted;
         Ok(())
     }
 
