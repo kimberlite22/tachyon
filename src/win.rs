@@ -20,7 +20,7 @@ pub struct Bounds {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PageVisibility {
     Shown,
-    /// Keep a full-size viewport for temporary overlays and live agent pages.
+    /// Keep drawing behind temporary overlays or during an agent command.
     Covered,
     Background,
 }
@@ -495,14 +495,19 @@ mod imp {
                 if let Ok(widget) = widget {
                     let _ = ShowWindow(widget, SW_SHOWNA);
                 }
+            } else if visibility == PageVisibility::Covered {
+                // A background agent can need fresh frames again without
+                // ever becoming the selected tab. Only wake the inner widget.
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                if let Ok(widget) = widget {
+                    let _ = ShowWindow(widget, SW_SHOWNA);
+                }
             } else {
-                if visibility == PageVisibility::Background {
-                    match widget {
-                        Ok(widget) => {
-                            let _ = ShowWindow(widget, SW_HIDE);
-                        }
-                        Err(_) => log!("Chromium page has no child widget to hide"),
+                match widget {
+                    Ok(widget) => {
+                        let _ = ShowWindow(widget, SW_HIDE);
                     }
+                    Err(_) => log!("Chromium page has no child widget to hide"),
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }

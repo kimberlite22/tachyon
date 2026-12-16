@@ -367,6 +367,19 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
         return result["content"][0]
 
+    def background_frames(tab):
+        # A native evaluate would wake the page we're trying to measure.
+        return int(call("execute_js", tab_id=tab, script="window.draws")["text"])
+
+    animation = """
+        window.draws = 0;
+        function draw() {
+            document.body.style.backgroundColor = 'hsl(' + (++window.draws % 360) + ' 60% 40%)';
+            window.frame = requestAnimationFrame(draw);
+        }
+        window.frame = requestAnimationFrame(draw);
+    """
+
     def check_native_agent():
         # Use the same stdio launcher as the desktop agents, including reconnects.
         bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
@@ -392,6 +405,25 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         info = json.loads(a[0]["text"])
         assert info["muted"] and info["mine"] and "Tachyon page 0" in a[1]["text"], a
         tab = info["tab"]
+        if sys.platform == "win32":
+            # Install a recurring animation while idle, then make a real command
+            # wait on frames. Its completion must stop drawing again.
+            call("execute_js", tab_id=tab, script=animation)
+            for attempt in range(2):
+                wait_for("idle agent hidden", lambda: call(
+                    "execute_js", tab_id=tab, script="document.hidden")["text"] == "true", 6)
+                paused = background_frames(tab)
+                time.sleep(.5)
+                assert background_frames(tab) == paused, "Idle agent kept drawing"
+                result = request("first", "evaluate", tab=tab, script="""
+                    new Promise(resolve => requestAnimationFrame(() =>
+                        requestAnimationFrame(() => resolve(window.draws))))
+                """)
+                assert int(result[1]["text"]) > paused, result
+                assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
+            call("execute_js", tab_id=tab, script="cancelAnimationFrame(window.frame)")
+            print("Idle agent drew zero frames and resumed twice without tab activation", flush=True)
+
         def output_muted():
             return next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)["speaker_muted"]
         assert output_muted() is True
@@ -636,6 +668,22 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             # gradually even after the views have closed.
             time.sleep(60)
             sample("One minute after idle unload")
+            if sys.platform == "win32":
+                # Direct CDP retains the original always-drawing behavior.
+                # Compare identical pages under each policy on the same runner.
+                for native in (False, True):
+                    if native:
+                        tab = json.loads(call("open", session="bench", url=pages[0])["text"])["tab"]
+                    else:
+                        tab = json.loads(call("new_tab", url=pages[0], activate=False)["text"])["tab_id"]
+                    wait_for("background animation page", lambda: any(
+                        t["tab_id"] == tab and t["loaded"] and t["title"] == "Page 0"
+                        for t in state()["tabs"]))
+                    call("execute_js", tab_id=tab, script=animation)
+                    initial = background_frames(tab)
+                    sample("Idle native agent" if native else "Always-drawing CDP agent")
+                    print("Background frames during sample", background_frames(tab) - initial, flush=True)
+                    call("close_tab", tab_id=tab)
             activate(5)
             assert call("execute_js", script="typeof window.payload")["text"] == "undefined"
         else:
