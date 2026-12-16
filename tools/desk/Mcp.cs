@@ -20,8 +20,9 @@ static class Mcp
     {
         ["status"] = ("Read the owner task and control state. Never operates the host.", ""),
         ["desktops"] = ("List desktops and check whether Roblox is running in any Windows session. Starts no connections.", ""),
-        ["claim"] = ("Claim a free desktop or choose a number. May start a new connection and opens a background Tachyon tab. " +
-            StartupGuide, "label desktop?"),
+        ["claim"] = ("Claim a free desktop or choose a number. Set running_only=true to refuse new connections and show_viewer=false to work without a browser tab. " +
+            "By default a claim can start a connection and opens or reuses a background viewer. " +
+            StartupGuide, "label desktop? running_only? show_viewer?"),
         ["windows"] = ("List windows and session-local IDs.", ""),
         ["focus"] = ("Switch to a window ID inside the paired desktop and read its controls.", "window"),
         ["files"] = ("List the desktop's exchange folder, read a named file as base64, or create a new file from base64. Only simple filenames up to 128 KiB.", "file? base64?"),
@@ -52,7 +53,7 @@ static class Mcp
             properties[key] = key switch
             {
                 "actions" => JsonNode.Parse("""{"type":"array","maxItems":20,"items":{"type":"object","required":["tool"],"properties":{"tool":{"type":"string"}}}}"""),
-                "changes" => new JsonObject { ["type"] = "boolean" },
+                "changes" or "running_only" or "show_viewer" => new JsonObject { ["type"] = "boolean" },
                 "desktop" => new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 4 },
                 "x" or "y" or "endX" or "endY" or "delta" or "ms" or "window" => new JsonObject { ["type"] = "integer" },
                 _ => new JsonObject { ["type"] = "string" }
@@ -71,18 +72,20 @@ static class Mcp
     internal static string BrowserSession(string thread) =>
         Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(thread)))[..24];
 
-    internal static StringContent ViewerRequest(string client, string label, string agent = "Agent", int desktop = 1, bool list = false)
+    internal static string ThreadKey(string client)
     {
-        string thread = client;
         foreach (var key in new[] { "TACHYON_SESSION", "T3CODE_THREAD_ID", "CODEX_THREAD_ID",
             "CLAUDE_CODE_SESSION_ID", "GEMINI_SESSION_ID", "OPENCODE_SESSION_ID" })
         {
             if (Environment.GetEnvironmentVariable(key) is { Length: > 0 } id)
-            {
-                thread = id;
-                break;
-            }
+                return id;
         }
+        return client;
+    }
+
+    internal static StringContent ViewerRequest(string client, string label, string agent = "Agent", int desktop = 1, bool list = false)
+    {
+        string thread = ThreadKey(client);
         return new StringContent(JsonSerializer.Serialize(new
         {
             jsonrpc = "2.0",
@@ -171,8 +174,11 @@ static class Mcp
                 throw new InvalidDataException("Unknown desktop tool.");
             string tool = name[5..];
             var args = p?["arguments"]?.AsObject() ?? new JsonObject();
+            bool viewer = tool == "claim" && (args["show_viewer"]?.GetValue<bool>() ?? true);
+            if (tool == "claim" && args.ContainsKey("running_only"))
+                _ = args["running_only"]?.GetValue<bool>() ?? throw new ArgumentException("Expected running_only to be true or false.");
             var response = send(new { client, tool, args });
-            if (tool == "claim" && response["acquired"]?.GetValue<bool>() == true)
+            if (viewer && response["acquired"]?.GetValue<bool>() == true)
             {
                 int slot = response["desktop"]?.GetValue<int>() ?? 1;
                 try { response["tab"] = OpenViewer(client, args["label"]!.ToString(), agent, slot); }
