@@ -598,29 +598,33 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             call("execute_js", tab_id=tab, script="cancelAnimationFrame(window.frame)")
             print("Idle agent drew zero frames and resumed twice without tab activation", flush=True)
 
-            # A hidden document can still run scripts. Check the actual lifecycle,
-            # including a DOM-only wake and a frame-dependent wake, without a reload.
+            # Check Chromium's real lifecycle, not only Tachyon's suspended flag.
+            # Reads must leave the page asleep until a frame-dependent command.
             call("execute_js", tab_id=tab, script="""
-                window.pauses = 0;
+                window.pauses = window.resumes = window.shows = 0;
                 document.addEventListener('freeze', () => ++window.pauses);
+                document.addEventListener('resume', () => ++window.resumes);
                 document.addEventListener('visibilitychange', () => {
                     if (!document.hidden) ++window.shows;
                 });
-                window.shows = 0;
+                document.querySelector('input').value = 'still here';
             """)
             wait_for("idle agent suspension", lambda: suspended(tab), 12)
             assert next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)["suspended"]
             assert "Tachyon page 0" in request("first", "read", tab=tab)[1]["text"]
-            assert "Tachyon page 0" in request("first", "snapshot", tab=tab)[1]["text"]
-            assert not suspended(tab)
-            assert call("execute_js", tab_id=tab, script="window.shows")["text"] == "0"
-            wait_for("agent suspension after reading", lambda: suspended(tab), 12)
+            assert suspended(tab)
+            view = json.loads(request("first", "snapshot", tab=tab)[1]["text"])["view"]
+            assert "Tachyon page 0" in view and "text" in view, view
+            assert suspended(tab)
             wake = request("first", "evaluate", tab=tab, script="""
-                new Promise(resolve => requestAnimationFrame(() => resolve(window.pauses)))
+                new Promise(resolve => requestAnimationFrame(() => resolve([
+                    window.pauses, window.resumes, window.shows, document.querySelector('input').value
+                ])))
             """)
-            assert wake[1]["text"] == "2", wake
+            assert json.loads(wake[1]["text"]) == [1, 1, 1, "still here"], wake
+            assert not suspended(tab)
             assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
-            print("Agent froze twice, read without drawing and resumed frames in the same document", flush=True)
+            print("Read and snapshot stayed frozen, evaluate resumed once with state intact", flush=True)
 
         def output_muted():
             return next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)["speaker_muted"]
@@ -767,7 +771,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     def state():
         return json.loads(call("list_tabs")["text"])
 
-    def sample(label):
+    def sample(label, inspect_tab=None):
         if benchmark:
             # Keep complete two-second intervals only. Skip the first two ticks
             # so startup, navigation and renderer teardown don't count as idle.
@@ -775,7 +779,20 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 text = (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
                 return re.findall(r"memory: browser (\d+) MB in (\d+) processes, CPU ([\d.]+) ms/s", text)
             before = len(measurements())
-            wait_for("resource samples", lambda: len(measurements()) >= before + 7)
+            inspections = 0
+            start = time.monotonic()
+            def sampled():
+                nonlocal inspections
+                if inspect_tab is not None and time.monotonic() - start >= inspections:
+                    tool = ("read", "snapshot")[inspections % 2]
+                    result = call(tool, session="bench", tab=inspect_tab, all_blocks=True)
+                    assert "Tachyon page 0" in result[1]["text"], result
+                    inspections += 1
+                return len(measurements()) >= before + 7
+            wait_for("resource samples", sampled)
+            if inspect_tab is not None:
+                assert inspections >= 10, inspections
+                print(f"Completed {inspections} alternating reads and snapshots", flush=True)
             readings = measurements()[-5:]
             info = state()
             info["cpu_ms_per_s"] = statistics.mean(float(cpu) for _, _, cpu in readings)
@@ -808,14 +825,14 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         """)
         wait_for("hidden worker", lambda: call("execute_js", tab_id=tab,
                  script="document.hidden && window.batches > 1")["text"] == "true", 10)
-        live = sample("Hidden native agent with a continuous sorting worker")["cpu_ms_per_s"]
+        live = sample("Reading a hidden page with a continuous sorting worker", tab)["cpu_ms_per_s"]
         assert not suspended(tab)
         call("mute", session="bench", tab=tab, muted=True)
         wait_for("worker page suspension", lambda: suspended(tab), 12)
-        idle = sample("Same hidden native agent suspended")["cpu_ms_per_s"]
+        idle = sample("Reading the same page while suspended", tab)["cpu_ms_per_s"]
         assert suspended(tab)
         if idle:
-            print(f"Whole browser CPU reduction with worker: {live / idle:.1f}x", flush=True)
+            print(f"Whole browser CPU reduction during repeated reads: {live / idle:.1f}x", flush=True)
         start = time.monotonic()
         resumed = call("evaluate", session="bench", tab=tab, all_blocks=True, script="window.batches")
         batches = int(resumed[1]["text"])

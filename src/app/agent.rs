@@ -11,6 +11,16 @@ pub(super) fn id_base() -> u64 {
     u64::from(u32::from_ne_bytes(bytes) & 0x3fff_ffff) + 1
 }
 
+// An inspector read can use the document even when its task queues are
+// frozen. Keep the strongest request until all overlapping calls finish.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum PageWork {
+    #[default]
+    Inspect,
+    RunHidden,
+    Draw,
+}
+
 #[derive(Default)]
 pub(super) struct Activity {
     pub owner: Option<Identity>,
@@ -26,7 +36,7 @@ pub(super) struct Activity {
     action: String,
     generation: u64,
     running: usize,
-    needs_frames: bool,
+    page_work: PageWork,
 }
 
 impl Activity {
@@ -60,7 +70,7 @@ impl Activity {
     }
 
     pub fn needs_frames(&self) -> bool {
-        self.needs_frames
+        self.page_work == PageWork::Draw
     }
 
     /// The hover card's first line: who is doing what, then the group's current `label`.
@@ -130,7 +140,7 @@ impl Activity {
     pub(super) fn interrupt(&mut self) {
         self.generation += 1;
         self.running = 0;
-        self.needs_frames = false;
+        self.page_work = PageWork::Inspect;
         self.input = None;
         self.action.clear();
     }
@@ -141,22 +151,23 @@ impl Activity {
     }
 
     fn begin(&mut self, who: Identity, action: String) {
-        // Reading the DOM works while hidden. Never hide a concurrent capture
-        // just because a read began or finished on the same tab.
-        self.needs_frames |= !matches!(
-            action.as_str(),
-            "read" | "snapshot" | "diagnostics" | "mute"
-        );
+        self.page_work = self.page_work.max(match action.as_str() {
+            "read" | "snapshot" => PageWork::Inspect,
+            "diagnostics" | "mute" => PageWork::RunHidden,
+            _ => PageWork::Draw,
+        });
         self.running += 1;
         self.actor = Some(who);
         self.action = action;
     }
 
-    fn end(&mut self) {
+    /// Only work that needed the page running renews its idle grace period.
+    fn end(&mut self) -> bool {
         self.running = self.running.saturating_sub(1);
-        if !self.busy() {
-            self.needs_frames = false;
+        if self.busy() {
+            return false;
         }
+        std::mem::take(&mut self.page_work) != PageWork::Inspect
     }
 
     fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
@@ -370,7 +381,9 @@ impl App {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
                 t.work.begin(who.clone(), action);
-                t.resume();
+                if !t.agent || t.work.page_work != PageWork::Inspect {
+                    t.resume();
+                }
                 if let Some(view) = &t.view {
                     // Agent views already subscribe at creation.
                     if !t.agent {
@@ -382,8 +395,7 @@ impl App {
                 self.refresh_agent_activity(idx);
             }
             Op::End => {
-                t.work.end();
-                if t.agent && !t.work.busy() {
+                if t.work.end() && t.agent {
                     self.tabs[idx].last_active_ms = self.now_ms();
                 }
                 self.refresh_agent_activity(idx);
@@ -477,6 +489,35 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspections_do_not_extend_idle_time_or_cancel_overlapping_work() {
+        let who = Identity::new("one", "Codex", "Research");
+        let mut work = Activity::default();
+        for action in ["read", "snapshot"] {
+            work.begin(who.clone(), action.into());
+            assert!(work.page_work == PageWork::Inspect);
+            assert!(!work.end());
+        }
+        for action in [
+            "mute",
+            "diagnostics",
+            "wait",
+            "evaluate",
+            "watch",
+            "capture",
+            "perform",
+        ] {
+            work.begin(who.clone(), "read".into());
+            work.begin(who.clone(), action.into());
+            assert!(!work.end());
+            work.begin(who.clone(), "snapshot".into());
+            assert!(work.page_work != PageWork::Inspect);
+            assert!(!work.end());
+            assert!(work.end());
+            assert!(work.page_work == PageWork::Inspect);
+        }
+    }
 
     #[test]
     fn only_muted_idle_native_pages_can_sleep() {
