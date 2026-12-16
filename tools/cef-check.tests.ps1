@@ -1,5 +1,14 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'cef-check.ps1')
+$vars = [Diagnostics.ProcessStartInfo]::new().EnvironmentVariables
+$vars.Remove('CEF_PATH')
+$vars.Remove('CMAKE_BUILD_PARALLEL_LEVEL')
+Set-CefCheckEnvironment $vars 'C:\fixture' 2
+if ($vars['CEF_PATH'] -ne 'C:\fixture\cef-cache' -or $vars['CMAKE_BUILD_PARALLEL_LEVEL'] -ne '2') { throw 'Missing CEF defaults' }
+$vars['CEF_PATH'] = 'C:\custom'
+$vars['CMAKE'] = 'custom-cmake.exe'
+Set-CefCheckEnvironment $vars 'C:\fixture' 4
+if ($vars['CEF_PATH'] -ne 'C:\custom' -or $vars['CMAKE'] -ne 'custom-cmake.exe' -or $vars['CMAKE_BUILD_PARALLEL_LEVEL'] -ne '2') { throw 'Overrode a caller setting' }
 $gnu = 'x86_64-pc-windows-gnu'
 $msvc = 'stable-x86_64-pc-windows-msvc'
 if ((Get-CefRustToolchain $gnu @($gnu, $msvc)) -ne $msvc) { throw 'GNU was not redirected' }

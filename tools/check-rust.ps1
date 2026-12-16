@@ -71,6 +71,9 @@ function Invoke-CargoStep {
     if ($SetTarget) {
         $psi.EnvironmentVariables['CARGO_TARGET_DIR'] = $targetDir
         if ($cefToolchain) { $psi.EnvironmentVariables['RUSTUP_TOOLCHAIN'] = $cefToolchain }
+        if ($env:OS -eq 'Windows_NT') {
+            Set-CefCheckEnvironment -Variables $psi.EnvironmentVariables -Target $targetDir -Jobs $Jobs
+        }
     }
     $proc = [Diagnostics.Process]::Start($psi)
     try { $proc.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
