@@ -81,12 +81,15 @@ pub struct CefEnvironment {
 impl CefEnvironment {
     // Every GetTaskManager creates a sampling observer. Keep one long enough
     // for a refresh, and release it when there is no discard choice to make.
-    pub fn track_tasks(&mut self, enabled: bool) {
+    // Returns true only on the first tick of a new sampling session.
+    pub fn track_tasks(&mut self, enabled: bool) -> bool {
         if enabled && self.tasks.is_none() {
             self.tasks = task_manager_get();
+            return self.tasks.is_some();
         } else if !enabled {
             self.tasks = None;
         }
+        false
     }
 }
 

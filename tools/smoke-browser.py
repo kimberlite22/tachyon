@@ -319,6 +319,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None):
             assert call("execute_js", script="window.activeMarker")["text"] == "81"
             print(f"Active page response after idle: {(time.monotonic() - start) * 1000:.1f} ms",
                   flush=True)
+            # Same-site tabs can share a renderer, which releases its heap
+            # gradually even after the views have closed.
+            time.sleep(60)
+            sample("One minute after idle unload")
             activate(5)
             assert call("execute_js", script="typeof window.payload")["text"] == "undefined"
         else:

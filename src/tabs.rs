@@ -110,14 +110,20 @@ pub struct MemoryState {
     pub browser_bytes: u64,
 }
 
-/// Comparing footprints can only change a decision when multiple
-/// background pages could be discarded. Include pages still in grace so
-/// Chromium can finish its first sample before the grace period expires.
-pub fn needs_task_sizes(tabs: &[TabSnapshot], now_ms: u64) -> bool {
-    tabs.iter()
-        .filter(|t| !t.active && t.residency != Residency::Discarded && !t.keep_loaded(now_ms))
-        .nth(1)
-        .is_some()
+/// Only rank individual pages when the browser is approaching its budget
+/// and has a choice of pages to discard. Allow time for the first sample.
+pub fn needs_task_sizes(
+    tabs: &[TabSnapshot],
+    now_ms: u64,
+    memory: MemoryState,
+    policy: &Policy,
+) -> bool {
+    memory.browser_bytes >= policy.budget_bytes - policy.budget_bytes / 4
+        && tabs
+            .iter()
+            .filter(|t| !t.active && t.residency != Residency::Discarded && !t.keep_loaded(now_ms))
+            .nth(1)
+            .is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,10 +280,21 @@ mod tests {
                 ..tab(6, Live, false, 0)
             },
         ];
-        assert!(!needs_task_sizes(&tabs, 1000));
-        assert!(needs_task_sizes(&tabs, SOUND_GRACE_MS));
+        let track = |tabs: &[TabSnapshot], now_ms, mb| {
+            needs_task_sizes(
+                tabs,
+                now_ms,
+                MemoryState {
+                    browser_bytes: mb * MB,
+                },
+                &policy(),
+            )
+        };
+        assert!(!track(&tabs, 1000, 550_u64));
+        assert!(!track(&tabs, SOUND_GRACE_MS, 374));
+        assert!(track(&tabs, SOUND_GRACE_MS, 375));
         tabs[5].agent = true;
-        assert!(!needs_task_sizes(&tabs, SOUND_GRACE_MS));
+        assert!(!track(&tabs, SOUND_GRACE_MS, 550));
     }
 
     #[test]

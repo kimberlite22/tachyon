@@ -2865,8 +2865,9 @@ impl App {
         self.enter(home);
     }
 
-    fn apply_policy(&mut self, memory: Option<MemoryState>) {
+    fn apply_policy(&mut self, mut memory: Option<MemoryState>) {
         let now = self.now_ms();
+        let policy = Policy::from_config(&self.cfg);
         // One budget for every window; each window's tab on screen counts as active.
         let windows = std::iter::once((&self.tabs, self.active))
             .chain(self.parked.iter().map(|s| (&s.tabs, s.active)));
@@ -2890,26 +2891,27 @@ impl App {
                     })
             })
             .collect();
-        if memory.is_some() {
-            if let Some(env) = &mut self.env {
-                // list_tabs reports process-tree usage even with a single
-                // page. Don't start a second Chromium sampler for that case.
-                let track = snapshots.len() > 1
-                    && (now < self.sample_tasks_until_ms
-                        || tabs::needs_task_sizes(&snapshots, now));
-                env.track_tasks(track);
-                if track {
-                    let pages = self
-                        .tabs
-                        .iter_mut()
-                        .chain(self.parked.iter_mut().flat_map(|slot| &mut slot.tabs))
-                        .filter(|t| t.view.is_some() || t.creating);
-                    for (tab, snapshot) in pages.zip(&mut snapshots) {
-                        debug_assert_eq!(tab.id, snapshot.id);
-                        if let Some(view) = &tab.view {
-                            tab.bytes = view.task_memory(env).unwrap_or(tab.bytes);
-                            snapshot.bytes = tab.bytes;
-                        }
+        if let (Some(usage), Some(env)) = (memory, &mut self.env) {
+            // list_tabs reports process-tree usage even with a single
+            // page. Don't start a second Chromium sampler for that case.
+            let rank = tabs::needs_task_sizes(&snapshots, now, usage, &policy);
+            let track = rank || (snapshots.len() > 1 && now < self.sample_tasks_until_ms);
+            if env.track_tasks(track) && rank {
+                // A sudden jump over budget can start a cold sampler.
+                // Wait one tick for sizes rather than guessing which
+                // page is largest. The cap and timers still run now.
+                memory = None;
+            } else if track {
+                let pages = self
+                    .tabs
+                    .iter_mut()
+                    .chain(self.parked.iter_mut().flat_map(|slot| &mut slot.tabs))
+                    .filter(|t| t.view.is_some() || t.creating);
+                for (tab, snapshot) in pages.zip(&mut snapshots) {
+                    debug_assert_eq!(tab.id, snapshot.id);
+                    if let Some(view) = &tab.view {
+                        tab.bytes = view.task_memory(env).unwrap_or(tab.bytes);
+                        snapshot.bytes = tab.bytes;
                     }
                 }
             }
@@ -2917,7 +2919,7 @@ impl App {
         if snapshots.iter().all(|t| t.active) {
             return;
         }
-        let actions = tabs::plan(&snapshots, now, memory, &Policy::from_config(&self.cfg));
+        let actions = tabs::plan(&snapshots, now, memory, &policy);
         if actions.is_empty() {
             return;
         }
