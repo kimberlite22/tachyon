@@ -15,6 +15,7 @@ use ironrdp_pdu::{
     gcc,
     rdp::capability_sets::{MajorPlatformType, RailSupportLevel},
 };
+use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr};
 use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndDvcState};
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, image::DecodedImage};
 use ironrdp_tokio::{
@@ -45,10 +46,13 @@ struct Start {
     key: String,
 }
 
-fn config(s: &Start) -> Result<Config> {
-    let dir = std::env::current_exe().map_err(|_| "No executable path")?;
-    let dir = dir.parent().ok_or("Missing program directory")?;
-    let worker = dir.join("TachyonDesk.exe");
+fn connector(
+    s: &Start,
+    local: std::net::SocketAddr,
+    worker: &std::path::Path,
+    sound: Sound,
+) -> Result<ClientConnector> {
+    let dir = worker.parent().ok_or("Missing program directory")?;
     if !(1..=4).contains(&s.slot)
         || s.client.is_empty()
         || s.client.len() > 15
@@ -61,7 +65,7 @@ fn config(s: &Start) -> Result<Config> {
     {
         return Err("Invalid local desktop configuration");
     }
-    Ok(Config {
+    let config = Config {
         desktop_size: DesktopSize {
             width: 1280,
             height: 720,
@@ -110,7 +114,17 @@ fn config(s: &Start) -> Result<Config> {
         pointer_software_rendering: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
-    })
+    };
+    let audio = RdpsndDvcState::new(Box::new(sound.clone()));
+    let channels = DrdynvcClient::new()
+        .with_dynamic_channel(audio.channel())
+        .with_dynamic_channel(audio.lossy_channel());
+    // Windows needs the RDPDR handshake for playback. Announce no client devices.
+    let devices = Rdpdr::new(Box::new(NoopRdpdrBackend), s.client.clone());
+    Ok(ClientConnector::new(config, local)
+        .with_static_channel(devices)
+        .with_static_channel(channels)
+        .with_static_channel(Rdpsnd::new(Box::new(sound))))
 }
 
 fn reply(line: &str) -> Result<()> {
@@ -141,13 +155,10 @@ async fn run() -> Result<()> {
         .map_err(|_| "Local Remote Desktop is unavailable")?;
     let local = stream.local_addr().map_err(|_| "No local address")?;
     let sound = Sound::default();
-    let audio = RdpsndDvcState::new(Box::new(sound.clone()));
-    let channels = DrdynvcClient::new()
-        .with_dynamic_channel(audio.channel())
-        .with_dynamic_channel(audio.lossy_channel());
-    let mut connector = ClientConnector::new(config(&start)?, local)
-        .with_static_channel(channels)
-        .with_static_channel(Rdpsnd::new(Box::new(sound.clone())));
+    let worker = std::env::current_exe()
+        .map_err(|_| "No executable path")?
+        .with_file_name("TachyonDesk.exe");
+    let mut connector = connector(&start, local, &worker, sound.clone())?;
     let mut socket = TokioFramed::new(stream);
     let begin = connect_begin(&mut socket, &mut connector)
         .await
@@ -259,5 +270,32 @@ async fn main() {
     if let Err(message) = run().await {
         eprintln!("{message}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_registers_both_channels_without_sharing_devices() {
+        let start = Start {
+            slot: 1,
+            user: "test".into(),
+            domain: String::new(),
+            client: "Desk1-test".into(),
+            key: String::new(),
+        };
+        let local = ([127, 0, 0, 1], 0).into();
+        let worker = std::env::current_exe().unwrap();
+        let mut client = connector(&start, local, &worker, Sound::default()).unwrap();
+        assert!(client.config.enable_audio_playback);
+        assert!(!client.config.enable_audio_capture);
+        client.get_static_channel_processor::<Rdpsnd>().unwrap();
+        let dynamic = client.get_static_channel_processor::<DrdynvcClient>();
+        assert!(dynamic.is_some());
+        let devices = client.get_static_channel_processor::<Rdpdr>().unwrap();
+        assert!(devices.downcast_backend::<NoopRdpdrBackend>().is_some());
+        assert!(!devices.drive_hotplug_available());
     }
 }
