@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Runs Tachyon test and lint suites exclusively on GitHub's Windows runners.
+Runs Tachyon test and lint suites on GitHub's Windows, Linux and macOS runners.
 
 .DESCRIPTION
 Never runs cargo test locally on your PC. Instead:
@@ -28,6 +28,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'native.ps1')
+. (Join-Path $PSScriptRoot 'test-results.ps1')
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $workflow = 'tests.yml'
 $branchPrefix = 'test-run/'
@@ -68,7 +69,7 @@ function Show-RunResult {
         [Parameter(Mandatory)][string]$RunId,
         [Parameter(Mandatory)][string]$Repo
     )
-    $metaJson = Invoke-Native gh @('run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,url')
+    $metaJson = Invoke-Native gh @('run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,headSha,url')
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Could not query run $RunId : $script:NativeStderr" -ForegroundColor Red
         exit 1
@@ -87,6 +88,7 @@ function Show-RunResult {
         Write-Host "Could not download the report of run $RunId : $script:NativeStderr" -ForegroundColor Yellow
     }
 
+    $summary = ''
     $summaryPath = Join-Path $tmpDir 'summary.txt'
     if (Test-Path -LiteralPath $summaryPath) {
         $summary = [IO.File]::ReadAllText($summaryPath).Trim()
@@ -94,8 +96,10 @@ function Show-RunResult {
     }
 
     if ($meta.conclusion -ne 'success') {
-        Write-Host "Cloud run FAILED ($($meta.conclusion)): $($meta.url)" -ForegroundColor Red
+        Write-Host "Cloud run FAILED ($($meta.conclusion)) at $($meta.headSha): $($meta.url)" -ForegroundColor Red
+        Show-FailedJobs -Repo $Repo -RunId $RunId
         foreach ($logFile in (Get-ChildItem -LiteralPath $tmpDir -Filter '*.log' -ErrorAction SilentlyContinue)) {
+            if (Test-PassingLog -Summary $summary -BaseName $logFile.BaseName) { continue }
             Write-Host "--- $($logFile.Name) (tail) ---" -ForegroundColor Yellow
             Get-Content -LiteralPath $logFile.FullName -Tail 40 | ForEach-Object { Write-Host $_ }
         }

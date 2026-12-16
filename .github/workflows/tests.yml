@@ -120,6 +120,10 @@ jobs:
       - name: Check MCP discovery across browser restarts
         run: node --test tools/tachyon-stdio.test.mjs
 
+      - name: Check cloud failure reporting
+        shell: powershell
+        run: ./tools/test-results.tests.ps1
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Ensure Ninja is installed
