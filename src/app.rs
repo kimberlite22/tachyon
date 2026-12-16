@@ -3253,9 +3253,7 @@ impl App {
             .all_tabs()
             .filter(|t| t.residency() != Residency::Discarded)
             .count();
-        if self.usage.at == 0 {
-            self.sample_usage();
-        }
+        self.ensure_usage();
         let tab = &mut self.tabs[idx];
         log!(
             "tab {id}: discarded ({}, {} MB, idle {idle_s}s, {}; {resident} tabs hold pages, browser {} MB, {} MB free)",
@@ -3339,6 +3337,12 @@ impl App {
             }
         }
         self.enter(home);
+    }
+
+    fn ensure_usage(&mut self) {
+        if self.usage.at == 0 {
+            self.sample_usage();
+        }
     }
 
     fn sample_usage(&mut self) {
@@ -4001,6 +4005,7 @@ impl App {
             }
         }
         if !old.show_status_bar && self.cfg.show_status_bar {
+            self.ensure_usage();
             self.for_each_window(|app| app.refresh_status());
         }
         if old.log_level != self.cfg.log_level {
@@ -5376,9 +5381,7 @@ impl App {
         match call {
             Call::Agent(cmd) => self.agent_command(cmd, answer),
             Call::ListTabs => {
-                if self.usage.at == 0 {
-                    self.sample_usage();
-                }
+                self.ensure_usage();
                 self.sample_tasks_until_ms = self.now_ms() + 6_000;
                 // Every window's tabs, oldest window first; "active" is the tab its window shows.
                 let mut windows: Vec<(WinId, &Vec<Tab>, usize)> =
