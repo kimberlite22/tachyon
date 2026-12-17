@@ -11,6 +11,10 @@ on:
         description: 'Measure steady-state Windows CPU and memory with default settings'
         type: boolean
         default: false
+      agent_benchmark:
+        description: 'Measure repeated agent reads and wake latency only (included in the full benchmark)'
+        type: boolean
+        default: false
       desktop:
         description: 'Also package and smoke-test Linux and macOS'
         type: boolean
@@ -118,6 +122,11 @@ jobs:
         if: inputs.benchmark
         timeout-minutes: 6
         run: python tools/smoke-browser.py dist/tachyon.exe --benchmark-defaults
+
+      - name: Measure agent reads and wake latency
+        if: inputs.agent_benchmark && !inputs.benchmark
+        timeout-minutes: 3
+        run: python tools/smoke-browser.py dist/tachyon.exe --benchmark-agent
 
       - name: Capture the isolated settings and extensions pages
         run: ./tools/capture-shell.ps1

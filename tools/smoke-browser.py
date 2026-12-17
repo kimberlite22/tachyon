@@ -457,7 +457,7 @@ def check_canvas(call, state, wait_for, pid):
 
 
 
-def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0):
+def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0, agent_only=False):
     settings = f"mcp_port = {mcp_port}\ncdp_port = 0\n"
     if not defaults:
         settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
@@ -845,7 +845,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         path = root / "mcp-url.txt"
         wait_for("the native shell", path.is_file)
         endpoint = path.read_text().strip()
-        info = sample("Native new tab")
+        info = state() if agent_only else sample("Native new tab")
         if mcp_port:
             bound = urlsplit(endpoint)
             assert bound.hostname == "127.0.0.1" and bound.port and bound.port != mcp_port
@@ -921,6 +921,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     call("click",session="automatic",tab=sticky,selector="#keep",snapshot=False)
                     wait_for("sticky review saved",lambda: call("execute_js",tab_id=sticky,
                              script="document.querySelector('#keep span').textContent")["text"]=="Saved",5)
+        elif agent_only:
+            benchmark_agent()
         elif defaults:
             for index in range(len(pages)):
                 activate(index)
@@ -1265,10 +1267,13 @@ if __name__ == "__main__":
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("Use the cloud build workflow to run the browser smoke check.")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
-        defaults = "--benchmark-defaults" in sys.argv
+        agent_only = "--benchmark-agent" in sys.argv
+        if agent_only and sys.platform != "win32":
+            raise SystemExit("The agent benchmark requires the Windows runner.")
+        defaults = "--benchmark-defaults" in sys.argv or agent_only
         executable = Path(sys.argv[1]).resolve()
         benchmark = "--benchmark" in sys.argv or defaults
-        smoke(executable, Path(scratch), benchmark, defaults)
+        smoke(executable, Path(scratch), benchmark, defaults, agent_only=agent_only)
         if not benchmark:
             profiles = Path(scratch) / "profiles"
             profiles.mkdir()
