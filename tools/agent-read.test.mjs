@@ -447,3 +447,53 @@ test('context respects surrogate pairs and missing matches terminate', async () 
   assert.deepEqual(await read(text, {find:'.*'}), {matches:[], total:text.length, next:null});
   await assert.rejects(read(text, {find:'\u200b'}), /Empty search/);
 });
+
+function checkPage(elements, status = 200) {
+  const check = runInNewContext('(' + source('check.js') + ')', {
+    performance: {getEntriesByType: kind => kind === 'navigation' ? [{responseStatus: status}] : []},
+    location: {href: 'https://shop.test/item#saved', hash: '#saved'},
+    document: {title: 'Item', querySelectorAll(css) {
+      if (css === '[') throw Error('SyntaxError');
+      return elements[css] ?? [];
+    }},
+  });
+  return selector => check({selector});
+}
+
+function fakeElement({tag = 'div', type, text = '', value, checked, aria = {}, shown = true, disabled = false}) {
+  const is = {
+    'input[type=password]': tag === 'input' && type === 'password',
+    'input,textarea,select': ['input', 'textarea', 'select'].includes(tag),
+    'input[type=checkbox],input[type=radio]': tag === 'input' && ['checkbox', 'radio'].includes(type),
+    ':disabled': disabled,
+  };
+  return {innerText: text, value, checked, indeterminate: false, matches: css => !!is[css],
+    getAttribute: name => aria[name] ?? null, closest: () => null,
+    checkVisibility: () => shown, getClientRects: () => shown ? [{}] : []};
+}
+
+test('check reports the final document and only the requested element', () => {
+  const check = checkPage({
+    '#price': [fakeElement({text: ' 12 EUR '}), fakeElement({text: 'other'})],
+    '#pass': [fakeElement({tag: 'input', type: 'password', value: 'secret'})],
+    '#agree': [fakeElement({tag: 'input', type: 'checkbox', value: 'on', checked: true, disabled: true})],
+    '#toggle': [fakeElement({tag: 'button', text: 'Dark', aria: {'aria-pressed': 'false'}, shown: false})],
+    '#long': [fakeElement({text: 'x'.repeat(2500)})],
+  });
+  assert.deepEqual({...check(null)}, {url: 'https://shop.test/item#saved', hash: '#saved', title: 'Item', status: 200});
+  assert.deepEqual({...check('#price').element},
+    {count: 2, exists: true, visible: true, text: '12 EUR', disabled: false});
+  const pass = check('#pass').element;
+  assert.equal(pass.value_hidden, true);
+  assert.ok(!JSON.stringify(pass).includes('secret'));
+  assert.deepEqual({...check('#agree').element},
+    {count: 1, exists: true, visible: true, text: '', value: 'on', checked: true, disabled: true});
+  assert.deepEqual({...check('#toggle').element},
+    {count: 1, exists: true, visible: false, text: 'Dark', checked: false, disabled: false});
+  const long = check('#long').element;
+  assert.equal(long.text.length, 2000);
+  assert.equal(long.text_truncated, true);
+  assert.deepEqual({...check('#missing').element}, {count: 0, exists: false});
+  assert.throws(() => check('['), /Invalid check selector/);
+  assert.equal(checkPage({}, 0)(null).status, null);
+});

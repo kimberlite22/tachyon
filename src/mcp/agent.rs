@@ -73,6 +73,10 @@ pub enum Op {
     CanvasLibrary(Option<String>),
     CanvasRead(String),
     Cdp(String, Value),
+    /// The page's Chromium DevTools target ID, or null without a live page. Never wakes it.
+    Target,
+    /// Close the tab only if this session opened it and nobody else needs it.
+    Close,
 }
 
 type ResultValue = Result<Value, String>;
@@ -108,6 +112,8 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
     let important = after["important"] == true;
     let busy = after["working"] == true;
     let opening = name == "open";
+    // A check returns the final URL and title in its result.
+    let checking = name == "check";
     let navigating = opening || name == "go" || after["url"] != before["url"];
     let show_mute = opening
         || name == "mute"
@@ -119,13 +125,15 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
             "private" => opening || *value == true,
             "generation" | "opened_seconds_ago" => false,
             "owner" | "mine" | "session" | "task" => opening || !own || before[key] != *value,
-            "title" | "url" => navigating || before[key] != *value,
+            "title" | "url" => !checking && (navigating || before[key] != *value),
             "muted" | "speaker_muted" => show_mute,
             "important" | "notice" => important,
             "user_interacted_ms_ago" => important || (!own && !value.is_null()),
             "working" => busy,
-            "loading" | "playing" => opening || *value == true || before[key] != *value,
-            "loaded" => opening || *value == false || before[key] != *value,
+            "loading" | "playing" => {
+                opening || *value == true || (!checking && before[key] != *value)
+            }
+            "loaded" => opening || *value == false || (!checking && before[key] != *value),
             "actor" | "action" => busy || before[key] != *value,
             "popups" | "tabs_used_by_tim" => {
                 value.as_array().is_some_and(|ids| !ids.is_empty()) || before[key] != *value
@@ -158,12 +166,12 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     };
     match name {
         "tabs" => {
-            return job
-                .send(Op::Tabs {
-                    mine: args["mine"] == true,
-                    details: args["details"] == true,
-                })
-                .map(result)
+            let mut listing = job.send(Op::Tabs {
+                mine: args["mine"] == true,
+                details: args["details"] == true,
+            })?;
+            job.targets(&mut listing);
+            return Ok(result(listing));
         }
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
         "cleanup" => return job.send(Op::Cleanup).map(result),
@@ -186,7 +194,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
             }
             return Ok(answer);
         }
-        "open" => {
+        "open" | "check" => {
             let opened = job.send(Op::Open {
                 url: string(args, "url")?.into(),
                 activate: args["activate"] == true,
@@ -198,7 +206,11 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         }
         _ => {}
     }
-    let start = job.send(Op::Begin(name.to_owned()))?;
+    let start = job.send(Op::Begin(name.to_owned())).inspect_err(|_| {
+        if name == "check" && args["keep"] != true {
+            let _ = job.send(Op::Close);
+        }
+    })?;
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
     let wait_for_content =
@@ -206,7 +218,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     let output = if name == "video_frames" && (start["mine"] != true || start["important"] == true)
     {
         Err("Only sample video on an untouched tab opened by this session".into())
-    } else if !matches!(name, "open" | "mute")
+    } else if !matches!(name, "open" | "check" | "mute")
         && !wait_for_content
         && start["loaded"] == false
         && start["loading"] == true
@@ -225,11 +237,20 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         }
     }
     let status = job.send(Op::End);
+    // A raw DevTools client can attach to a tab that stays open.
+    let target = (name == "open" || (name == "check" && args["keep"] == true))
+        .then(|| job.send(Op::Target).ok())
+        .flatten()
+        .filter(Value::is_string);
+    let closed = (name == "check" && args["keep"] != true).then(|| job.send(Op::Close));
     let mut errors = Vec::new();
     let value = output.unwrap_or_else(|e| {
         errors.push(e);
         None
     });
+    if let Some(Err(e)) = &closed {
+        errors.push(e.clone());
+    }
     let mut info = match status {
         Ok(mut v) => {
             if args["verbose"] != true && errors.is_empty() && v["error"].is_null() {
@@ -263,6 +284,12 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
             });
         }
     }
+    if let Some(target) = target {
+        info["cdp_target"] = target;
+    }
+    if let Some(Ok(closed)) = closed {
+        info["closed"] = closed["closed"].clone();
+    }
     if info["important"] == true {
         info["notice"] =
             json!("Tim interacted with this tab. His changes matter. Cleanup will keep it.");
@@ -290,7 +317,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
 
 impl Job<'_> {
     fn send(&self, op: Op) -> ResultValue {
-        if !matches!(op, Op::End) && Instant::now() >= self.deadline {
+        if !matches!(op, Op::End | Op::Close) && Instant::now() >= self.deadline {
             return Err("Operation timed out".into());
         }
         (self.dispatch)(Call::Agent(Command {
@@ -299,6 +326,38 @@ impl Job<'_> {
             generation: self.generation,
             op,
         }))
+    }
+
+    /// Only this session's loaded tabs get a DevTools target ID. Each costs one
+    /// in-process message answered by the browser, without waking the page.
+    fn targets(&mut self, listing: &mut Value) {
+        let Some(rows) = listing["tabs"].as_array_mut() else {
+            return;
+        };
+        for row in rows
+            .iter_mut()
+            .filter(|row| row["mine"] == true && row["loaded"] == true)
+        {
+            self.tab = row["tab"].as_u64();
+            if let Ok(id @ Value::String(_)) = self.send(Op::Target) {
+                row["cdp_target"] = id;
+            }
+        }
+    }
+
+    /// Wait like open, then read the final page and one element once.
+    fn check(&self, args: &Value) -> ResultValue {
+        if args.get("ready").is_some() {
+            self.wait_for_view(args, None)?;
+        } else if self.ready(args)?["dialog"].is_object() {
+            return Err("A dialog is blocking the page".into());
+        }
+        let expression = format!(
+            "({})({})",
+            include_str!("agent/check.js"),
+            json!({"selector": args["selector"]})
+        );
+        self.eval(&expression)
     }
 
     fn cdp(&self, method: &str, params: Value) -> ResultValue {
@@ -525,6 +584,9 @@ impl Job<'_> {
         }
         if matches!(name, "watch" | "listen") {
             return self.observe(name, args, out).map(|_| None);
+        }
+        if name == "check" {
+            return self.check(args).map(Some);
         }
         if name == "open" && args["wait"] == false {
             return Ok(None);

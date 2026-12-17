@@ -453,3 +453,143 @@ fn navigation_ownership_dialogs_and_user_activity_survive_compaction() {
     compact_status("click", &before, &mut after);
     assert_eq!(after, expected);
 }
+
+/// A fake browser for check: one new tab 5 that loads to a final URL.
+fn check_browser(seen: Arc<Mutex<Vec<Op>>>, load_error: Option<&'static str>) -> Dispatcher {
+    Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        seen.lock().unwrap().push(cmd.op.clone());
+        if !matches!(cmd.op, Op::Open { .. }) {
+            assert_eq!(cmd.tab, Some(5), "check touched another tab");
+        }
+        let page = json!({"tab":5,"mine":true,"owner":"Codex","session":"s","generation":0,
+            "url":"https://shop.test/item#saved","title":"Item","loaded":true,"loading":false});
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":5})),
+            Op::Begin(_) => Ok(json!({"tab":5,"mine":true,"owner":"Codex","session":"s",
+                "generation":0,"url":"https://shop.test/item","title":"","loaded":false,"loading":true})),
+            Op::Status => Ok(
+                json!({"loaded":true,"loading":false,"url":"https://shop.test/item#saved",
+                "error":load_error}),
+            ),
+            Op::Cdp(method, params) => {
+                assert_eq!(method, "Runtime.evaluate");
+                let expr = params["expression"].as_str().unwrap();
+                if expr.contains("responseStatus") {
+                    assert!(expr.contains(r##"{"selector":"#price"}"##));
+                    Ok(
+                        json!({"result":{"value":{"url":"https://shop.test/item#saved","hash":"#saved",
+                        "title":"Item","status":200,
+                        "element":{"count":1,"exists":true,"visible":true,"text":"12 EUR"}}}}),
+                    )
+                } else {
+                    Ok(
+                        json!({"result":{"value":{"state":"complete","url":"https://shop.test/item#saved"}}}),
+                    )
+                }
+            }
+            Op::End => Ok(page),
+            Op::Target => Ok(json!("A1B2C3")),
+            Op::Close => Ok(json!({"closed":true})),
+            other => panic!("check sent {other:?}"),
+        }
+    })
+}
+
+#[test]
+fn check_reads_a_fresh_background_tab_once_and_closes_only_that_tab() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = check_browser(seen.clone(), None);
+    let args = json!({"session":"s","url":"https://shop.test/item","selector":"#price"});
+    let r = call("check", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], false, "{r}");
+    let result = &r["structuredContent"]["result"];
+    assert_eq!(result["hash"], "#saved");
+    assert_eq!(result["status"], 200);
+    assert_eq!(result["element"]["text"], "12 EUR");
+    let info = &r["structuredContent"]["metadata"];
+    assert_eq!(info, &json!({"tab":5,"closed":true}));
+    let seen = seen.lock().unwrap();
+    assert!(matches!(
+        seen.first(),
+        Some(Op::Open {
+            activate: false,
+            muted: true,
+            private: false,
+            canvas: None,
+            ..
+        })
+    ));
+    assert!(matches!(seen.last(), Some(Op::Close)));
+    assert!(!seen.iter().any(|op| matches!(op, Op::Target)));
+    assert!(!catalog::batchable("check"));
+    for bad in [
+        json!({"url":"https://a.test","tab":1}),
+        json!({"url":"https://a.test","activate":true}),
+        json!({"url":"https://a.test","muted":false}),
+        json!({"url":"https://a.test","keep":"yes"}),
+        json!({"selector":"main"}),
+    ] {
+        assert!(catalog::validate("check", &bad).is_err(), "{bad}");
+    }
+    let verbose = json!({"url":"https://a.test","verbose":true,"ready":{"selector":"main"}});
+    assert!(catalog::validate("check", &verbose).is_ok());
+}
+
+#[test]
+fn a_kept_check_returns_its_target_and_a_failed_check_still_closes() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = check_browser(seen.clone(), None);
+    let args =
+        json!({"session":"s","url":"https://shop.test/item","selector":"#price","keep":true});
+    let r = call("check", &args, &Value::Null, &dispatch).unwrap();
+    let info = &r["structuredContent"]["metadata"];
+    assert_eq!(info["cdp_target"], "A1B2C3");
+    assert!(info.get("closed").is_none());
+    assert!(!seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|op| matches!(op, Op::Close)));
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = check_browser(seen.clone(), Some("net::ERR_NAME_NOT_RESOLVED"));
+    let args = json!({"session":"s","url":"https://shop.test/item"});
+    let r = call("check", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], true);
+    assert!(r.to_string().contains("ERR_NAME_NOT_RESOLVED"));
+    assert!(matches!(seen.lock().unwrap().last(), Some(Op::Close)));
+}
+
+#[test]
+fn open_and_tabs_name_the_devtools_target_of_own_loaded_tabs_only() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Tabs { .. } => Ok(json!({"session":"s","tabs":[
+                {"tab":1,"mine":true,"loaded":true},
+                {"tab":2,"mine":false,"loaded":true},
+                {"tab":3,"mine":true,"loaded":false},
+            ]})),
+            Op::Target => match cmd.tab {
+                Some(1) => Ok(json!("AA11")),
+                Some(4) => Ok(json!("BEEF")),
+                other => panic!("asked for the target of tab {other:?}"),
+            },
+            Op::Open { .. } => Ok(json!({"tab":4})),
+            Op::Begin(_) | Op::End => Ok(json!({"tab":4,"mine":true,"loaded":false})),
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let r = call("tabs", &json!({"session":"s"}), &Value::Null, &dispatch).unwrap();
+    let listing: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    let rows = listing["tabs"].as_array().unwrap();
+    assert_eq!(rows[0]["cdp_target"], "AA11");
+    assert!(rows[1].get("cdp_target").is_none() && rows[2].get("cdp_target").is_none());
+
+    let args = json!({"session":"s","url":"https://a.test","wait":false,"label":"Test"});
+    let r = call("open", &args, &Value::Null, &dispatch).unwrap();
+    let info: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info["tab"], 4);
+    assert_eq!(info["cdp_target"], "BEEF");
+}

@@ -91,7 +91,7 @@ impl Activity {
         let activity = if self.busy() {
             let action = match self.action.as_str() {
                 "read" | "snapshot" => "Reading",
-                "open" | "go" => "Loading",
+                "open" | "go" | "check" => "Loading",
                 "watch" => "Watching",
                 "canvas" => "Updating Canvas",
                 "listen" => "Listening",
@@ -371,6 +371,22 @@ impl App {
                 self.read_canvas(who.session, key, answer.clone())?;
                 return Ok(None);
             }
+            Op::Close => {
+                let id = tab.ok_or("Provide tab")?;
+                let Some(t) = self.all_tabs().find(|t| t.id == id) else {
+                    return Ok(Some(json!({"closed":false})));
+                };
+                // Tim's use, a review hold or another session's work keeps it.
+                if !(t.agent && t.work.cleanup(&who)) {
+                    return Ok(Some(json!({"closed":false})));
+                }
+                let i = self.mcp_tab_index(Some(id))?;
+                if self.tabs.len() == 1 && self.parked.is_empty() {
+                    self.push_tab(String::new(), String::new());
+                }
+                self.close_tab(i);
+                return Ok(Some(json!({"closed":true})));
+            }
             Op::Label => {
                 let label = self.label_group(&who.session, &who.label);
                 return Ok(Some(json!({"label":label,"chip":!label.is_empty()})));
@@ -504,6 +520,17 @@ impl App {
                         let _ = tx.send(v);
                     },
                 );
+                return Ok(None);
+            }
+            // Answered by the browser process, so a frozen page stays asleep.
+            Op::Target => {
+                let Some(view) = &t.view else {
+                    return Ok(Some(Value::Null));
+                };
+                let tx = answer.clone();
+                view.agent_cdp("Target.getTargetInfo", json!({}), move |reply| {
+                    let _ = tx.send(reply.map(|r| json!(devtools::page_target(&r))));
+                });
                 return Ok(None);
             }
             Op::Cdp(method, params) => {
