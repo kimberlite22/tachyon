@@ -186,6 +186,29 @@ test('snapshot identifies active options, accessible counts and dialog links', a
   assert.match(result.view, /Sign in in-dialog/);
 });
 
+test('a late confirmation and Cancel precede background content without repeating on page two',async ()=>{
+  const background = control({}, {innerText:'Background '.repeat(24)});
+  const cancel = control({}, {innerText:'Cancel',closest:()=>dialog});
+  const confirm = control({}, {innerText:'Replace',disabled:true,closest:()=>dialog});
+  const dialog = control({'aria-label':'New test'},{
+    localName:'tp-yt-paper-dialog',innerText:'Deletes the running test for user@example.org.',
+    closest:s=>s.startsWith('dialog')?dialog:null,querySelectorAll:()=>[cancel,confirm]
+  });
+  const hidden = control({}, {checkVisibility:()=>false,innerText:'Invisible'});
+  const body = control({}, {matches:()=>false,querySelector:()=>dialog,
+    querySelectorAll:s=>s.startsWith('dialog')?[hidden,dialog]:[background,hidden,dialog,cancel,confirm]});
+  const first = await inspect('snapshot',{body},{limit:210,mask:true});
+  assert.match(first.view,/New test Deletes the running test for \[email\]/);
+  assert.match(first.view,/Cancel in-dialog/);
+  assert.match(first.view,/Replace disabled in-dialog/);
+  assert.doesNotMatch(first.view,/Background|Invisible|example.org/);
+  assert.equal(first.next,3);
+  const next = await inspect('snapshot',{body},{offset:first.next,mask:true});
+  assert.match(next.view,/Background/);
+  assert.doesNotMatch(next.view,/Cancel|Deletes|Replace/);
+  assert.equal(next.next,null);
+});
+
 test('masked account snapshots keep the selected channel and omit other names, emails and link parameters', async ()=>{
   const row = selected=>({matches:()=>selected});
   const nodes = [true,false].map(active=>control({'aria-selected':String(active)}, {
