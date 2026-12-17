@@ -740,11 +740,14 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         try:
             with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}),
                          timeout=12) as response:
-                result = json.load(response)["result"]
+                reply = json.load(response)
         except Exception as error:
             if sys.platform == "linux" and name == "screenshot":
                 subprocess.run(["xwininfo", "-root", "-tree"], timeout=4)
             raise RuntimeError(f"{name} request failed ({type(error).__name__})") from None
+        if "error" in reply:
+            raise RuntimeError(f"{name} protocol error: {reply['error']['message']}")
+        result = reply["result"]
         if result.get("isError"):
             raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
         return result["content"] if all_blocks else result["content"][0]
@@ -785,8 +788,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         outdated = ("This Tachyon MCP bridge is outdated. Ask the user to restart this session's "
                     "browser MCP server (or start a new session), then call tabs to recover your pages. "
                     "Restarting Tachyon alone does not update the bridge.")
+        # A protocol error, so bridges from before signed sessions forward it
+        # without adding their "connected" status or reconnect notice.
         for name in ["tabs", "list_tabs", "cleanup"]:
-            refused(outdated, name, meta=unsigned)
+            refused(f"{name} protocol error: {outdated}", name, meta=unsigned)
         for name in ["new_tab", "close_agent_tabs"]:
             refused("sessionKey", name)
         for action in ["open", "close-agent"]:

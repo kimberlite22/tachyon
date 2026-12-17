@@ -351,6 +351,9 @@ fn call_tool(
     let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
     let mut who = match session::identity(&params["_meta"], &args, key) {
         Ok(who) => who,
+        // Bridges from before signed sessions add a "connected" status and a
+        // reconnect notice to tool results, but forward protocol errors as is.
+        Err(e) if e == session::OUTDATED => return Err((-32001, e.to_string())),
         Err(e) => {
             let mut error = tool_error(e);
             error["_meta"] = json!({"tachyon/sessionVerified":false});
@@ -592,14 +595,16 @@ mod tests {
             ] {
                 msg["params"]["_meta"] = meta;
                 let reply = handle_message(&msg, &dispatch).unwrap();
-                assert_eq!(reply["result"]["isError"], true);
-                assert_eq!(reply["result"]["_meta"]["tachyon/sessionVerified"], false);
-                let expected = if msg["params"]["_meta"] == json!({"tachyon/session":id}) {
-                    session::OUTDATED
+                if msg["params"]["_meta"] == json!({"tachyon/session":id}) {
+                    // An unsigned bridge gets a protocol error it cannot decorate.
+                    assert!(reply.get("result").is_none());
+                    assert_eq!(reply["error"]["code"], -32001);
+                    assert_eq!(reply["error"]["message"], session::OUTDATED);
                 } else {
-                    session::RECONNECT
-                };
-                assert_eq!(reply["result"]["content"][0]["text"], expected);
+                    assert_eq!(reply["result"]["isError"], true);
+                    assert_eq!(reply["result"]["_meta"]["tachyon/sessionVerified"], false);
+                    assert_eq!(reply["result"]["content"][0]["text"], session::RECONNECT);
+                }
                 assert!(!reply.to_string().contains(id));
             }
             msg["params"]["_meta"] = signed.clone();

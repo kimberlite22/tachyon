@@ -100,6 +100,10 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   assert.equal(second.connection.generation,2);
   assert.equal(second.connection.isolation,'unavailable, update Tachyon');
   assert.equal((await call('tabs')).connection.isolation,undefined);
+  // Agents that never call tabs still learn once per browser that isolation is off.
+  endpoint = {...endpoint,token:'test-token2b'};
+  assert.equal((await call('cleanup')).isolation,'unavailable, update Tachyon');
+  assert.equal((await call('cleanup')).isolation,undefined);
   checksProof = true;
   endpoint = {...endpoint,token:'test-token3'};
   await handle({id:4,method:'tools/call',params:{name:'tabs',arguments:{}}});
@@ -116,7 +120,7 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   assert.equal(recovered.state,'connected');
   assert.equal(recovered.isolation,undefined);
   assert.equal((await call('tabs')).connection.isolation,undefined);
-  assert.deepEqual(actions,['tabs','tabs','tabs','tabs','tabs']);
+  assert.deepEqual(actions,['tabs','tabs','tabs','cleanup','cleanup','tabs','tabs']);
 });
 
 test('each live bridge waits through the gap and recognizes a changed port only once', async t => {
@@ -435,10 +439,14 @@ for (const mode of ['native', 'offline', 'legacy']) {
     await rotation(false);
     const resumed = await request('tools/call',{name:'tool_info'});
     assert.match(JSON.parse(resumed.content[0].text).browser_restart,/Tachyon restarted/);
-    assert.equal((await read()).content[0].text,'{"tab":12}');
+    // Local tool_info consumed the restart notice. The first browser result
+    // must still warn that this endpoint did not verify session isolation.
+    assert.deepEqual(JSON.parse((await read()).content[0].text),
+      {tab:12,isolation:'unavailable, update Tachyon'});
     assert.equal(sessions.length,7,'the interrupted action was never repeated');
     assert.equal(sessions.at(-1)['tachyon/session'],sessions[0]['tachyon/session']);
     assert.notEqual(sessions.at(-1)['tachyon/sessionProof'],sessions.at(-2)['tachyon/sessionProof']);
+    assert.equal((await read()).content[0].text,'{"tab":12}');
     assert.ok(!fs.readFileSync(file('mcp-tools.json'),'utf8').includes('/mcp/'));
     child.stdin.end();
     assert.equal((await lines.next()).done,true);
