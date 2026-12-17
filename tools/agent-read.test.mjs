@@ -569,16 +569,16 @@ test('check reports the final document and only the requested element', () => {
 const layers = source('layers.js');
 const imagePass = source('images.js');
 
+// Like Chromium, style changes reach the attribute only when it is read, and removing
+// an attribute that was never written clears the properties but leaves style="".
 class Style {
   constructor(owner) { this.owner = owner; this.props = new Map(); }
   getPropertyValue(name) { return this.props.get(name)?.[0] ?? ''; }
   getPropertyPriority(name) { return this.props.get(name)?.[1] ?? ''; }
-  setProperty(name, value, priority = '') { this.props.set(name, [String(value), priority]); this.sync(); }
-  removeProperty(name) { this.props.delete(name); this.sync(); }
+  setProperty(name, value, priority = '') { this.props.set(name, [String(value), priority]); this.owner.dirty = true; }
+  removeProperty(name) { this.props.delete(name); this.owner.dirty = true; }
   get length() { return this.props.size; }
-  sync() {
-    this.owner.attrs.style = [...this.props].map(([n, [v, p]]) => `${n}: ${v}${p ? ' !important' : ''};`).join(' ');
-  }
+  text() { return [...this.props].map(([n, [v, p]]) => `${n}: ${v}${p ? ' !important' : ''};`).join(' '); }
 }
 
 function matchOne(node, selector) {
@@ -594,8 +594,18 @@ function box(attrs = {}, fields = {}) {
   const node = {
     localName: 'div', attrs: {...attrs}, parentElement: null, parentNode: null, position: 'static',
     rect: {left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100}, isConnected: true,
-    getAttribute(key) { return this.attrs[key] ?? null; },
-    removeAttribute(key) { delete this.attrs[key]; },
+    getAttribute(key) {
+      if (key === 'style' && this.dirty) [this.attrs.style, this.dirty] = [this.style.text(), false];
+      return this.attrs[key] ?? null;
+    },
+    removeAttribute(key) {
+      if (key === 'style') {
+        this.style.props.clear();
+        if (!('style' in this.attrs)) return;
+        this.dirty = false;
+      }
+      delete this.attrs[key];
+    },
     getBoundingClientRect() { return this.rect; },
     checkVisibility: () => true, getClientRects: () => [{}],
     querySelector: () => null, querySelectorAll: () => [],
@@ -672,33 +682,35 @@ test('popups turn transparent for one capture and come back without touching foc
   const list = box({role: 'listbox'}, {position: 'absolute', rect: {left: 0, top: 50, right: 50, bottom: 90, width: 50, height: 40}});
   const tip = box({}, {position: 'fixed', rect: {left: 0, top: 0, right: 20, bottom: 10, width: 20, height: 10}});
   const palette = box({role: 'menu'}, {position: 'absolute'});
+  const hint = box({role: 'tooltip'}, {position: 'fixed', rect: {left: 0, top: 0, right: 30, bottom: 10, width: 30, height: 10}});
   const search = box({}, {localName: 'input', value: 'typed'});
   const combo = box({'aria-expanded': 'true', 'aria-controls': 'tip'}, {getRootNode: () => ({getElementById: id => id === 'tip' ? tip : null})});
   form.append(field, list, combo);
   palette.append(search);
-  body.append(form, palette, tip);
+  body.append(form, palette, tip, hint);
   list.style.setProperty('color', 'red');
   document.activeElement = search;
   document.querySelector = () => form;
-  document.querySelectorAll = s => s.startsWith(':popover-open') ? [list, palette] : s === '[aria-expanded=true]' ? [combo] : [];
+  document.querySelectorAll = s => s.startsWith(':popover-open') ? [list, palette, hint] : s === '[aria-expanded=true]' ? [combo] : [];
   document.elementsFromPoint = () => [list, form, body, html];
   const run = capturePage(document);
   const ready = await run('capture_prepare', {selector: '#form', hide_popups: true, token: 'one'});
-  assert.deepEqual([...ready.hidden].map(h => h.role), ['listbox', 'div']);
+  assert.deepEqual([...ready.hidden].map(h => h.role), ['listbox', 'tooltip', 'div']);
   assert.equal(ready.covered, undefined);
   assert.equal(list.style.getPropertyValue('opacity'), '0');
   assert.equal(list.style.getPropertyPriority('transition-property'), 'important');
-  assert.equal(palette.attrs.style, undefined, 'the popup holding the focused field stays visible');
+  assert.equal(palette.getAttribute('style'), null, 'the popup holding the focused field stays visible');
   assert.equal(document.activeElement, search);
   assert.deepEqual([field.value, search.value], ['Guide copy #ta', 'typed']);
   assert.deepEqual({...await run('capture_restore', {token: 'other'})}, {restored: 0});
   tip.style.setProperty('opacity', '0.5');
-  assert.deepEqual({...await run('capture_restore', {token: 'one'})}, {restored: 2});
-  assert.equal(list.attrs.style, 'color: red;');
-  assert.equal(tip.attrs.style, 'opacity: 0.5;', 'a value the site set meanwhile is kept');
+  assert.deepEqual({...await run('capture_restore', {token: 'one'})}, {restored: 3});
+  assert.equal(list.getAttribute('style'), 'color: red;');
+  assert.equal(hint.getAttribute('style'), null, 'no empty style attribute is left behind');
+  assert.equal(tip.getAttribute('style'), 'opacity: 0.5;', 'a value the site set meanwhile is kept');
   tip.style.removeProperty('opacity');
   await run('capture_prepare', {hide: '#tip-missing', token: 'two'});
-  assert.equal(list.attrs.style, 'color: red;');
+  assert.equal(list.getAttribute('style'), 'color: red;');
   document.querySelectorAll = () => { throw Error('not a selector'); };
   await assert.rejects(run('capture_prepare', {hide: '[[', token: 'three'}), /Invalid hide selector/);
 });

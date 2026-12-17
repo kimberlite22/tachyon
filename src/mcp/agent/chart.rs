@@ -165,7 +165,7 @@ mod tests {
                         .contains("dispatchEvent"));
                     Ok(json!({"result":{"value":{"matched":true}}}))
                 }
-                Op::OwnedEval(_) => Err(TAKEN.into()),
+                Op::OwnedEval(_) => Err("Tim used the tab".into()),
                 Op::End => Ok(json!({"important":true})),
                 _ => panic!(),
             }

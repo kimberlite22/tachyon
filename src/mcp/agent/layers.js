@@ -24,7 +24,12 @@
     for (const [, el] of live) getComputedStyle(el).opacity;
     for (const [h, el] of live) {
       if (ours(el, 'transition-property', h.mine[1])) put(el, 'transition-property', h.transition);
-      if (h.attr === null && !el.style.length) el.removeAttribute('style');
+      if (h.attr === null && !el.style.length) {
+        // Chromium writes style changes to the attribute only when it is read. Removing an
+        // unwritten attribute would leave style="" behind, so read it first.
+        el.getAttribute('style');
+        el.removeAttribute('style');
+      }
     }
     return live.length;
   };
