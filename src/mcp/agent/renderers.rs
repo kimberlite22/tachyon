@@ -24,7 +24,9 @@ impl Job<'_> {
         let before = if let Some(seconds) = seconds {
             let listing = list()?;
             for row in listing["tabs"].as_array().into_iter().flatten() {
-                if let (Some(tab), Some(client)) = (row["tab"].as_u64(), client_id(row)) {
+                if let (Some(tab), Some(client)) =
+                    (row["tab"].as_u64(), client_id(&row["renderer_client"]))
+                {
                     initial.insert(tab, (client, row["renderer_shared_with_tabs"].as_u64()));
                 }
             }
@@ -36,8 +38,8 @@ impl Job<'_> {
         };
         let now = RendererSample::take();
         let mut listing = list()?;
-        listing["renderer_scope"] = json!("Main frame process only. Sharing counts other tabs with frames in that process across all windows, including tabs outside mine. Other processes such as workers, GPU and separate iframe renderers are excluded.");
-        listing["resume_scope"] = json!("Last confirmed Tachyon resume from suspension. Internal Chromium activity such as timers or media cannot be attributed.");
+        listing["renderer_scope"] = json!("Agent tabs only. Main frame process only. Sharing includes frames across all windows. Counts appear only when all tabs sharing the process are listed agent tabs. Separate iframe renderers, workers and GPU are excluded.");
+        listing["resume_scope"] = json!("Last confirmed Tachyon resume from suspension for agent tabs. Internal Chromium activity such as timers or media cannot be attributed.");
         let cpus = before.as_ref().map(|sample| {
             listing["cpu_sample_ms"] = json!(now.taken.duration_since(sample.taken).as_millis());
             listing["cpu_scope"] = json!("Percent of total machine CPU per renderer. Count each PID once. A shared process cannot be split by tab. Sharing is checked at the sample endpoints only.");
@@ -45,15 +47,19 @@ impl Job<'_> {
         });
 
         for row in listing["tabs"].as_array_mut().into_iter().flatten() {
-            let client = client_id(row);
-            if let Some(fields) = row.as_object_mut() {
-                fields.remove("renderer_client");
-            }
+            // Absent means the browser withheld diagnostics. Explicit null
+            // means an eligible agent tab has no known main renderer.
+            let Some(client) = row
+                .as_object_mut()
+                .and_then(|r| r.remove("renderer_client"))
+            else {
+                continue;
+            };
             row["renderer_pid"] = Value::Null;
             if before.is_some() {
                 row["renderer_cpu_percent"] = Value::Null;
             }
-            let Some(client) = client else {
+            let Some(client) = client_id(&client) else {
                 row["renderer_note"] = if row["loaded"] == true {
                     json!("Main frame renderer unknown")
                 } else {
@@ -66,12 +72,13 @@ impl Job<'_> {
                 continue;
             };
             row["renderer_pid"] = json!(cpu.pid);
-            let shared = row["renderer_shared_with_tabs"]
-                .as_u64()
-                .unwrap_or_default();
-            if shared > 0 {
-                let noun = if shared == 1 { "tab" } else { "tabs" };
-                row["renderer_note"] = json!(format!("Shared with {shared} other {noun}"));
+            let shared = row["renderer_shared_with_tabs"].as_u64();
+            if row["renderer_shared"] == true {
+                row["renderer_note"] = match shared {
+                    Some(1) => json!("Shared with 1 other tab"),
+                    Some(n) => json!(format!("Shared with {n} other tabs")),
+                    None => json!("Shared renderer. Process total only."),
+                };
             }
             if let (Some(before), Some(cpus)) = (&before, cpus) {
                 let prior = row["tab"].as_u64().and_then(|id| initial.get(&id));
@@ -81,7 +88,7 @@ impl Job<'_> {
                 }
                 if let Some(percent) = now.percent(before, client, cpus) {
                     row["renderer_cpu_percent"] = json!((percent * 1000.0).round() / 1000.0);
-                    if prior.and_then(|(_, count)| *count) != Some(shared) {
+                    if prior.and_then(|(_, count)| *count) != shared {
                         row["cpu_note"] =
                             json!("Sharing changed during the sample. Process total only.");
                     }
@@ -94,6 +101,6 @@ impl Job<'_> {
     }
 }
 
-fn client_id(row: &Value) -> Option<u32> {
-    row["renderer_client"].as_u64()?.try_into().ok()
+fn client_id(value: &Value) -> Option<u32> {
+    value.as_u64()?.try_into().ok()
 }
