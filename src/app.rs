@@ -781,7 +781,7 @@ fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
     }
 }
 
-fn dispatch_once(call: mcp::Call, resume: Option<(TabId, u64)>) -> Result<Reply, String> {
+fn dispatch_once(call: mcp::Call, resume: Option<pacing::WaitToken>) -> Result<Reply, String> {
     let legacy = pacing::legacy_navigation(&call);
     let timeout = match &call {
         mcp::Call::Agent(mcp::agent::Command {
@@ -802,10 +802,8 @@ fn dispatch_once(call: mcp::Call, resume: Option<(TabId, u64)>) -> Result<Reply,
                     // Calls that name no tab act on the window the user is in.
                     let focused = app.focused;
                     app.enter(focused);
-                    if resume.is_some_and(|(id, generation)| {
-                        !app.all_tabs()
-                            .any(|t| t.id == id && t.work.generation == generation)
-                    }) {
+                    if resume.is_some_and(|token| !app.all_tabs().any(|t| t.wait_token() == token))
+                    {
                         let _ = tx.send(Err(
                             "Tab changed while waiting. Observe it again before continuing.".into(),
                         ));

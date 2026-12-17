@@ -36,8 +36,15 @@ pub(super) enum Reply {
     Wait(Box<Call>, Wait),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct WaitToken {
+    tab: TabId,
+    generation: u64,
+    manual_starts: Option<u64>,
+}
+
 pub(super) struct Wait {
-    pub resume: Option<(TabId, u64)>,
+    pub resume: Option<WaitToken>,
     host: String,
     budget: Duration,
     delay: Duration,
@@ -344,6 +351,7 @@ pub(crate) struct Navigation {
     flight: RefCell<Option<Rc<Flight>>>,
     refused: RefCell<Option<Refusal>>,
     manual: Cell<bool>,
+    manual_starts: Cell<u64>,
 }
 
 impl Navigation {
@@ -354,6 +362,7 @@ impl Navigation {
             flight: Default::default(),
             refused: Default::default(),
             manual: Cell::new(false),
+            manual_starts: Cell::new(0),
         })
     }
 
@@ -405,6 +414,11 @@ impl Navigation {
     // Redirects share the same lifetime across every host in the chain.
     pub(crate) fn cancel_browse(&self, tab: TabId, url: &str, redirect: bool) -> bool {
         if self.manual.get() {
+            // A Canvas touch keeps the editor alive. Invalidate waiters here,
+            // before a slow link can commit and deliver SourceChanged.
+            if url != mcp::agent::canvas::URL {
+                self.manual_starts.set(self.manual_starts.get() + 1);
+            }
             return false;
         }
         let Some(site) = Site::parse(url) else {
@@ -491,6 +505,14 @@ impl Sites {
 }
 
 impl Tab {
+    pub(super) fn wait_token(&self) -> WaitToken {
+        WaitToken {
+            tab: self.id,
+            generation: self.work.generation,
+            manual_starts: self.work.navigation.as_ref().map(|n| n.manual_starts.get()),
+        }
+    }
+
     pub(super) fn agent_page(&self) -> bool {
         self.agent
             && self
@@ -542,6 +564,7 @@ impl App {
         enum Request {
             Read,
             Load(String),
+            Child(String),
             Reload,
             History(bool),
             Check,
@@ -631,6 +654,9 @@ impl App {
                         }
                         Request::Load(url.clone())
                     }
+                    Op::ChildNavigate(params) => {
+                        Request::Child(params["url"].as_str().unwrap_or_default().into())
+                    }
                     Op::Cdp(method, params) => match method.as_str() {
                         "Page.navigate" => {
                             Request::Load(params["url"].as_str().unwrap_or_default().into())
@@ -659,7 +685,7 @@ impl App {
         }
         let navigating = matches!(
             request,
-            Request::Load(_) | Request::Reload | Request::History(_)
+            Request::Load(_) | Request::Child(_) | Request::Reload | Request::History(_)
         );
         if !t.agent || (!t.agent_page() && !navigating) {
             return Decision::Allow;
@@ -673,7 +699,7 @@ impl App {
         *tab = Some(t.id);
         let restore = t.view.is_none() && !t.creating && !t.loading;
         let destination = match request {
-            Request::Load(ref url) => Some(url.clone()),
+            Request::Load(ref url) | Request::Child(ref url) => Some(url.clone()),
             Request::History(forward) if !restore => {
                 let Some(url) = t.view.as_ref().and_then(|v| v.history_destination(forward)) else {
                     return Decision::Allow;
@@ -698,13 +724,15 @@ impl App {
         {
             return Decision::Allow;
         }
-        let load = restore || navigating;
+        // Explicit child navigations spend the destination interval but have
+        // no main-frame completion callback to release a reservation.
+        let load = !matches!(request, Request::Child(_)) && (restore || navigating);
         let mut decision =
             self.sites
                 .borrow_mut()
                 .admit(site, load.then_some(t.id), (&self.cfg).into(), now);
         if let Decision::Wait(wait) = &mut decision {
-            wait.resume = Some((t.id, t.work.generation));
+            wait.resume = Some(t.wait_token());
         }
         decision
     }

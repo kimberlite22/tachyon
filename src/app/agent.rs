@@ -735,8 +735,13 @@ mod tests {
                 assert_eq!(tab.work.generation, generation);
             }
             if canvas {
+                let queued = tab.wait_token();
+                assert!(!nav.cancel_browse(1, mcp::agent::canvas::URL, false));
                 tab.canvas_source_changed(mcp::agent::canvas::URL);
                 assert!(tab.work.busy() && tab.work.canvas);
+                assert!(queued == tab.wait_token());
+                assert!(!nav.cancel_browse(1, "https://personal.example/", false));
+                assert!(queued != tab.wait_token());
                 tab.canvas_source_changed("https://personal.example/");
                 assert!(!tab.work.canvas);
             } else {

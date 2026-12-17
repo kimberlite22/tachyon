@@ -25,10 +25,12 @@
     } catch { return false; }
   });
   const ordinaryForm = () => [...(dialog || document).querySelectorAll('form input:not([type=hidden]):not([type=submit]),form textarea')].some(visible);
+  // Provider challenge pages can have no text or a localized prompt.
+  if (document.querySelector('script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]') ||
+      visible(document.querySelector('#captcha-form,#captcha_container,#challenge-running,#verify-bar-box')))
+    return 'verification';
   const wall = () => dialog || status === 403 ||
     /^(captcha|security verification|just a moment|verify you are human)\b/i.test(title) ||
-    visible(document.querySelector('#captcha-form,#captcha_container,#challenge-running,#verify-bar-box')) ||
-    document.querySelector('script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]') ||
     (widget() && !ordinaryForm());
   if ((botLogin.test(text) && (dialog || text.length < 512) && !ordinaryForm()) ||
       (prompt.test(text) && wall()))

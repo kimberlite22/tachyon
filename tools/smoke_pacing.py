@@ -33,6 +33,8 @@ def synthetic_proxy():
 
 def check_pacing(endpoint, call, wait_for, personal, restore, log):
     entered, release, take_over = Event(), Event(), Event()
+    personal_response = Event()
+    provider = b'<script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>'
     hits = []
 
     class Pages(BaseHTTPRequestHandler):
@@ -44,12 +46,17 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 release.wait(10)
             if path == "/signal":
                 take_over.wait(5)
+            if path == "/canvas-link":
+                if not personal_response.wait(10):
+                    return
+                path = "/manual"
             if path.startswith("/redirect/"):
                 self.send_response(302)
                 self.send_header("Location", origin + path.removeprefix("/redirect") + "?q=private-token#private-fragment")
                 self.end_headers()
                 return
-            self.send_response({"/limit": 429, "/denied": 403, "/denied-challenge": 403}.get(path, 200))
+            self.send_response({"/limit": 429, "/denied": 403, "/denied-challenge": 403,
+                                "/denied-prompt": 403}.get(path, 200))
             self.send_header("Content-Type", "text/html")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -57,7 +64,8 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 "/slow-captcha": b"<title>Captcha</title><h1>Complete the puzzle</h1>private-token",
                 "/slow-timeout": b"<h1>Sign in to confirm you're not a bot</h1>",
                 "/denied": b"<title>Access denied</title><h1 id=login>Sign in to view this private page</h1>",
-                "/denied-challenge": b'<h1>Verify you are human</h1><script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
+                "/denied-challenge": provider,
+                "/denied-prompt": b"<h1>Verify you are human</h1>" + provider,
                 "/consent": b"<title>Consent</title><dialog open>Accept all cookies</dialog>",
                 "/captcha-article": b"<title>CAPTCHA Explained</title><h1>CAPTCHA Explained</h1>",
                 "/compare": b"<h1>Drag the slider to compare the images</h1><input type=range>",
@@ -68,9 +76,11 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 "/frames": b'<iframe srcdoc="Ready"></iframe><img src="/slow-resource">',
                 "/security": b"<title>Security Check Settings</title><p>Security Check Settings</p>",
                 "/bot": b"<h1>Sign in to confirm you're not a bot</h1>",
-                "/challenge": b"<form id=captcha-form><p>Complete the CAPTCHA</p></form>",
+                "/challenge": b"<form id=captcha-form><p>Challenge</p></form>",
+                "/challenge-prompt": b"<form id=captcha-form><p>Complete the CAPTCHA</p></form>",
                 "/subframe": b'<title>Article</title><iframe src="/denied"></iframe>',
-                "/provider": b'<h1>Verify you are human</h1><script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
+                "/provider": provider,
+                "/provider-prompt": b"<h1>Verify you are human</h1>" + provider,
                 "/takeover": b"""<img src="/slow-image"><script>
                     const timer = setInterval(() => {
                       if (!window.__tachyonInteraction) return;
@@ -177,6 +187,8 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             wait_for("personal tab restored", lambda: personal_has("Tachyon page 1"))
             for path, reason in [("limit", "http_429"), ("denied-challenge", "verification"), ("traffic", "unusual_traffic"),
                                  ("bot", "verification"), ("challenge", "verification"), ("provider", "verification"),
+                                 ("denied-prompt", "verification"), ("challenge-prompt", "verification"),
+                                 ("provider-prompt", "verification"),
                                  ("consent", "consent")]:
                 request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic fixture")
                 info = request("a", "open", url=f"{origin}/{path}?key=private-token")
@@ -235,6 +247,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             call("close_tab", session="a", tab_id=timeout["tab"])
 
             # A child frame neither inherits nor replaces the top-level load.
+            assert request("b", "open", url=other + "/provider")["status"] == "blocked"
             entered.clear()
             release.clear()
             frames = request("a", "open", url=origin + "/frames", wait=False)["tab"]
@@ -245,6 +258,11 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 return json.loads(tree[1]["text"])["frameTree"].get("childFrames")
 
             child_id = wait_for("child frame", child_frame, 5)[0]["frame"]["id"]
+            blocked = request("a", "devtools", tab=frames, method="Page.navigate",
+                              params={"frameId": child_id, "url": other + "/forbidden"})
+            assert blocked["status"] == "blocked" and blocked["host"] == "localhost", blocked
+            assert "/forbidden" not in hits
+            request("b", "clear_site_block", host="localhost", reason="Reviewed child destination")
             call("devtools", session="a", tab=frames, method="Page.navigate",
                  params={"frameId": child_id, "url": other + "/child"})
             wait_for("child navigation", lambda: "/child" in hits, 5)
@@ -284,11 +302,13 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             waiting = pool.submit(call, "navigate", session="a", tab_id=board, url=other + "/forbidden")
             time.sleep(.25)
             assert not waiting.done(), "Navigation should be waiting behind the held page"
-            call("execute_js", session="a", tab_id=board, script=f"setTimeout(() => location.href = '{origin}/manual', 50); true")
-            wait_for("personal page replacing Canvas", lambda: any(t["tab_id"] == board and
-                     t["title"] == "Personal document" for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
+            call("execute_js", session="a", tab_id=board, script=f"setTimeout(() => location.href = '{origin}/canvas-link', 50); true")
+            wait_for("personal request from Canvas", lambda: "/canvas-link" in hits, 5)
             release.set()
             cancelled(waiting)
+            personal_response.set()
+            wait_for("personal page replacing Canvas", lambda: any(t["tab_id"] == board and
+                     t["title"] == "Personal document" for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
             assert "/forbidden" not in hits
             call("close_tab", session="b", tab_id=blocker)
             after_canvas = request("b", "open", url=origin + "/after-canvas")
@@ -304,6 +324,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert "private-token" not in trace and "private-fragment" not in trace
             print("Agent pacing, redirects, 403 scope, timeout exclusion, Canvas and tab takeover, regional search and redaction passed", flush=True)
         finally:
+            personal_response.set()
             take_over.set()
             release.set()
             call("cleanup", session="a")
