@@ -23,6 +23,7 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -88,6 +89,13 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
         return bounds;
     }
 
+    internal static void CheckModifiers()
+    {
+        if (GetAsyncKeyState(16) < 0 || GetAsyncKeyState(17) < 0 || GetAsyncKeyState(18) < 0 ||
+            GetAsyncKeyState(91) < 0 || GetAsyncKeyState(92) < 0)
+            throw new InvalidOperationException("A modifier key is down. Stop and hand back control.");
+    }
+
     internal void CheckPoint(Point point)
     {
         if (GetAncestor(WindowFromPoint(point), 2) != Handle)
@@ -106,7 +114,7 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
 sealed class PcView(Rectangle bounds)
 {
     internal string Id { get; } = Guid.NewGuid().ToString("N")[..12];
-    readonly Dictionary<string, Rectangle> areas = new();
+    readonly Dictionary<string, (AutomationElement control, Rectangle area)> areas = new();
     readonly long taken = Environment.TickCount64;
 
     internal void Verify(string id, Rectangle current)
@@ -119,7 +127,12 @@ sealed class PcView(Rectangle bounds)
     {
         if (args["element"] is { } element)
         {
-            if (areas.TryGetValue(element.GetValue<string>(), out var value)) return value;
+            if (areas.TryGetValue(element.GetValue<string>(), out var entry))
+            {
+                var info = entry.control.Current;
+                if (!info.IsPassword && !info.IsOffscreen && (highlight || info.IsEnabled) &&
+                    Visible(info.BoundingRectangle) == entry.area) return entry.area;
+            }
             throw new ArgumentException("Control unavailable. Read the window again.");
         }
         int Number(string key) => args[key]?.GetValue<int>() ?? throw new ArgumentException("Missing " + key);
@@ -132,6 +145,9 @@ sealed class PcView(Rectangle bounds)
 
     JsonObject Result() => new() { ["view"] = Id, ["width"] = bounds.Width, ["height"] = bounds.Height };
 
+    Rectangle Visible(System.Windows.Rect r) => r.IsEmpty ? Rectangle.Empty :
+        Rectangle.Intersect(bounds, Rectangle.FromLTRB((int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom));
+
     internal JsonObject Snapshot(PcWindow window, Action check)
     {
         var controls = new JsonArray();
@@ -140,12 +156,10 @@ sealed class PcView(Rectangle bounds)
             check();
             var info = control.Current;
             if (info.IsPassword || info.IsOffscreen) continue;
-            var r = info.BoundingRectangle;
-            if (r.IsEmpty) continue;
-            var area = Rectangle.Intersect(bounds, Rectangle.FromLTRB((int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom));
+            var area = Visible(info.BoundingRectangle);
             if (area.Width <= 0 || area.Height <= 0) continue;
             var id = "e" + (controls.Count + 1);
-            areas.Add(id, area);
+            areas.Add(id, (control, area));
             string label = info.Name;
             controls.Add(new JsonObject
             {

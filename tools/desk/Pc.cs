@@ -68,7 +68,6 @@ sealed class Pc : IDisposable
     };
 
     PcPanel? panel;
-    PcView? last;
     string? reason;
 
     internal JsonObject Call(string tool, JsonObject args)
@@ -108,15 +107,14 @@ sealed class Pc : IDisposable
             catch { Dispose(); throw; }
         }
         Check();
-        var view = last;
-        last = null;
+        var view = ui.TakeView();
         if (tool is "snapshot" or "capture")
         {
             var next = new PcView(window.Bounds());
             var reply = tool == "snapshot" ? next.Snapshot(window, Check) : next.Capture();
             Check();
             next.Verify(next.Id, window.Bounds());
-            last = next;
+            ui.Remember(next);
             return reply;
         }
         if (view == null) throw new InvalidOperationException("Read pc_snapshot or pc_capture first.");
@@ -135,12 +133,14 @@ sealed class Pc : IDisposable
             ui.Highlight(area);
             return new JsonObject { ["highlighted"] = true };
         }
+        PcWindow.CheckModifiers();
         if (tool is "click" or "scroll")
         {
             var area = view.Area(args, false);
             var point = new Point(area.X + area.Width / 2, area.Y + area.Height / 2);
             int? delta = tool == "scroll" ? args["delta"]?.GetValue<int>() ?? throw new ArgumentException("Missing delta.") : null;
             string button = args["button"]?.GetValue<string>() ?? "left";
+            ui.MoveAside(new Rectangle(point, new Size(1, 1)));
             var screen = PcWindow.ScreenBounds();
             Fresh();
             window.CheckPoint(point);
@@ -181,7 +181,6 @@ sealed class Pc : IDisposable
 
     public void Dispose()
     {
-        last = null;
         panel?.Stop();
         panel = null;
     }

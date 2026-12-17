@@ -17,12 +17,20 @@ sealed class PcPanel : Form
     readonly Timer fade = new() { Interval = 8000 };
     readonly ForegroundChanged onFocus;
     IntPtr focusHook;
-    bool input, hotkey, notifications;
+    bool input, hotkey, notifications, physicalDown, physicalClick;
     Point pressed = new(-1, -1);
     Form? marker;
+    PcView? view;
     float scale;
     internal PcGrant Grant { get; }
     internal PcWindow Target { get; private set; } = null!;
+
+    internal PcView? TakeView() => Interlocked.Exchange(ref view, null);
+    internal void Remember(PcView next)
+    {
+        Interlocked.Exchange(ref view, next);
+        if (!Grant.Active) { TakeView(); throw new InvalidOperationException("PC sharing stopped."); }
+    }
 
     internal static PcPanel Ask(PcGrant grant)
     {
@@ -131,6 +139,7 @@ sealed class PcPanel : Form
         }
         if (Clicked(PcCard.Deny)) { End("The user declined PC access."); return; }
         if (!Clicked(PcCard.Allow)) return;
+        if (!physicalClick) { End("Permission requires a physical click on this PC."); return; }
         try
         {
             Target = PcWindow.Current();
@@ -170,6 +179,7 @@ sealed class PcPanel : Form
         {
             Grant.Check("highlight");
             Target.Check();
+            MoveAside(area);
             marker ??= new Marker();
             var bounds = Rectangle.Inflate(area, 4, 4);
             marker.Bounds = bounds;
@@ -184,11 +194,20 @@ sealed class PcPanel : Form
         }));
     }
 
+    internal void MoveAside(Rectangle area)
+    {
+        if (InvokeRequired) { Invoke((Action)(() => MoveAside(area))); return; }
+        if (!Bounds.IntersectsWith(area)) return;
+        var screen = Screen.PrimaryScreen!.WorkingArea;
+        Left = Left > screen.Left + 16 ? screen.Left + 16 : screen.Right - Width - 16;
+    }
+
     sealed class Marker : Form
     {
         internal Marker()
         {
             BackColor = PcCard.Accent;
+            Opacity = 0.97;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
@@ -204,6 +223,12 @@ sealed class PcPanel : Form
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == 0x21) { m.Result = 3; return; } // MA_NOACTIVATE
+        if (m.Msg == 0x201) physicalDown = HardwareClick();
+        if (m.Msg == 0x202)
+        {
+            physicalClick = physicalDown && HardwareClick();
+            physicalDown = false;
+        }
         bool stop = m.Msg is 0x312 or 0x2b1 or 0x7e || (m.Msg == 0xff && input && PhysicalInput(m.LParam));
         base.WndProc(ref m);
         if (stop && !IsDisposed) End("The user reclaimed the PC or the desktop changed.");
@@ -212,6 +237,7 @@ sealed class PcPanel : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         Grant.End("PC sharing stopped.");
+        TakeView();
         if (input) WatchInput(IntPtr.Zero);
         if (hotkey) UnregisterHotKey(Handle, 1);
         if (notifications) WTSUnRegisterSessionNotification(Handle);
@@ -221,6 +247,13 @@ sealed class PcPanel : Form
         fade.Dispose();
         base.OnFormClosing(e);
     }
+
+    // Both halves of Allow must come from a hardware-origin message, never
+    // from ordinary injected mouse input or a posted window message.
+    [StructLayout(LayoutKind.Sequential)]
+    struct Source { public uint Device, Origin; }
+    [DllImport("user32.dll")] static extern bool GetCurrentInputMessageSource(out Source source);
+    static bool HardwareClick() => GetCurrentInputMessageSource(out var source) && source.Origin == 1;
 
     // Only check the presence of hardware input. No keystrokes are read, stored
     // or suppressed. Synthetic SendInput events have no physical device.
@@ -253,4 +286,34 @@ sealed class PcPanel : Form
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
     [DllImport("wtsapi32.dll")] static extern bool WTSRegisterSessionNotification(IntPtr hwnd, int flags);
     [DllImport("wtsapi32.dll")] static extern bool WTSUnRegisterSessionNotification(IntPtr hwnd);
+
+    // On the disposable Windows runner exercise the real message loop, stop
+    // shortcut and raw-input registration. Never grant, capture or send input.
+    internal static void CheckDismissal()
+    {
+        var result = new TaskCompletionSource<bool>();
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var grant = PcGrant.Request("steer", "Check dismissal");
+                var answer = new TaskCompletionSource<PcPanel>();
+                using var panel = new PcPanel(grant, answer);
+                bool ready = false;
+                panel.Shown += (_, _) =>
+                {
+                    panel.input = WatchInput(panel.Handle);
+                    ready = panel.input && panel.hotkey && panel.notifications;
+                    panel.Close();
+                };
+                Application.Run(panel);
+                result.SetResult(ready && !grant.Active && grant.Ended != null && !answer.Task.IsCompleted);
+            }
+            catch (Exception e) { result.SetException(e); }
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        if (!result.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult())
+            throw new InvalidOperationException("The Windows permission panel did not dismiss safely.");
+    }
 }

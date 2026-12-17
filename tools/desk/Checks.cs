@@ -230,7 +230,10 @@ static class Checks
         }
         Require(remoteCalls == 0);
         if (Environment.GetEnvironmentVariable("TACHYON_SHOT_DIR") is { Length: > 0 } folder)
+        {
             PcCard.Preview(folder);
+            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true") PcPanel.CheckDismissal();
+        }
     }
 
     internal static int Run()

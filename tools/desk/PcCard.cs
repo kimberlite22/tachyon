@@ -48,8 +48,8 @@ static class PcCard
         }
         if (active)
         {
-            string status = mode switch { "observe" => "Observing", "guide" => "Guiding", _ => "Steering" };
-            Text("Tachyon is " + status.ToLowerInvariant(), 17, white, new(16, 10, 340, 26), true);
+            string status = mode switch { "observe" => "observing", "guide" => "guiding", _ => "steering" };
+            Text("Tachyon is " + status, 17, white, new(16, 10, 340, 26), true);
             Text(mode == "steer" ? "Move the mouse or press a key to stop" : "Press Ctrl+Alt+F8 to stop",
                 15, purple, new(16, 39, 362, 26));
             Button("Stop", Stop, red);
@@ -64,12 +64,13 @@ static class PcCard
             _ => "Read, take screenshots, click, scroll and type."
         };
         Text("TACHYON", 13, purple, new(18, 14, 150, 21), true);
-        Text("5 minutes", 14, muted, new(388, 14, 88, 21));
+        Text(PcGrant.Minutes + " minutes", 14, muted, new(388, 14, 88, 21));
         Text(title, 24, white, new(17, 38, 446, 34), true);
-        Text(label, 16, white, new(18, 73, 444, 47));
+        Text(label, label.Length > 52 ? 13 : 16, white, new(18, 73, 444, 47));
         Text(ability, 15, purple, new(18, 125, 450, 24));
         Text("Bring the window you want to share to the front. Screenshots include anything covering it.",
             15, muted, new(18, 151, 444, 48));
+        Text("Ctrl+Alt+F8 to stop", 14, muted, new(18, 216, 190, 40));
         Button("Deny", Deny, secondary);
         Button("Allow once", Allow, primary);
     }
@@ -82,14 +83,18 @@ static class PcCard
         using var g = Graphics.FromImage(image);
         g.Clear(Color.FromArgb(12, 12, 14));
         using var frame = new Pen(Color.FromArgb(100, 203, 255), 2);
-        foreach (bool active in new[] { false, true })
+        foreach (var (mode, task) in new[] { ("observe", "Explain the microphone settings in Discord"),
+            ("guide", "Show me where to select a microphone in Discord"), ("steer", "Fix the microphone input in Discord") })
         {
-            int y = active ? Height + 40 : 16;
-            g.DrawRectangle(frame, 10, y - 6, Width + 12, (active ? Bar : Height) + 12);
-            g.TranslateTransform(16, y);
-            Paint(g, "steer", "Fix the microphone input in Discord", active);
-            g.ResetTransform();
+            foreach (bool active in new[] { false, true })
+            {
+                int y = active ? Height + 40 : 16;
+                g.DrawRectangle(frame, 10, y - 6, Width + 12, (active ? Bar : Height) + 12);
+                g.TranslateTransform(16, y);
+                Paint(g, mode, task, active);
+                g.ResetTransform();
+            }
+            image.Save(Path.Combine(folder, $"pc-{mode}.png"), System.Drawing.Imaging.ImageFormat.Png);
         }
-        image.Save(Path.Combine(folder, "pc-permission.png"), System.Drawing.Imaging.ImageFormat.Png);
     }
 }
