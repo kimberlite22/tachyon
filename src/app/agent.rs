@@ -46,8 +46,23 @@ pub(super) struct Activity {
 }
 
 impl Tab {
+    fn other_agent(&self, who: Option<&Identity>) -> bool {
+        self.agent && !who.is_some_and(|who| self.work.mine(who))
+    }
+
+    // Both listings use an allowlist before looking up any page or task details.
+    pub(super) fn limited_status(&self, who: Option<&Identity>) -> Option<Value> {
+        self.other_agent(who).then(|| {
+            json!({
+                "owner":self.work.owner(true), "working":self.work.busy(),
+                "loaded":self.view.is_some(), "loading":self.loading || self.creating,
+                "suspended":self.suspended,
+            })
+        })
+    }
+
     pub(super) fn check_session(&self, who: Option<&Identity>) -> Result<(), String> {
-        if self.agent && !who.is_some_and(|who| self.work.mine(who)) {
+        if self.other_agent(who) {
             return Err("Use a tab opened by this session".into());
         }
         Ok(())
@@ -77,7 +92,7 @@ impl Activity {
             .is_some_and(|o| o.session == who.session)
     }
 
-    fn cleanup(&self, who: &Identity) -> bool {
+    pub(super) fn cleanup(&self, who: &Identity) -> bool {
         self.mine(who) && self.review.is_none() && !self.canvas && !self.important && !self.busy()
     }
 
@@ -345,11 +360,12 @@ impl App {
             .position(|d| d.id == id)
             .and_then(|i| self.download_history.remove(i));
         let (owner, mut saved_path) = match previous {
+            // A transfer already underway keeps its original owner across takeover.
             Some(d) => (d.owner, d.path),
             None => {
                 let Some(owner) = self
                     .all_tabs()
-                    .find(|t| t.id == tab)
+                    .find(|t| t.id == tab && (!t.work.important || t.work.canvas))
                     .and_then(|t| t.work.owner.as_ref())
                 else {
                     // Personal and unattributable downloads stay out of MCP.
@@ -402,6 +418,12 @@ impl App {
                     });
                     for (i, t) in list.iter().enumerate() {
                         if mine && !t.work.mine(&who) {
+                            continue;
+                        }
+                        if let Some(mut row) = t.limited_status(Some(&who)) {
+                            row["tab"] = json!(t.id);
+                            row["mine"] = json!(false);
+                            tabs.push(row);
                             continue;
                         }
                         let mut v = t.work.status(t, &who, &self.task_of(t));

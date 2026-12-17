@@ -301,7 +301,16 @@ fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Opt
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        // Discovery always works. A bridge can check its proof without a tab action.
+        "tools/list" => {
+            let verified = matches!(
+                session::identity(&params["_meta"], &Value::Null, key),
+                Ok(Some(_))
+            );
+            Ok(
+                json!({ "tools": tool_definitions(), "_meta": {"tachyon/sessionVerified":verified} }),
+            )
+        }
         "tools/call" => {
             let result = call_tool(&params, key, dispatch);
             let report = pacing::take();
@@ -342,7 +351,11 @@ fn call_tool(
     let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
     let mut who = match session::identity(&params["_meta"], &args, key) {
         Ok(who) => who,
-        Err(e) => return Ok(tool_error(e)),
+        Err(e) => {
+            let mut error = tool_error(e);
+            error["_meta"] = json!({"tachyon/sessionVerified":false});
+            return Ok(error);
+        }
     };
     if agent::known(name) {
         let Some(who) = who else {
@@ -352,7 +365,12 @@ fn call_tool(
         if let Some(fields) = args.as_object_mut() {
             fields.remove("session");
         }
-        return Ok(agent::call_as(name, &args, who, dispatch).unwrap_or_else(|e| tool_error(&e)));
+        let mut result =
+            agent::call_as(name, &args, who, dispatch).unwrap_or_else(|e| tool_error(&e));
+        if name == "tabs" {
+            result["_meta"] = json!({"tachyon/sessionVerified":true});
+        }
+        return Ok(result);
     }
     let tab = args.get("tab_id").and_then(Value::as_u64);
     let text_arg = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
@@ -433,7 +451,7 @@ pub fn tool_definitions() -> Vec<Value> {
         })
     };
     let mut tools = vec![
-        no_args("list_tabs", "List the open tabs with their id, title, URL and which one is active.", false),
+        no_args("list_tabs", "List tabs by ID and active state. Other agents' tabs show only their owner and basic status.", false),
         json!({
             "name": "new_tab",
             "description": "Open a new visible agent tab, optionally at a URL (background by default so it never steals focus). Your tabs gather in one tab group named by your label.",
@@ -452,7 +470,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "Close a tab by id.",
             "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
         }),
-        no_args("close_agent_tabs", "Close this session's agent tabs, keeping Canvases open.", false),
+        no_args("close_agent_tabs", "Close this session's idle tabs, keeping Canvases, review tabs and tabs Tim used.", false),
         json!({
             "name": "activate_tab",
             "description": "Bring a tab to the foreground by id.",
@@ -571,6 +589,13 @@ mod tests {
                 msg["params"]["_meta"] = meta;
                 let reply = handle_message(&msg, &dispatch).unwrap();
                 assert_eq!(reply["result"]["isError"], true);
+                assert_eq!(reply["result"]["_meta"]["tachyon/sessionVerified"], false);
+                let expected = if msg["params"]["_meta"] == json!({"tachyon/session":id}) {
+                    session::OUTDATED
+                } else {
+                    session::RECONNECT
+                };
+                assert_eq!(reply["result"]["content"][0]["text"], expected);
                 assert!(!reply.to_string().contains(id));
             }
             msg["params"]["_meta"] = signed.clone();
@@ -583,9 +608,19 @@ mod tests {
             );
         }
         assert!(seen.lock().unwrap().is_empty());
+        let list = json!({"id":1, "method":"tools/list", "params":{"_meta":signed}});
+        for (key, verified) in [(7, true), (8, false)] {
+            let discovery = super::handle_message(&list, &[key; 32], &dispatch).unwrap();
+            assert_eq!(
+                discovery["result"]["_meta"]["tachyon/sessionVerified"],
+                verified
+            );
+            assert!(discovery["result"]["tools"].is_array());
+        }
         let mut msg = call("tabs", json!({}));
         msg["params"]["_meta"] = signed;
-        handle_message(&msg, &dispatch).unwrap();
+        let listing = handle_message(&msg, &dispatch).unwrap();
+        assert_eq!(listing["result"]["_meta"]["tachyon/sessionVerified"], true);
         let caller = |key| {
             let mut msg = call("tabs", json!({}));
             msg["params"]["_meta"] = json!({"tachyon/sessionKey":STANDARD.encode([key;32])});

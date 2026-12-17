@@ -9,6 +9,7 @@ use std::borrow::Cow;
 
 use super::agent::Identity;
 
+pub(super) const OUTDATED: &str = "This Tachyon MCP bridge is outdated. Ask the user to restart this session's browser MCP server (or start a new session), then call tabs to recover your pages. Restarting Tachyon alone does not update the bridge.";
 pub(super) const RECONNECT: &str =
     "Invalid session proof. Reconnect with the current Tachyon bridge in the original thread.";
 pub(super) const REQUIRED: &str =
@@ -62,7 +63,7 @@ fn verify<'a>(
     {
         return Err(RECONNECT);
     }
-    let signature = decode(&meta["tachyon/sessionProof"])?;
+    let signature = decode(meta.get("tachyon/sessionProof").ok_or(OUTDATED)?)?;
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("fixed key");
     mac.update(id.as_bytes());
     mac.verify_slice(&signature).map_err(|_| RECONNECT)?;

@@ -123,6 +123,19 @@ static class Mcp
         return null;
     }
 
+    internal static JsonNode? ViewerResult(JsonNode? result)
+    {
+        var content = result?["content"]?[0]?["text"]?.ToString();
+        if (result?["isError"]?.GetValue<bool>() == true || content == null)
+        {
+            if (result?["_meta"]?["tachyon/sessionVerified"]?.GetValue<bool>() == false ||
+                content?.StartsWith("Invalid session proof.", StringComparison.Ordinal) == true)
+                throw new InvalidDataException("Tachyon could not verify this Desk session. Ask the user to restart this session's Tachyon Desk MCP server (or start a new session), then call desk_claim again. Restarting Tachyon alone does not update Desk.");
+            throw new InvalidDataException("Tachyon declined the desktop tab.");
+        }
+        return JsonNode.Parse(content);
+    }
+
     static long OpenViewer(string client, string label, string agent, int desktop)
     {
         var root = Environment.GetEnvironmentVariable("TACHYON_DATA") ??
@@ -151,11 +164,7 @@ static class Mcp
             using var response = http.PostAsync(url, body).GetAwaiter().GetResult();
             response.EnsureSuccessStatusCode();
             var reply = JsonNode.Parse(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
-            var result = reply?["result"];
-            var content = result?["content"]?[0]?["text"]?.ToString();
-            if (result?["isError"]?.GetValue<bool>() == true || content == null)
-                throw new InvalidDataException("Tachyon declined the desktop tab.");
-            return JsonNode.Parse(content);
+            return ViewerResult(reply?["result"]);
         }
         return FindViewer(Send(true), desktop) ?? Send(false)?["tab"]?.GetValue<long>()
             ?? throw new InvalidDataException("No desktop tab ID returned.");
