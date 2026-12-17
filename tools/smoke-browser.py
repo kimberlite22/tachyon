@@ -706,6 +706,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             by_id = {row["tab"]: row for row in listing["tabs"]}
             assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
             assert by_id[mine]["session"] == listing["session"], listing
+        check_targets_and_rechecks(request, first, info, tab, second)
         brief = request("first", "read", tab=tab)
         full = request("first", "read", tab=tab, verbose=True)
         assert json.loads(brief[0]["text"]) == {"tab": tab}, brief
@@ -771,6 +772,63 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         assert first("second", "cleanup")["closed"] == [second]
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
         print("Native MCP: duplicate URLs, stable IDs, cross-session input, reconnect and cleanup passed", flush=True)
+
+    def check_targets_and_rechecks(request, first, opened, tab, second):
+        # Target IDs go only to the owning session and name the exact Chromium
+        # page, even when another session has the same URL open.
+        own = {row["tab"]: row for row in first("first", "tabs")["tabs"]}
+        other = {row["tab"]: row for row in first("second", "tabs")["tabs"]}
+        target = own[tab]["cdp_target"]
+        assert target == opened["cdp_target"] and "cdp_target" not in own[second], own
+        assert other[second]["cdp_target"] not in (None, target) and "cdp_target" not in other[tab], other
+        port = int((root / "cdp-port.txt").read_text())
+
+        def titled(title):
+            with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as response:
+                return any(t["id"] == target and t["title"] == title for t in json.load(response))
+        request("first", "evaluate", tab=tab, script="document.title = 'Target A'; true")
+        wait_for("title on the CDP target", lambda: titled("Target A"), 5)
+        request("first", "evaluate", tab=tab, script="document.title = 'Page 0'; true")
+
+        from functools import partial
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        site = root / "check"
+        site.mkdir()
+        (site / "check.html").write_text("""<title>Check</title><script>location.hash = 'saved';
+            setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<p id=late>Ready</p>'), 300);
+            </script><label><input id=agree type=checkbox checked> Agree</label><p id=price>12 EUR</p>""",
+            encoding="utf-8")
+
+        def tab_list():
+            return [(t["tab_id"], t["active"]) for t in state()["tabs"]]
+        with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
+            runner = threading.Thread(target=server.serve_forever, daemon=True)
+            runner.start()
+            try:
+                origin = f"http://127.0.0.1:{server.server_port}"
+                before = tab_list()
+                found = request("first", "check", url=origin + "/check.html", selector="#agree")
+                meta, page = json.loads(found[0]["text"]), json.loads(found[1]["text"])
+                assert meta["closed"] is True and "cdp_target" not in meta, meta
+                assert page["url"] == origin + "/check.html#saved" and page["hash"] == "#saved", page
+                assert page["status"] == 200 and page["title"] == "Check", page
+                element = page["element"]
+                assert element["exists"] and element["visible"] and element["checked"] is True, element
+                assert tab_list() == before, "check left a tab behind or moved focus"
+                missing = json.loads(request("first", "check", url=origin + "/missing.html")[1]["text"])
+                assert missing["status"] == 404 and "element" not in missing, missing
+                late = request("first", "check", url=origin + "/check.html", selector="#late",
+                               ready={"selector": "#late"}, keep=True)
+                meta, page = json.loads(late[0]["text"]), json.loads(late[1]["text"])
+                assert page["element"]["text"] == "Ready" and meta.get("closed") is None, late
+                assert meta["cdp_target"] not in (None, target), meta
+                request("first", "close_tab", tab=meta["tab"])
+                assert tab_list() == before
+            finally:
+                server.shutdown()
+                runner.join()
+        print("CDP targets matched by owner and one-call checks read status, hash and element state", flush=True)
 
     def check_cdp():
         path = root / "cdp-port.txt"

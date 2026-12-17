@@ -101,15 +101,19 @@ fn dechunk(body: &str) -> String {
     }
 }
 
+/// The page target ID in a Target.getTargetInfo reply sent to that page itself.
+pub fn page_target(reply: &serde_json::Value) -> Option<&str> {
+    let info = &reply["targetInfo"];
+    let id = info["targetId"].as_str()?;
+    (info["type"] == "page" && !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(id)
+}
+
 /// Target.getTargetInfo is sent to the inspected browser itself. Multiple tabs
 /// can have identical URLs, and the inspector must never attach to a different one.
 pub fn frontend_url(port: u16, result: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(result).ok()?;
-    let info = &v["targetInfo"];
-    let id = info["targetId"].as_str()?;
-    if info["type"] != "page" || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+    let id = page_target(&v)?;
     Some(format!(
         "http://127.0.0.1:{port}/devtools/devtools_app.html?ws=127.0.0.1:{port}/devtools/page/{id}"
     ))
