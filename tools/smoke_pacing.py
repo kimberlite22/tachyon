@@ -102,6 +102,16 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
         def popup(opener, path):
             call("evaluate", session="a", tab=opener, script=f"window.open('{origin}/{path}'); true")
 
+        def personal_has(text):
+            # With the two-view limit, opening and closing a popup can discard
+            # the original view. The first legacy read starts its restoration.
+            try:
+                return text in call("get_page_text", tab_id=personal)["text"]
+            except RuntimeError as err:
+                if str(err) == "get_page_text failed: Tab is loading; try again in a moment":
+                    return False
+                raise
+
         try:
             tab = request("a", "open", url=origin + "/slow", wait=False)["tab"]
             assert entered.wait(5)
@@ -140,7 +150,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert "private-token" not in call("list_tabs")["text"]
             # A normal tab in the isolated runner profile remains fully usable.
             call("navigate", tab_id=personal, url=origin + "/personal")
-            wait_for("personal tab unaffected", lambda: "Ordinary article" in call("get_page_text", tab_id=personal)["text"])
+            wait_for("personal tab unaffected", lambda: personal_has("Ordinary article"))
             popup(personal, "personal-popup")
             wait_for("personal popup on paused host", lambda: "/personal-popup" in hits, 5)
             child = next(t for t in json.loads(call("list_tabs")["text"])["tabs"]
@@ -148,7 +158,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             call("close_tab", tab_id=child["tab_id"])
             assert "/forbidden" not in hits, hits
             call("navigate", tab_id=personal, url=restore)
-            wait_for("personal tab restored", lambda: "Tachyon page 1" in call("get_page_text", tab_id=personal)["text"])
+            wait_for("personal tab restored", lambda: personal_has("Tachyon page 1"))
             for path, reason in [("limit", "http_429"), ("denied-challenge", "verification"), ("traffic", "unusual_traffic"),
                                  ("bot", "verification"), ("challenge", "verification"), ("provider", "verification"),
                                  ("consent", "consent")]:
