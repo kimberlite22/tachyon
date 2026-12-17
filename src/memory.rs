@@ -1,5 +1,8 @@
 //! Process-tree CPU time and memory use for Tachyon and its CEF children.
 
+mod renderer;
+pub use renderer::RendererSample;
+
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
     /// Private working set (what Task Manager shows as "Memory") summed over the process tree.
@@ -66,7 +69,11 @@ pub fn cpu_percent(prev: &Usage, now: &Usage, cpus: u32) -> Option<f64> {
             }
         })
         .sum();
-    Some((used as f64 * 100.0 / (wall as f64 * f64::from(cpus.max(1)))).min(100.0))
+    Some(cpu_share(used, wall, cpus))
+}
+
+fn cpu_share(used: u64, wall: u64, cpus: u32) -> f64 {
+    (used as f64 * 100.0 / (wall as f64 * f64::from(cpus.max(1)))).min(100.0)
 }
 
 /// The status bar's usage text, e.g. "CPU 2.4%, RAM 912 MB of 16 GB (5.6%)". `system_bytes` is
@@ -175,8 +182,7 @@ mod imp {
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
     };
 
-    pub fn browser_usage() -> Usage {
-        let at = sample_time();
+    pub(super) fn process_pairs() -> Vec<(u32, u32)> {
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
         unsafe {
             if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
@@ -195,14 +201,32 @@ mod imp {
                 let _ = CloseHandle(snapshot);
             }
         }
+        pairs
+    }
+
+    pub fn browser_usage() -> Usage {
         Usage {
-            at,
-            ..descendants(std::process::id(), &pairs, sample)
+            at: sample_time(),
+            ..descendants(std::process::id(), &process_pairs(), sample)
         }
     }
 
     fn filetime_ticks(t: FILETIME) -> u64 {
         (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+
+    pub(super) fn cpu_time(
+        pid: u32,
+        handle: windows::Win32::Foundation::HANDLE,
+    ) -> Option<CpuTime> {
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
+            .ok()?;
+        Some(CpuTime {
+            pid,
+            started: filetime_ticks(created),
+            used: filetime_ticks(kernel) + filetime_ticks(user),
+        })
     }
 
     // One handle per process for ancestry, CPU and memory. Reopening the
@@ -216,9 +240,7 @@ mod imp {
             )
             .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
             .ok()?;
-            let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
-            let ok =
-                GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+            let cpu = cpu_time(pid, handle);
             let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2::default();
             let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
             let bytes = if GetProcessMemoryInfo(
@@ -246,16 +268,7 @@ mod imp {
                 }
             };
             let _ = CloseHandle(handle);
-            ok.then(|| {
-                (
-                    CpuTime {
-                        pid,
-                        started: filetime_ticks(created),
-                        used: filetime_ticks(kernel) + filetime_ticks(user),
-                    },
-                    bytes as u64,
-                )
-            })
+            cpu.map(|cpu| (cpu, bytes as u64))
         }
     }
 }

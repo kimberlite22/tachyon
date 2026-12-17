@@ -807,12 +807,19 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 document.querySelector('input').value = 'still here';
             """)
             wait_for("idle agent suspension", lambda: suspended(tab), 12)
-            assert next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)["suspended"]
+            plain = next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)
+            assert plain["suspended"] and "renderer_pid" not in plain and "last_resume" not in plain
+            def detail():
+                return next(t for t in first("first", "tabs", details=True)["tabs"] if t["tab"] == tab)
+            frozen = detail()
+            assert frozen["suspended"] and frozen["renderer_pid"], frozen
             assert "Tachyon page 0" in request("first", "read", tab=tab)[1]["text"]
             assert suspended(tab)
             view = json.loads(request("first", "snapshot", tab=tab)[1]["text"])["view"]
             assert "Tachyon page 0" in view and "text" in view, view
             assert suspended(tab)
+            assert detail()["last_resume"] == frozen["last_resume"]
+            start_ms = int(time.time() * 1000)
             wake = request("first", "evaluate", tab=tab, script="""
                 new Promise(resolve => requestAnimationFrame(() => resolve([
                     window.pauses, window.resumes, window.shows, document.querySelector('input').value
@@ -820,6 +827,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             """)
             assert json.loads(wake[1]["text"]) == [1, 1, 1, "still here"], wake
             assert not suspended(tab)
+            last = detail()["last_resume"]
+            assert last["cause"] == "agent" and start_ms <= last["unix_ms"] <= time.time() * 1000, last
             assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
             print("Read and snapshot stayed frozen, evaluate resumed once with state intact", flush=True)
 
@@ -1157,6 +1166,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert prior == (tag if restored else "empty"), (index, tag, prior)
                 call("execute_js", script=f"localStorage.setItem('scope', '{tag}')")
             print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
+            if sys.platform == "win32" and not restored:
+                check_renderer_cpu(call, pages, ids[3], wait_for)
             if sys.platform == "win32":
                 def board(**args):
                     return json.loads(call("canvas", session="keep", **args)["text"])
@@ -1382,6 +1393,58 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             for line in [line for line in lines if "mcp ListTabs" not in line][-70:]:
                 if not any(key in line.lower() for key in ["token", "cookie", "mcp/", "password", "config {"]):
                     print(line)
+
+
+def check_renderer_cpu(call, pages, active, wait_for):
+    # The active profile, private context and ordinary context each need a
+    # different renderer despite identical URLs. Two ordinary tabs share one.
+    def agent(session, name, **args):
+        return json.loads(call(name, session=session, **args)["text"])
+
+    idle, first, second = [
+        agent(session, "open", url=pages[2], private=private, snapshot=False)["tab"]
+        for session, private in [("cpu", True), ("cpu", False), ("other", False)]
+    ]
+
+    def sleeping():
+        rows = {r["tab"]: r for r in agent("cpu", "tabs")["tabs"]}
+        return all(rows[t]["suspended"] for t in (idle, first, second))
+
+    wait_for("sleeping CPU fixtures", sleeping, 15)
+    own = {r["tab"]: r for r in agent("cpu", "tabs", mine=True, details=True)["tabs"]}
+    assert set(own) == {idle, first} and "renderer_cpu_percent" not in own[first], own
+    assert own[first]["renderer_shared_with_tabs"] >= 1, own
+    # Bounded work on the foreground page. Leave gaps for normal event handling.
+    call("execute_js", tab_id=active, script="""
+        const until = performance.now() + 5000;
+        window.burn = setInterval(() => {
+            if (performance.now() > until) return clearInterval(window.burn);
+            const end = performance.now() + 35;
+            while (performance.now() < end) {}
+        }, 50);
+    """)
+    try:
+        sample = agent("cpu", "tabs", cpu_seconds=2)
+    finally:
+        call("execute_js", tab_id=active, script="clearInterval(window.burn)")
+    assert 2000 <= sample["cpu_sample_ms"] < 8000, sample
+    rows = {r["tab"]: r for r in sample["tabs"]}
+    fields = ("renderer_pid", "renderer_shared_with_tabs", "renderer_cpu_percent", "renderer_note", "cpu_note")
+    print("Renderer sample (ms)", sample["cpu_sample_ms"],
+          [{k: rows[t].get(k) for k in fields} for t in (active, idle, first, second)], flush=True)
+    pids = {rows[t]["renderer_pid"] for t in (active, idle, first)}
+    assert None not in pids and len(pids) == 3, pids
+    assert rows[active]["renderer_shared_with_tabs"] == rows[idle]["renderer_shared_with_tabs"] == 0
+    assert rows[active]["renderer_cpu_percent"] > rows[idle]["renderer_cpu_percent"] >= 0
+    assert rows[first]["renderer_pid"] == rows[second]["renderer_pid"] == own[first]["renderer_pid"]
+    assert rows[first]["renderer_cpu_percent"] == rows[second]["renderer_cpu_percent"] >= 0
+    assert rows[first]["renderer_shared_with_tabs"] == rows[second]["renderer_shared_with_tabs"] >= 1
+    assert all(rows[t]["suspended"] for t in (idle, first, second))
+    assert rows[idle]["last_resume"] == own[idle]["last_resume"]
+    assert any(not r["loaded"] and r["renderer_pid"] is None and r["renderer_cpu_percent"] is None
+               for r in rows.values())
+    for session in ("cpu", "other"):
+        agent(session, "cleanup")
 
 
 def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):

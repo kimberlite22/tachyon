@@ -349,6 +349,23 @@ impl App {
             Op::ClearSiteBlock(host) => return self.sites.borrow_mut().clear(&host).map(Some),
             Op::Tabs { mine, details } => {
                 let mut tabs = Vec::new();
+                // Count once per tab, including other sessions and windows,
+                // before filtering rows for the caller.
+                let mut main = HashMap::new();
+                let mut counts = HashMap::new();
+                if details {
+                    for t in self.all_tabs() {
+                        if let Some(view) = &t.view {
+                            let (client, clients) = view.renderer_clients();
+                            if let Some(client) = client {
+                                main.insert(t.id, client);
+                            }
+                            for id in clients {
+                                *counts.entry(id).or_insert(0usize) += 1;
+                            }
+                        }
+                    }
+                }
                 for (id, list, selected, ui) in
                     std::iter::once((self.win, &self.tabs, self.active, &self.ui))
                         .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active, &s.ui)))
@@ -375,6 +392,11 @@ impl App {
                             v["canvas"] = json!(true);
                         }
                         if let Some((minimized, shown)) = visibility {
+                            v["last_resume"] = json!(t.last_resume);
+                            if let Some(client) = main.get(&t.id) {
+                                v["renderer_client"] = json!(client);
+                                v["renderer_shared_with_tabs"] = json!(counts[client] - 1);
+                            }
                             v["minimized"] = json!(minimized);
                             v["visible"] = json!(shown && i == selected);
                             v["position"] = json!(i + 1);
@@ -564,9 +586,14 @@ impl App {
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
+                let cause = if action == "go" {
+                    ResumeCause::Navigation
+                } else {
+                    ResumeCause::Agent
+                };
                 t.work.begin(who.clone(), action);
                 if !t.agent || t.work.page_work != PageWork::Inspect {
-                    t.resume();
+                    t.resume(cause);
                 }
                 if let Some(view) = &t.view {
                     // Agent views already subscribe at creation.
@@ -614,12 +641,8 @@ impl App {
                 if !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
+                t.resume(ResumeCause::Agent);
                 let view = t.view.as_ref().ok_or("Canvas unavailable")?;
-                if t.suspended || t.suspending {
-                    view.resume();
-                    t.suspended = false;
-                    t.suspending = false;
-                }
                 let tx = answer.clone();
                 view.agent_cdp(
                     "Runtime.evaluate",
