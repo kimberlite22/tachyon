@@ -317,7 +317,8 @@ fn schedule_pump(delay_ms: i64) {
     }
     if queue_wake(&mut POSTED_PUMP.lock().unwrap(), deadline, immediate) {
         let _ = slint::invoke_from_event_loop(|| {
-            if let Some((deadline, immediate)) = POSTED_PUMP.lock().unwrap().take() {
+            let next = POSTED_PUMP.lock().unwrap().take();
+            if let Some((deadline, immediate)) = next {
                 if immediate {
                     PUMP_INTERVAL.set(BUSY_PUMP_DELAY);
                 }
