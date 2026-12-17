@@ -1,4 +1,4 @@
-async ({op, args: a, session}, search, view, report) => {
+async ({op, args: a, session}, search, view, report, extra) => {
   // IDs belong to one document. Never put attributes in the site's DOM or
   // resolve a stale ID to the element which happened to take its place.
   const key = Symbol.for('tachyon.page.v1');
@@ -22,6 +22,7 @@ async ({op, args: a, session}, search, view, report) => {
   const byId = a.element != null;
   const target = byId ? state.refs.get(a.element)?.deref() :
     a.selector != null ? document.querySelector(a.selector) : null;
+  if (extra) return extra({op, a, target, id, visible, labelOf, resolve: key => state.refs.get(key)?.deref()});
   if (op === 'wait') {
     const matched = (a.text == null || document.body?.innerText.includes(a.text)) &&
       (a.url == null || location.href.includes(a.url)) &&

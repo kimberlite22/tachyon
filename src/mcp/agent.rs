@@ -8,6 +8,7 @@ mod capture;
 mod catalog;
 mod chart;
 mod diagnostics;
+mod images;
 mod media;
 mod preview;
 #[cfg(test)]
@@ -110,6 +111,12 @@ fn text_block(v: &Value) -> Value {
 fn result(v: Value) -> Value {
     json!({"content":[text(v)]})
 }
+fn blocks(v: Value) -> Vec<Value> {
+    match v {
+        Value::Array(blocks) => blocks,
+        block => vec![block],
+    }
+}
 
 /// Keep the leading JSON block and every content block in its original
 /// position. Routine reads of an unchanged, owned page need only its ID.
@@ -183,6 +190,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         "cleanup" => return job.send(Op::Cleanup).map(result),
         "label" => return job.send(Op::Label).map(result),
         "downloads" => return job.downloads(args).map(result),
+        "image" => return job.image(args),
         "canvas" => {
             let mut state = job.canvas(args)?;
             let images = job.canvas_images(args, &mut state)?;
@@ -360,6 +368,13 @@ impl Job<'_> {
         self.eval(&expression)
     }
 
+    /// Asks right before a page change, since Tim may have taken the tab over
+    /// during a wait. Only an untouched tab of this session may be changed.
+    fn untouched(&self) -> Result<bool, String> {
+        let status = self.send(Op::Status)?;
+        Ok(status["mine"] == true && status["important"] != true)
+    }
+
     fn cdp(&self, method: &str, params: Value) -> ResultValue {
         self.send(Op::Cdp(method.into(), params))
     }
@@ -400,13 +415,21 @@ impl Job<'_> {
         } else {
             "null"
         };
+        let extra = if action.starts_with("capture_") {
+            include_str!("agent/layers.js")
+        } else if action.starts_with("images_") {
+            include_str!("agent/images.js")
+        } else {
+            "null"
+        };
         let expr = format!(
-            "({})({},{},{},{})",
+            "({})({},{},{},{},{})",
             include_str!("agent/page.js"),
             json!({"op":action,"args":args,"session":self.who.session}),
             search,
             view,
-            report
+            report,
+            extra
         );
         self.eval(&expr)
     }
@@ -614,16 +637,18 @@ impl Job<'_> {
                 let v = self
                     .step(action, step)
                     .map_err(|e| format!("Step {} ({action}) failed: {e}", i + 1))?;
-                out.push(if action == "capture" {
-                    v
+                if action == "capture" {
+                    out.extend(blocks(v));
                 } else {
-                    text(json!({"step":i+1,"result":v}))
-                });
+                    out.push(text(json!({"step":i+1,"result":v})));
+                }
             }
         } else {
             let v = self.step(name, args)?;
-            if !v.is_null() {
-                out.push(if name == "capture" { v } else { text(v) });
+            if name == "capture" {
+                out.extend(blocks(v));
+            } else if !v.is_null() {
+                out.push(text(v));
             }
         }
         if matches!(
@@ -702,7 +727,8 @@ impl Job<'_> {
                 self.send(Op::Mute(muted))?;
                 Ok(json!({"muted":muted}))
             }
-            "capture" => self.capture(args),
+            "capture" => self.checked_capture(args),
+            "images" => self.images(args),
             "click" | "hover" => {
                 let point = self.page("point", args)?;
                 let (x, y) = (&point["x"], &point["y"]);

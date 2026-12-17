@@ -942,6 +942,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         check_charts(root, request)
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
         print("Native MCP: duplicate URLs, stable IDs, cross-session input, reconnect and cleanup passed", flush=True)
+        check_page_captures(root)
 
     def check_targets_and_rechecks(request, first, opened, tab, second):
         # Target IDs go only to the owning session and name the exact Chromium
@@ -1508,6 +1509,198 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
         raise
     print("F3 opened find in page, typing found the match, Esc gave the page its keys back",
           flush=True)
+
+
+def solid_png(width, height, rgb):
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def png_pixels(data):
+    # Enough of PNG for Chromium screenshots: 8-bit RGB or RGBA, not interlaced.
+    import struct
+    import zlib
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, packed = 8, b""
+    while pos < len(data):
+        size, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + size]
+        if kind == b"IHDR":
+            width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            packed += body
+        pos += 12 + size
+    assert depth == 8 and color in (2, 6) and not interlace, (depth, color, interlace)
+    step = 3 if color == 2 else 4
+    raw, stride, pixels, prev, i = zlib.decompress(packed), width * step, [], bytearray(width * step), 0
+    for _ in range(height):
+        kind, line = raw[i], bytearray(raw[i + 1:i + 1 + stride])
+        i += 1 + stride
+        for x in range(stride):
+            a = line[x - step] if x >= step else 0
+            b, c = prev[x], prev[x - step] if x >= step else 0
+            if kind == 1:
+                line[x] = (line[x] + a) & 255
+            elif kind == 2:
+                line[x] = (line[x] + b) & 255
+            elif kind == 3:
+                line[x] = (line[x] + (a + b) // 2) & 255
+            elif kind == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        pixels += [tuple(line[x:x + 3]) for x in range(0, stride, step)]
+        prev = line
+    return width, height, pixels
+
+
+def check_page_captures(root):
+    # Synthetic pages only: a cookie layer over a photo, a suggestion list over a
+    # draft, lazy and loader-driven thumbnails, error pages and a direct image URL.
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
+
+    def call(name, session="captures", **args):
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
+            {"id": 2, "method": "tools/list"},
+            {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
+        ]
+        run = subprocess.run(["node", str(bridge)], text=True, capture_output=True, timeout=90, check=True,
+                             input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
+                             env={**os.environ, "TACHYON_DATA": str(root), "TACHYON_SESSION": session,
+                                  "TACHYON_MCP": "native"})
+        return next(r for r in map(json.loads, run.stdout.splitlines()) if r.get("id") == 3)["result"]
+
+    def ok(name, **args):
+        reply = call(name, **args)
+        assert not reply.get("isError"), str(reply)[:1500]
+        return reply["content"]
+
+    def refused(name, **args):
+        reply = call(name, **args)
+        assert reply.get("isError"), str(reply)[:1500]
+        return json.dumps(reply)
+
+    def note(blocks):
+        return next(json.loads(b["text"]) for b in blocks[1:] if b["type"] == "text")
+
+    def picture(blocks):
+        return png_pixels(base64.b64decode(next(b for b in blocks if b["type"] == "image")["data"]))
+
+    def near(pixel, rgb):
+        return all(abs(p - q) <= 12 for p, q in zip(pixel, rgb))
+
+    def js(tab, script):
+        return json.loads(ok("evaluate", tab=tab, script=script)[1]["text"])
+
+    site = root / "captures"
+    site.mkdir()
+    blue, yellow = (40, 120, 200), (255, 204, 0)
+    (site / "photo.png").write_bytes(solid_png(400, 200, blue))
+    (site / "thumb.png").write_bytes(solid_png(32, 18, (90, 160, 60)))
+    (site / "listing.html").write_text("""<!doctype html><title>Used CPU</title>
+        <style>body{margin:0;height:3000px;font:16px sans-serif} #photo{display:block;width:200px;height:100px;margin:20px}
+        #copy{position:absolute;top:200px;left:20px;width:300px;height:100px;border:0;background:#fff;color:#fff}
+        #tags{position:absolute;top:215px;left:40px;width:160px;height:60px;background:#fc0}
+        #consent{position:fixed;inset:0;background:rgba(0,0,0,.6)} #consent div{background:#fff;margin:40px;padding:20px}</style>
+        <img id="photo" src="photo.png" alt="CPU"><textarea id="copy">Guide copy #ta</textarea>
+        <div id="tags" role="listbox"><div role="option">#tag</div></div>
+        <div id="consent" role="dialog" aria-label="Cookie choices"><div>We use cookies <button>Accept</button></div></div>
+        <script>document.querySelector('#copy').focus();</script>""", encoding="utf-8")
+    cards = "".join(f'<div class="card"><img loading="lazy" src="thumb.png?lazy{i}" alt="Lazy {i}"></div>'
+                    for i in range(3))
+    cards += "".join(f'<div class="card"><img data-src="thumb.png?script{i}" alt="Scripted {i}"></div>'
+                     for i in range(2))
+    cards += '<div class="card"><img src="missing.png" alt="Gone"></div><div class="card">No picture</div>'
+    (site / "shorts.html").write_text(f"""<!doctype html><title>Shorts</title>
+        <style>body{{margin:0}} .card{{height:220px;margin-top:4000px}} img{{width:160px;height:90px}}</style>
+        {cards}<script>
+        const seen = new IntersectionObserver(entries => {{
+          for (const e of entries) if (e.isIntersecting) {{ e.target.src = e.target.dataset.src; seen.unobserve(e.target); }}
+        }});
+        document.querySelectorAll('img[data-src]').forEach(img => seen.observe(img));
+        </script>""", encoding="utf-8")
+    (site / "error.html").write_text("<title>Error Page</title><img src='photo.png'>", encoding="utf-8")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            tab = json.loads(ok("open", url=f"{origin}/listing.html")[0]["text"])["tab"]
+            # The cookie layer covers the photo: no capture of the overlay, the layer is named.
+            blocked = refused("capture", tab=tab, selector="#photo")
+            assert "Cookie choices" in blocked and "#consent" in blocked, blocked
+            shot = ok("capture", tab=tab, selector="#photo", hide="#consent")
+            width, height, pixels = picture(shot)
+            assert sum(near(p, blue) for p in pixels) > len(pixels) * .9, (width, height)
+            assert note(shot)["hidden"][0]["role"] == "dialog", shot
+            # The suggestion list sits over the draft. It shows without hide_popups only.
+            with_list = picture(ok("capture", tab=tab, selector="#copy", hide="#consent"))[2]
+            assert sum(near(p, yellow) for p in with_list) > 1000
+            clean = ok("capture", tab=tab, selector="#copy", hide="#consent", hide_popups=True)
+            assert not any(near(p, yellow) for p in picture(clean)[2])
+            assert {h["role"] for h in note(clean)["hidden"]} == {"dialog", "listbox"}, clean
+            state = ("[document.activeElement.id, document.querySelector('#copy').value, "
+                     "...['#consent', '#tags'].map(s => document.querySelector(s).getAttribute('style'))]")
+            assert js(tab, state) == ["copy", "Guide copy #ta", None, None]
+            # Another session's capture may not hide anything in this tab.
+            assert "untouched tab" in refused("capture", session="other", tab=tab, hide_popups=True)
+            print("Captures named the cookie layer and hid popups for one frame without changing focus or text",
+                  flush=True)
+
+            # Lazy images load in place everywhere. Loader-driven ones need scrolling,
+            # which only the session that opened the tab gets, and the view comes back.
+            shorts = json.loads(ok("open", url=f"{origin}/shorts.html")[0]["text"])["tab"]
+            ok("evaluate", tab=shorts, script="scrollTo(0, 120); true")
+            other = json.loads(ok("images", session="other", tab=shorts, selector=".card")[1]["text"])
+            assert [r["i"] for r in other["loaded"]] == [0, 1, 2], other
+            assert [(r["i"], r["reason"]) for r in other["missing"]] == [
+                (3, "no source"), (4, "no source"), (5, "failed"), (6, "no image")], other
+            assert other["started_lazy"] == 3 and "untouched tabs" in other["not_scrolled"], other
+            assert js(shorts, "scrollY") == 120
+            own = json.loads(ok("images", tab=shorts, selector=".card", timeout=20000)[1]["text"])
+            assert [r["i"] for r in own["loaded"]] == [0, 1, 2, 3, 4], own
+            assert [(r["i"], r["reason"]) for r in own["missing"]] == [(5, "failed"), (6, "no image")], own
+            assert own["scrolled_and_restored"] and js(shorts, "scrollY") == 120, own
+            print("Image pass loaded lazy and loader-driven thumbnails, reported missing ones and restored the view",
+                  flush=True)
+
+            # Error pages are named instead of captured.
+            ok("go", tab=shorts, url=f"{origin}/error.html")
+            assert "error_title" in refused("capture", tab=shorts, selector="img")
+            ok("go", tab=shorts, url=f"{origin}/nothing.html")
+            missing = refused("capture", tab=shorts, selector="body")
+            assert "http_status" in missing and "404" in missing, missing
+            page = ok("capture", tab=shorts)
+            assert note(page)["page"]["http_status"] == 404, page
+            # A public image URL is inspected directly in a temporary tab that is closed again.
+            before = [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]]
+            direct = ok("image", url=f"{origin}/photo.png", max_size=100)
+            info = json.loads(direct[0]["text"])
+            assert info["type"] == "image/png" and (info["width"], info["height"]) == (400, 200), info
+            assert info["http_status"] == 200 and "tab_left_open" not in info, info
+            width, height, pixels = picture(direct)
+            assert width == 2 * height and width >= 100, (width, height)
+            assert sum(near(p, blue) for p in pixels) > len(pixels) * .9
+            assert "HTTP 404" in refused("image", url=f"{origin}/nothing.png")
+            assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
+            print("Failed pages were reported and a direct image URL was inspected in a closed private tab",
+                  flush=True)
+            for opened in (tab, shorts):
+                ok("close_tab", tab=opened)
+        finally:
+            server.shutdown()
+            runner.join()
 
 
 def check_profiles(executable, root):

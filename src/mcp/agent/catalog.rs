@@ -21,7 +21,9 @@ const TOOLS:&[Tool]=&[
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible markers without returning page text, names or URLs. Use ready to wait for stable content before counting sections. Login links in dialogs do not establish account status. Blocker selectors describe visible evidence only.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
     Tool{name:"check",desc:"Load a URL in a new muted background tab of this session, wait, and return the final URL, hash, title, HTTP status when known and the state of one element: count, exists, visible, text, value and checked. Never touches existing tabs and closes its tab unless keep is set. Add ready, for example with the same selector, to wait for content rendered after load.",fields:"url selector? ready? keep? private? label? timeout?"},
-    Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout?"},
+    Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. An element capture stops and reports a failed page or the dialog or fixed layer covering the target. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout? hide_popups? hide? allow_blocked?"},
+    Tool{name:"images",desc:"Load the images of a selector or of snapshot element IDs, up to 200, and report loaded and missing ones separately with a reason. Lazy images load in place. Images waiting for the site's loader are scrolled into view only in an untouched tab opened by this session, and every scroll position is restored unless Tim used the tab meanwhile.",fields:"tab selector? elements? limit? scroll? timeout?"},
+    Tool{name:"image",desc:"Inspect a public image URL directly, without opening the page that lists it: type, pixel size, HTTP status and a capture. Uses a temporary private background tab without personal cookies and closes it.",fields:"url max_size? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport x,y. Optionally wait for the resulting panel before returning changes.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
     Tool{name:"hover",desc:"Hover an element or viewport point without moving the system cursor.",fields:"tab selector? element? x? y? snapshot?"},
     Tool{name:"chart",desc:"Read one SVG chart by selector or element. Returns visible ticks, named series and up to 256 points in viewport CSS pixels. Values carry exact and source. Linear estimates are rounded, unsupported values stay unknown. For canvas use chart_hover.",fields:"tab selector? element? plot? x_ticks? y_ticks? points? report? ready? timeout?"},
@@ -64,6 +66,8 @@ pub fn batchable(name: &str) -> bool {
                 | "chart_hover"
                 | "perform"
                 | "downloads"
+                | "images"
+                | "image"
                 | "listen"
                 | "watch"
                 | "video_frames"
@@ -74,13 +78,14 @@ fn kind(field: &str) -> &'static str {
     match field {
         "seconds" | "frames" | "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track"
         | "after" | "wait_ms" | "context" | "padding" | "stable_ms" | "frame_width"
-        | "frame_timeout_ms" | "count" => "integer",
+        | "frame_timeout_ms" | "count" | "max_size" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
-        | "details" | "keep" | "collapsed" | "mask" | "summary" => "boolean",
+        | "details" | "keep" | "collapsed" | "mask" | "summary" | "hide_popups"
+        | "allow_blocked" | "scroll" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
-        "marks" | "actions" | "times" | "positions" | "x_values" => "array",
+        "marks" | "actions" | "times" | "positions" | "x_values" | "elements" => "array",
         _ => "string",
     }
 }
@@ -129,6 +134,33 @@ fn describe(tool: &Tool) -> Value {
             }
             "host" => {
                 json!({"type":"string","description":"Exact request host. Leaves out console messages and other domains."})
+            }
+            "hide_popups" => {
+                json!({"type":"boolean","description":"Make open suggestion lists, autocomplete dropdowns, menus, tooltips and popovers transparent for this capture only. Focus, field values and layout stay unchanged. Only in an untouched tab opened by this session."})
+            }
+            "hide" => {
+                json!({"type":"string","description":"CSS selector of more elements to make transparent for this capture only, such as a layer named in an earlier result. Nothing is clicked or dismissed. Only in an untouched tab opened by this session."})
+            }
+            "allow_blocked" => {
+                json!({"type":"boolean","description":"Capture an element even when the page failed to load or a layer covers it. The result still names the problem."})
+            }
+            "selector" if tool.name == "images" => {
+                json!({"type":"string","description":"CSS selector for images or for cards that contain them. A card stands for its largest image."})
+            }
+            "elements" => {
+                json!({"type":"array","minItems":1,"maxItems":200,"items":{"type":"string"},"description":"Element IDs from snapshot, images or cards that contain them. Results use positions in this list."})
+            }
+            "limit" if tool.name == "images" => {
+                json!({"type":"integer","minimum":1,"maximum":200,"default":60,"description":"Most images to check, in page order for a selector."})
+            }
+            "scroll" => {
+                json!({"type":"boolean","default":true,"description":"Allow scrolling images into view. Has no effect in tabs Tim used or that another session opened, and stops when Tim uses the tab."})
+            }
+            "url" if tool.name == "image" => {
+                json!({"type":"string","description":"Absolute http or https URL of the image itself."})
+            }
+            "max_size" => {
+                json!({"type":"integer","minimum":64,"maximum":4096,"default":1600,"description":"Longest side of the returned capture in pixels. Width and height stay the original size."})
             }
             "limit" if tool.name == "diagnostics" => {
                 json!({"type":"integer","minimum":1,"maximum":150,"default":30})
@@ -475,6 +507,56 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         }
         if args.get("timeout").is_some() && args.get("stable_ms").is_none() {
             return Err("Use timeout with stable_ms".into());
+        }
+        if args.get("hide").is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
+        }) {
+            return Err("Supply a nonempty hide selector up to 512 characters".into());
+        }
+    }
+    if name == "images" {
+        if args.get("selector").is_some() == args.get("elements").is_some() {
+            return Err("Supply either selector or elements".into());
+        }
+        if args.get("selector").is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
+        }) {
+            return Err("Supply a nonempty selector up to 512 characters".into());
+        }
+        if args.get("elements").is_some_and(|v| {
+            v.as_array().is_none_or(|ids| {
+                !(1..=200).contains(&ids.len())
+                    || ids
+                        .iter()
+                        .any(|id| id.as_str().is_none_or(|s| s.is_empty() || s.len() > 64))
+            })
+        }) {
+            return Err("Use 1 to 200 element IDs from snapshot".into());
+        }
+        if args
+            .get("limit")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| !(1..=200).contains(&n)))
+        {
+            return Err("Use a limit of 1 to 200 images".into());
+        }
+    }
+    if name == "image" {
+        if let Some(url) = args.get("url").and_then(Value::as_str) {
+            let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+            if !matches!(scheme.as_deref(), Some("http" | "https"))
+                || url.len() > 8192
+                || url.contains(char::is_whitespace)
+            {
+                return Err("Use an absolute http or https image URL".into());
+            }
+        }
+        if args
+            .get("max_size")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| !(64..=4096).contains(&n)))
+        {
+            return Err("Use a max_size of 64 to 4096 pixels".into());
         }
     }
     if let Some(ready) = args.get("ready") {

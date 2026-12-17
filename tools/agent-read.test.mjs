@@ -565,3 +565,235 @@ test('check reports the final document and only the requested element', () => {
   assert.throws(() => check('['), /Invalid check selector/);
   assert.equal(checkPage({}, 0)(null).status, null);
 });
+
+const layers = source('layers.js');
+const imagePass = source('images.js');
+
+class Style {
+  constructor(owner) { this.owner = owner; this.props = new Map(); }
+  getPropertyValue(name) { return this.props.get(name)?.[0] ?? ''; }
+  getPropertyPriority(name) { return this.props.get(name)?.[1] ?? ''; }
+  setProperty(name, value, priority = '') { this.props.set(name, [String(value), priority]); this.sync(); }
+  removeProperty(name) { this.props.delete(name); this.sync(); }
+  get length() { return this.props.size; }
+  sync() {
+    this.owner.attrs.style = [...this.props].map(([n, [v, p]]) => `${n}: ${v}${p ? ' !important' : ''};`).join(' ');
+  }
+}
+
+function matchOne(node, selector) {
+  if (selector === ':popover-open') return !!node.popoverOpen;
+  const m = selector.match(/^(\w+)?(?:\[([\w-]+)(?:=(\w+))?\])?$/);
+  if (!m || !(m[1] || m[2])) return false;
+  const [, tag, attr, value] = m;
+  if (tag && node.localName !== tag) return false;
+  return !attr || (value === undefined ? attr in node.attrs : node.attrs[attr] === value);
+}
+
+function box(attrs = {}, fields = {}) {
+  const node = {
+    localName: 'div', attrs: {...attrs}, parentElement: null, parentNode: null, position: 'static',
+    rect: {left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100}, isConnected: true,
+    getAttribute(key) { return this.attrs[key] ?? null; },
+    removeAttribute(key) { delete this.attrs[key]; },
+    getBoundingClientRect() { return this.rect; },
+    checkVisibility: () => true, getClientRects: () => [{}],
+    querySelector: () => null, querySelectorAll: () => [],
+    matches(selector) { return selector.split(',').some(s => matchOne(this, s.trim())); },
+    append(...kids) { for (const kid of kids) kid.parentElement = kid.parentNode = this; return this; },
+    ...fields,
+  };
+  node.style = new Style(node);
+  return node;
+}
+
+function capturePage(document, {status = 200, protocol = 'https:'} = {}) {
+  const context = {document, window: {}, crypto: webcrypto, innerWidth: 100, innerHeight: 100, scrollX: 0,
+    scrollY: 0, CSS: {escape: s => s}, location: {protocol},
+    performance: {getEntriesByType: () => [{responseStatus: status}]},
+    getComputedStyle: el => ({position: el.position, opacity: el.style.getPropertyValue('opacity') || '1'}),
+    setTimeout: () => 0, clearTimeout: () => {}};
+  return (op, args) => runInNewContext('(' + page + ')(' + JSON.stringify({op, args, session: 'test'}) +
+    ',null,null,null,' + layers + ')', context);
+}
+
+function shopFixture() {
+  const html = box({}, {localName: 'html'});
+  const body = box({}, {localName: 'body'});
+  const main = box();
+  const photo = box({}, {localName: 'img', rect: {left: 10, top: 10, right: 60, bottom: 60, width: 50, height: 50}});
+  const consent = box({'aria-label': 'Cookie choices'}, {id: 'consent', position: 'fixed'});
+  const words = box({}, {localName: 'p', innerText: 'We use cookies'});
+  html.append(body);
+  body.append(main, consent);
+  main.append(photo);
+  consent.append(words);
+  const document = {body, documentElement: html, activeElement: body, title: 'Ryzen 7 5800X',
+    querySelector: () => photo, querySelectorAll: s => s === '#consent' ? [consent] : [],
+    elementsFromPoint: () => [words, consent, photo, main, body, html]};
+  return {document, photo, main, body, html, words, consent};
+}
+
+test('element captures name the covering layer and the failed page instead of guessing', async () => {
+  const {document, photo, main, body, html, words, consent} = shopFixture();
+  const covered = await capturePage(document)('capture_prepare', {selector: 'img', token: 't'});
+  assert.equal(covered.covered.label, 'Cookie choices');
+  assert.equal(covered.covered.share, 1);
+  assert.equal(covered.covered.selector, '#consent');
+  assert.equal(covered.covered.position, 'fixed');
+  assert.equal(covered.page, undefined);
+  // Only the top row is under the banner: a third of the samples still counts as covered.
+  document.elementsFromPoint = (x, y) => y <= 20 ? [words, consent, photo] : [photo, main, body, html];
+  assert.equal((await capturePage(document)('capture_prepare', {selector: 'img'})).covered.share, 0.33);
+  document.elementsFromPoint = (x, y) => x <= 20 && y <= 20 ? [words, consent, photo] : [photo, main, body, html];
+  const corner = await capturePage(document)('capture_prepare', {selector: 'img'});
+  assert.equal(corner.covered, undefined);
+  assert.equal(corner.partly_covered.share, 0.11);
+  const failed = await capturePage(document, {status: 404})('capture_prepare', {selector: 'img'});
+  assert.deepEqual({...failed.page}, {failed: 'http_status', http_status: 404, title: 'Ryzen 7 5800X'});
+  for (const [title, expected] of [['Error Page', 'error_title'], ['503 Service Unavailable', 'error_title'],
+    ['Error handling in Rust', undefined], ['500 Days of Summer', undefined]]) {
+    document.title = title;
+    assert.equal((await capturePage(document)('capture_prepare', {}))?.page?.failed, expected, title);
+  }
+  document.title = 'example.test';
+  const offline = await capturePage(document, {status: 0, protocol: 'chrome-error:'})('capture_prepare', {});
+  assert.equal(offline.page.failed, 'network');
+  document.querySelector = () => null;
+  const missing = await capturePage(document, {status: 404})('capture_prepare', {selector: '.gallery img'});
+  assert.equal(missing.missing, true);
+  assert.equal(missing.page.http_status, 404);
+});
+
+test('popups turn transparent for one capture and come back without touching focus or values', async () => {
+  const {document, body, html} = shopFixture();
+  const form = box({}, {id: 'form'});
+  const field = box({}, {localName: 'textarea', value: 'Guide copy #ta'});
+  const list = box({role: 'listbox'}, {position: 'absolute', rect: {left: 0, top: 50, right: 50, bottom: 90, width: 50, height: 40}});
+  const tip = box({}, {position: 'fixed', rect: {left: 0, top: 0, right: 20, bottom: 10, width: 20, height: 10}});
+  const palette = box({role: 'menu'}, {position: 'absolute'});
+  const search = box({}, {localName: 'input', value: 'typed'});
+  const combo = box({'aria-expanded': 'true', 'aria-controls': 'tip'}, {getRootNode: () => ({getElementById: id => id === 'tip' ? tip : null})});
+  form.append(field, list, combo);
+  palette.append(search);
+  body.append(form, palette, tip);
+  list.style.setProperty('color', 'red');
+  document.activeElement = search;
+  document.querySelector = () => form;
+  document.querySelectorAll = s => s.startsWith(':popover-open') ? [list, palette] : s === '[aria-expanded=true]' ? [combo] : [];
+  document.elementsFromPoint = () => [list, form, body, html];
+  const run = capturePage(document);
+  const ready = await run('capture_prepare', {selector: '#form', hide_popups: true, token: 'one'});
+  assert.deepEqual([...ready.hidden].map(h => h.role), ['listbox', 'div']);
+  assert.equal(ready.covered, undefined);
+  assert.equal(list.style.getPropertyValue('opacity'), '0');
+  assert.equal(list.style.getPropertyPriority('transition-property'), 'important');
+  assert.equal(palette.attrs.style, undefined, 'the popup holding the focused field stays visible');
+  assert.equal(document.activeElement, search);
+  assert.deepEqual([field.value, search.value], ['Guide copy #ta', 'typed']);
+  assert.deepEqual({...await run('capture_restore', {token: 'other'})}, {restored: 0});
+  tip.style.setProperty('opacity', '0.5');
+  assert.deepEqual({...await run('capture_restore', {token: 'one'})}, {restored: 2});
+  assert.equal(list.attrs.style, 'color: red;');
+  assert.equal(tip.attrs.style, 'opacity: 0.5;', 'a value the site set meanwhile is kept');
+  tip.style.removeProperty('opacity');
+  await run('capture_prepare', {hide: '#tip-missing', token: 'two'});
+  assert.equal(list.attrs.style, 'color: red;');
+  document.querySelectorAll = () => { throw Error('not a selector'); };
+  await assert.rejects(run('capture_prepare', {hide: '[[', token: 'three'}), /Invalid hide selector/);
+});
+
+function picture(fields) {
+  return box({}, {localName: 'img', loading: 'auto', complete: true, naturalWidth: 0, naturalHeight: 0,
+    currentSrc: '', alt: '', listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+    arrive(width) {
+      setTimeout(() => {
+        Object.assign(this, {complete: true, naturalWidth: width, naturalHeight: width / 2});
+        for (const fn of this.listeners.load ?? []) fn();
+      }, 10);
+    },
+    ...fields});
+}
+
+function imageFixture() {
+  const shown = picture({currentSrc: 'https://x.test/a.jpg', naturalWidth: 320, naturalHeight: 180});
+  const lazy = picture({currentSrc: 'https://x.test/b.jpg', complete: false});
+  let mode = 'lazy';
+  Object.defineProperty(lazy, 'loading', {get: () => mode, set(value) { mode = value; if (value === 'eager') lazy.arrive(100); }});
+  const scripted = picture({alt: 'Short 3', scrollIntoView() {
+    Object.assign(scripted, {currentSrc: 'https://x.test/c.jpg', complete: false});
+    scripted.arrive(200);
+  }});
+  const broken = picture({currentSrc: 'https://x.test/missing.jpg'});
+  const empty = box();
+  return [shown, lazy, scripted, broken, empty];
+}
+
+async function runPass(list, scroll, {restore = true, input = () => {}} = {}) {
+  const moves = [];
+  const listeners = new Map();
+  const context = {document: {querySelector: () => null, querySelectorAll: () => list, documentElement: box(), body: box()},
+    window: {scrollTo: to => moves.push(to)}, crypto: webcrypto, scrollX: 0, scrollY: 40, performance,
+    setTimeout, clearTimeout, requestAnimationFrame: fn => setTimeout(fn, 0),
+    addEventListener: (type, fn) => listeners.set(type, fn), removeEventListener: type => listeners.delete(type)};
+  const run = (op, args) => runInNewContext('(' + page + ')(' + JSON.stringify({op, args, session: 'test'}) +
+    ',null,null,null,' + imagePass + ')', context);
+  assert.equal((await run('images_start', {selector: '.card', token: 'p', scroll})).images, list.length);
+  assert.equal(listeners.size, scroll ? 4 : 0, 'input is watched only while the pass may scroll');
+  input(type => listeners.get(type)?.({isTrusted: true}));
+  let step;
+  do step = await run('images_step', {token: 'p', budget: 2000, scroll}); while (!step.done);
+  const report = await run('images_finish', {token: 'p', restore});
+  assert.equal(listeners.size, 0);
+  return {report, moves};
+}
+
+test('an image pass loads lazy images in place and scrolls only when allowed, then restores the view', async () => {
+  const allowed = await runPass(imageFixture(), true);
+  assert.deepEqual([...allowed.report.loaded].map(r => [r.i, r.width]), [[0, 320], [1, 100], [2, 200]]);
+  assert.deepEqual([...allowed.report.missing].map(r => [r.i, r.reason]), [[3, 'failed'], [4, 'no image']]);
+  assert.equal(allowed.report.started_lazy, 1);
+  assert.equal(allowed.report.scrolled_and_restored, true);
+  assert.deepEqual(allowed.moves.map(m => [m.left, m.top, m.behavior]), [[0, 40, 'instant']]);
+  const held = await runPass(imageFixture(), false);
+  assert.deepEqual([...held.report.loaded].map(r => r.i), [0, 1]);
+  assert.deepEqual([...held.report.missing].map(r => [r.i, r.reason, r.alt]),
+    [[2, 'no source', 'Short 3'], [3, 'failed', undefined], [4, 'no image', undefined]]);
+  assert.match(held.report.not_scrolled, /untouched tabs/);
+  assert.deepEqual(held.moves, []);
+  const withdrawn = await runPass(imageFixture(), true, {restore: false});
+  assert.equal(withdrawn.report.scrolled_and_restored, undefined);
+  assert.match(withdrawn.report.left_scrolled, /Tim used the tab/);
+  assert.deepEqual(withdrawn.moves, []);
+});
+
+test('input from Tim stops an image pass at once and keeps his view', async () => {
+  const list = imageFixture();
+  let wheel;
+  const later = picture({alt: 'Short 4', scrollIntoView() { throw Error('scrolled after Tim used the tab'); }});
+  const first = list[2];
+  const scrolled = first.scrollIntoView;
+  first.scrollIntoView = () => { scrolled(); wheel('wheel'); };
+  const pass = await runPass([...list, later], true, {input: fire => { wheel = fire; }});
+  assert.deepEqual([...pass.report.loaded].map(r => r.i), [0, 1, 2]);
+  assert.deepEqual([...pass.report.missing].map(r => [r.i, r.reason]), [[3, 'failed'], [4, 'no image'], [5, 'no source']]);
+  assert.match(pass.report.left_scrolled, /Tim used the tab/);
+  assert.match(pass.report.not_scrolled, /Tim used the tab/);
+  assert.deepEqual(pass.moves, [], 'the view Tim scrolled stays where he left it');
+});
+
+test('direct image inspection reports the original size and fits the capture within the cap', async () => {
+  class SVGSVGElement {}
+  const img = {naturalWidth: 3200, naturalHeight: 1600, decode: async () => {}, style: {}};
+  const inspect = document => runInNewContext('(' + source('image.js') + ')', {document, SVGSVGElement, location: {href: 'https://x.test/a.jpg'},
+    scrollX: 0, scrollY: 0, performance: {getEntriesByType: () => [{responseStatus: 200, encodedBodySize: 5000}]}})(1600);
+  const photo = await inspect({contentType: 'image/jpeg', images: [img], body: {childElementCount: 1, style: {}}, documentElement: {}});
+  assert.deepEqual([photo.width, photo.height, photo.bytes], [3200, 1600, 5000]);
+  assert.deepEqual({...photo.capture}, {width: 1600, height: 800, scale: 0.5});
+  assert.deepEqual({...photo.clip}, {x: 0, y: 0, width: 1600, height: 800, scale: 1});
+  assert.match(img.style.cssText, /width:1600px;height:800px/);
+  const listing = await inspect({contentType: 'text/html', title: ' Item  page ', images: [], body: {childElementCount: 4}, documentElement: {}});
+  assert.equal(listing.title, 'Item page');
+  assert.equal(listing.clip, undefined);
+});
