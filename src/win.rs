@@ -138,6 +138,7 @@ mod imp {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::GetUpdateRect;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
         VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
@@ -146,12 +147,13 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
-        LR_SHARED, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WA_INACTIVE, WM_ACTIVATE, WM_APPCOMMAND,
-        WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_PAINT, WM_PARENTNOTIFY,
+        LR_SHARED, MINMAXINFO, NCCALCSIZE_PARAMS, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WA_INACTIVE,
+        WM_ACTIVATE, WM_APPCOMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+        WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+        WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_PARENTNOTIFY,
         WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
-        WM_XBUTTONDOWN, WS_CLIPCHILDREN,
+        WM_XBUTTONDOWN, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_MINIMIZE, WS_THICKFRAME,
     };
 
     use crate::logging::{log, trace};
@@ -416,25 +418,204 @@ mod imp {
         }
     }
 
-    pub fn prepare_main_window(win: NativeWindow) {
+    /// Takes up a browser window Slint has made. Its top edge resizes it in the gap of `top_edge`
+    /// logical pixels above the tabs, and only its top pixel over the `caption_buttons` (as wide).
+    pub fn prepare_main_window(win: NativeWindow, top_edge: f32, caption_buttons: f32) {
         let hwnd = win.as_hwnd();
+        let caption = Caption {
+            top_edge,
+            buttons: caption_buttons,
+        };
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             if style & WS_CLIPCHILDREN.0 as isize == 0 {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_CLIPCHILDREN.0 as isize);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-                );
             }
-            let _ = SetWindowSubclass(hwnd, Some(subclass_proc), 1, 0);
+            let _ = SetWindowSubclass(hwnd, Some(subclass_proc), 1, caption.pack());
+            add_resize_border(hwnd);
         }
         set_window_icon(hwnd);
+    }
+
+    /// What the top edge of a browser window leaves to the tab strip, logical pixels: it resizes
+    /// the window only in the gap `top_edge` tall above the tabs, and over the caption buttons
+    /// (`buttons` wide, at the right) only in its top pixel, as above Windows' own.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Caption {
+        top_edge: f32,
+        buttons: f32,
+    }
+
+    impl Caption {
+        /// Packed in whole pixels into the subclass's data, for `subclass_proc` to have it back.
+        fn pack(self) -> usize {
+            let px = |len: f32| len.round().clamp(0.0, u16::MAX as f32) as usize;
+            (px(self.top_edge) << 16) | px(self.buttons)
+        }
+
+        fn unpack(data: usize) -> Self {
+            Self {
+                top_edge: ((data >> 16) & 0xFFFF) as f32,
+                buttons: (data & 0xFFFF) as f32,
+            }
+        }
+    }
+
+    /// The resize border a browser window keeps outside its contents at `dpi`: its width on the
+    /// left and right, and its height at the bottom. The same as Windows gives its own windows,
+    /// nearly all of it invisible, and like Chrome none at the top, where the tabs reach the edge.
+    fn resize_border(dpi: u32) -> (i32, i32) {
+        use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
+        };
+        unsafe {
+            let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            (
+                GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding,
+                GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding,
+            )
+        }
+    }
+
+    /// Whether the window has its resize border now: it can be resized, and is neither maximized
+    /// nor minimized. Full screen, winit takes the sizing frame away.
+    fn has_resize_border(hwnd: HWND) -> bool {
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        style & WS_THICKFRAME.0 != 0 && style & (WS_MAXIMIZE.0 | WS_MINIMIZE.0) == 0
+    }
+
+    /// winit sizes and places a window without decorations as though it had no border, so it made
+    /// this one the size asked for its contents. Grow it by the resize border around them, so they
+    /// keep their place and size; maximized or minimized, it gets the border where it is restored.
+    fn add_resize_border(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, GetWindowRect, SetWindowPlacement, WINDOWPLACEMENT,
+        };
+        let (side, bottom) = resize_border(unsafe { GetDpiForWindow(hwnd) });
+        let grow = |r: &mut RECT| {
+            r.left -= side;
+            r.right += side;
+            r.bottom += bottom;
+        };
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        if has_resize_border(hwnd) {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+                grow(&mut r);
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    )
+                };
+                return;
+            }
+        } else if style & WS_THICKFRAME.0 != 0 {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
+                grow(&mut placement.rcNormalPosition);
+                // As it is: still maximized or minimized, and not brought to the front.
+                placement.showCmd = if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                    SW_SHOWNA.0 as u32
+                } else {
+                    SW_HIDE.0 as u32
+                };
+                if let Err(e) = unsafe { SetWindowPlacement(hwnd, &placement) } {
+                    log!("cannot give the restored window its resize border: {e}");
+                }
+            }
+        }
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        };
+    }
+
+    /// The edge of a browser window under the pointer at `lparam` (screen pixels), as a hit-test
+    /// code, when it is one to resize the window by.
+    fn resize_edge(hwnd: HWND, lparam: LPARAM, caption: Caption) -> Option<u32> {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        if !has_resize_border(hwnd) {
+            return None;
+        }
+        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+        edge_at((x, y), r, unsafe { GetDpiForWindow(hwnd) }, caption)
+    }
+
+    /// The edge at `pt` of a window that covers `r` at `dpi`, as a hit-test code, when it is one
+    /// to resize the window by: the resize border round the contents, and along their top the
+    /// strip `caption` leaves.
+    fn edge_at((x, y): (i32, i32), r: RECT, dpi: u32, caption: Caption) -> Option<u32> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+        };
+        let px = |len: f32| (len * dpi as f32 / 96.0).round() as i32;
+        let (side, bottom) = resize_border(dpi);
+        let top = if x >= r.right - side - px(caption.buttons) {
+            1
+        } else {
+            px(caption.top_edge).max(1)
+        };
+        // Near a corner, an edge resizes both ways, over as long a stretch as Chrome's.
+        let corner = px(16.0).max(side);
+        let near_left = x < r.left + corner;
+        let near_right = x >= r.right - corner;
+        let near_top = y < r.top + corner;
+        let near_bottom = y >= r.bottom - corner;
+        Some(if y < r.top + top {
+            if near_left {
+                HTTOPLEFT
+            } else if near_right {
+                HTTOPRIGHT
+            } else {
+                HTTOP
+            }
+        } else if y >= r.bottom - bottom {
+            if near_left {
+                HTBOTTOMLEFT
+            } else if near_right {
+                HTBOTTOMRIGHT
+            } else {
+                HTBOTTOM
+            }
+        } else if x < r.left + side {
+            if near_top {
+                HTTOPLEFT
+            } else if near_bottom {
+                HTBOTTOMLEFT
+            } else {
+                HTLEFT
+            }
+        } else if x >= r.right - side {
+            if near_top {
+                HTTOPRIGHT
+            } else if near_bottom {
+                HTBOTTOMRIGHT
+            } else {
+                HTRIGHT
+            }
+        } else {
+            return None;
+        })
     }
 
     pub fn reparent_child(
@@ -573,7 +754,7 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
         _id: usize,
-        _data: usize,
+        data: usize,
     ) -> LRESULT {
         // The messages behind a window that vanishes, won't come up, or loses its focus.
         let name = match msg {
@@ -597,6 +778,69 @@ mod imp {
             unsafe { DefSubclassProc(hwnd, WM_MOUSEMOVE, wparam, lparam) };
         }
         match msg {
+            // winit leaves a window without decorations no border at all: its contents cover it to
+            // the edge, so no edge could resize it. Keep the resize border Windows gives its own
+            // windows on the left, right and bottom, outside the contents, where a page's window
+            // can't take the press.
+            WM_NCCALCSIZE if has_resize_border(hwnd) => unsafe {
+                let rect = if wparam.0 != 0 {
+                    &mut (*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0]
+                } else {
+                    &mut *(lparam.0 as *mut RECT)
+                };
+                let (side, bottom) = resize_border(GetDpiForWindow(hwnd));
+                rect.left += side;
+                rect.right -= side;
+                rect.bottom -= bottom;
+                return LRESULT(0);
+            },
+            WM_NCHITTEST => {
+                if let Some(edge) = resize_edge(hwnd, lparam, Caption::unpack(data)) {
+                    return LRESULT(edge as isize);
+                }
+            }
+            // winit sets the smallest and largest sizes for the contents as the window's own.
+            WM_GETMINMAXINFO => unsafe {
+                let info = lparam.0 as *mut MINMAXINFO;
+                let before = ((*info).ptMinTrackSize, (*info).ptMaxTrackSize);
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 {
+                    let info = &mut *info;
+                    let (side, bottom) = resize_border(GetDpiForWindow(hwnd));
+                    for (size, was) in [
+                        (&mut info.ptMinTrackSize, before.0),
+                        (&mut info.ptMaxTrackSize, before.1),
+                    ] {
+                        if *size != was {
+                            size.x += 2 * side;
+                            size.y += bottom;
+                        }
+                    }
+                }
+                return result;
+            },
+            // On a screen of another DPI, winit makes the window the size it means for its
+            // contents: give them that size back.
+            WM_DPICHANGED => unsafe {
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                if has_resize_border(hwnd) {
+                    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+                    let (side, bottom) = resize_border(GetDpiForWindow(hwnd));
+                    let mut r = RECT::default();
+                    if GetWindowRect(hwnd, &mut r).is_ok() {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            r.right - r.left + 2 * side,
+                            r.bottom - r.top + bottom,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                return result;
+            },
             WM_ENTERSIZEMOVE => crate::app::tab_drag::moving(NativeWindow::from_hwnd(hwnd)),
             // CEF positions its own popups (<select> lists, context menus) relative to the
             // parent window, so it must hear about moves.
@@ -814,20 +1058,23 @@ mod imp {
         }
     }
 
-    pub fn cursor_and_window_rect(win: NativeWindow) -> ((i32, i32), Bounds) {
-        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
-        let (mut pt, mut rect) = (POINT::default(), RECT::default());
+    /// The pointer, and the window's contents (inside its resize border), in screen pixels.
+    pub fn cursor_and_client_rect(win: NativeWindow) -> ((i32, i32), Bounds) {
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
+        let (mut pt, mut origin, mut rect) = (POINT::default(), POINT::default(), RECT::default());
         unsafe {
             let _ = GetCursorPos(&mut pt);
-            let _ = GetWindowRect(win.as_hwnd(), &mut rect);
+            let _ = ClientToScreen(win.as_hwnd(), &mut origin);
+            let _ = GetClientRect(win.as_hwnd(), &mut rect);
         }
         (
             (pt.x, pt.y),
             Bounds {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
+                left: origin.x,
+                top: origin.y,
+                right: origin.x + rect.right,
+                bottom: origin.y + rect.bottom,
             },
         )
     }
@@ -932,6 +1179,82 @@ mod imp {
             }
         }
         None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+        };
+
+        const CAPTION: Caption = Caption {
+            top_edge: 4.0,
+            buttons: 138.0,
+        };
+
+        #[test]
+        fn caption_survives_the_subclass_data() {
+            assert_eq!(Caption::unpack(CAPTION.pack()), CAPTION);
+        }
+
+        /// A 1280 x 820 window's contents at (100, 50), at `dpi`, with its border round them.
+        fn window(dpi: u32) -> (RECT, i32, i32) {
+            let (side, bottom) = resize_border(dpi);
+            assert!(side > 1 && bottom > 1, "no resize border at {dpi} DPI");
+            let r = RECT {
+                left: 100 - side,
+                top: 50,
+                right: 1380 + side,
+                bottom: 870 + bottom,
+            };
+            (r, side, bottom)
+        }
+
+        #[test]
+        fn the_border_round_the_contents_resizes() {
+            for dpi in [96, 144] {
+                let (r, side, bottom) = window(dpi);
+                let at = |x, y| edge_at((x, y), r, dpi, CAPTION);
+                let mid = (r.left + r.right) / 2;
+                let middle = (r.top + r.bottom) / 2;
+                assert_eq!(at(r.left, middle), Some(HTLEFT));
+                assert_eq!(at(r.left + side - 1, middle), Some(HTLEFT));
+                assert_eq!(at(r.right - 1, middle), Some(HTRIGHT));
+                assert_eq!(at(r.right - side, middle), Some(HTRIGHT));
+                assert_eq!(at(mid, r.bottom - 1), Some(HTBOTTOM));
+                assert_eq!(at(mid, r.bottom - bottom), Some(HTBOTTOM));
+                assert_eq!(at(r.left, r.bottom - 1), Some(HTBOTTOMLEFT));
+                assert_eq!(at(r.right - 1, r.bottom - 1), Some(HTBOTTOMRIGHT));
+                assert_eq!(at(r.left, r.top), Some(HTTOPLEFT));
+                assert_eq!(at(r.right - 1, r.top), Some(HTTOPRIGHT));
+                // The contents themselves are left alone.
+                assert_eq!(at(r.left + side, middle), None);
+                assert_eq!(at(r.right - side - 1, middle), None);
+                assert_eq!(at(mid, r.bottom - bottom - 1), None);
+            }
+        }
+
+        #[test]
+        fn the_top_resizes_above_the_tabs_but_not_over_the_caption_buttons() {
+            for dpi in [96, 144] {
+                let (r, side, _) = window(dpi);
+                let at = |x, y| edge_at((x, y), r, dpi, CAPTION);
+                let px = |len: i32| len * dpi as i32 / 96;
+                let gap = px(4);
+                let tabs = r.left + side + px(200);
+                assert_eq!(at(tabs, r.top), Some(HTTOP));
+                assert_eq!(at(tabs, r.top + gap - 1), Some(HTTOP));
+                assert_eq!(at(tabs, r.top + gap), None);
+                // Over the close button only the topmost pixel resizes.
+                let close = r.right - side - px(20);
+                assert_eq!(at(close, r.top), Some(HTTOP));
+                assert_eq!(at(close, r.top + 1), None);
+                // Its corner still resizes both ways.
+                assert_eq!(at(r.right - side - 1, r.top), Some(HTTOPRIGHT));
+                assert_eq!(at(r.right - 1, r.top + gap), Some(HTTOPRIGHT));
+            }
+        }
     }
 }
 #[cfg(not(windows))]
@@ -1172,7 +1495,7 @@ mod imp {
         }
     }
 
-    pub fn prepare_main_window(_win: NativeWindow) {}
+    pub fn prepare_main_window(_win: NativeWindow, _top_edge: f32, _caption_buttons: f32) {}
 
     #[cfg(target_os = "linux")]
     #[link(name = "X11")]
@@ -1310,7 +1633,7 @@ pub use imp::set_menu_owner;
 #[cfg(all(windows, test))]
 pub use imp::ui_device;
 #[cfg(windows)]
-pub use imp::{cloak_drag, cursor_and_window_rect, never_activate, set_menu_border, window_below};
+pub use imp::{cloak_drag, cursor_and_client_rect, never_activate, set_menu_border, window_below};
 #[cfg(unix)]
 pub use imp::{our_window_at, watch_window};
 

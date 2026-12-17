@@ -2392,6 +2392,8 @@ export component AppWindow inherits Window {
     // doubles as the caption (drag to move, double-click to maximize).
     no-frame: true;
     in property <bool> window-maximized;
+    // For the window's top edge to leave the caption buttons their clicks.
+    out property <length> caption-buttons-width: caption-buttons.width;
     callback minimize-window();
     callback toggle-maximize-window();
     callback close-window();
