@@ -1,0 +1,163 @@
+//! Video frames are taken one decoded frame per page call. Each frame keeps its own
+//! time limit, ownership and Tim's takeover are checked again before every seek, and
+//! frames already taken survive a later timeout, failure or takeover.
+use super::*;
+
+/// One page call waits at most this long for its frame, below the script limit.
+pub(super) const FRAME_LIMIT_MS: u64 = 8000;
+pub(super) const FRAME_DEFAULT_MS: u64 = 4000;
+/// Room left for the remaining page calls and the closing status.
+const CALL_MARGIN: Duration = Duration::from_secs(4);
+const IMAGE_BUDGET: usize = 8_000_000;
+
+/// A missing frame that a later call can retry with the same video.
+fn retryable(reason: &str) -> bool {
+    !matches!(
+        reason,
+        "outside duration"
+            | "source changed"
+            | "video ID mismatch or unavailable"
+            | "player does not permit frame export"
+            | TAKEN
+    )
+}
+
+impl Job<'_> {
+    pub(super) fn video_frames(
+        &self,
+        args: &Value,
+        out: &mut Vec<Value>,
+    ) -> Result<Option<Value>, String> {
+        let times = args["times"].as_array().ok_or("Provide video times")?;
+        let limit = args["frame_timeout_ms"]
+            .as_u64()
+            .unwrap_or(FRAME_DEFAULT_MS)
+            .min(FRAME_LIMIT_MS);
+        let step = |phase: &str, extra: Value| {
+            let mut options = json!({"phase":phase,"selector":args["selector"],
+                "frame_width":args["frame_width"],"video_id":args["video_id"]});
+            if let (Some(options), Value::Object(extra)) = (options.as_object_mut(), extra) {
+                options.extend(extra);
+            }
+            self.owned_page("video_frames", &options)
+        };
+        let mut report = step("prepare", json!({}))?.ok_or(TAKEN)?;
+        let fields = report.as_object_mut().ok_or("Missing video report")?;
+        if let Some(reason) = fields.remove("unavailable") {
+            // Keep the error, codecs and playback support together with the refusal.
+            let reason = reason.as_str().unwrap_or("Video unavailable").to_owned();
+            report["frames"] = times
+                .iter()
+                .map(|t| json!({"requested":t,"missing":reason}))
+                .collect();
+            report["missing"] = json!(times);
+            out.push(text(report));
+            return Err(reason);
+        }
+        let expect = fields.remove("expect").unwrap_or_default();
+        let start = fields.remove("start").filter(Value::is_number);
+        let (mut frames, mut images, mut size) = (Vec::new(), Vec::new(), 0);
+        let mut stopped: Option<String> = None;
+        let mut sought = false;
+        for time in times {
+            let mut frame = if let Some(reason) = &stopped {
+                json!({"missing":reason})
+            } else if self.deadline.saturating_duration_since(Instant::now())
+                < Duration::from_millis(limit) + CALL_MARGIN
+            {
+                json!({"missing":"call time limit","stop":true})
+            } else {
+                sought = true;
+                match step(
+                    "frame",
+                    json!({"time":time,"expect":expect,"frame_timeout_ms":limit}),
+                ) {
+                    Ok(Some(frame)) if frame.is_object() => frame,
+                    Ok(Some(_)) => json!({"missing":"invalid frame result","stop":true}),
+                    Ok(None) => json!({"missing":TAKEN,"stop":true}),
+                    // Script errors are this tool's own messages or protocol errors.
+                    Err(e) => json!({"missing":format!("page call failed: {e}"),"stop":true}),
+                }
+            };
+            let fields = frame.as_object_mut().ok_or("Invalid frame")?;
+            if fields.remove("stop") == Some(json!(true)) {
+                stopped = Some(
+                    fields
+                        .get("missing")
+                        .and_then(Value::as_str)
+                        .unwrap_or("stopped")
+                        .to_owned(),
+                );
+            }
+            if let Some(data) = fields.remove("jpeg") {
+                match data.as_str().filter(|s| !s.is_empty()) {
+                    Some(data) if size + data.len() <= IMAGE_BUDGET => {
+                        size += data.len();
+                        images.push(json!({"type":"image","mimeType":"image/jpeg","data":data}));
+                        fields.insert("image".into(), json!(images.len()));
+                    }
+                    Some(_) => {
+                        fields.clear();
+                        fields.insert("missing".into(), json!("image budget exceeded"));
+                    }
+                    None => {
+                        fields.clear();
+                        fields.insert("missing".into(), json!("invalid frame image"));
+                    }
+                }
+            }
+            fields.insert("requested".into(), time.clone());
+            frames.push(frame);
+        }
+        // A takeover leaves the player as Tim has it now.
+        if let Some(start) = start.filter(|_| sought && stopped.as_deref() != Some(TAKEN)) {
+            if let Ok(Some(done)) = step("restore", json!({"time":start,"expect":expect})) {
+                if done["restored"] == true {
+                    report["restored_time"] = start;
+                }
+            }
+        }
+        let missing = |retry: bool| {
+            frames
+                .iter()
+                .filter(|f| {
+                    f["missing"]
+                        .as_str()
+                        .is_some_and(|reason| !retry || retryable(reason))
+                })
+                .map(|f| f["requested"].clone())
+                .collect::<Vec<_>>()
+        };
+        report["missing"] = json!(missing(false));
+        let retry = missing(true);
+        if !retry.is_empty() {
+            let mut resume = json!({"times":retry});
+            if expect["video_id"].is_string() {
+                resume["video_id"] = expect["video_id"].clone();
+            }
+            report["resume"] = resume;
+        }
+        if let Some(reason) = stopped {
+            report["stopped"] = json!(reason);
+        }
+        report["frames"] = json!(frames);
+        out.push(text(report));
+        out.extend(images);
+        Ok(None)
+    }
+
+    /// Pause every player in this session's untouched tab and record where it was.
+    pub(super) fn park(&self, args: &Value) -> ResultValue {
+        let expression = format!(
+            "({})(null,{})",
+            include_str!("video.js"),
+            json!({"phase":"park"})
+        );
+        let mut place = self.owned_eval(&expression)?.ok_or(TAKEN)?;
+        let blank = args["blank"] == true;
+        // Recorded and blanked only if the tab is still this session's and untouched.
+        self.send(Op::Park(place.clone(), blank))?;
+        place["blank"] = json!(blank);
+        Ok(place)
+    }
+}

@@ -26,6 +26,16 @@ fn catalog_matches_dispatch_and_validates_every_step_before_input() {
     assert!(call("cleanup", &json!({}), &Value::Null, &dispatch).is_err());
 }
 
+/// The page step a video call asked for, and its time.
+fn video_step(params: &Value) -> (String, Value) {
+    let expression = params["expression"].as_str().unwrap();
+    // The request follows "(" + page.js + ")(".
+    let start = include_str!("page.js").len() + 3;
+    let mut call = serde_json::Deserializer::from_str(&expression[start..]).into_iter::<Value>();
+    let args = call.next().unwrap().unwrap()["args"].clone();
+    (args["phase"].as_str().unwrap().into(), args["time"].clone())
+}
+
 #[test]
 fn browser_status_names_no_tab_and_asks_for_the_notice_only_when_told() {
     for (args, expected) in [
@@ -57,35 +67,163 @@ fn browser_status_names_no_tab_and_asks_for_the_notice_only_when_told() {
 }
 
 #[test]
-fn video_sampling_requires_ownership_and_bounds_the_combined_wait() {
+fn video_sampling_requires_ownership_and_limits_each_frame() {
     let args =
-        json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":4000});
+        json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":8000});
     assert!(catalog::validate("video_frames", &args).is_ok());
-    assert!(!catalog::batchable("video_frames"));
+    assert!(!catalog::batchable("video_frames") && !catalog::batchable("park"));
+    assert!(catalog::validate("park", &json!({"tab":1,"blank":true})).is_ok());
     for bad in [
         json!({"tab":1,"times":[]}),
         json!({"tab":1,"times":[-1]}),
-        json!({"tab":1,"times":[0,1],"frame_timeout_ms":4001}),
+        json!({"tab":1,"times":[0,1,2,3,4,5,6,7,8]}),
+        json!({"tab":1,"times":[0,1],"frame_timeout_ms":8001}),
         json!({"tab":1,"times":[1],"video_id":"https://example.org/"}),
     ] {
         assert!(catalog::validate("video_frames", &bad).is_err());
     }
-    for (mine, important) in [(false, false), (true, true), (true, false)] {
+    assert!(catalog::validate("park", &json!({"tab":1,"blank":"yes"})).is_err());
+    for (mine, important) in [(false, false), (true, true)] {
         let dispatch: Dispatcher = Arc::new(move |call| {
             let Call::Agent(cmd) = call else { panic!() };
             match cmd.op {
                 Op::Begin(_) | Op::End => Ok(json!({"mine":mine,"important":important})),
-                Op::Cdp(method, _) if mine && !important && method == "Runtime.evaluate" => {
-                    Ok(json!({"result":{"value":{"frames":[],"jpeg":"YQ=="}}}))
-                }
                 _ => panic!("sample touched another session or a user tab"),
             }
         });
-        let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
-        assert_eq!(r["isError"], !mine || important);
-        if mine && !important {
-            assert_eq!(r["content"][2]["mimeType"], "image/jpeg");
-            assert!(!r["content"][1]["text"].as_str().unwrap().contains("YQ=="));
+        for (name, args) in [
+            ("video_frames", &args),
+            ("park", &json!({"tab":1,"session":"test"})),
+        ] {
+            let r = call(name, args, &Value::Null, &dispatch).unwrap();
+            assert_eq!(r["isError"], true);
+        }
+    }
+}
+
+#[test]
+fn video_frames_keep_partial_results_and_resume_only_missing_times() {
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        let params = match cmd.op {
+            Op::Begin(_) | Op::End => return Ok(json!({"mine":true})),
+            Op::OwnedEval(params) => params,
+            _ => panic!("video frames must check ownership before every page step"),
+        };
+        let (phase, time) = video_step(&params);
+        seen.lock().unwrap().push((phase.clone(), time.clone()));
+        let value = match (phase.as_str(), time.as_f64()) {
+            ("prepare", _) => {
+                json!({"error_code":null,"support":{"vp9":"probably"},"start":2.5,
+                "expect":{"source":"abc:9","duration":20,"video_id":"sample00001"}})
+            }
+            ("frame", Some(3.0)) => json!({"missing":"frame timeout"}),
+            ("frame", Some(25.0)) => json!({"missing":"outside duration"}),
+            ("frame", Some(7.0)) => return Err(TAKEN.into()),
+            ("frame", Some(t)) => json!({"actual":t - 0.01,"jpeg":"YQ=="}),
+            ("restore", Some(2.5)) => json!({"restored":true}),
+            other => panic!("unexpected step {other:?}"),
+        };
+        Ok(json!({"result":{"value":value}}))
+    });
+    let args = json!({"tab":1,"session":"test","times":[1,3,25,4]});
+    let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], false, "{r}");
+    let report: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert!(report.get("expect").is_none() && report.get("start").is_none());
+    assert_eq!(report["frames"][0]["image"], 1);
+    assert_eq!(report["frames"][3]["image"], 2);
+    assert_eq!(report["frames"][1]["missing"], "frame timeout");
+    assert_eq!(report["missing"], json!([3, 25]));
+    assert_eq!(
+        report["resume"],
+        json!({"times":[3],"video_id":"sample00001"})
+    );
+    assert_eq!(report["restored_time"], 2.5);
+    assert_eq!(r["content"][2]["mimeType"], "image/jpeg");
+    assert_eq!(r["content"].as_array().unwrap().len(), 4);
+    assert_eq!(steps.lock().unwrap().last().unwrap().0, "restore");
+
+    // Tim takes over during the second frame: keep the first, stop, and leave the player alone.
+    steps.lock().unwrap().clear();
+    let args = json!({"tab":1,"session":"test","times":[1,7,4],"frame_timeout_ms":100});
+    let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+    let report: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["frames"][0]["image"], 1);
+    assert_eq!(report["frames"][1]["missing"], TAKEN);
+    assert_eq!(report["frames"][2]["missing"], TAKEN);
+    assert_eq!(report["stopped"], TAKEN);
+    assert!(report.get("resume").is_none() && report.get("restored_time").is_none());
+    let phases: Vec<_> = steps.lock().unwrap().iter().map(|s| s.0.clone()).collect();
+    assert_eq!(phases, ["prepare", "frame", "frame"]);
+}
+
+#[test]
+fn a_refused_video_still_reports_its_error_and_playback_support() {
+    let dispatch: Dispatcher = Arc::new(|call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
+            Op::OwnedEval(_) => Ok(json!({"result":{"value":{"error_code":4,
+                "error":"unsupported source","error_message":"MEDIA_ELEMENT_ERROR: Format error",
+                "support":{"avc":"unsupported"},"unavailable":"Video failed to load"}}})),
+            _ => panic!("a failed player must not be sought"),
+        }
+    });
+    let args = json!({"tab":1,"session":"test","times":[1,2]});
+    let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], true);
+    let report: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["error_code"], 4);
+    assert_eq!(report["support"]["avc"], "unsupported");
+    assert_eq!(report["missing"], json!([1, 2]));
+    assert!(r["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Video failed to load"));
+}
+
+#[test]
+fn park_records_the_place_only_while_the_tab_is_still_this_sessions() {
+    for (taken, expected) in [(false, false), (true, true)] {
+        let dispatch: Dispatcher = Arc::new(move |call| {
+            let Call::Agent(cmd) = call else { panic!() };
+            match cmd.op {
+                Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
+                Op::OwnedEval(params) => {
+                    assert!(params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("(null,{\"phase\":\"park\"})"));
+                    Ok(json!({"result":{"value":{"url":"http://127.0.0.1/v.html","time":12.5}}}))
+                }
+                Op::Park(place, blank) => {
+                    assert!(blank && place["time"] == 12.5);
+                    if taken {
+                        Err(TAKEN.into())
+                    } else {
+                        Ok(json!({}))
+                    }
+                }
+                _ => panic!("park must not touch the page another way"),
+            }
+        });
+        let r = call(
+            "park",
+            &json!({"tab":1,"session":"test","blank":true}),
+            &Value::Null,
+            &dispatch,
+        )
+        .unwrap();
+        assert_eq!(r["isError"], expected, "{r}");
+        if !taken {
+            assert_eq!(
+                r["structuredContent"]["result"]["url"],
+                "http://127.0.0.1/v.html"
+            );
+            assert_eq!(r["structuredContent"]["result"]["blank"], true);
         }
     }
 }

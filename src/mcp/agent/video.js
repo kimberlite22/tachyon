@@ -1,115 +1,145 @@
 async (el, options) => {
-  if (!(el instanceof HTMLMediaElement)) throw Error('No matching player');
-  const player = el.closest('#movie_player');
-  function identity() {
+  const phase = options.phase ?? 'report';
+  function identity(media) {
     const url = new URL(location.href);
     const youtube = /(^|\.)(youtube\.com|youtube-nocookie\.com)$/.test(url.hostname);
     const valid = s => /^[A-Za-z0-9_-]{11}$/.test(s ?? '') ? s : null;
     const page_id = youtube ? valid(url.searchParams.get('v') ??
       url.pathname.match(/^\/(?:embed|shorts|live)\/([^/]+)/)?.[1]) : null;
+    const player = media?.closest('#movie_player');
     let player_id = null;
     if (youtube) {
       try { player_id = valid(player?.getVideoData?.()?.video_id); } catch { /* Player not ready. */ }
     }
     const ad = player ? player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting') : null;
-    const {x,y,width,height} = el.getBoundingClientRect();
-    return {page_id,player_id,ad,rect:{x,y,width,height}};
+    const box = media?.getBoundingClientRect();
+    return {page_id,player_id,ad,rect:box ? {x:box.x,y:box.y,width:box.width,height:box.height} : null};
   }
-  // Neither currentSrc nor the free-form decoder error is safe to echo. Both can carry signed URLs.
-  const initial = identity();
+  if (phase === 'park') {
+    // Pause every player, so nothing ends and hands the site a reason to move on.
+    const all = Array.from(document.querySelectorAll('video,audio'));
+    const main = all.find(m => !m.paused) ?? all.find(m => m.localName === 'video') ?? all[0];
+    const playing = all.filter(m => !m.paused).length;
+    for (const media of all) media.pause();
+    const {page_id,player_id,ad} = identity(main);
+    return {url:location.href,time:main ? main.currentTime : null,
+      duration:Number.isFinite(main?.duration) ? main.duration : null,
+      video_id:player_id ?? page_id,ad,paused_players:playing};
+  }
+  if (!(el instanceof HTMLMediaElement)) throw Error('No matching player');
+  // Never echo currentSrc. Decoder messages can name the signed media URL too:
+  // keep only its origin, and drop long opaque tokens.
+  const redact = s => s ? String(s)
+    .replace(/\b(?:[a-z][\w+.-]*:\/\/|blob:|data:)[^\s"'<>)]*/gi, u => {
+      let origin = null;
+      try { origin = new URL(u).origin; } catch { /* Not a URL. */ }
+      return origin && origin !== 'null' ? origin + '/[redacted]' : u.split(':')[0] + ':[redacted]';
+    })
+    .replace(/\b(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{32,}/g, '[redacted]').slice(0,300) : null;
+  // Compared within one call only. A short hash keeps a signed URL out of every result.
+  const fingerprint = s => {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+    return (h >>> 0).toString(36) + ':' + s.length;
+  };
+  const initial = identity(el);
   const types = {
     avc:'video/mp4; codecs="avc1.42E01E"', aac:'audio/mp4; codecs="mp4a.40.2"',
     vp9:'video/webm; codecs="vp9"', av1:'video/mp4; codecs="av01.0.04M.08"'
   };
   const declared = Array.from(el.querySelectorAll('source')).find(s=>s.src && s.src===el.currentSrc)?.type;
   const codecs = (declared ?? '').match(/\b(?:avc[13]|mp4a|av01|vp0?9|opus|vorbis|hev1|hvc1)\b/gi) ?? [];
+  const mse = globalThis.MediaSource?.isTypeSupported;
   const report = {...initial,ready_state:el.readyState,network_state:el.networkState,
     declared_codecs:[...new Set(codecs)].slice(0,8),
     error_code:el.error?.code ?? null,
     error:el.error ? (['','aborted','network','decode','unsupported source'][el.error.code] || 'unknown') : null,
-    support:Object.fromEntries(Object.entries(types).map(([k,type])=>[k,el.canPlayType(type) || 'unsupported']))};
-  if (!options.times) return report;
-  if (!(el instanceof HTMLVideoElement) || !Number.isFinite(el.duration) || el.duration <= 0)
-    throw Error('Choose a loaded, finite video');
-  if (!el.requestVideoFrameCallback) throw Error('Decoded frame timestamps are unavailable');
-  const source = el.currentSrc, duration = el.duration;
-  const expected = options.video_id ?? initial.page_id ?? initial.player_id;
+    error_message:redact(el.error?.message),
+    support:Object.fromEntries(Object.entries(types).map(([k,type])=>[k,el.canPlayType(type) || 'unsupported'])),
+    mse_support:mse ? Object.fromEntries(Object.entries(types).map(([k,type])=>[k,MediaSource.isTypeSupported(type)])) : null};
+  if (phase === 'report') return report;
+  const expect = options.expect ?? {source:fingerprint(el.currentSrc),duration:el.duration,
+    video_id:options.video_id ?? initial.page_id ?? initial.player_id};
   function changed(info) {
     if (info.ad) return 'ad playing';
-    if (expected && (info.page_id !== expected || info.player_id !== expected)) return 'video ID mismatch or unavailable';
-    if (!el.isConnected || el.currentSrc !== source || el.duration !== duration ||
-        (options.selector && document.querySelector(options.selector) !== el)) return 'source changed';
+    if (expect.video_id && (info.page_id !== expect.video_id || info.player_id !== expect.video_id))
+      return 'video ID mismatch or unavailable';
+    if (!el.isConnected || fingerprint(el.currentSrc) !== expect.source || el.duration !== expect.duration)
+      return 'source changed';
     return null;
   }
-  const firstError = changed(initial);
-  if (firstError) throw Error(firstError);
-  el.pause();
+  if (phase === 'prepare') {
+    // A failed player still reports its error and playback support with the refusal.
+    const unavailable = !(el instanceof HTMLVideoElement) ? 'Choose a video element' :
+      el.error ? 'Video failed to load' :
+      !Number.isFinite(el.duration) || el.duration <= 0 ? 'Choose a loaded, finite video' :
+      !el.requestVideoFrameCallback ? 'Decoded frame timestamps are unavailable' : changed(initial);
+    if (unavailable) return {...report,unavailable};
+    const start = el.currentTime;
+    el.pause();
+    return {...report,expect,start};
+  }
+  if (phase === 'restore') {
+    // Leave the player where it was, not at a sampled time near the end.
+    if (changed(identity(el)) || !el.paused) return {restored:false};
+    if (el.currentTime !== options.time) el.currentTime = options.time;
+    return {restored:true};
+  }
+  if (phase !== 'frame') throw Error('Unknown video step');
+  const time = options.time;
+  const stop = changed(identity(el)) || (!el.paused && 'playback resumed');
+  if (stop) return {missing:stop,stop:true};
+  if (time >= expect.duration) return {missing:'outside duration'};
   const width = options.frame_width ?? 320;
   const height = Math.round(width * 9 / 16);
-  const columns = Math.min(3,options.times.length);
   const canvas = document.createElement('canvas');
-  canvas.width = width * columns;
-  canvas.height = (height+22) * Math.ceil(options.times.length/columns);
+  canvas.width = width;
+  canvas.height = height + 22;
   const g = canvas.getContext('2d');
   g.fillStyle = '#171719';
   g.fillRect(0,0,canvas.width,canvas.height);
-  g.font = '13px sans-serif';
-  g.fillStyle = '#fff';
-  const timeout = options.frame_timeout_ms ?? Math.floor(8000 / options.times.length);
-  function seek(time,x,y) {
-    return new Promise(resolve => {
-      let callback, done = false;
-      function finish(result) {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        if (callback != null) el.cancelVideoFrameCallback(callback);
-        resolve(result);
-      }
-      const timer = setTimeout(()=>finish({missing:'frame timeout'}), timeout);
-      function decoded(_, frame) {
-        if (done) return;
-        const info = identity();
-        const stop = changed(info);
-        if (stop || !el.paused) return finish({missing:stop || 'playback resumed',stop:true});
-        if (el.seeking || el.readyState < 2 || !Number.isFinite(frame.mediaTime) ||
-            Math.abs(frame.mediaTime-time) > 0.1 || Math.abs(el.currentTime-time) > 0.1) {
-          callback = el.requestVideoFrameCallback(decoded);
-          return;
-        }
-        try {
-          // Draw during the matching callback so a later composited page cannot replace the sample.
-          const scale = Math.min(width/el.videoWidth,height/el.videoHeight);
-          const w = el.videoWidth*scale, h = el.videoHeight*scale;
-          g.drawImage(el,x+(width-w)/2,y+(height-h)/2,w,h);
-          return finish({actual:frame.mediaTime,clock:el.currentTime,...info});
-        } catch { return finish({missing:'frame unavailable'}); }
+  const sample = await new Promise(resolve => {
+    let callback, done = false;
+    function finish(result) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (callback != null) el.cancelVideoFrameCallback(callback);
+      resolve(result);
+    }
+    const timer = setTimeout(()=>finish({missing:'frame timeout'}), options.frame_timeout_ms ?? 4000);
+    function decoded(_, frame) {
+      if (done) return;
+      const info = identity(el);
+      const stopped = changed(info);
+      if (stopped || !el.paused) return finish({missing:stopped || 'playback resumed',stop:true});
+      if (el.seeking || el.readyState < 2 || !Number.isFinite(frame.mediaTime) ||
+          Math.abs(frame.mediaTime-time) > 0.1 || Math.abs(el.currentTime-time) > 0.1) {
+        callback = el.requestVideoFrameCallback(decoded);
+        return;
       }
       try {
-        callback = el.requestVideoFrameCallback(decoded);
-        el.currentTime = time;
-      } catch { finish({missing:'seek rejected'}); }
-    });
-  }
-  const frames = [];
-  let stopped;
-  for (const [i,time] of options.times.entries()) {
-    const x = (i%columns)*width, y = Math.floor(i/columns)*(height+22);
-    stopped ||= changed(identity()) || (!el.paused && 'playback resumed');
-    const sample = stopped ? {missing:stopped} : time >= duration ? {missing:'outside duration'} : await seek(time,x,y);
-    if (sample.stop) stopped = sample.missing;
-    frames.push({requested:time,...sample});
-    g.fillText(sample.missing ? time+'s missing' : sample.actual.toFixed(3)+'s',x+5,y+height+16,width-10);
-  }
-  if (frames.some(f=>!f.missing)) {
+        // Draw during the matching callback so a later composited page cannot replace the sample.
+        const scale = Math.min(width/el.videoWidth,height/el.videoHeight);
+        const w = el.videoWidth*scale, h = el.videoHeight*scale;
+        g.drawImage(el,(width-w)/2,(height-h)/2,w,h);
+        return finish({actual:frame.mediaTime,clock:el.currentTime,...info});
+      } catch { return finish({missing:'frame unavailable'}); }
+    }
     try {
-      const url = canvas.toDataURL('image/jpeg',0.85);
-      if (!url.startsWith('data:image/jpeg;base64,') || !url.split(',')[1]) throw Error('Missing image');
-      report.jpeg = url.split(',')[1];
-    }
-    catch {
-      for (const f of frames) f.missing ??= 'player does not permit frame export';
-    }
+      callback = el.requestVideoFrameCallback(decoded);
+      el.currentTime = time;
+    } catch { finish({missing:'seek rejected'}); }
+  });
+  if (sample.missing) return sample;
+  g.font = '13px sans-serif';
+  g.fillStyle = '#fff';
+  g.fillText(sample.actual.toFixed(3)+'s',5,height+16,width-10);
+  try {
+    const url = canvas.toDataURL('image/jpeg',0.85);
+    if (!url.startsWith('data:image/jpeg;base64,') || !url.split(',')[1]) throw Error('Missing image');
+    return {...sample,jpeg:url.split(',')[1]};
+  } catch {
+    return {missing:'player does not permit frame export',stop:true};
   }
-  return {...report,frames,missing:frames.filter(f=>f.missing).map(f=>f.requested)};
 }
