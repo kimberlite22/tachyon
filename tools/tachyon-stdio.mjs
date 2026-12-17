@@ -1,18 +1,36 @@
 // The browser owns tab IDs, cleanup and tool execution.
 // Resolve the endpoint on each call so a browser restart also rotates its token.
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
-export function identity(env, name) {
+export function identity(env, name, directory) {
   const thread = env.TACHYON_SESSION || env.T3CODE_THREAD_ID || env.CODEX_THREAD_ID ||
     env.CLAUDE_CODE_SESSION_ID || env.GEMINI_SESSION_ID || env.OPENCODE_SESSION_ID || randomUUID();
-  return {
-    'tachyon/session': createHash('sha256').update(thread).digest('hex').slice(0, 24),
-    'tachyon/agent': env.TACHYON_AGENT || name || 'Agent'
+  const digest = createHash('sha256').update(thread).digest();
+  const who = {
+    'tachyon/session': digest.toString('hex').slice(0, 24),
+    'tachyon/agent': env.TACHYON_AGENT || name || 'Agent',
   };
+  let signedFor, proof;
+  return {who, sign(endpoint) {
+    if (!sameEndpoint(endpoint,signedFor)) {
+      // The local launcher, never the stdio caller, signs the host thread.
+      // Discovery and offline status do not need a running browser or a key.
+      let key;
+      try { key = fs.readFileSync(path.join(directory,'mcp-session.key')); }
+      catch (error) {
+        if (error.code !== 'ENOENT') throw Error('Cannot read Tachyon session key');
+      }
+      if (key && key.length !== 32) throw Error('Invalid Tachyon session key');
+      // An older browser does not publish a key. New browsers reject unsigned IDs.
+      proof = key && createHmac('sha256',key).update(who['tachyon/session']).digest('base64');
+      signedFor = endpoint;
+    }
+    return {...who,'tachyon/sessionProof':proof};
+  }};
 }
 
 // Older integrations can still use the full Chrome DevTools server by selecting
@@ -54,10 +72,7 @@ export function catalog(tools) {
     if (name==='canvas' && inputSchema.properties.recent) {
       inputSchema.properties.follow={type:'boolean',description:'Keep listening after a minute of silence while working together. False stops renewing. Selections arrive in canvas_feedback on your next tool result.'};
     }
-    if (inputSchema.properties.session) {
-      inputSchema.properties.session.description =
-        'Usually omit. Supply a previous session ID from tabs to resume after reconnecting.';
-    }
+    delete inputSchema.properties.session;
   }
   for (const [name,native] of Object.entries(aliases)) {
     const tool = structuredClone(result.find(t => t.name === native));
@@ -73,11 +88,19 @@ export function catalog(tools) {
   return result;
 }
 
+function checkSession(args, who) {
+  if (args && Object.hasOwn(args,'session') && args.session !== who['tachyon/session']) {
+    throw Error('Cannot change session. Reconnect in the original thread.');
+  }
+}
+
 export function translate(message, who) {
   if (message.method !== 'tools/call') return message;
   const {name,arguments: args = {}} = message.params;
   const command = Object.hasOwn(aliases,name) ? aliases[name] : name;
   const parameters = {...args};
+  checkSession(args,who);
+  delete parameters.session;
   if (name === 'canvas') delete parameters.follow;
   if (name === 'new_page') {
     parameters.activate = args.background === false;
@@ -88,13 +111,11 @@ export function translate(message, who) {
     parameters.tab_id = args.tab;
     delete parameters.tab;
   }
-  const meta = {...who};
-  if (args.session) meta['tachyon/session'] = args.session;
-  return {...message,params:{name:command,arguments:parameters,_meta:meta}};
+  return {...message,params:{name:command,arguments:parameters,_meta:who}};
 }
 
 const sameEndpoint = (a,b) => a?.origin === b?.origin && a?.token === b?.token;
-const restartMessage = 'Tachyon restarted and reconnected. Use tabs to match previous_tab to the new tab ID, then take a fresh snapshot to continue. Check interrupted actions before retrying.';
+const restartMessage = 'Tachyon restarted. Use tabs to match previous_tab to the new tab ID, then take a fresh snapshot to continue. Check interrupted actions before retrying.';
 const levels = ['debug','info','notice','warning','error','critical','alert','emergency'];
 
 // Keep one connection per stdio client, including across a legacy-to-native
@@ -228,13 +249,23 @@ function reportChanges(content, fields) {
   content.push({type:'text',text:JSON.stringify(fields)});
 }
 
-export function nativeHandler(link, cache, output, clientName, running = processRunning) {
-  const who = identity(process.env, clientName);
+export function nativeHandler(link, cache, output, caller = identity(process.env, 'Agent', path.dirname(cache)),
+                              running = processRunning) {
+  const {who,sign} = caller;
   let last, pending, notice, discoveryFailed = false;
-  let lastSuccess = null;
-  function status(state) {
-    return {state, generation:link.generation, last_success:lastSuccess,
+  let lastSuccess = null, warnedGeneration;
+  function status(state, verified, explicit = false) {
+    const info = {state, generation:link.generation, last_success:lastSuccess,
       session:who['tachyon/session'], client:who['tachyon/agent'].replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,64)};
+    if (state === 'connected' && verified === false) {
+      info.state = 'session_error';
+      info.message = "Tachyon could not verify this session. Ask the user to restart this session's browser MCP server (or start a new session), then call tabs to recover your pages. Restarting Tachyon alone does not update the bridge.";
+    } else if (state === 'connected' && verified !== true && (explicit || warnedGeneration !== link.generation)) {
+      // Old servers ignore proofs, even if a newer install left a key on disk.
+      info.isolation = 'unavailable, update Tachyon';
+      warnedGeneration = link.generation;
+    }
+    return info;
   }
   async function unavailable(endpoint) {
     const active = await running();
@@ -267,13 +298,12 @@ export function nativeHandler(link, cache, output, clientName, running = process
     }
     const watch = {endpoint,owner,cursor,follow:follow===true && !!state.health,until:Date.now()+60000};
     listening.set(tab,watch);
-    const {session} = request.params.arguments;
     const template={jsonrpc:'2.0',id:1,method:'tools/call',
       params:{name:'canvas',_meta:request.params._meta}};
     async function listen() {
       while (watch.until > Date.now() && !link.signal.aborted) {
         const {cursor:after,until} = watch;
-        const args = {tab,session,after,wait_ms:Math.max(1,Math.min(60000,until-Date.now()))};
+        const args = {tab,after,wait_ms:Math.max(1,Math.min(60000,until-Date.now()))};
         const reply = await post(endpoint,{...template,params:{...template.params,arguments:args}},75000,link.signal);
         if (link.signal.aborted || listening.get(tab)!==watch || !sameEndpoint(link.read(),endpoint)) return;
         if (reply.error || reply.result?.isError) return; // closed or navigated away
@@ -309,10 +339,14 @@ export function nativeHandler(link, cache, output, clientName, running = process
   }
 
   async function discover(endpoint) {
-    let tools;
+    let tools, verified;
     if (endpoint) {
-      const reply = await post(endpoint,{jsonrpc:'2.0',id:1,method:'tools/list'},5000);
+      let meta;
+      try { meta = sign(endpoint); }
+      catch { /* Keep discovery available even when the local key cannot be read. */ }
+      const reply = await post(endpoint,{jsonrpc:'2.0',id:1,method:'tools/list',params:{_meta:meta}},5000);
       tools = reply.result?.tools;
+      verified = reply.result?._meta?.['tachyon/sessionVerified'];
       if (!Array.isArray(tools)) throw Error('Tachyon did not return a tool list');
       // An old browser's slow response must not overwrite a newer catalog.
       if (!sameEndpoint(endpoint,link.read())) throw Error('Tachyon restarted during discovery');
@@ -333,7 +367,7 @@ export function nativeHandler(link, cache, output, clientName, running = process
     const result = catalog(tools);
     const current = signatures(result);
     if (last) notice = changes(last.signatures,current) ?? notice;
-    last = {endpoint, signatures:current};
+    last = {endpoint, signatures:current, verified};
     return result;
   }
 
@@ -356,14 +390,16 @@ export function nativeHandler(link, cache, output, clientName, running = process
     }
     const call = message.method === 'tools/call';
     const local = [toolInfo.name,connectionInfo.name].includes(message.params?.name);
+    if (call && local) checkSession(message.params.arguments,who);
     const endpoint = call && !local ? await link.ready(message.id) : link.read();
     if (endpoint === undefined) return; // Cancelled while waiting for the browser.
-    const respond = result => {
+    const respond = (result, sessionError = result?._meta?.['tachyon/sessionVerified'] === false) => {
       if (call && Array.isArray(result?.content)) {
-        const browser_restart = link.notice(endpoint);
+        const restart = link.notice(endpoint);
+        const browser_restart = sessionError ? undefined : restart;
         const tool_changes = sameEndpoint(last?.endpoint,endpoint) ? notice : undefined;
-        if (browser_restart) unread.clear();
-        const owner=message.params.arguments?.session || who['tachyon/session'];
+        if (restart) unread.clear();
+        const owner=who['tachyon/session'];
         let canvas_feedback;
         for (const [tab,entry] of unread) {
           if (entry.owner!==owner) continue;
@@ -372,8 +408,16 @@ export function nativeHandler(link, cache, output, clientName, running = process
           canvas_feedback.push(events?{...hint,revision,selection,events,untrusted:true}:hint);
           unread.delete(tab);
         }
-        if (browser_restart || tool_changes || canvas_feedback) {
-          reportChanges(result.content,{browser_restart,tool_changes,canvas_feedback});
+        // An older Tachyon ignores proofs. Say so on the first result from
+        // each browser, not only in tabs and connection_status.
+        let isolation;
+        if (!local && !sessionError && !result.isError && last?.verified === undefined &&
+            sameEndpoint(last?.endpoint,endpoint) && warnedGeneration !== link.generation) {
+          isolation = 'unavailable, update Tachyon';
+          warnedGeneration = link.generation;
+        }
+        if (browser_restart || tool_changes || canvas_feedback || isolation) {
+          reportChanges(result.content,{browser_restart,tool_changes,canvas_feedback,isolation});
         }
         if (tool_changes) notice = undefined;
       }
@@ -396,7 +440,7 @@ export function nativeHandler(link, cache, output, clientName, running = process
       if (endpoint) {
         try {
           await list(endpoint);
-          info = status('connected');
+          info = status('connected',last.verified,true);
           if (discoveryFailed) {
             discoveryFailed = false;
             output({jsonrpc:'2.0',method:'notifications/tools/list_changed'});
@@ -404,7 +448,7 @@ export function nativeHandler(link, cache, output, clientName, running = process
         } catch { /* Do not forward transport errors or the authenticated endpoint. */ }
       }
       info ??= await unavailable(endpoint);
-      return respond({content:[{type:'text',text:JSON.stringify(info)}]});
+      return respond({content:[{type:'text',text:JSON.stringify(info)}]},info.state === 'session_error');
     }
     if (call && message.params?.name === toolInfo.name) {
       const tools = await list(endpoint);
@@ -438,7 +482,7 @@ export function nativeHandler(link, cache, output, clientName, running = process
         process.stderr.write('Tachyon tool refresh failed: ' + error.message + '\n');
       }
     }
-    const request = translate(message,who);
+    const request = call ? translate(message,sign(endpoint)) : message;
     let reply;
     try { reply = await post(endpoint,request, message.method === 'initialize' ? 5000 : undefined); }
     catch (error) {
@@ -459,7 +503,8 @@ export function nativeHandler(link, cache, output, clientName, running = process
     if (sameEndpoint(endpoint,link.read())) lastSuccess = new Date().toISOString();
     if (call && request.params.name === 'tabs' && Array.isArray(reply.result?.content)) {
       const current = sameEndpoint(endpoint,link.read());
-      reportChanges(reply.result.content,{connection:status(current ? 'connected' : 'changed_during_list')});
+      reportChanges(reply.result.content,{connection:status(current ? 'connected' : 'changed_during_list',
+        reply.result._meta?.['tachyon/sessionVerified'])});
     }
     if (call && request.params.name === 'canvas') trackCanvas(endpoint, request, reply.result,message.params.arguments?.follow);
     respond(reply.result);

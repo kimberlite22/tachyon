@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -72,7 +73,7 @@ static class Mcp
     // Keep the tab in the thread's browser group (tools/tachyon-stdio.mjs). Only the tab
     // identity is shared. The desktop input lease always uses a fresh random client ID.
     internal static string BrowserSession(string thread) =>
-        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(thread)))[..24];
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(thread)))[..24];
 
     internal static string ThreadKey(string client)
     {
@@ -85,9 +86,20 @@ static class Mcp
         return client;
     }
 
-    internal static StringContent ViewerRequest(string client, string label, string agent = "Agent", int desktop = 1, bool list = false)
+    internal static StringContent ViewerRequest(string client, string label, byte[]? key, string agent = "Agent", int desktop = 1, bool list = false)
     {
         string thread = ThreadKey(client);
+        var meta = new Dictionary<string, string>
+        {
+            ["tachyon/session"] = BrowserSession(thread),
+            ["tachyon/agent"] = Environment.GetEnvironmentVariable("TACHYON_AGENT") ?? agent
+        };
+        if (key != null)
+        {
+            if (key.Length != 32) throw new InvalidDataException("Invalid Tachyon session key.");
+            byte[] proof = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(meta["tachyon/session"]));
+            meta["tachyon/sessionProof"] = Convert.ToBase64String(proof);
+        }
         return new StringContent(JsonSerializer.Serialize(new
         {
             jsonrpc = "2.0",
@@ -97,11 +109,7 @@ static class Mcp
             {
                 name = list ? "tabs" : "open",
                 arguments = list ? (object)new { } : new { url = Pool.Url(desktop), activate = false, wait = false, label },
-                _meta = new Dictionary<string, string>
-                {
-                    ["tachyon/session"] = BrowserSession(thread),
-                    ["tachyon/agent"] = Environment.GetEnvironmentVariable("TACHYON_AGENT") ?? agent
-                }
+                _meta = meta
             }
         }), Encoding.UTF8, "application/json");
     }
@@ -110,9 +118,22 @@ static class Mcp
     {
         if (list?["tabs"] is JsonArray tabs)
             foreach (var tab in tabs)
-                if (tab?["url"]?.ToString() == Pool.Url(desktop))
+                if (tab?["mine"]?.GetValue<bool>() == true && tab["url"]?.ToString() == Pool.Url(desktop))
                     return tab["tab"]?.GetValue<long>();
         return null;
+    }
+
+    internal static JsonNode? ViewerResult(JsonNode? result)
+    {
+        var content = result?["content"]?[0]?["text"]?.ToString();
+        if (result?["isError"]?.GetValue<bool>() == true || content == null)
+        {
+            if (result?["_meta"]?["tachyon/sessionVerified"]?.GetValue<bool>() == false ||
+                content?.StartsWith("Invalid session proof.", StringComparison.Ordinal) == true)
+                throw new InvalidDataException("Tachyon could not verify this Desk session. Ask the user to restart this session's Tachyon Desk MCP server (or start a new session), then call desk_claim again. Restarting Tachyon alone does not update Desk.");
+            throw new InvalidDataException("Tachyon declined the desktop tab.");
+        }
+        return JsonNode.Parse(content);
     }
 
     static long OpenViewer(string client, string label, string agent, int desktop)
@@ -135,17 +156,15 @@ static class Mcp
             if (server?["result"]?["capabilities"]?["experimental"]?["tachyon/deskSlots"] == null)
                 throw new InvalidOperationException("Update Tachyon for numbered Desk tabs.");
         }
+        var keyFile = Path.Combine(root, "mcp-session.key");
+        var key = File.Exists(keyFile) ? File.ReadAllBytes(keyFile) : null;
         JsonNode? Send(bool list)
         {
-            using var body = ViewerRequest(client, label, agent, desktop, list);
+            using var body = ViewerRequest(client, label, key, agent, desktop, list);
             using var response = http.PostAsync(url, body).GetAwaiter().GetResult();
             response.EnsureSuccessStatusCode();
             var reply = JsonNode.Parse(response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
-            var result = reply?["result"];
-            var content = result?["content"]?[0]?["text"]?.ToString();
-            if (result?["isError"]?.GetValue<bool>() == true || content == null)
-                throw new InvalidDataException("Tachyon declined the desktop tab.");
-            return JsonNode.Parse(content);
+            return ViewerResult(reply?["result"]);
         }
         return FindViewer(Send(true), desktop) ?? Send(false)?["tab"]?.GetValue<long>()
             ?? throw new InvalidDataException("No desktop tab ID returned.");

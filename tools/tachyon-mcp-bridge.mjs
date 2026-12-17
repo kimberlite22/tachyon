@@ -4,7 +4,7 @@
 // share one purple tab group in Tachyon, named by the label the agent gives new_page.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { connection, nativeHandler, nativeServer } from './tachyon-stdio.mjs';
+import { connection, identity, nativeHandler, nativeServer } from './tachyon-stdio.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -163,12 +163,14 @@ async function ensureTachyon() {
   throw new Error('Timed out waiting for Tachyon MCP/CDP to become ready.');
 }
 
-async function openAgentTab(url, background) {
-  const { origin, token, cdpPort } = await ensureTachyon();
+async function openAgentTab(url, background, sign) {
+  const ep = await ensureTachyon();
+  const { origin, token, cdpPort } = ep;
   const r = await fetch(`${origin}/api/${token}/open`, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ url: url || 'about:blank', activate: background === false, group: GROUP, label: groupLabel }),
+    body: JSON.stringify({ url: url || 'about:blank', activate: background === false,
+      group: GROUP, label: groupLabel, _meta: sign(ep) }),
     signal: AbortSignal.timeout(15_000),
   });
   const body = await r.json();
@@ -196,7 +198,7 @@ async function openAgentTab(url, background) {
 
 // Several agents can share Tachyon at once, so each bridge closes only the tabs it opened. It
 // never starts Tachyon just to close tabs: if Tachyon is not running, they are already gone.
-async function closeAgentTabs() {
+async function closeAgentTabs(sign) {
   const ep = readTachyonEndpoint();
   if (!ownTabs.size || !ep || !(await tachyonHealth(ep.origin))) {
     ownTabs.clear();
@@ -205,16 +207,20 @@ async function closeAgentTabs() {
   let closed = 0;
   for (const tab_id of [...ownTabs]) {
     const r = await fetch(`${ep.origin}/mcp/${ep.token}`, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'close_tab', arguments: { tab_id } } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'close_tab', arguments: { tab_id }, _meta: sign(ep) } }),
       signal: AbortSignal.timeout(15_000),
     });
     const body = await r.json();
     if (!r.ok || body.error) {
       throw new Error(body.error?.message || `status ${r.status}`);
     }
-    // An error here means Tim already closed that tab.
+    // Missing tabs are already closed. Never report a refusal as success.
+    if (body.result?.isError && !/^Tab \d+ not found$/.test(body.result.content?.[0]?.text)) {
+      throw new Error(body.result.content?.[0]?.text || 'Could not close the tab');
+    }
     if (!body.result?.isError) closed += 1;
     ownTabs.delete(tab_id);
   }
@@ -252,6 +258,8 @@ if (!fs.existsSync(MCP_BIN)) {
 
 let child = null;
 let upgraded = null;
+const caller = identity(process.env, 'Agent', TACHYON_DATA);
+const {who, sign} = caller;
 const link = automatic && connection(TACHYON_DATA,readTachyonEndpoint,endpoint,toClient);
 const listIds = new Set();
 
@@ -367,18 +375,22 @@ async function fromClient(line) {
       const previous = child;
       child = null;
       previous.stdin.end();
-      upgraded = nativeHandler(link,cache,toClient,initialize?.params?.clientInfo?.name);
+      // Even hosts without a thread ID keep their connection's random owner.
+      upgraded = nativeHandler(link,cache,toClient,caller);
       void upgraded(msg);
       return;
     }
   }
-  if (msg.method === 'initialize') initialize = msg;
+  if (msg.method === 'initialize') {
+    initialize = msg;
+    who['tachyon/agent'] = process.env.TACHYON_AGENT || msg.params?.clientInfo?.name || 'Agent';
+  }
   if (msg.method === 'notifications/initialized') initialized = msg;
   if (msg.method === 'tools/list' && msg.id !== undefined) listIds.add(msg.id);
   if (msg.method === 'tools/call' && msg.id !== undefined) {
     const name = msg.params?.name;
     if (name === CLOSE_TOOL.name) {
-      closeAgentTabs()
+      closeAgentTabs(sign)
         .then((result) => toClient({ jsonrpc: '2.0', id: msg.id, result }))
         .catch((e) => toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } }));
       return;
@@ -389,7 +401,7 @@ async function fromClient(line) {
       const label = msg.params?.arguments?.label;
       if (typeof label === 'string' && label.trim()) groupLabel = label.trim();
       try {
-        const opened = await openAgentTab(url, background);
+        const opened = await openAgentTab(url, background, sign);
         // Let chrome-devtools-mcp refresh its page list so subsequent tool calls see the new tab.
         toClient({
           jsonrpc: '2.0',

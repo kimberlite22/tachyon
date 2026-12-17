@@ -189,10 +189,10 @@ impl App {
         std::thread::spawn(move || {
             let dispatch: mcp::Dispatcher = Arc::new(mcp_dispatch);
             for (session, key) in boards {
-                let result = mcp::agent::call(
+                let result = mcp::agent::call_as(
                     "canvas",
-                    &json!({"restore":key,"session":session}),
-                    &Value::Null,
+                    &json!({"restore":key}),
+                    mcp::agent::Identity::new(&session, "Agent", ""),
                     &dispatch,
                 );
                 if result.is_err() {

@@ -31,7 +31,7 @@ def synthetic_proxy():
             server.shutdown()
 
 
-def check_pacing(endpoint, call, wait_for, personal, restore, log):
+def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
     entered, release, take_over = Event(), Event(), Event()
     personal_response = Event()
     provider = b'<script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>'
@@ -100,7 +100,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
 
     def request(session, name, **args):
         data = json.dumps({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
-                           "params": {"name": name, "_meta": {"tachyon/session": session},
+                           "params": {"name": name, "_meta": credentials(session),
                                       "arguments": args}}).encode()
         with urlopen(Request(endpoint, data=data), timeout=15) as response:
             result = json.load(response)["result"]
@@ -166,6 +166,21 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 assert blocked["status"] == "blocked" and blocked["reason"] == "verification", blocked
                 assert blocked["url"] == origin and blocked["until_unix_seconds"] > time.time(), blocked
             assert "/forbidden" not in hits
+            # A caller must be refused before pacing can reveal the target host,
+            # return its block or spend the owner's next admission.
+            for name, args in [("read", {"tab": tab}), ("reload", {"tab_id": tab}),
+                               ("get_page_text", {"tab_id": tab})]:
+                try:
+                    call(name, session="b", **args)
+                    raise AssertionError(f"Another session reached {name}")
+                except RuntimeError as err:
+                    assert str(err) == f"{name} failed: Use a tab opened by this session", err
+            try:
+                call("clear_site_block", host="127.0.0.1", reason="Unsigned fixture",
+                     meta={"tachyon/session": credentials("a")["tachyon/session"]})
+                raise AssertionError("An unsigned caller cleared the pause")
+            except RuntimeError as err:
+                assert "This Tachyon MCP bridge is outdated" in str(err), err
             assert request("a", "reload", tab_id=tab)["status"] == "blocked"
             assert request("a", "wait", tab=tab, verbose=True)["status"] == "blocked"
             rejected = request("b", "open", url=other + "/redirect/forbidden")
@@ -173,14 +188,19 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             opener = request("a", "open", url=other + "/opener")["tab"]
             popup(opener, "forbidden")
             assert "private-token" not in call("tabs", session="a", mine=True)["text"]
-            assert "private-token" not in call("list_tabs")["text"]
+            assert "private-token" not in call("list_tabs", session="a")["text"]
+            for tool, field in [("tabs", "tab"), ("list_tabs", "tab_id")]:
+                listing = json.loads(call(tool, session="b")["text"])
+                row = next(t for t in listing["tabs"] if t[field] == tab)
+                assert not {"blocked", "url", "title", "dialog"}.intersection(row), row
+            print("Foreign page requests and unsigned clear refused before site pacing", flush=True)
             # A normal tab in the isolated runner profile remains fully usable.
             call("navigate", tab_id=personal, url=origin + "/personal")
             wait_for("personal tab unaffected", lambda: personal_has("Ordinary article"))
             popup(personal, "personal-popup")
             wait_for("personal popup on paused host", lambda: "/personal-popup" in hits, 5)
             child = next(t for t in json.loads(call("list_tabs")["text"])["tabs"]
-                         if t["url"].endswith("/personal-popup"))
+                         if t.get("url", "").endswith("/personal-popup"))
             call("close_tab", tab_id=child["tab_id"])
             assert "/forbidden" not in hits, hits
             call("navigate", tab_id=personal, url=restore)
@@ -282,7 +302,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             cancelled(waiting)
             wait_for("replacement after human input", lambda: "/manual" in hits, 5)
             wait_for("personal document", lambda: any(t["tab_id"] == manual and t["title"] == "Personal document"
-                     and t["important"] for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
+                     and t["important"] for t in json.loads(call("list_tabs", session="a")["text"])["tabs"]), 5)
             release.set()
             assert "tab" in request("b", "open", url=origin + "/after-takeover")
             assert "tab" in request("b", "open", url=other + "/personal-host")
@@ -298,7 +318,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             board = request("a", "canvas", title="Review", html="<p>Local canvas</p>", activate=True)["tab"]
             call("execute_js", session="a", tab_id=board, script="window.__tachyonInteraction('1'); true")
             wait_for("Canvas interaction", lambda: any(t["tab_id"] == board and t["important"]
-                     for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
+                     for t in json.loads(call("list_tabs", session="a")["text"])["tabs"]), 5)
             waiting = pool.submit(call, "navigate", session="a", tab_id=board, url=other + "/forbidden")
             time.sleep(.25)
             assert not waiting.done(), "Navigation should be waiting behind the held page"
@@ -308,7 +328,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             cancelled(waiting)
             personal_response.set()
             wait_for("personal page replacing Canvas", lambda: any(t["tab_id"] == board and
-                     t["title"] == "Personal document" for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
+                     t["title"] == "Personal document" for t in json.loads(call("list_tabs", session="a")["text"])["tabs"]), 5)
             assert "/forbidden" not in hits
             call("close_tab", session="b", tab_id=blocker)
             after_canvas = request("b", "open", url=origin + "/after-canvas")

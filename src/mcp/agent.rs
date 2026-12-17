@@ -2,6 +2,8 @@
 //! cross the UI queue, so waits and captures in one tab never stall another.
 use super::{Call, Dispatcher};
 use serde_json::{json, Value};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 pub(crate) mod canvas;
 mod capture;
@@ -291,8 +293,8 @@ fn first_batch_action(args: &Value) -> Result<&str, String> {
     string(&steps[0], "action")
 }
 
+#[cfg(test)]
 pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> ResultValue {
-    catalog::validate(name, args)?;
     let session = meta["tachyon/session"]
         .as_str()
         .or_else(|| args["session"].as_str())
@@ -305,6 +307,18 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         meta["tachyon/agent"].as_str().unwrap_or("Agent"),
         args["label"].as_str().unwrap_or(""),
     );
+    call_as(name, args, who, dispatch)
+}
+
+// The HTTP boundary verifies credentials before creating the identity. Startup
+// can also restore a saved Canvas without a live client.
+pub(crate) fn call_as(
+    name: &str,
+    args: &Value,
+    who: Identity,
+    dispatch: &Dispatcher,
+) -> ResultValue {
+    catalog::validate(name, args)?;
     let mut job = Job {
         agent_page: false,
         dispatch,
@@ -632,6 +646,14 @@ impl Job<'_> {
     }
 
     fn script(&self, action: &str, args: &Value) -> String {
+        // Keep change baselines independent on shared personal tabs. A page
+        // sees only its tab-local cache key, randomized on each browser run.
+        static CACHE_KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        let mut input = json!({"op":action,"args":args});
+        if action == "snapshot" {
+            let key = CACHE_KEYS.hash_one((&self.who.session, self.tab));
+            input["cacheKey"] = json!(format!("{key:016x}"));
+        }
         let search = if action == "read" && args.get("find").is_some() {
             include_str!("agent/find.js")
         } else {
@@ -659,7 +681,7 @@ impl Job<'_> {
         format!(
             "({})({},{},{},{},{})",
             include_str!("agent/page.js"),
-            json!({"op":action,"args":args,"session":self.who.session}),
+            input,
             search,
             view,
             report,
@@ -1015,10 +1037,13 @@ impl Job<'_> {
                 Ok(diagnostics::report(events, args))
             }
             "dialog" => self.cdp("Page.handleJavaScriptDialog",json!({"accept":args["accept"],"promptText":args["text"].as_str().unwrap_or_default()})),
-            "devtools" => self.cdp(
-                string(args, "method")?,
-                args.get("params").cloned().unwrap_or(json!({})),
-            ),
+            "devtools" => {
+                let method = string(args, "method")?;
+                if method.starts_with("Target.") || method.starts_with("Browser.") {
+                    return Err("Use a DevTools method scoped to this tab".into());
+                }
+                self.cdp(method, args.get("params").cloned().unwrap_or(json!({})))
+            }
             _ => Err(format!("Unsupported action: {name}")),
         }
     }

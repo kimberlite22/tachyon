@@ -519,9 +519,17 @@ fn start_mcp_server() {
     // Config::sanitized only lets IP addresses through.
     let host: std::net::IpAddr = host.parse().unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
     let token = mcp::generate_token();
+    let mut key = [0; 32];
+    if getrandom::getrandom(&mut key).is_err()
+        || crate::paths::write_atomic(&paths.root.join("mcp-session.key"), &key).is_err()
+    {
+        log!("Cannot start MCP without a private session key");
+        return;
+    }
     match mcp::serve(
         (host, port).into(),
         token.clone(),
+        key,
         std::sync::Arc::new(mcp_dispatch),
     ) {
         Ok(mut bound) => {
@@ -1012,7 +1020,7 @@ impl Tab {
             AgentState::Running
         } else if !self.agent {
             AgentState::None
-        } else if self.work.owner.is_none()
+        } else if self.work.direct_cdp
             || self.work.canvas
             || !self.muted
             || self.creating
@@ -1027,7 +1035,7 @@ impl Tab {
     fn background_visibility(&self) -> PageVisibility {
         // Native tools bracket their work with Begin/End. A legacy CDP client
         // drives its own pages directly, so we can't tell when it needs frames.
-        if self.agent && (self.work.needs_frames() || self.work.owner.is_none()) {
+        if self.agent && (self.work.needs_frames() || self.work.direct_cdp) {
             PageVisibility::Covered
         } else {
             PageVisibility::Background
@@ -1256,7 +1264,7 @@ struct App {
     update_notice_closed: Option<Instant>,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
-    download_history: VecDeque<serde_json::Value>,
+    download_history: VecDeque<agent::Download>,
     /// Where the last finished download was saved.
     last_download: Option<PathBuf>,
 }
@@ -2108,6 +2116,7 @@ impl App {
         self.save_all();
         let _ = std::fs::remove_file(self.paths.cdp_port());
         let _ = std::fs::remove_file(self.paths.mcp_url());
+        let _ = std::fs::remove_file(self.paths.root.join("mcp-session.key"));
         // Dropping the WebViews closes their CEF browsers.
         self.for_each_window(|app| {
             app.devtools_view = None;
@@ -2949,9 +2958,16 @@ impl App {
 
     /// Assign the group before sorting. Sorting an agent tab as a personal
     /// tab first would move it in front of every existing agent tab.
-    fn insert_agent_tab(&mut self, url: String, key: &str, label: Option<&str>) -> usize {
+    fn insert_agent_tab(
+        &mut self,
+        url: String,
+        owner: mcp::agent::Identity,
+        group: Option<&str>,
+    ) -> usize {
         let idx = self.insert_unsettled(self.tabs.len(), url, String::new(), None);
-        self.join_group(idx, key, label)
+        let idx = self.join_group(idx, group.unwrap_or(&owner.session), Some(&owner.label));
+        self.tabs[idx].work.owner = Some(owner);
+        idx
     }
 
     fn insert_unsettled(
@@ -5021,15 +5037,19 @@ impl App {
     /// Closes the agent tabs of every window, or only the tabs of one agent's group; a window left
     /// with nothing closes too.
     fn close_agent_tabs(&mut self, group: Option<&str>) -> usize {
-        self.close_agent_tabs_matching(group, true, ResumeCause::UserInput)
+        self.close_agent_tabs_matching(group, None)
     }
 
     fn close_agent_tabs_matching(
         &mut self,
         group: Option<&str>,
-        include_canvases: bool,
-        cause: ResumeCause,
+        who: Option<&mcp::agent::Identity>,
     ) -> usize {
+        let cause = if who.is_none() {
+            ResumeCause::UserInput
+        } else {
+            ResumeCause::Activation
+        };
         let home = self.win;
         let mut closed = 0;
         for win in self.window_ids() {
@@ -5041,7 +5061,7 @@ impl App {
                 .iter()
                 .filter(|t| {
                     t.agent
-                        && (include_canvases || !t.work.canvas)
+                        && who.is_none_or(|owner| t.work.cleanup(owner))
                         && group.is_none_or(|key| t.lane() == Lane::Group(key))
                 })
                 .map(|t| t.id)
@@ -5735,6 +5755,52 @@ impl App {
             .ok_or_else(|| "Tab does not have a live web view".to_string())
     }
 
+    // Called on the UI thread before every pacing decision, including retries.
+    // No other UI event runs between this check and dispatch.
+    fn authorize_mcp_target(
+        &mut self,
+        call: &mcp::Call,
+        who: Option<&mcp::agent::Identity>,
+    ) -> Result<(), String> {
+        use mcp::agent::Op;
+        use mcp::Call;
+        let (tab, owner) = match call {
+            Call::Agent(cmd) => match cmd.op {
+                // Session operations filter their own results. Downloads may
+                // refer to closed tabs and cleanup can race with manual close.
+                Op::Tabs { .. }
+                | Op::Downloads
+                | Op::Cleanup
+                | Op::Close
+                | Op::Review(_)
+                | Op::Label
+                | Op::CanvasLibrary(_)
+                | Op::BrowserStatus { .. }
+                | Op::ClearSiteBlock(_)
+                | Op::Open { .. } => return Ok(()),
+                _ => (
+                    Some(cmd.tab.ok_or("Provide tab from tabs or open")?),
+                    Some(&cmd.who),
+                ),
+            },
+            Call::CloseTab { tab } | Call::ActivateTab { tab } => (Some(*tab), who),
+            Call::Navigate { tab, .. }
+            | Call::Back { tab }
+            | Call::Forward { tab }
+            | Call::Reload { tab }
+            | Call::PageText { tab }
+            | Call::PageHtml { tab }
+            | Call::ExecuteJs { tab, .. }
+            | Call::Screenshot { tab } => (*tab, who),
+            Call::As(..) => unreachable!(),
+            Call::ListTabs | Call::NewTab(_) | Call::CloseAgentTabs { .. } | Call::CdpInfo => {
+                return Ok(())
+            }
+        };
+        let i = self.mcp_tab_index(tab)?;
+        self.tabs[i].check_session(owner)
+    }
+
     fn run_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
         use mcp::Call;
         // Even trace logs must not contain agent URLs, scripts or session tokens.
@@ -5742,7 +5808,12 @@ impl App {
         let reply = |answer: &McpAnswer, value: Result<serde_json::Value, String>| {
             let _ = answer.send(value);
         };
+        let (who, call) = match call {
+            Call::As(who, call) => (Some(who), *call),
+            call => (None, call),
+        };
         match call {
+            Call::As(..) => unreachable!(),
             Call::Agent(cmd) => self.agent_command(cmd, answer),
             Call::ListTabs => {
                 self.ensure_usage();
@@ -5754,10 +5825,17 @@ impl App {
                         .collect();
                 windows.sort_by_key(|w| w.0);
                 let this = &*self;
+                let who = who.as_ref();
                 let tabs: Vec<serde_json::Value> = windows
                     .into_iter()
                     .flat_map(|(win, tabs, active)| {
                         tabs.iter().enumerate().map(move |(i, t)| {
+                            if let Some(mut row) = t.limited_status(who) {
+                                row["tab_id"] = serde_json::json!(t.id);
+                                row["agent"] = serde_json::json!(true);
+                                row["active"] = serde_json::json!(i == active);
+                                return row;
+                            }
                             let mut status = serde_json::json!({
                                 "tab_id": t.id,
                                 "title": t.title,
@@ -5790,20 +5868,18 @@ impl App {
                 url,
                 activate,
                 group,
-                label,
+                owner,
             }) => {
                 let url = url
                     .and_then(|u| {
                         url_input::to_url_with_bangs(&u, &self.cfg.search_url, &self.cfg.bangs)
                     })
                     .unwrap_or_else(|| "about:blank".to_string());
-                // The agent session's own key, or else its label: one group per agent.
-                let key = group
-                    .or_else(|| label.as_deref().map(agent_groups::clean_label))
-                    .unwrap_or_default();
-                let idx = self.insert_agent_tab(url, &key, label.as_deref());
+                let idx = self.insert_agent_tab(url, owner, group.as_deref());
+                self.tabs[idx].work.direct_cdp = true;
                 self.tabs[idx].muted = true;
                 let id = self.tabs[idx].id;
+                let label = self.group_label(&self.tabs[idx].group);
                 if activate {
                     self.activate(idx);
                 } else {
@@ -5812,9 +5888,7 @@ impl App {
                 }
                 reply(
                     &answer,
-                    Ok(
-                        serde_json::json!({ "tab_id": id, "agent": true, "group": self.group_label(&key) }),
-                    ),
+                    Ok(serde_json::json!({ "tab_id": id, "agent": true, "group": label })),
                 );
             }
             Call::CloseTab { tab } => match self.mcp_tab_index(Some(tab)) {
@@ -5824,12 +5898,8 @@ impl App {
                 }
                 Err(e) => reply(&answer, Err(e)),
             },
-            Call::CloseAgentTabs { group } => {
-                let closed = self.close_agent_tabs_matching(
-                    group.as_deref(),
-                    false,
-                    ResumeCause::Activation,
-                );
+            Call::CloseAgentTabs { owner, group } => {
+                let closed = self.close_agent_tabs_matching(group.as_deref(), Some(&owner));
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));
             }
             Call::CdpInfo => {

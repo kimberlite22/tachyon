@@ -82,15 +82,16 @@ static class Checks
         try
         {
             string path = Path.Combine(directory.FullName, "claims.jsonl");
-            string session = Mcp.BrowserSession("private-caller");
+            var session = Guid.NewGuid();
             var history = new ClaimLog(session, directory.FullName);
             history.Write("requested", null);
             history.Write("acquired", 2);
             var lines = File.ReadAllLines(path);
-            Require(!history.Failed && lines.Length == 2 && !lines[0].Contains("private-caller"));
+            Require(!history.Failed && lines.Length == 2);
             var first = JsonNode.Parse(lines[0])!;
             var next = JsonNode.Parse(lines[1])!;
-            Require(first["session"]!.ToString() == session && first["desktop"] == null);
+            Require(first["session"]!.GetValue<Guid>() == session && first["desktop"] == null);
+            Require(next["session"]!.GetValue<Guid>() == session && first["claim"]!.GetValue<Guid>() != session);
             Require(first["claim"]!.ToString() == next["claim"]!.ToString());
             Require(next["desktop"]!.GetValue<int>() == 2 && next["stage"]!.ToString() == "acquired");
             File.WriteAllBytes(path, new byte[256 * 1024]);
@@ -208,16 +209,32 @@ static class Checks
         Pair[] entries = [p, p with { slot = 2, client = "Desk2" }];
         Require(Pool.Candidates(entries, null).Count() == 2);
         Require(Pool.Candidates(entries, 2).Single() == entries[1]);
-        var tabs = JsonNode.Parse("""{"tabs":[{"url":"tachyon://desk/2","tab":31},{"url":"tachyon://desk","tab":27}]}""");
+        var tabs = JsonNode.Parse("""{"tabs":[{"url":"tachyon://desk","tab":22,"mine":false},{"url":"tachyon://desk/2","tab":31,"mine":true},{"url":"tachyon://desk","tab":27,"mine":true}]}""");
         Require(Mcp.FindViewer(tabs, 2) == 31 && Mcp.FindViewer(tabs, 1) == 27 && Mcp.FindViewer(tabs, 3) == null);
+        foreach (var (verified, text, restart) in new (bool?, string, bool)[] {
+            (false, "This Tachyon MCP bridge is outdated.", true),
+            (null, "Invalid session proof.", true),
+            (null, "Unrelated failure", false)
+        })
+        {
+            var failure = new JsonObject {
+                ["isError"] = true, ["_meta"] = new JsonObject { ["tachyon/sessionVerified"] = verified },
+                ["content"] = new JsonArray(new JsonObject { ["text"] = text })
+            };
+            try { Mcp.ViewerResult(failure); throw new InvalidOperationException("Accepted a failed viewer request."); }
+            catch (InvalidDataException e) { Require(e.Message.Contains("restart this session's Tachyon Desk MCP server") == restart); }
+        }
         Refuses(() => Pool.Candidates(entries, 5).ToArray());
-        using var second = Mcp.ViewerRequest("operator", "Research", desktop: 2);
+        using var second = Mcp.ViewerRequest("operator", "Research", null, desktop: 2);
         Require(JsonNode.Parse(second.ReadAsStringAsync().Result)!["params"]!["arguments"]!["url"]!.ToString() == "tachyon://desk/2");
-        using var body = Mcp.ViewerRequest("operator", "Research");
+        using var body = Mcp.ViewerRequest("operator", "Research", new byte[32]);
         Require(body.Headers.ContentLength > 0);
         var rpc = JsonNode.Parse(body.ReadAsStringAsync().GetAwaiter().GetResult())!["params"]!;
         Require(Mcp.BrowserSession("operator") == "06e55b633481f7bb072957ea");
         Require(rpc["name"]!.ToString() == "open" && rpc["_meta"]!["tachyon/session"]!.ToString().Length == 24);
+        var proof = Convert.FromBase64String(rpc["_meta"]!["tachyon/sessionProof"]!.ToString());
+        var idBytes = System.Text.Encoding.UTF8.GetBytes(rpc["_meta"]!["tachyon/session"]!.ToString());
+        Require(proof.SequenceEqual(System.Security.Cryptography.HMACSHA256.HashData(new byte[32], idBytes)));
         var tab = rpc["arguments"]!;
         Require(tab["url"]!.ToString() == "tachyon://desk" && !tab["activate"]!.GetValue<bool>() && !tab["wait"]!.GetValue<bool>());
         var t = new Turn();
