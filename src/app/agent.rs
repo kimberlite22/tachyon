@@ -30,6 +30,8 @@ pub(super) struct Activity {
     pub load_error: Option<String>,
     pub previous_tab: Option<TabId>,
     review: Option<Box<str>>,
+    /// Where the owner parked this tab, until the tab is used again.
+    parked: Option<Value>,
     last_user: Option<Instant>,
     input: Option<Instant>,
     started: Option<Instant>,
@@ -75,6 +77,14 @@ impl Activity {
             return Err(TAKEN.into());
         }
         Ok(Op::Cdp(method.into(), params))
+    }
+
+    fn park(&mut self, who: &Identity, place: Value) -> Result<(), String> {
+        if !self.mine(who) || self.important {
+            return Err(TAKEN.into());
+        }
+        self.parked = Some(place);
+        Ok(())
     }
 
     fn set_review(&mut self, who: &Identity, keep: bool) -> Result<(), String> {
@@ -180,6 +190,9 @@ impl Activity {
             "diagnostics" | "mute" => PageWork::RunHidden,
             _ => PageWork::Draw,
         });
+        if action != "park" {
+            self.parked = None;
+        }
         self.running += 1;
         self.actor = Some(who);
         self.action = action;
@@ -208,7 +221,7 @@ impl Activity {
             "speaker_muted":tab.view.as_ref().and_then(WebView::speaker_muted),
             "playing":tab.audible, "loaded":tab.view.is_some(), "loading":tab.loading || tab.creating,
             "dialog":tab.view.as_ref().and_then(WebView::dialog),
-            "error":self.load_error, "generation":self.generation
+            "error":self.load_error, "generation":self.generation, "parked":self.parked
         })
     }
 }
@@ -231,8 +244,21 @@ impl App {
         tab.work.last_user = Some(Instant::now());
         if tab.agent && !tab.work.important {
             tab.work.important = true;
+            // Tim's use gets the site's own behavior, autoplay included.
+            if let Some(view) = &tab.view {
+                view.execute_script("window[Symbol.for('tachyon.ended.v1')]?.off()", |_| {});
+            }
             self.session_dirty = true;
             self.refresh_tabs();
+        }
+    }
+
+    /// Agent tabs keep their place between commands: a finished player never hands the
+    /// site its ended event. Tim's tabs, and agent tabs once he uses them, are left alone.
+    pub(super) fn hold_media_end(&self, idx: usize) {
+        let tab = &self.tabs[idx];
+        if let (true, false, Some(view)) = (tab.agent, tab.work.important, &tab.view) {
+            view.execute_script(include_str!("../mcp/agent/ended.js"), |_| {});
         }
     }
 
@@ -514,6 +540,15 @@ impl App {
             Op::Mute(muted) => {
                 self.set_tab_muted(idx, muted)?;
             }
+            // Tim may have used the tab since its players paused.
+            Op::Park(place, blank) => {
+                t.work.park(&who, place)?;
+                if blank {
+                    if let Some(view) = &t.view {
+                        view.navigate("about:blank");
+                    }
+                }
+            }
             // Wait loops and media sampling only need the live page state.
             // Avoid walking every window or serializing the full tab each tick.
             Op::Status => {
@@ -646,6 +681,29 @@ mod tests {
         assert!(work.owned_eval(&who, Value::Null).is_err());
         assert!(work.end());
         assert!(!work.busy());
+    }
+
+    #[test]
+    fn a_parked_place_is_kept_for_its_owner_until_the_tab_is_used_again() {
+        let who = Identity::new("one", "Codex", "Research");
+        let place = json!({"url":"http://127.0.0.1/v.html","time":12.5});
+        let mut work = Activity {
+            owner: Some(Identity::new("two", "Codex", "Research")),
+            ..Default::default()
+        };
+        assert!(work.park(&who, place.clone()).is_err());
+        work.owner = Some(who.clone());
+        work.important = true;
+        assert!(work.park(&who, place.clone()).is_err());
+        work.important = false;
+        work.park(&who, place.clone()).unwrap();
+        let tab = Tab::new(1, String::new(), String::new());
+        assert_eq!(work.status(&tab, &who, "")["parked"], place);
+        work.begin(who.clone(), "park".into());
+        work.end();
+        assert_eq!(work.parked.as_ref(), Some(&place));
+        work.begin(who, "read".into());
+        assert!(work.parked.is_none());
     }
 
     #[test]

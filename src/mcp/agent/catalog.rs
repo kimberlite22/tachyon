@@ -38,8 +38,9 @@ const TOOLS:&[Tool]=&[
     Tool{name:"mute",desc:"Set the tab's speaker mute without changing player volume.",fields:"tab muted"},
     Tool{name:"listen",desc:"Return real tab sound as a WAV clip during playback, even when tab speakers are muted. Optional media selector for player-only capture. 1-30 seconds.",fields:"tab seconds? selector?"},
     Tool{name:"watch",desc:"Sample timestamped frames and optional WAV audio during playback. 1-30 seconds, up to 12 frames. Optional selector clips to a player.",fields:"tab seconds? frames? audio? selector?"},
-    Tool{name:"media",desc:"Inspect media time, captions, format support, player bounds and content ID when available. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
-    Tool{name:"video_frames",desc:"Pause and seek a finite video in your own untouched tab. Returns a labeled JPEG sheet of permitted decoded frames with actual timestamps. Leaves it paused. Retry just the missing times. Never changes autoplay settings.",fields:"tab selector? times video_id? frame_width? frame_timeout_ms?"},
+    Tool{name:"media",desc:"Inspect media time, captions, player bounds and content ID when available, with the exact media error code and message (URLs removed), declared codecs and element and MSE playback support together. Optionally play, pause, seek to seconds, change speed or enable a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
+    Tool{name:"video_frames",desc:"Pause and seek a finite video in your own untouched tab, one decoded frame at a time, each with its own time limit. Returns a labeled JPEG per permitted frame with its actual timestamp. Frames taken before a timeout or takeover are kept. Call again with resume to retry only the missing times. Puts the video back at its previous time, paused. A refusal still carries the media error and playback support. Never changes autoplay settings.",fields:"tab selector? times video_id? frame_width? frame_timeout_ms?"},
+    Tool{name:"park",desc:"Park your own untouched tab between runs, before you go idle on a page you will return to. Pauses every player and records the exact URL, media time and YouTube ID, listed by tabs until the tab is used again. blank also unloads the page. Return with go to that URL, then media seek. Agent tabs never pass a finished video's ended event to the site, so its autoplay cannot move them on.",fields:"tab blank?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the expression result. structuredContent separates metadata, type and result, including null.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true before navigation to collect up to 150 events. Omit to read, false to stop. Use summary for counts by host and failure cause without page text. Default page is 30 rows, up to 150.",fields:"tab enabled? clear? summary? host? limit? offset?"},
     Tool{name:"dialog",desc:"Accept or dismiss the current JavaScript dialog. Optional prompt text.",fields:"tab accept text?"},
@@ -73,6 +74,7 @@ pub fn batchable(name: &str) -> bool {
                 | "listen"
                 | "watch"
                 | "video_frames"
+                | "park"
         )
 }
 
@@ -85,7 +87,7 @@ fn kind(field: &str) -> &'static str {
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
         | "details" | "keep" | "collapsed" | "mask" | "summary" | "hide_popups"
-        | "allow_blocked" | "scroll" | "request_restart" | "visitor" => "boolean",
+        | "allow_blocked" | "scroll" | "request_restart" | "visitor" | "blank" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "marks" | "actions" | "times" | "positions" | "x_values" | "elements" => "array",
         _ => "string",
@@ -171,7 +173,10 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Next event or summary row from the retained window. New events can shift row positions."})
             }
             "times" => {
-                json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"number","minimum":0},"description":"Requested video timestamps in seconds, up to 8 per call."})
+                json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"number","minimum":0},"description":"Requested video timestamps in seconds, up to 8 per call. To resume, send the previous result's resume.times and resume.video_id."})
+            }
+            "blank" => {
+                json!({"type":"boolean","default":false,"description":"Also replace the page with about:blank to free its memory. The recorded place stays listed."})
             }
             "video_id" => {
                 json!({"type":"string","description":"Require the player and page to match this public YouTube video ID. Stops before capture on a mismatch."})
@@ -180,7 +185,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"integer","minimum":120,"maximum":640,"default":320,"description":"Pixels per image in the sheet."})
             }
             "frame_timeout_ms" => {
-                json!({"type":"integer","minimum":100,"maximum":8000,"description":"Wait per frame, default 8000 divided by timestamp count. Combined wait must be at most 8000 ms."})
+                json!({"type":"integer","minimum":100,"maximum":super::video::FRAME_LIMIT_MS,"default":super::video::FRAME_DEFAULT_MS,"description":"Wait for each frame on its own."})
             }
             "view" => {
                 json!({"type":"string","enum":["article","links","tables","sections"],
@@ -480,13 +485,10 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
             .is_some_and(|v| v.as_u64().is_none_or(|n| !(120..=640).contains(&n)))
             || args.get("frame_timeout_ms").is_some_and(|v| {
                 v.as_u64()
-                    .is_none_or(|n| !(100..=8000 / times.len() as u64).contains(&n))
+                    .is_none_or(|n| !(100..=super::video::FRAME_LIMIT_MS).contains(&n))
             })
         {
-            return Err(
-                "Use a width of 120 to 640 and 100 to 8000 ms per frame, at most 8000 ms total"
-                    .into(),
-            );
+            return Err("Use a width of 120 to 640 and 100 to 8000 ms per frame".into());
         }
         if let Some(id) = args.get("video_id").and_then(Value::as_str) {
             if id.len() != 11

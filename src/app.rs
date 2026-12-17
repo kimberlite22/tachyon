@@ -3667,6 +3667,7 @@ impl App {
                 if let Some(view) = &self.tabs[idx].view {
                     view.apply_page_hooks(self.user_css_script.as_deref());
                 }
+                self.hold_media_end(idx);
                 debug!("tab {id}: navigation starting");
                 self.tabs[idx].loading = true;
                 // The new document starts without the old one's typing.
@@ -3718,6 +3719,7 @@ impl App {
                             }
                             view.apply_page_hooks(self.user_css_script.as_deref());
                         }
+                        self.hold_media_end(idx);
                         debug!("tab {id}: page loaded ({})", self.tabs[idx].site());
                     }
                 }

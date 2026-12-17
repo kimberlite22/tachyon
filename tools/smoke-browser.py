@@ -956,6 +956,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         print("Native MCP: duplicate URLs, stable IDs, cross-session input, reconnect and cleanup passed", flush=True)
         check_page_captures(root)
         check_fill_and_visitor(root)
+        if sys.platform == "win32":
+            check_video(root, lambda script: call("execute_js", tab_id=ids[2], script=script)["text"])
 
     def check_targets_and_rechecks(request, first, opened, tab, second):
         # Target IDs go only to the owning session and name the exact Chromium
@@ -1857,6 +1859,123 @@ def check_fill_and_visitor(root):
             assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
             print("Visitor check reported a clean signed-out visit, its redirect reasons and settled sections",
                   flush=True)
+        finally:
+            server.shutdown()
+            runner.join()
+
+
+def check_video(root, tim_page):
+    # A synthetic local site only: it records its own short clip and, like a video site's
+    # autoplay, opens the next video when one ends.
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
+
+    def call(name, **args):
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
+            {"id": 2, "method": "tools/list"},
+            {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
+        ]
+        run = subprocess.run(["node", str(bridge)], text=True, capture_output=True, timeout=90, check=True,
+                             input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
+                             env={**os.environ, "TACHYON_DATA": str(root), "TACHYON_SESSION": "video",
+                                  "TACHYON_MCP": "native"})
+        reply = next(r for r in map(json.loads, run.stdout.splitlines()) if r.get("id") == 3)["result"]
+        assert not reply.get("isError"), str(reply)[:1500]
+        return reply["content"]
+
+    def js(tab, script):
+        return json.loads(call("evaluate", tab=tab, script=script)[1]["text"])
+
+    def listed(tab):
+        return next(t for t in json.loads(call("tabs", mine=True)[0]["text"])["tabs"] if t["tab"] == tab)
+
+    site = root / "video"
+    site.mkdir()
+    (site / "video.html").write_text("""<!doctype html><title>Video 1</title>
+        <video muted playsinline width="320" height="180"></video>
+        <script>
+        const v = document.querySelector('video');
+        window.endedSeen = 0;
+        window.record = async () => {
+          const canvas = Object.assign(document.createElement('canvas'), {width: 160, height: 90});
+          const g = canvas.getContext('2d');
+          const recorder = new MediaRecorder(canvas.captureStream(30), {mimeType: 'video/webm;codecs=vp8'});
+          const chunks = [];
+          recorder.ondataavailable = e => chunks.push(e.data);
+          let n = 0;
+          const draw = () => { g.fillStyle = 'hsl(' + (n++ * 15 % 360) + ' 70% 50%)'; g.fillRect(0, 0, 160, 90); };
+          draw();
+          const timer = setInterval(draw, 33);
+          recorder.start();
+          await new Promise(r => setTimeout(r, 2500));
+          const stopped = new Promise(r => recorder.onstop = r);
+          recorder.stop();
+          await stopped;
+          clearInterval(timer);
+          v.src = URL.createObjectURL(new Blob(chunks, {type: 'video/webm'}));
+          await new Promise(r => v.onloadedmetadata = r);
+          if (!Number.isFinite(v.duration)) {
+            // A recorded clip learns its duration once its end is found.
+            const known = new Promise(r => v.ondurationchange = () => Number.isFinite(v.duration) && r());
+            v.currentTime = 1e6;
+            await known;
+          }
+          const sought = new Promise(r => v.onseeked = r);
+          v.currentTime = 0;
+          await sought;
+          v.addEventListener('ended', () => {
+            endedSeen++;
+            history.pushState({}, '', '?v=next');
+            document.title = 'Video 2';
+          });
+          return v.duration;
+        };
+        window.playToEnd = async () => {
+          v.currentTime = Math.max(0, v.duration - 0.4);
+          await v.play();
+          await new Promise(r => setTimeout(r, 1500));
+          return [location.search, document.title, endedSeen, v.paused];
+        };
+        </script>""", encoding="utf-8")
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            page = f"http://127.0.0.1:{server.server_port}/video.html"
+            tab = json.loads(call("open", url=page, label="Video")[0]["text"])["tab"]
+            guard = "Symbol.for('tachyon.ended.v1') in window"
+            assert js(tab, guard) is True
+            assert tim_page(guard) == "false", "Tim's tab got the agent autoplay guard"
+            duration = js(tab, "record()")
+            assert 1.5 < duration < 4, duration
+            blocks = call("video_frames", tab=tab, times=[0.5, 1.2, duration + 1], frame_timeout_ms=3000)
+            report = json.loads(blocks[1]["text"])
+            frames = report["frames"]
+            assert abs(frames[0]["actual"] - 0.5) <= .1 and abs(frames[1]["actual"] - 1.2) <= .1, report
+            assert frames[2]["missing"] == "outside duration" and len(report["missing"]) == 1, report
+            assert "resume" not in report and report["restored_time"] == 0, report
+            images = [b for b in blocks if b["type"] == "image"]
+            assert len(images) == 2 and all(base64.b64decode(i["data"])[:2] == b"\xff\xd8" for i in images)
+            assert js(tab, "[v.paused, v.currentTime]") == [True, 0]
+            print("Video frames came one at a time with actual timestamps and the player put back", flush=True)
+
+            assert js(tab, "playToEnd()") == ["", "Video 1", 0, True]
+            place = json.loads(call("park", tab=tab)[1]["text"])
+            assert place["url"] == page and abs(place["time"] - duration) < .1 and not place["blank"], place
+            assert listed(tab)["parked"]["url"] == page
+            # The same site does move on once the guard is gone, as in a tab Tim used.
+            js(tab, "window[Symbol.for('tachyon.ended.v1')].off(); true")
+            assert js(tab, "playToEnd()") == ["?v=next", "Video 2", 1, True]
+            call("park", tab=tab, blank=True)
+            until = time.monotonic() + 10
+            while (row := listed(tab))["url"] != "about:blank" and time.monotonic() < until:
+                time.sleep(.2)
+            assert row["url"] == "about:blank" and row["parked"]["url"] == page + "?v=next", row
+            call("close_tab", tab=tab)
+            print("An ended video kept the agent tab in place, and park recorded and blanked it", flush=True)
         finally:
             server.shutdown()
             runner.join()

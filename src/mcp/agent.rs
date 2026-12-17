@@ -13,6 +13,7 @@ mod media;
 mod preview;
 #[cfg(test)]
 mod tests;
+mod video;
 mod visitor;
 pub use catalog::{known, tools};
 
@@ -96,6 +97,9 @@ pub enum Op {
         request_restart: bool,
         game_running: Option<bool>,
     },
+    /// Record where this session left its own untouched tab, checked at dispatch,
+    /// and optionally replace the page with about:blank.
+    Park(Value, bool),
 }
 
 type ResultValue = Result<Value, String>;
@@ -257,6 +261,8 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         Err("Only hover charts on an untouched tab opened by this session".into())
     } else if name == "video_frames" && protected {
         Err("Only sample video on an untouched tab opened by this session".into())
+    } else if name == "park" && protected {
+        Err("Only park an untouched tab opened by this session".into())
     } else if !matches!(name, "open" | "check" | "mute")
         && !wait_for_content
         && start["loaded"] == false
@@ -645,22 +651,10 @@ impl Job<'_> {
             return self.chart(name, args).map(Some);
         }
         if name == "video_frames" {
-            let mut sample = self.page(name, args)?;
-            let image = sample
-                .as_object_mut()
-                .ok_or("Missing video report")?
-                .remove("jpeg");
-            out.push(text(sample));
-            if let Some(data) = image {
-                if data
-                    .as_str()
-                    .is_none_or(|s| s.is_empty() || s.len() > 8_000_000)
-                {
-                    return Err("Invalid or oversized video sheet".into());
-                }
-                out.push(json!({"type":"image","mimeType":"image/jpeg","data":data}));
-            }
-            return Ok(None);
+            return self.video_frames(args, out);
+        }
+        if name == "park" {
+            return self.park(args).map(Some);
         }
         if matches!(name, "watch" | "listen") {
             return self.observe(name, args, out).map(|_| None);

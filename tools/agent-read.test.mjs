@@ -156,60 +156,122 @@ function playerFixture() {
     }
     get currentTime() { return this.clock; }
   }
-  const el = Object.assign(new Video(),{duration:20,readyState:4,isConnected:true,
-    currentSrc:'https://example.org/secret?token=hidden',videoWidth:640,videoHeight:360});
+  const el = Object.assign(new Video(),{duration:20,readyState:4,isConnected:true,localName:'video',
+    paused:false,clock:2.5,currentSrc:'https://example.org/secret?token=hidden',videoWidth:640,videoHeight:360});
   const canvas = {
     getContext:()=>({fillRect(){},drawImage:(_, ...args)=>draws.push(args),fillText:s=>labels.push(s)}),
     toDataURL:()=> 'data:image/jpeg;base64,YQ=='
   };
   const fn = runInNewContext('('+source('video.js')+')',{
     HTMLMediaElement:Video,HTMLVideoElement:Video,URL,location:{href:'https://www.youtube.com/watch?v=sample00001'},
-    document:{createElement:()=>canvas,querySelector:()=>el},setTimeout,clearTimeout,
+    document:{createElement:()=>canvas,querySelector:()=>el,querySelectorAll:()=>[el]},setTimeout,clearTimeout,
   });
-  return {el,player,draws,labels,steps,canvas,read:options=>fn(el,options)};
+  return {el,player,draws,labels,steps,canvas,read:options=>fn(el,options),park:()=>fn(null,{phase:'park'})};
 }
 
-test('media advertises capabilities without reflecting a signed decoder URL', async () => {
+// Results come from another realm. Compare their JSON.
+const plain = value => JSON.parse(JSON.stringify(value));
+
+test('media reports the exact error with URLs removed together with playback support', async () => {
   const {el,read} = playerFixture();
   el.error = {code:4,message:el.currentSrc};
   const status = await read({});
   assert.equal(status.error_code,4);
   assert.equal(status.error,'unsupported source');
+  assert.equal(status.error_message,'https://example.org/[redacted]');
   assert.deepEqual([...status.declared_codecs],['avc1','mp4a']);
   assert.equal(status.support.avc,'unsupported');
   assert.equal(status.support.vp9,'probably');
+  assert.equal(status.mse_support,null);
   assert.doesNotMatch(JSON.stringify(status),/secret|token/);
+  el.error = {code:3,message:'CHUNK_DEMUXER_ERROR_APPEND_FAILED: (https://v16.tiktokcdn.com/a1b2/v.mp4?x-signature=SIGNED) ' +
+    'blob:https://www.youtube.com/0f9e key ' + 'k7'.repeat(20)};
+  assert.equal((await read({})).error_message, 'CHUNK_DEMUXER_ERROR_APPEND_FAILED: (https://v16.tiktokcdn.com/[redacted]) ' +
+    'https://www.youtube.com/[redacted] key [redacted]');
 });
 
-test('video frames reject stale callbacks, retain partial results and stop at autoplay', async () => {
-  const {read,el,steps,canvas,draws,labels} = playerFixture();
-  const result = await read({times:[1,3,2,4,5],frame_timeout_ms:100,video_id:'sample00001',frame_width:168});
+test('video frames are taken one at a time with their own limits and put back afterwards', async () => {
+  const {read,el,player,steps,draws,labels} = playerFixture();
+  const ready = await read({phase:'prepare',video_id:'sample00001'});
   assert.equal(el.paused,true);
-  assert.deepEqual(steps,[1,3,2,4]);
+  assert.equal(ready.start,2.5);
+  assert.equal(ready.expect.video_id,'sample00001');
+  assert.doesNotMatch(JSON.stringify(ready),/secret|token/);
+  const frame = time => read({phase:'frame',time,expect:ready.expect,frame_timeout_ms:100,frame_width:168});
+  const first = await frame(1);
+  assert.equal(first.actual,0.99);
+  assert.equal(first.player_id,'sample00001');
+  assert.equal(first.rect.x,12);
+  assert.equal(first.jpeg,'YQ==');
+  assert.equal(labels.at(-1),'0.990s');
+  assert.deepEqual(plain(await frame(3)),{missing:'frame timeout'});
+  assert.deepEqual(plain(await frame(25)),{missing:'outside duration'});
+  assert.equal((await frame(2)).actual,1.99);
+  const moved = await frame(4);
+  assert.match(moved.missing,/mismatch/);
+  assert.equal(moved.stop,true);
+  player.id = 'sample00001';
+  el.paused = false;
+  assert.deepEqual(plain(await frame(5)),{missing:'playback resumed',stop:true});
+  el.paused = true;
+  assert.deepEqual(plain(await read({phase:'restore',time:2.5,expect:ready.expect})),{restored:true});
+  assert.equal(el.currentTime,2.5);
+  assert.deepEqual(steps,[1,3,2,4,2.5]);
   assert.equal(draws.length,2);
-  assert.equal(canvas.width,504);
-  assert.equal(result.frames[0].actual,0.99);
-  assert.equal(result.frames[0].player_id,'sample00001');
-  assert.equal(result.frames[2].rect.x,12);
-  assert.equal(result.frames[1].missing,'frame timeout');
-  assert.match(result.frames[3].missing,/mismatch/);
-  assert.deepEqual([...result.missing],[3,4,5]);
-  assert.equal(labels[0],'0.990s');
-  assert.equal(result.jpeg,'YQ==');
 });
 
-test('video frames refuse ads and mismatched players before seeking and honor blocked exports', async () => {
-  const {read,player,steps,canvas} = playerFixture();
-  await assert.rejects(read({times:[1],video_id:'sample00002'}),/mismatch/);
+test('video frames refuse ads, mismatched players and failed media before seeking', async () => {
+  const {read,el,player,steps,canvas} = playerFixture();
+  assert.match((await read({phase:'prepare',video_id:'sample00002'})).unavailable,/mismatch/);
   player.ad = true;
-  await assert.rejects(read({times:[1]}),/ad playing/);
-  assert.deepEqual(steps,[]);
+  assert.equal((await read({phase:'prepare'})).unavailable,'ad playing');
   player.ad = false;
+  el.error = {code:3,message:'PIPELINE_ERROR_DECODE: VDA Error 4'};
+  const failed = await read({phase:'prepare'});
+  assert.equal(failed.unavailable,'Video failed to load');
+  assert.equal(failed.error_code,3);
+  assert.equal(failed.error_message,'PIPELINE_ERROR_DECODE: VDA Error 4');
+  assert.equal(failed.support.vp9,'probably');
+  assert.deepEqual(steps,[]);
+  assert.equal(el.paused,false);
+  delete el.error;
   canvas.toDataURL = ()=>{throw Error('private URL');};
-  const result = await read({times:[1,20]});
-  assert.equal(result.jpeg,undefined);
-  assert.deepEqual([...result.missing],[1,20]);
-  assert.doesNotMatch(JSON.stringify(result),/private URL/);
+  const ready = await read({phase:'prepare'});
+  const blocked = await read({phase:'frame',time:1,expect:ready.expect});
+  assert.deepEqual(plain(blocked),{missing:'player does not permit frame export',stop:true});
+});
+
+test('park pauses every player and records the exact place', async () => {
+  const {el,park} = playerFixture();
+  assert.deepEqual(plain(await park()),{url:'https://www.youtube.com/watch?v=sample00001',time:2.5,
+    duration:20,video_id:'sample00001',ad:false,paused_players:1});
+  assert.equal(el.paused,true);
+});
+
+test('an agent tab keeps a finished video from opening the next one until Tim uses it', () => {
+  const listeners = new Map();
+  class Media { pause() { this.paused = true; } }
+  const page = {HTMLMediaElement:Media,
+    addEventListener:(type,fn,capture)=>{ assert.equal(capture,true); listeners.set(type,fn); },
+    removeEventListener:(type,fn)=>{ if (listeners.get(type)===fn) listeners.delete(type); }};
+  page.window = page;
+  runInNewContext(source('ended.js'),page);
+  runInNewContext(source('ended.js'),page);
+  const video = Object.assign(new Media(),{paused:false});
+  let location = 'video-1';
+  // A synthetic site: its autoplay opens the next video when one ends.
+  const end = () => {
+    let held = false;
+    listeners.get('ended')?.({target:video,stopImmediatePropagation(){ held = true; }});
+    if (!held) location = 'video-2';
+  };
+  end();
+  assert.equal(location,'video-1');
+  assert.equal(video.paused,true);
+  assert.equal(listeners.size,1);
+  runInNewContext("window[Symbol.for('tachyon.ended.v1')]?.off()",page);
+  end();
+  assert.equal(location,'video-2');
 });
 
 function control(attrs = {}, fields = {}) {
