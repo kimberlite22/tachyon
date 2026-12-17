@@ -25,10 +25,12 @@ def check_charts(root, request):
           <g transform="translate(48 12)">
             <g class="x axis" text-anchor="middle">
               <g class="tick" transform="translate(0 100)"><text y="19">0:00</text></g>
+              <g class="tick" transform="translate(100 100)"><text y="19">0:10</text></g>
               <g class="tick" transform="translate(200 100)"><text y="19">0:20</text></g>
             </g>
             <g data-axis="y" text-anchor="end">
               <g class="tick" transform="translate(0 0)"><text x="-5" y="5">100%</text></g>
+              <g class="tick" transform="translate(0 50)"><text x="-5" y="5">50%</text></g>
               <g class="tick" transform="translate(0 100)"><text x="-5">0%</text></g>
             </g>
             <g data-series="Views">
@@ -45,17 +47,23 @@ def check_charts(root, request):
         const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
         ctx.moveTo(0,5); ctx.lineTo(200,63); ctx.stroke();
         const tip = document.querySelector('[role=tooltip]');
-        let moves = 0, leaves = 0, clicks = 0;
+        let moves = 0, leaves = 0, clicks = 0, mode = '', override = null;
         document.addEventListener('click', () => clicks++);
         for (const chart of [document.querySelector('#plot'),canvas]) {
           chart.addEventListener('mousemove', e => {
             moves++;
             const i = Math.round((e.clientX - chart.getBoundingClientRect().left) / 100);
-            requestAnimationFrame(() => {
-              tip.innerHTML = chart === canvas ? '<b>Day ' + (i+1) + '</b> ' + (8-i) + ' views' :
-                ['0:00 90%', '0:10 59.95%', '0:20 25.1%'][i];
+            const show = () => {
+              tip.innerHTML = override ?? (chart === canvas ? '<b>Day ' + (i+1) + '</b> ' + (8-i) + ' views' :
+                ['0:00 90%', '0:10 59.95%', '0:20 25.1%'][i]);
               tip.hidden = false;
-            });
+            };
+            // Frame four lands during the next sample if it follows a timeout.
+            if (mode === 'reuse' && i) tip.hidden = false;
+            else if (mode === 'delayed') {
+              if (!i) requestAnimationFrame(() => requestAnimationFrame(() =>
+                requestAnimationFrame(() => requestAnimationFrame(show))));
+            } else requestAnimationFrame(show);
           });
           chart.addEventListener('mouseleave', () => { leaves++; tip.hidden = true; });
         }
@@ -73,7 +81,7 @@ def check_charts(root, request):
                   report={"filters": ".filter", "date_range": "#dates"})
     assert result["status"] == "ok" and result["heading"] == "Retention", result
     assert result["report"]["filters"] == ["Shorts"] and result["report"]["date_range"] == ["Last week"]
-    assert [t["value"] for t in result["ticks"]["x"]] == ["0:00", "0:20"]
+    assert [t["value"] for t in result["ticks"]["x"]] == ["0:00", "0:10", "0:20"]
     series = result["series"][0]
     assert series["name"]["value"] == "Views" and len(series["points"]) == 5, result
     _, estimate, _, data, aria = series["points"]
@@ -101,6 +109,26 @@ def check_charts(root, request):
     stale = read("chart_hover", selector="canvas", count=1, tooltip_x="b")
     assert stale["status"] == "unsupported" and "tooltip" not in stale["samples"][0], stale
     assert read("evaluate", script="probe()")[2] == 6
+    read("evaluate", script="tip.hidden = true; true")
+    for label in ["Monday, average duration 2:30", "Monday, average duration 0:10",
+                  "2:30 25%", "0" * 161 + ":10 25%"]:
+        read("evaluate", script=f"override = {json.dumps(label)}; true")
+        ambiguous = read("chart_hover", selector="#plot", count=1)
+        row = ambiguous["samples"][0]
+        assert row["status"] == "unsupported" and row["actual_x"] is None, ambiguous
+        assert row["tooltip"]["value"] == label, ambiguous
+    read("evaluate", script="override = null; mode = 'reuse'; true")
+    reused = read("chart_hover", selector="canvas", count=2, tooltip_x="b")
+    first, second = reused["samples"]
+    assert first["actual_x"]["value"] == "Day 1", reused
+    assert second["status"] == "unsupported" and "tooltip" not in second, reused
+    read("evaluate", script="mode = 'delayed'; moves = leaves = 0; true")
+    delayed = read("chart_hover", selector="canvas", count=2, tooltip_x="b")
+    assert [s["requested"] for s in delayed["samples"]] == [0, 1], delayed
+    assert all(s["status"] == "unsupported" and "tooltip" not in s for s in delayed["samples"]), delayed
+    late = read("evaluate", script="new Promise(done => requestAnimationFrame(() => "
+                "done([moves, leaves, tip.innerText])))")
+    assert late == [1, 1, "Day 1 8 views"], late
     request("charts", "close_tab", tab=tab)
     print("SVG chart estimates, exact labels, snapped hovers, canvas and pointer state passed", flush=True)
 

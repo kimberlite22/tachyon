@@ -64,7 +64,7 @@ async (a, project, report) => {
     const slope = (end?.n - base?.n) / (last?.pixel - first?.pixel);
     const project = n => first.pixel + (n - base.n)/slope;
     // Refuse conflicting axes, nonlinear scales, or clipped tick lists.
-    const linear = !overflow && Number.isFinite(slope) && slope !== 0 &&
+    const linear = ticks.length >= 3 && !overflow && Number.isFinite(slope) && slope !== 0 &&
       values.every((v,i) => v && v.unit === base.unit &&
         (!i || (ticks[i].pixel > ticks[i-1].pixel && (v.n - values[i-1].n) * slope > 0)) &&
         Math.abs(project(v.n) - ticks[i].pixel) <= 1);
@@ -83,7 +83,13 @@ async (a, project, report) => {
       const pixel = project(value);
       return pixel >= first.pixel && pixel <= last.pixel ? pixel : null;
     }
-    return {ticks, estimate, locate};
+    function matchesTime(label) {
+      const time = parse(label);
+      return time?.unit === 's' && (locate(label) != null ||
+        (base?.unit === 's' && locate(time.n) != null &&
+          ticks.every(t => t.value.split(':').length === label.split(':').length)));
+    }
+    return {ticks, estimate, locate, matchesTime};
   }
 
   return Object.assign(result, await project({a, plot, svg, rect, axis, visible, clean, exact, unsupported}));

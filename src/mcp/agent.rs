@@ -73,6 +73,8 @@ pub enum Op {
     Events(Option<bool>, bool),
     CanvasLibrary(Option<String>),
     CanvasRead(String),
+    /// Recheck live tab ownership on the UI thread before evaluating the hover batch.
+    ChartHover(Value),
     Cdp(String, Value),
 }
 

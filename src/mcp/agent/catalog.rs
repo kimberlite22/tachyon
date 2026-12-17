@@ -120,7 +120,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"string","description":"Document CSS selector for a tooltip that appears on hover. Defaults to [role=tooltip] or .tooltip."})
             }
             "tooltip_x" => {
-                json!({"type":"string","description":"CSS selector inside the tooltip for the actual x label. Otherwise use data-x, time, or a single timestamp in the text."})
+                json!({"type":"string","description":"CSS selector inside the tooltip for the actual x label. Otherwise use data-x or a leading timestamp matching the SVG x axis."})
             }
             "summary" => {
                 json!({"type":"boolean","description":"Group requests by host and outcome. Pending means no response or failure in the retained events. Includes document protocol and verified-format Test stage headers."})

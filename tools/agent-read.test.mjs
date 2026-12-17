@@ -27,13 +27,17 @@ test('chart scales reject conflicting ticks, units, extrapolation and nonlinear 
   assert.equal(time.estimate(25).exact,false);
   assert.equal(time.locate(71),null);
   assert.equal(time.estimate(-1),null);
+  assert.equal(time.matchesTime('0:01:08'),true);
+  assert.equal(time.matchesTime('1:08'),false);
+  assert.equal(time.matchesTime('0:01:11'),false);
   const reversed = await scale(['100%','50%','0%']);
   assert.equal(reversed.estimate(75).value,25);
-  for (const labels of [[],['1'],['1','10','100'],['1','1'],['1','2%'],['Mon','Tue'],['1,200','2,400']]) {
+  for (const labels of [[],['1'],['1','100'],['1','10','100'],['1','1'],['1','2%'],['Mon','Tue'],['1,200','2,400']]) {
     const result = await scale(labels);
     assert.equal(result.estimate(25),null);
     assert.equal(result.locate(1),null);
   }
+  assert.equal((await scale(['1','100'])).locate('100'),50);
   assert.equal((await scale(['Mon','Tue'])).locate('Tue'),50);
   assert.equal((await scale(['Mon','Mon'])).locate('Mon'),null);
   const clipped = await scale(Array.from({length:65},(_,i)=>String(i)));

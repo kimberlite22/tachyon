@@ -1,5 +1,5 @@
 async ({a, plot, svg, rect, axis, visible, exact, unsupported}) => {
-  const scale = a.x_values && svg ? axis('x') : null;
+  let scale = a.x_values && svg ? axis('x') : null;
   const requests = a.x_values ?? a.positions ??
     Array.from({length:a.count}, (_,i) => a.count === 1 ? 0.5 : i/(a.count-1));
   const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
@@ -13,7 +13,7 @@ async ({a, plot, svg, rect, axis, visible, exact, unsupported}) => {
     .filter(inView);
   const text = el => (el.innerText ?? el.textContent ?? '').trim();
   function actual(tip, value) {
-    const labels = Array.from(tip.querySelectorAll(a.tooltip_x || '[data-x],time')).filter(inView);
+    const labels = Array.from(tip.querySelectorAll(a.tooltip_x || '[data-x]')).filter(inView);
     if (!a.tooltip_x && tip.dataset.x?.trim())
       return tip.dataset.x.length <= 160 ? exact(tip.dataset.x.trim(),'tooltip.data-x') : null;
     if (labels.length === 1) {
@@ -21,9 +21,12 @@ async ({a, plot, svg, rect, axis, visible, exact, unsupported}) => {
       const x = (!a.tooltip_x && label.dataset.x) || text(label);
       if (x && x.length <= 160) return exact(x,'tooltip');
     }
-    if (a.tooltip_x || labels.length) return null;
+    // A duration in the tooltip body can be the measured value, not the x label.
+    if (a.tooltip_x || labels.length || !svg || value.length > 1024) return null;
     const times = value.match(/(?<![\d:])\b\d+:[0-5]\d(?::[0-5]\d)?(?:\.\d+)?\b(?!:\d)/g);
-    return times?.length === 1 ? exact(times[0],'tooltip') : null;
+    if (times?.length !== 1 || times[0].length > 160 || !value.startsWith(times[0])) return null;
+    scale ??= axis('x');
+    return scale.matchesTime(times[0]) ? exact(times[0],'tooltip') : null;
   }
 
   // DOM events leave Chromium's actual cursor, :hover chain and capture
@@ -35,7 +38,11 @@ async ({a, plot, svg, rect, axis, visible, exact, unsupported}) => {
       left === scrollX && top === scrollY && rect.x === r.x && rect.y === r.y &&
       rect.width === r.width && rect.height === r.height;
   }
+  // The page supplies no request ID. Once a dispatch goes unanswered, a
+  // late tooltip would be indistinguishable from the next sample's reply.
+  let pending = false, previous;
   async function sample(requested) {
+    if (pending) return unsupported('An earlier hover did not yield a clear reading');
     const target = a.x_values ? scale?.locate(requested) : rect.x + rect.width * requested;
     if (target == null || target < rect.left || target > rect.right)
       return unsupported('No matching x tick or linear scale in this plot');
@@ -55,7 +62,13 @@ async ({a, plot, svg, rect, axis, visible, exact, unsupported}) => {
       node.dispatchEvent(new PointerEvent('pointer' + type,options));
       node.dispatchEvent(new MouseEvent('mouse' + type,options));
     };
+    // A reused tooltip can unhide the previous label while waiting for new
+    // data. Observe only its contents during this hover, not visibility.
+    let updated = false;
+    const changes = previous && new MutationObserver(() => { updated = true; });
+    changes?.observe(previous, {subtree:true, childList:true, characterData:true, attributeFilter:['data-x']});
     try {
+      pending = true;
       send(hit,'over');
       for (let i = chain.length-1; i >= 0; i--) send(chain[i],'enter',false);
       send(hit,'move');
@@ -63,14 +76,20 @@ async ({a, plot, svg, rect, axis, visible, exact, unsupported}) => {
       await frame();
       await frame();
       const shown = tips();
-      if (!unchanged() || shown.length !== 1 || !text(shown[0]))
+      if (!unchanged() || shown.length !== 1)
         return unsupported('No unique visible tooltip on a stationary plot');
-      const value = text(shown[0]);
-      const actual_x = actual(shown[0],value);
+      if (shown[0] === previous && !updated)
+        return unsupported('Tooltip still contains the previous sample');
+      previous = shown[0];
+      const value = text(previous);
+      if (!value) return unsupported('Empty tooltip');
+      const actual_x = actual(previous,value);
+      pending = !actual_x;
       const row = {pixel:{x,y}, actual_x, tooltip:exact(value.slice(0,1024),'tooltip')};
       if (value.length > 1024) row.truncated = true;
       return actual_x ? {...row, status:'ok'} : {...row, ...unsupported('Missing x label. Supply tooltip_x.')};
     } finally {
+      changes?.disconnect();
       send(hit,'out');
       for (const node of chain) send(node,'leave',false);
       await frame();

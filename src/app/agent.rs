@@ -66,6 +66,13 @@ impl Activity {
         self.mine(who) && self.review.is_none() && !self.canvas && !self.important && !self.busy()
     }
 
+    fn chart_hover(&self, who: &Identity, params: Value) -> Result<Op, String> {
+        if !self.mine(who) || self.important {
+            return Err("Chart hover stopped because the tab changed owners or Tim used it".into());
+        }
+        Ok(Op::Cdp("Runtime.evaluate".into(), params))
+    }
+
     fn set_review(&mut self, who: &Identity, keep: bool) -> Result<(), String> {
         if !self.mine(who) {
             return Err("Only the session that opened this tab can change its review hold".into());
@@ -437,6 +444,11 @@ impl App {
         if generation.is_some_and(|g| g != t.work.generation) {
             return Err("Stopped by Tim. Observe the tab again before continuing.".into());
         }
+        // A separate status request would leave a takeover window before dispatch.
+        let op = match op {
+            Op::ChartHover(params) => t.work.chart_hover(&who, params)?,
+            op => op,
+        };
         match op {
             Op::Begin(action) => {
                 if action == "canvas" && !(t.work.canvas && t.work.mine(&who)) {
@@ -551,6 +563,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_hover_checks_the_current_owner_and_takeover_at_dispatch() {
+        let who = Identity::new("one", "Codex", "Research");
+        let mut work = Activity {
+            owner: Some(who.clone()),
+            ..Default::default()
+        };
+        work.begin(who.clone(), "chart_hover".into());
+        assert!(
+            matches!(work.chart_hover(&who, Value::Null), Ok(Op::Cdp(method, _)) if method == "Runtime.evaluate")
+        );
+        work.important = true;
+        assert!(work.chart_hover(&who, Value::Null).is_err());
+        work.important = false;
+        work.owner = Some(Identity::new("two", "Codex", "Research"));
+        assert!(work.chart_hover(&who, Value::Null).is_err());
+        assert!(work.end());
+        assert!(!work.busy());
+    }
 
     #[test]
     fn inspections_do_not_extend_idle_time_or_cancel_overlapping_work() {

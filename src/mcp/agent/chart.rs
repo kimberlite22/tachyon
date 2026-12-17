@@ -1,4 +1,4 @@
-use super::{json, Job, ResultValue, Value};
+use super::{json, Job, Op, ResultValue, Value};
 
 impl Job<'_> {
     pub(super) fn chart(&self, name: &str, args: &Value) -> ResultValue {
@@ -6,7 +6,8 @@ impl Job<'_> {
             self.wait_for_view(args, None)
                 .map_err(|_| "Requested chart content did not settle")?;
         }
-        let project = if name == "chart_hover" {
+        let hover = name == "chart_hover";
+        let project = if hover {
             include_str!("chart-hover.js")
         } else {
             include_str!("chart-points.js")
@@ -18,13 +19,15 @@ impl Job<'_> {
         };
         let expression = format!("({})({args},{project},{report})", include_str!("chart.js"));
         // Never grant transient activation to the site's hover handlers.
-        Self::eval_result(self.cdp(
-            "Runtime.evaluate",
-            json!({
-                "expression":expression, "returnByValue":true, "awaitPromise":true,
-                "userGesture":false, "timeout":10000
-            }),
-        )?)
+        let params = json!({
+            "expression":expression, "returnByValue":true, "awaitPromise":true,
+            "userGesture":false, "timeout":10000
+        });
+        Self::eval_result(if hover {
+            self.send(Op::ChartHover(params))?
+        } else {
+            self.cdp("Runtime.evaluate", params)?
+        })
     }
 }
 
@@ -129,8 +132,7 @@ mod tests {
                 let Call::Agent(cmd) = call else { panic!() };
                 match cmd.op {
                     Op::Begin(_) | Op::End => Ok(json!({"mine":mine,"important":important})),
-                    Op::Cdp(method, params) if mine && !important => {
-                        assert_eq!(method, "Runtime.evaluate");
+                    Op::ChartHover(params) if mine && !important => {
                         assert_eq!(params["userGesture"], false);
                         let script = params["expression"].as_str().unwrap();
                         assert!(script.contains("actual_x"));
@@ -147,6 +149,35 @@ mod tests {
                 assert_eq!(reply["structuredContent"]["result"]["samples"], json!([]));
             }
         }
+    }
+
+    #[test]
+    fn takeover_during_readiness_rejects_the_hover_and_ends_the_job() {
+        let dispatch: Dispatcher = Arc::new(move |call| {
+            let Call::Agent(cmd) = call else { panic!() };
+            match cmd.op {
+                Op::Begin(_) => Ok(json!({"mine":true, "important":false})),
+                Op::Status => Ok(json!({"loaded":true})),
+                Op::Cdp(_, params) => {
+                    assert!(!params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("dispatchEvent"));
+                    Ok(json!({"result":{"value":{"matched":true}}}))
+                }
+                Op::ChartHover(_) => Err("Tim used the tab".into()),
+                Op::End => Ok(json!({"important":true})),
+                _ => panic!(),
+            }
+        });
+        let args =
+            json!({"tab":1,"session":"a","selector":"svg","count":1,"ready":{"text":"Views"}});
+        let reply = call("chart_hover", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(reply["isError"], true);
+        let info: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info["important"], true);
+        assert_eq!(info["tool_errors"], json!(["Tim used the tab"]));
     }
 
     #[test]
