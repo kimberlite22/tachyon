@@ -52,13 +52,7 @@ fn catalog_matches_dispatch_and_validates_every_step_before_input() {
             assert!(tool["inputSchema"]["properties"][key.as_str().unwrap()].is_object());
         }
     }
-    let dispatch: Dispatcher = Arc::new(|c| match c {
-        Call::Agent(Command {
-            op: Op::Begin(_) | Op::End,
-            ..
-        }) => Ok(json!({"generation":0})),
-        _ => panic!("invalid batch touched the page"),
-    });
+    let dispatch: Dispatcher = Arc::new(|_| panic!("invalid batch touched the page"));
     let args = json!({"session":"a","tab":9,"actions":[{"action":"click","selector":"button"},{"action":"go"}]});
     let r = call("perform", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(r["isError"], true);
@@ -470,7 +464,7 @@ fn batch_uses_one_tab_stops_on_failure_and_reports_human_activity() {
     let seen = seen.lock().unwrap();
     assert!(matches!(
         seen.as_slice(),
-        [Op::Begin(_), Op::Mute(true), Op::Cdp(..), Op::End]
+        [Op::BeginBatch(first), Op::Mute(true), Op::Cdp(..), Op::End] if first == "mute"
     ));
 }
 

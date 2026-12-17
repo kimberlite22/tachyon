@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1439,6 +1439,75 @@ wrap_find_handler! {
     }
 }
 
+// Endpoint snapshots alone miss a frame that joined and left between them.
+// Only track the renderers in a live CPU request. Overlapping requests have
+// independent intervals. No frame IDs, URLs or history are kept at rest.
+type WatchedClients = Arc<HashMap<u32, AtomicBool>>;
+static WATCHES: Mutex<Vec<WatchedClients>> = Mutex::new(Vec::new());
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
+pub struct FrameWatch(WatchedClients);
+
+impl FrameWatch {
+    pub fn start(clients: impl Iterator<Item = u32>) -> Self {
+        let clients = Arc::new(clients.map(|id| (id, AtomicBool::new(false))).collect());
+        let mut watches = WATCHES.lock().unwrap();
+        watches.push(Arc::clone(&clients));
+        WATCHING.store(true, Ordering::Release);
+        Self(clients)
+    }
+
+    pub fn unchanged(&self, client: u32) -> bool {
+        self.0
+            .get(&client)
+            .is_some_and(|changed| !changed.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for FrameWatch {
+    fn drop(&mut self) {
+        let mut watches = WATCHES.lock().unwrap();
+        watches.retain(|w| !Arc::ptr_eq(w, &self.0));
+        WATCHING.store(!watches.is_empty(), Ordering::Release);
+    }
+}
+
+fn frame_changed(frame: Option<&mut Frame>) {
+    if !WATCHING.load(Ordering::Acquire) {
+        return;
+    }
+    let client = frame.and_then(|f| frame_client(&CefString::from(&f.identifier()).to_string()));
+    for watch in WATCHES.lock().unwrap().iter() {
+        if let Some(id) = client {
+            if let Some(changed) = watch.get(&id) {
+                changed.store(true, Ordering::Release);
+            }
+        } else {
+            for changed in watch.values() {
+                changed.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+wrap_frame_handler! {
+    struct TachyonFrameHandler;
+    impl FrameHandler {
+        fn on_frame_created(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
+            frame_changed(frame);
+        }
+        fn on_frame_attached(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _reattached: i32) {
+            frame_changed(frame);
+        }
+        fn on_frame_detached(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
+            frame_changed(frame);
+        }
+        fn on_frame_destroyed(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
+            frame_changed(frame);
+        }
+    }
+}
+
 /// One field per CEF handler, and the macro's constructor takes them all: past clippy's limit of
 /// seven arguments, which the macro gives no place to allow except around it.
 #[allow(clippy::too_many_arguments)]
@@ -1458,6 +1527,9 @@ mod client {
         }
 
         impl Client {
+            fn frame_handler(&self) -> Option<FrameHandler> {
+                Some(TachyonFrameHandler::new())
+            }
             fn life_span_handler(&self) -> Option<LifeSpanHandler> {
                 Some(self.life_span.clone())
             }

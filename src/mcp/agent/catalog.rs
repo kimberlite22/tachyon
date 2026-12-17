@@ -109,7 +109,7 @@ fn describe(tool: &Tool) -> Value {
         }
         properties[key] = match key {
             "cpu_seconds" => {
-                json!({"type":"integer","minimum":2,"maximum":10,"description":"Include details and sample main renderer CPU for untouched agent-owned tabs as a percentage of the whole machine for 2 to 10 seconds. Shared tabs show the same process total."})
+                json!({"type":"integer","minimum":2,"maximum":10,"description":"Include details and sample main renderer CPU as a percentage of the whole machine for 2 to 10 seconds. Only stable groups of listed, untouched agent tabs show process totals. A hidden participant withholds PID, CPU and count."})
             }
             "plot" => {
                 json!({"type":"string","description":"CSS selector for one plot inside the selected panel, e.g. svg, an SVG group or canvas. Defaults to its single chart. Hover positions use this element's bounds."})

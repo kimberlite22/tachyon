@@ -270,7 +270,7 @@ struct RendererTabs {
 
 #[derive(Default)]
 struct RendererSharing {
-    listed: usize,
+    listed: std::collections::BTreeMap<TabId, String>,
     unlisted: bool,
 }
 
@@ -289,8 +289,8 @@ impl RendererTabs {
         // non-reportable tab retain only the fact that a process is shared.
         for client in clients {
             let sharing = self.sharing.entry(client).or_default();
-            if report {
-                sharing.listed += 1;
+            if let Some(owner) = tab.work.owner.as_ref().filter(|_| report) {
+                sharing.listed.insert(tab.id, owner.session.clone());
             } else {
                 sharing.unlisted = true;
             }
@@ -302,16 +302,18 @@ impl RendererTabs {
             return;
         }
         row["last_resume"] = json!(tab.last_resume);
-        // Only these rows opt in to MCP's process lookup, even when unloaded.
         let client = self.main.get(&tab.id);
-        row["renderer_client"] = json!(client);
         if let Some(client) = client {
             let sharing = &self.sharing[client];
-            row["renderer_shared"] = json!(sharing.unlisted || sharing.listed > 1);
-            if !sharing.unlisted {
-                row["renderer_shared_with_tabs"] = json!(sharing.listed - 1);
+            if sharing.unlisted {
+                // Never pass a process lookup key for a mixed renderer.
+                row["shared_with_hidden"] = json!(true);
+                return;
             }
+            row["renderer_shared"] = json!(sharing.listed.len() > 1);
+            row["renderer_shared_with_tabs"] = json!(sharing.listed.len() - 1);
         }
+        row["renderer_client"] = json!(client);
     }
 }
 
@@ -464,7 +466,19 @@ impl App {
                         tabs.push(v);
                     }
                 }
-                return Ok(Some(json!({"session":who.session, "tabs":tabs})));
+                let mut listing = json!({"session":who.session, "tabs":tabs});
+                if details {
+                    // Private to the request thread. Include subframe participants once
+                    // per process, even if they have a different main renderer.
+                    let participants: HashMap<_, _> = renderers
+                        .sharing
+                        .into_iter()
+                        .filter(|(_, s)| !s.unlisted)
+                        .map(|(client, s)| (client, s.listed))
+                        .collect();
+                    listing["renderer_participants"] = json!(participants);
+                }
+                return Ok(Some(listing));
             }
             Op::Review(keep) => {
                 let t = self
@@ -602,7 +616,7 @@ impl App {
             && self.tabs[idx].work.mine(&who)
             && matches!(
                 &op,
-                Op::CanvasRead(_) | Op::CanvasShot | Op::Begin(_) | Op::End
+                Op::CanvasRead(_) | Op::CanvasShot | Op::Begin(_) | Op::BeginBatch(_) | Op::End
             ) {
             let mut geometry = self.canvas_window();
             geometry["active"] = json!(self.active == idx);
@@ -621,9 +635,10 @@ impl App {
             Op::ChildNavigate(params) => Op::Cdp("Page.navigate".into(), params),
             op => op,
         };
+        let batch = matches!(op, Op::BeginBatch(_));
         match op {
             Op::CheckScroll | Op::BatchRead | Op::PageIssue(..) => return Ok(Some(Value::Null)),
-            Op::Begin(action) => {
+            Op::Begin(action) | Op::BeginBatch(action) => {
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
@@ -633,7 +648,8 @@ impl App {
                     "mute" => ResumeCause::Media,
                     _ => ResumeCause::Agent,
                 };
-                t.work.begin(who.clone(), action);
+                t.work
+                    .begin(who.clone(), if batch { "perform".into() } else { action });
                 if !t.agent || t.work.page_work != PageWork::Inspect {
                     t.resume(cause);
                 }
@@ -837,8 +853,6 @@ mod tests {
             renderers.record(other, listed, (Some(8), vec![7, 8]));
             let mut row = json!({});
             renderers.details(&own, &mut row);
-            assert_eq!(row["renderer_client"], 7);
-            assert_eq!(row["renderer_shared"], true);
             let mut peer = json!({});
             if listed {
                 renderers.details(other, &mut peer);
@@ -847,7 +861,7 @@ mod tests {
         };
         let hidden = |other: &Tab, listed| {
             let (row, peer) = rows(other, listed);
-            assert!(row.get("renderer_shared_with_tabs").is_none());
+            assert_eq!(row, json!({"shared_with_hidden":true, "last_resume":null}));
             assert_eq!(peer, json!({}));
         };
         hidden(&other, true);
@@ -858,6 +872,8 @@ mod tests {
         other.work.owner = Some(Identity::new("two", "Agent", ""));
         hidden(&other, false);
         let (row, peer) = rows(&other, true);
+        assert_eq!(row["renderer_client"], 7);
+        assert_eq!(row["renderer_shared"], true);
         assert_eq!(row["renderer_shared_with_tabs"], 1);
         assert_eq!(peer["renderer_client"], 8);
         assert_eq!(peer["renderer_shared"], false);
