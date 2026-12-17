@@ -1622,7 +1622,7 @@ def check_page_captures(root):
                      for i in range(2))
     cards += '<div class="card"><img src="missing.png" alt="Gone"></div><div class="card">No picture</div>'
     (site / "shorts.html").write_text(f"""<!doctype html><title>Shorts</title>
-        <style>body{{margin:0}} .card{{height:220px;margin-top:4000px}} img{{width:160px;height:90px}}</style>
+        <style>body{{margin:0}} .card{{height:220px;margin-top:6000px}} img{{width:160px;height:90px}}</style>
         {cards}<script>
         const seen = new IntersectionObserver(entries => {{
           for (const e of entries) if (e.isIntersecting) {{ e.target.src = e.target.dataset.src; seen.unobserve(e.target); }}
@@ -1647,12 +1647,17 @@ def check_page_captures(root):
             # The suggestion list sits over the draft. It shows without hide_popups only.
             with_list = picture(ok("capture", tab=tab, selector="#copy", hide="#consent"))[2]
             assert sum(near(p, yellow) for p in with_list) > 1000
+            # An agent typing the draft leaves the field focused.
+            ok("evaluate", tab=tab, script="document.querySelector('#copy').focus(); true")
+            state = ("[document.activeElement.localName, document.querySelector('#copy').value, "
+                     "...['#consent', '#tags'].map(s => document.querySelector(s).getAttribute('style'))]")
+            before = js(tab, state)
+            assert before[1:] == ["Guide copy #ta", None, None], before
             clean = ok("capture", tab=tab, selector="#copy", hide="#consent", hide_popups=True)
             assert not any(near(p, yellow) for p in picture(clean)[2])
             assert {h["role"] for h in note(clean)["hidden"]} == {"dialog", "listbox"}, clean
-            state = ("[document.activeElement.id, document.querySelector('#copy').value, "
-                     "...['#consent', '#tags'].map(s => document.querySelector(s).getAttribute('style'))]")
-            assert js(tab, state) == ["copy", "Guide copy #ta", None, None]
+            after = js(tab, state)
+            assert after == before, (before, after)
             # Another session's capture may not hide anything in this tab.
             assert "untouched tab" in refused("capture", session="other", tab=tab, hide_popups=True)
             print("Captures named the cookie layer and hid popups for one frame without changing focus or text",
