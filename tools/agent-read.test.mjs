@@ -98,6 +98,39 @@ test('keyboard comparison restores on focus loss and standalone copies do not se
   }
 });
 
+test('choices are picked by ID first, then by exact label, and never post feedback',async ()=>{
+  const posted = [];
+  let receive;
+  const radio = (label,id,checked=false,disabled=false) => {
+    const node = {localName:'input',type:'radio',name:'branch',value:label,checked,disabled,dataset:{},
+      labels:[{textContent:' '+label+' ',dataset:id ? {canvasId:id} : {}}],
+      matches:s=>s.includes('input[type=radio]'),closest:()=>null,getAttribute:()=>null,
+      click(){ for (const n of radios) n.checked = n===node; node.clicks = (node.clicks ?? 0)+1; }};
+    return node;
+  };
+  const radios = [radio('Branch 1','b1',true),radio('Branch 2','b2'),radio('Same'),radio('Same'),
+    radio('Locked',null,false,true),radio('b2','other')];
+  class Channel { port1 = {postMessage:event=>posted.push(event),set onmessage(fn) { receive = fn; }}; }
+  const content = runInNewContext('('+source('canvas-content.js')+')',{
+    MessageChannel:Channel,addEventListener(){},
+    document:{hidden:false,querySelectorAll:s=>s==='*' ? [] : radios}
+  });
+  content({},true,null);
+  const ask = async choose => {
+    posted.length = 0;
+    await receive({data:{id:1,choose}});
+    return JSON.parse(JSON.stringify(posted.at(-1)));
+  };
+  assert.deepEqual((await ask('branch 2')).result,{id:'b2',label:'Branch 2',selected:true});
+  assert.equal(radios[1].checked && !radios[0].checked,true);
+  assert.equal((await ask('b2')).result.label,'Branch 2','an ID wins over a label');
+  assert.equal(radios[1].clicks,1,'a selected choice is not clicked again');
+  assert.match((await ask('Same')).error,/2 choices match/);
+  assert.match((await ask('Locked')).error,/disabled/);
+  assert.match((await ask('Branch 9')).error,/No radio/);
+  assert.equal(posted.some(p=>'name' in p),false);
+});
+
 function playerFixture() {
   const draws = [], labels = [], steps = [];
   let handler;

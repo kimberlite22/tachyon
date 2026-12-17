@@ -513,6 +513,25 @@ def check_canvas(call, state, wait_for, pid):
     assert start["health"]["layout"]["surfaces"] == 2, start
     assert [c["selected"] for c in start["health"]["controls"]] == [True, False], start
     assert canvas(tab=tab, activate=False)["revision"] == 1
+    assert start["patch_budget"] == {"bytes": 524286, "targets": 128}, start
+    # A phone-size preview reads the current frame and names the letters
+    # outside the margin, without moving or recording anything.
+    shot = call("canvas", session="display", tab=tab, all_blocks=True,
+                preview={"width": 168, "target": "Coral", "pixel_ratio": 2,
+                         "badge": {"width": 34, "height": 18}, "safe_area": [0, 0, 0, 16]})
+    preview = json.loads(shot[0]["text"])["preview"]
+    image = base64.b64decode(shot[1]["data"])
+    assert shot[1]["mimeType"] == "image/png" and int.from_bytes(image[16:20], "big") == 336, preview
+    assert preview["image"] == [336, 189] and "drawn_over" not in preview, preview
+    outside = {item.get("text"): item.get("chars", "") for item in preview["covered"]["safe_area"]}
+    assert "M" in outside.get("MAKE IT", "") and "R" in outside.get("RAIN", ""), preview
+    board = call("canvas", session="display", tab=tab, all_blocks=True, preview={"width": 390, "phone": True})
+    assert int.from_bytes(base64.b64decode(board[1]["data"])[16:20], "big") == 410
+    after = canvas(tab=tab)
+    assert after["cursor"] == 0 and after["viewport"] == start["viewport"], after
+    assert after["health"]["layout"] == start["health"]["layout"], after
+    if sys.platform == "win32":
+        (previews / "canvas-phone-preview.png").write_bytes(image)
     assert not canvas(recent=True)["recent"]
     assert js("document.querySelector('iframe').contentDocument === null") == "true"
     box = start["health"]["controls"][1]["bounds"]
@@ -576,6 +595,37 @@ def check_canvas(call, state, wait_for, pid):
     assert canvas(restore=item["id"])["tab"] == tab
     click("#keep")
     wait_for("forget saved review",lambda: not canvas(recent=True)["recent"],5)
+    # Choices are listed by their linked label and picked by name or ID. An
+    # agent's choice runs the page's handlers and is never Tim's feedback.
+    branches = canvas(tab=tab, html="<fieldset>" + "".join(
+        f'<label data-canvas-id="b{i}"><input type="radio" name="branch" value="{i}"'
+        f'{" checked" if i == 1 else ""}> Branch {i}</label>' for i in range(1, 9)) +
+        """</fieldset><span data-canvas-state="branch" id="shown">1</span>
+        <script>addEventListener('change',e=>{document.getElementById('shown').textContent=e.target.value})</script>""")
+    options = branches["health"]["choices"]
+    assert [c["label"] for c in options] == [f"Branch {i}" for i in range(1, 9)], branches
+    assert options[0]["selected"] and options[2]["id"] == "b3" and options[2]["group"] == "branch", options
+    chose = canvas(tab=tab, choose="branch 3")
+    assert chose["chosen"]["selected"] and chose["health"]["state"]["branch"] == "3", chose
+    assert chose["cursor"] == branches["cursor"] and not chose["events"], chose
+    assert canvas(tab=tab, choose="b5")["health"]["choices"][4]["selected"]
+    listed = call("snapshot", session="display", tab=tab, all_blocks=True)
+    assert "Branch 5" in listed[-1]["text"], listed
+    def refused(reason, **args):
+        try:
+            canvas(tab=tab, **args)
+        except RuntimeError as err:
+            assert reason in str(err), err
+        else:
+            raise AssertionError("Canvas accepted " + str(args))
+
+    click("#pause")
+    refused("paused", choose="Branch 2")
+    click("#pause")
+    refused("No radio", choose="Branch 9")
+    budget = canvas(tab=tab, patch={"shown": "9"})["patch_budget"]
+    assert budget == {"bytes": 524288 - len('{"shown":"9"}'), "targets": 127}, budget
+    refused("Patches would total", patch={"shown": "x" * 524288})
     # A late failure must change status even when a page never sends a click.
     late = canvas(tab=tab, html="""<button data-send="draft" aria-pressed="true">A</button>
         <input type="password" data-send="secret" value="not-for-agents">

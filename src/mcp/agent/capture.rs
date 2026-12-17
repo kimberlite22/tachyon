@@ -57,7 +57,7 @@ fn bounds(
 }
 
 // Keep only the selected rows. No full-size uncompressed copy besides the decoder.
-fn crop(bytes: &[u8], view: &Value, clip: &Value) -> Result<Vec<u8>, String> {
+pub(super) fn crop(bytes: &[u8], view: &Value, clip: &Value) -> Result<Vec<u8>, String> {
     let mut reader = png::Decoder::new(bytes)
         .read_info()
         .map_err(|e| e.to_string())?;
