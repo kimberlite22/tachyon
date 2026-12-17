@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading.Tasks;
 using System.Text.Json;
@@ -98,10 +100,84 @@ static class Checks
         finally { directory.Delete(true); }
     }
 
+    static string[] Imports(Type type) => type
+        .GetMethods(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly)
+        .Where(m => m.Attributes.HasFlag(MethodAttributes.PinvokeImpl))
+        .Select(m => m.GetCustomAttribute<DllImportAttribute>()?.EntryPoint ?? "?").ToArray();
+
+    // Status may only read the Windows session list. Nothing in Desk links an API that
+    // connects, disconnects, signs out or starts a session; the worker's own idle sign-out
+    // stays the one sign-out call, inside the paired session.
+    static void CheckSessions()
+    {
+        var reads = Imports(typeof(SessionList));
+        Require(reads.Length == SessionList.Queries.Length && reads.All(name => SessionList.Queries.Contains(name)));
+        Require(Imports(typeof(ShutdownLog)).Length == 0 && Imports(typeof(Pool)).Length == 0);
+        string[] forbidden = ["WTSDisconnectSession", "WTSLogoffSession", "WTSConnectSessionW", "WTSConnectSessionA",
+            "WTSShutdownSystem", "WTSStartRemoteControlSessionW", "WTSStopRemoteControlSession", "InitiateSystemShutdownExW"];
+        var linked = typeof(Checks).Assembly.GetTypes().SelectMany(t => Imports(t).Select(name => (t, name))).ToArray();
+        Require(linked.Length > 0 && !linked.Any(i => forbidden.Contains(i.name)));
+        Require(linked.Where(i => i.name == "ExitWindowsEx").All(i => i.t == typeof(Desktop)));
+
+        // A real, read-only listing marshals on this machine.
+        Require(SessionList.Read().All(s => s.Id > 0 && s.State != "listen"));
+
+        string sid = WindowsIdentity.GetCurrent().User!.Value;
+        var desk = new Pair(sid, sid, Guid.NewGuid().ToString("N"), 1, "Desk1");
+        SessionList.Entry[] none = [];
+        // Session numbers far above this runner's console session.
+        SessionList.Entry[] sessions = [new(91, "active", "", sid), new(93, "disconnected", "DESK1", sid),
+            new(94, "active", "Desk2", sid), new(95, "active", "Desk1", "S-1-5-21-0-0-0-500")];
+        var offline = Pool.Absent(desk, none, 91, null);
+        Require(offline["mode"]!.ToString() == "offline" && !offline["sessionAlive"]!.GetValue<bool>());
+        var left = Pool.Absent(desk, sessions, 91, null);
+        Require(left["mode"]!.ToString() == "worker_gone" && left["sessionAlive"]!.GetValue<bool>() &&
+            left["session"]!.GetValue<int>() == 93 && left["sessionState"]!.ToString() == "disconnected");
+        Require(Pool.Absent(desk, sessions, 93, null)["mode"]!.ToString() == "offline");
+        var stuck = Pool.Absent(desk, sessions, 91, "No answer");
+        Require(stuck["mode"]!.ToString() == "unavailable" && stuck["workerError"]!.ToString() == "No answer" &&
+            stuck["session"]!.GetValue<int>() == 93);
+        Require(SessionList.Unpaired([desk], sessions, 91).Select(s => s.Id).SequenceEqual([94]));
+        var helper = new Pair("S-1-5-21-0-0-0-1001", sid, Guid.NewGuid().ToString("N"), 2);
+        Require(SessionList.Paired(helper, sessions, 91).Select(s => s.Id).SequenceEqual([93, 94]));
+
+        // The real status path: no worker pipe exists, so status reads and reports only.
+        int asked = 0;
+        var probe = Pool.Describe(desk, "caller", () => { asked++; return sessions; });
+        Require(asked == 1 && probe["mode"]!.ToString() == "worker_gone" && probe["session"]!.GetValue<int>() == 93);
+        Require(Pool.Describe(desk, "caller", () => none)["mode"]!.ToString() == "offline");
+
+        // Never start a second connection for a desktop whose session is still signed in.
+        var spare = desk with { slot = 2, client = "Desk9" };
+        Require(Pool.WithoutLeftovers([desk, spare], sessions, 91).Single() == spare);
+        Require(Pool.WithoutLeftovers([desk], none, 91).Single() == desk);
+        Refuses(() => Pool.WithoutLeftovers([desk], sessions, 91));
+
+        var folder = Directory.CreateTempSubdirectory("desk-shutdown-");
+        try
+        {
+            Require(ShutdownLog.Read(1, folder.FullName) == null);
+            ShutdownLog.Write(1, 7, "worker_exited", false, "active", folder.FullName);
+            var last = ShutdownLog.Read(1, folder.FullName)!;
+            Require(last["session"]!.GetValue<int>() == 7 && !last["sessionEnded"]!.GetValue<bool>() &&
+                last["sessionState"]!.ToString() == "active" && last["stage"]!.ToString() == "worker_exited");
+            ShutdownLog.Write(1, 7, "connection_ended", true, null, folder.FullName);
+            last = ShutdownLog.Read(1, folder.FullName)!;
+            Require(last["sessionEnded"]!.GetValue<bool>() && last["sessionState"] == null && ShutdownLog.Read(2, folder.FullName) == null);
+        }
+        finally { folder.Delete(true); }
+    }
+
     internal static int Run()
     {
         CheckFrames();
         CheckPipe();
+        CheckSessions();
+        Require(Desktop.OpensApp("tool.exe", 40, 40, "anything", false));
+        Require(Desktop.OpensApp(@"C:\Windows\System32\notepad.exe", 40, 41, "Notepad", true));
+        Require(!Desktop.OpensApp("notepad.exe", 40, 41, "Notepad", false));
+        Require(!Desktop.OpensApp("notepad.exe", 40, 41, "explorer", true));
+        Require(Mcp.Tools["open"].fields == "app ms?" && Mcp.Tools["status"].help.Contains("worker_gone"));
         LocalLink.RequireNoRoblox(new[] { "explorer", "RobloxCrashHandler", "RobloxStudioBeta" }.Any(LocalLink.IsRoblox));
         foreach (var game in new[] { "RobloxPlayerBeta", "robloxplayerlauncher", "ROBLOXPLAYER", "Windows10Universal" })
             Refuses(() => LocalLink.RequireNoRoblox(new[] { "explorer", game }.Any(LocalLink.IsRoblox)));

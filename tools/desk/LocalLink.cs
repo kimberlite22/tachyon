@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
@@ -8,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
@@ -72,6 +74,7 @@ static class LocalLink
     internal static async Task<int> Run(Pair p)
     {
         bool ready = false;
+        int session = 0;
         try
         {
             Desktop.RequireOperator(p);
@@ -102,21 +105,36 @@ static class LocalLink
             await writer.WriteLineAsync(JsonSerializer.Serialize(SignIn.ForLocalSession(p)));
             if (await Line(child, 31) != "connected") throw new IOException("Could not connect the desktop.");
             var timer = Stopwatch.StartNew();
+            JsonObject status;
+            int worker;
             while (true)
             {
-                try { Program.Call(p, new { tool = "status" }, 300); break; }
+                try { status = Program.Call(p, new { tool = "status" }, 300, out worker); break; }
                 catch (TimeoutException)
                 {
                     if (child.HasExited || timer.Elapsed.TotalSeconds > 15)
                         throw new IOException("The paired Windows session did not start its worker.");
                 }
             }
+            session = status["session"]?.GetValue<int>() ?? 0;
             ready = true;
             Console.WriteLine("ready");
             using var stop = new CancellationTokenSource();
             var end = child.WaitForExitAsync();
             var audio = ServeAudio(p, child, stop.Token);
-            var done = await Task.WhenAny(end, audio);
+            var exited = WorkerExited(worker, session, stop.Token);
+            var done = await Task.WhenAny(end, audio, exited);
+            if (done == exited)
+            {
+                // A normal sign-out ends the connection soon after the worker. Explorer can
+                // keep the logon alive instead: report that while the connection stays.
+                if (await exited)
+                {
+                    var next = await Task.WhenAny(end, audio, Task.Delay(10000));
+                    if (next != end && next != audio) await Report(p, session, "worker_exited", 0);
+                }
+                done = await Task.WhenAny(end, audio);
+            }
             stop.Cancel();
             await done;
             return 0;
@@ -126,6 +144,41 @@ static class LocalLink
             if (!ready) Console.WriteLine(e.Message);
             return 1;
         }
+        finally
+        {
+            if (ready && session > 0) await Report(p, session, "connection_ended", 5000);
+        }
+    }
+
+    // Wait on the worker's process handle: no polling while the desktop runs.
+    static async Task<bool> WorkerExited(int pid, int session, CancellationToken cancel)
+    {
+        if (pid <= 0 || session <= 0) return false;
+        try
+        {
+            using var worker = Process.GetProcessById(pid);
+            if (worker.SessionId != session) return false;
+            await worker.WaitForExitAsync(cancel);
+            return true;
+        }
+        catch (ArgumentException) { return true; } // Already gone.
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception or OperationCanceledException) { return false; }
+    }
+
+    // Whether the paired session really ended, from the read-only session list. A sign-out
+    // takes a moment to leave the list, so a final report waits up to a few seconds.
+    static async Task Report(Pair p, int session, string stage, int waitMs)
+    {
+        try
+        {
+            var deadline = Environment.TickCount64 + waitMs;
+            SessionList.Entry? left;
+            while ((left = SessionList.Read().FirstOrDefault(s => s.Id == session && s.Sid == p.workerSid)) != null &&
+                   Environment.TickCount64 < deadline)
+                await Task.Delay(250);
+            ShutdownLog.Write(p.slot, session, stage, left == null, left?.State);
+        }
+        catch (Win32Exception) { ShutdownLog.Write(p.slot, session, stage, null, null); }
     }
 
     static async Task ServeAudio(Pair pair, Process child, CancellationToken cancel)

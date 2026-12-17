@@ -14,6 +14,7 @@ sealed partial class Desktop
 {
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerSessionId(SafePipeHandle pipe, out uint session);
+    [DllImport("kernel32.dll")] static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
     [DllImport("kernel32.dll")] static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
     [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
     [DllImport("kernel32.dll")] static extern bool FreeConsole();
@@ -44,6 +45,9 @@ sealed partial class Desktop
             !ValidSession(p, (int)id, WTSGetActiveConsoleSessionId(), ActiveRdp((int)id), CurrentClient((int)id)))
             throw new UnauthorizedAccessException("This pipe is not connected to the expected remote session.");
     }
+
+    internal static int ServerProcess(NamedPipeClientStream connection) =>
+        GetNamedPipeServerProcessId(connection.SafePipeHandle, out int pid) ? pid : 0;
 
     internal static bool FromDesk(NamedPipeServerStream connection, Pair p) =>
         GetNamedPipeClientSessionId(connection.SafePipeHandle, out uint id) &&
@@ -102,12 +106,14 @@ sealed partial class Desktop
                     .Cast<AutomationElement>().Any(w => w.Current.NativeWindowHandle != console.ToInt64() &&
                         w.Current.ProcessId != Environment.ProcessId && w.Current.ControlType == ControlType.Window);
                 if (apps) return;
-                if (calculatorShellPid == 0) Environment.Exit(0);
-                // Explorer keeps the logon alive after the alternate shell
-                // exits. Only end our own idle session, and only if we still
-                // own the shell. EWX_LOGOFF (0) lets any app veto the request.
+                // Without another shell the worker is the session's shell, and
+                // exiting signs the session out.
                 var shell = GetShellWindow();
                 if (shell == IntPtr.Zero) Environment.Exit(0);
+                // Explorer keeps the logon alive after the alternate shell exits,
+                // so exiting now would leave a session nobody can reach. Only end
+                // our own idle session, and only if we still own the shell; else
+                // stay. EWX_LOGOFF (0) lets any app veto the request.
                 GetWindowThreadProcessId(shell, out uint pid);
                 if (!OwnsIdleShell(calculatorShellPid, pid, turn, apps)) return;
                 CheckSession(pair);
