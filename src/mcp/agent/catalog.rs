@@ -18,7 +18,8 @@ const TOOLS:&[Tool]=&[
     Tool{name:"downloads",desc:"List recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
     Tool{name:"read",desc:"Read text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset with the same view. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask?"},
-    Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit?"},
+    Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit? mask? account_rows?"},
+    Tool{name:"page_status",desc:"Check visible markers without returning page text, names or URLs. A login button inside a dialog does not establish account status. Supply site-specific CSS selectors for reliable checks. This tool reports evidence only.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation?"},
     Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport x,y. Optionally wait for the resulting panel before returning changes.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
     Tool{name:"hover",desc:"Hover an element or viewport point without moving the system cursor.",fields:"tab selector? element? x? y? snapshot?"},
@@ -54,6 +55,7 @@ pub fn batchable(name: &str) -> bool {
                 | "label"
                 | "tabs"
                 | "review_tab"
+                | "page_status"
                 | "perform"
                 | "downloads"
                 | "listen"
@@ -121,7 +123,28 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"boolean","description":"Include hidden rows and their labels only in the tables view. Does not expand controls."})
             }
             "mask" => {
-                json!({"type":"boolean","description":"Replace email addresses and URL queries in returned page text. This does not hide arbitrary names or tab metadata."})
+                json!({"type":"boolean","description":"Replace email addresses and URL queries in page text. A masked snapshot also omits page title and URL. Use account_rows to hide unselected account labels."})
+            }
+            "account_rows" => {
+                json!({"type":"string","description":"With mask=true, hide labels and links in these CSS account rows unless explicitly selected. Scope the snapshot to the account list."})
+            }
+            "private" => {
+                json!({"type":"boolean","description":"Use a temporary in-memory profile, separate from personal cookies and browsing history. For public research use a few pages at a time. Avoid bulk fetches and automated scrolling on sensitive sites."})
+            }
+            "signed_in" | "signed_out" => {
+                json!({"type":"string","description":"CSS selector for a visible account indicator outside of dialogs. Missing or conflicting indicators return unknown."})
+            }
+            "sections" => {
+                json!({"type":"string","description":"CSS selector for rendered sections to count."})
+            }
+            "confirmation" => {
+                json!({"type":"string","description":"CSS selector for the expected visible action confirmation. No submission is performed."})
+            }
+            "current_handle" => {
+                json!({"type":"string","description":"CSS selector matching only the current channel handle. Requires expected_handle."})
+            }
+            "expected_handle" => {
+                json!({"type":"string","description":"Public @handle to compare with the current_handle element. Only the match result is returned."})
             }
             "structured" => {
                 json!({"type":"boolean","description":"Also return the text and positions as structuredContent.result with separate metadata."})
@@ -271,6 +294,34 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         .find(|t| t.name == name)
         .ok_or("Unknown tool")?;
     let fields = || tool.fields.split_whitespace();
+    if step && name == "snapshot" && args["mask"] == true {
+        return Err(
+            "Use a standalone masked snapshot to keep batch metadata out of the result".into(),
+        );
+    }
+    if name == "snapshot"
+        && args.get("account_rows").is_some()
+        && (args["mask"] != true
+            || args["account_rows"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err("Supply a nonempty account_rows selector with mask=true".into());
+    }
+    if name == "page_status"
+        && (args.get("expected_handle").is_some() != args.get("current_handle").is_some()
+            || args
+                .get("expected_handle")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    !s.starts_with('@')
+                        || s.len() < 2
+                        || s.len() > 256
+                        || s.contains(char::is_whitespace)
+                }))
+    {
+        return Err("Use current_handle with an expected_handle beginning with @".into());
+    }
     if name == "diagnostics" {
         if args
             .get("limit")

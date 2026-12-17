@@ -116,6 +116,7 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
     if let Some(fields) = after.as_object_mut() {
         fields.retain(|key, value| match key.as_str() {
             "tab" => true,
+            "private" => opening || *value == true,
             "generation" | "opened_seconds_ago" => false,
             "owner" | "mine" | "session" | "task" => opening || !own || before[key] != *value,
             "title" | "url" => navigating || before[key] != *value,
@@ -214,7 +215,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     } else {
         job.run(name, args, &mut blocks)
     };
-    if output.is_ok() && name == "snapshot" && start["own_canvas"] == true {
+    if output.is_ok() && name == "snapshot" && args["mask"] != true && start["own_canvas"] == true {
         let board = job.canvas(&json!({"tab":job.tab,"after":9007199254740991u64}));
         if let Ok(board) = board {
             blocks.push(text(
@@ -246,14 +247,17 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     if info["loading"] == true && info.get("title").is_some() {
         info["title_pending"] = json!(true);
     }
-    if name == "diagnostics" && args["summary"] == true {
+    if name == "page_status"
+        || (name == "snapshot" && args["mask"] == true)
+        || (name == "diagnostics" && args["summary"] == true)
+    {
         // A navigation during the request must not bring a personal URL, page title
-        // or dialog back into an otherwise anonymous network summary.
+        // or dialog back into a masked report.
         if let Some(fields) = info.as_object_mut() {
             fields.retain(|key, _| {
                 matches!(
                     key.as_str(),
-                    "tab" | "important" | "loading" | "loaded" | "tool_errors"
+                    "tab" | "private" | "important" | "loading" | "loaded" | "tool_errors"
                 )
             });
         }
@@ -583,6 +587,7 @@ impl Job<'_> {
                 }
             }
             "read" | "snapshot" | "select" | "scroll" | "media" => self.page(name, args),
+            "page_status" => self.eval(&format!("({})({})",include_str!("agent/page-status.js"),args)),
             "wait" => self.until(args, "page condition", || {
                 let v = self.page("wait", args)?;
                 Ok((v["matched"] == true).then_some(v))
