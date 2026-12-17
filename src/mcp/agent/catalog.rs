@@ -537,6 +537,17 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         }) {
             return Err("Supply a nonempty hide selector up to 512 characters".into());
         }
+        if let Some(region) = args.get("region").and_then(Value::as_object) {
+            let side = |key: &str| region.get(key).and_then(Value::as_f64);
+            let (Some(_), Some(_), Some(width), Some(height)) =
+                (side("x"), side("y"), side("width"), side("height"))
+            else {
+                return Err("Supply a region with numeric x, y, width and height".into());
+            };
+            if width <= 0.0 || height <= 0.0 || width * height > 16e6 {
+                return Err("Use a region with a positive size of up to 16 megapixels".into());
+            }
+        }
     }
     if name == "images" {
         if args.get("selector").is_some() == args.get("elements").is_some() {
@@ -606,6 +617,30 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         {
             return Err("Use a max_size of 64 to 4096 pixels".into());
         }
+    }
+    // Arguments the page or key step would refuse, checked before a batch sends its first step.
+    if name == "press" {
+        if let Some(key) = args["key"].as_str() {
+            super::parse_chord(key)?;
+        }
+    }
+    let target = args.get("selector").is_some() || args.get("element").is_some();
+    if matches!(name, "click" | "hover")
+        && !target
+        && (args.get("x").is_none() || args.get("y").is_none())
+    {
+        return Err("Specify an element, selector or x and y".into());
+    }
+    if matches!(name, "fill" | "select") && !target {
+        return Err("Specify element or selector".into());
+    }
+    if name == "media"
+        && args
+            .get("rate")
+            .and_then(Value::as_f64)
+            .is_some_and(|rate| rate != 0.0 && !(0.0625..=16.0).contains(&rate))
+    {
+        return Err("Use a playback rate from 0.0625 to 16".into());
     }
     if let Some(ready) = args.get("ready") {
         check_ready(args, ready)?;

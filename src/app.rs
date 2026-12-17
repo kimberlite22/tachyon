@@ -2681,6 +2681,8 @@ impl App {
                 if self.page() == Page::Web && storage::is_recordable(url) {
                     let url = format!("view-source:{url}");
                     let idx = self.insert_tab(self.active + 1, url, String::new(), Some(id));
+                    // Like Alt+Enter: Tim's own tab, even beside an agent's.
+                    self.user_touch(idx);
                     self.activate(idx);
                 }
             }
@@ -2743,6 +2745,8 @@ impl App {
         } else {
             let opener = self.tabs[self.active].id;
             let idx = self.insert_tab(self.active + 1, url, String::new(), Some(opener));
+            // Beside an agent's tab the new one joins its group, but Tim opened it.
+            self.user_touch(idx);
             self.activate(idx);
         }
     }

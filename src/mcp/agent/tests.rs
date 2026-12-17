@@ -469,6 +469,58 @@ fn batch_uses_one_tab_stops_on_failure_and_reports_human_activity() {
 }
 
 #[test]
+fn a_batch_whose_later_step_would_be_refused_sends_nothing() {
+    let sent = Arc::new(Mutex::new(0));
+    let count = sent.clone();
+    let dispatch: Dispatcher = Arc::new(move |_| {
+        *count.lock().unwrap() += 1;
+        Ok(json!({"generation":0}))
+    });
+    for step in [
+        json!({"action":"press","key":"Invalid+Enter"}),
+        json!({"action":"press","key":"F13"}),
+        json!({"action":"press","key":"Ctrl+"}),
+        json!({"action":"click"}),
+        json!({"action":"hover","x":5}),
+        json!({"action":"fill","text":"a"}),
+        json!({"action":"select","value":"a"}),
+        json!({"action":"capture","region":{"x":0,"width":10,"height":10}}),
+        json!({"action":"capture","region":{"x":0,"y":0,"width":0,"height":10}}),
+        json!({"action":"capture","region":{"x":0,"y":0,"width":5000,"height":5000}}),
+        json!({"action":"media","seek":3,"rate":32}),
+    ] {
+        let args = json!({"session":"a","tab":3,
+            "actions":[{"action":"mute","muted":false}, step]});
+        let r = call("perform", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(r["isError"], true);
+        assert!(r.to_string().contains("Step 2"), "{r}");
+    }
+    let alone = json!({"session":"a","tab":3,"key":"Invalid+Enter"});
+    assert!(call("press", &alone, &Value::Null, &dispatch).is_err());
+    assert_eq!(*sent.lock().unwrap(), 0);
+    for (name, args) in [
+        ("press", json!({"key":"Ctrl+A"})),
+        ("press", json!({"key":"Shift+Space"})),
+        ("click", json!({"x":5,"y":6})),
+        ("hover", json!({"element":"e1"})),
+        ("fill", json!({"selector":"#q","text":""})),
+        ("select", json!({"element":"e2","value":"de"})),
+        (
+            "capture",
+            json!({"region":{"x":-5,"y":0,"width":4000,"height":4000}}),
+        ),
+        ("media", json!({"rate":0})),
+        ("media", json!({"rate":0.0625})),
+    ] {
+        assert!(catalog::validate_step(name, &args).is_ok(), "{name} {args}");
+    }
+    let key =
+        |chord: &'static str| parse_chord(chord).map(|c| (c.key, c.modifiers, c.code, c.text));
+    assert_eq!(key("Ctrl+Shift+a"), Ok(("a", 10, 65, "a")));
+    assert_eq!(key("Space"), Ok((" ", 0, 32, " ")));
+}
+
+#[test]
 fn content_conditions_work_during_load_and_reject_invalid_batches() {
     let ready = json!({"selector":"main","min_chars":10,"absent":"Loading"});
     let args = json!({"tab":1,"session":"test","ready":ready});
