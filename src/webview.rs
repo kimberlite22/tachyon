@@ -265,6 +265,9 @@ const MAX_PUMP_DELAY: Duration = if cfg!(windows) {
 const MAX_PUMP_BATCH: usize = 16;
 const MAX_PUMP_BUDGET: Duration = Duration::from_millis(4);
 static POSTED_PUMP: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+/// True while the fallback timer is active (views exist or CEF is still initializing), so
+/// background threads can drop distant timer wakes without touching the UI event loop.
+static PUMP_KEEP_ALIVE: AtomicBool = AtomicBool::new(false);
 
 fn queue_wake(pending: &mut Option<(Instant, bool)>, deadline: Instant, immediate: bool) -> bool {
     let first = pending.is_none();
@@ -288,22 +291,30 @@ fn next_pump_deadline(
     Some(requested.map_or(fallback, |deadline| deadline.min(fallback)))
 }
 
-fn has_active_pump_work() -> bool {
-    if BROWSERS.with_borrow(|views| !views.is_empty())
+fn sync_pump_keep_alive() -> bool {
+    let active = ENV_READY_CB.with_borrow(Option::is_some)
+        || BROWSERS.with_borrow(|views| !views.is_empty())
         || RETIRED_WINDOWS.with_borrow(|windows| !windows.is_empty())
-    {
-        return true;
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    if CLOSING_VIEWS.with_borrow(|views| !views.is_empty()) {
-        return true;
-    }
-    false
+        || {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                CLOSING_VIEWS.with_borrow(|views| !views.is_empty())
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                false
+            }
+        };
+    PUMP_KEEP_ALIVE.store(active, Ordering::Relaxed);
+    active
 }
 
 fn schedule_pump(delay_ms: i64) {
     let immediate = delay_ms <= 0;
     let delay = Duration::from_millis(delay_ms.max(0) as u64);
+    if !immediate && delay >= MAX_PUMP_DELAY && PUMP_KEEP_ALIVE.load(Ordering::Relaxed) {
+        return; // The safety timer will fire before this distant Chromium timer.
+    }
     let deadline = Instant::now() + delay;
     // This thread-local flag is only set on the UI thread. Avoid a trip
     // through winit for requests made while draining Chromium itself.
@@ -396,7 +407,7 @@ fn pump_once() {
         PUMP_INTERVAL.get()
     };
     PUMP_INTERVAL.set((interval * 2).min(MAX_PUMP_DELAY));
-    if let Some(next) = next_pump_deadline(requested, now, has_active_pump_work(), interval) {
+    if let Some(next) = next_pump_deadline(requested, now, sync_pump_keep_alive(), interval) {
         arm_timer(next);
     }
 }
@@ -652,12 +663,14 @@ pub fn create_environment(
 
     // Keep the Unix argv storage alive until cef_shutdown.
     EARLY_ARGS.with(|cell| *cell.borrow_mut() = Some(args));
+    sync_pump_keep_alive();
     arm_pump(Instant::now());
     Ok(())
 }
 
 /// Cleanly shuts down CEF after all tabs have been closed.
 pub fn shutdown_engine(root: &Path) {
+    PUMP_KEEP_ALIVE.store(false, Ordering::Relaxed);
     PUMP_TIMER.with(|cell| {
         if let Some(t) = cell.borrow_mut().take() {
             t.stop();
@@ -1816,6 +1829,7 @@ pub fn create_view(
         return Err("browser_host_create_browser returned false".into());
     }
     BROWSERS.with_borrow_mut(|views| views.push(cdp));
+    sync_pump_keep_alive();
     schedule_pump(0);
     Ok(())
 }

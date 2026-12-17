@@ -191,9 +191,10 @@ impl Config {
             "--metrics-recording-only".into(),
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
-            // Share renderers per site and cap process and cache footprints without throttling V8 JIT.
+            // Share renderers per site, limit process count and caches, and favor smaller V8 heaps.
             "--process-per-site".into(),
             format!("--renderer-process-limit={renderer_cap}"),
+            "--js-flags=--optimize-for-size".into(),
             "--disk-cache-size=104857600".into(),
             "--media-cache-size=33554432".into(),
         ];
@@ -230,7 +231,7 @@ mod tests {
         assert!(args.contains("UseEcoQoSForBackgroundProcess"));
         assert!(args.contains("--num-raster-threads=1"));
         assert!(args.contains("--enable-accelerated-video-decode"));
-        assert!(!args.contains("--optimize-for-size"));
+        assert!(args.contains("--js-flags=--optimize-for-size"));
         assert!(!args.contains("--no-sandbox"));
         assert!(!args.contains("remote-allow-origins=*"));
         assert!(!args.contains("disable-client-side-phishing-detection"));

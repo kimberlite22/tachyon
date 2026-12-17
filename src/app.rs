@@ -4705,20 +4705,20 @@ impl App {
         }
 
         let minimized = self.ui.window().is_minimized();
-        let occluded = !minimized && self.hwnd.is_some_and(win::is_window_occluded);
+        let foreground = self
+            .hwnd
+            .is_some_and(|hwnd| hwnd == win::foreground_window());
+        let occluded = !minimized && !foreground && self.hwnd.is_some_and(win::is_window_occluded);
         // Let the opening finish on a second monitor, then stop drawing
         // the continuous orbit until Windows activates this window again.
         #[cfg(windows)]
         if self.page() == Page::NewTab {
-            let inactive = self
-                .hwnd
-                .is_some_and(|hwnd| hwnd != win::foreground_window());
             let landed = self
                 .tabs
                 .get(self.active)
                 .is_some_and(|t| self.now_ms().saturating_sub(t.last_active_ms) >= 2_000);
             self.ui
-                .set_home_paused(minimized || occluded || (inactive && landed));
+                .set_home_paused(minimized || occluded || (!foreground && landed));
         }
         self.set_minimized(minimized);
         self.set_occluded(occluded);
@@ -4731,7 +4731,10 @@ impl App {
     }
 
     fn refresh_occlusion(&mut self) {
-        let occluded = !self.minimized && self.hwnd.is_some_and(win::is_window_occluded);
+        let occluded = !self.minimized
+            && self.hwnd.is_some_and(|hwnd| {
+                hwnd != win::foreground_window() && win::is_window_occluded(hwnd)
+            });
         self.set_occluded(occluded);
     }
 
