@@ -91,7 +91,7 @@ impl Activity {
         let activity = if self.busy() {
             let action = match self.action.as_str() {
                 "read" | "snapshot" => "Reading",
-                "open" | "go" => "Loading",
+                "open" | "go" | "check" => "Loading",
                 "watch" => "Watching",
                 "canvas" => "Updating Canvas",
                 "listen" => "Listening",

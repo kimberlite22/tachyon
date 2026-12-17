@@ -460,7 +460,7 @@ function checkPage(elements, status = 200) {
   return selector => check({selector});
 }
 
-function control({tag = 'div', type, text = '', value, checked, aria = {}, shown = true, disabled = false}) {
+function fakeElement({tag = 'div', type, text = '', value, checked, aria = {}, shown = true, disabled = false}) {
   const is = {
     'input[type=password]': tag === 'input' && type === 'password',
     'input,textarea,select': ['input', 'textarea', 'select'].includes(tag),
@@ -474,11 +474,11 @@ function control({tag = 'div', type, text = '', value, checked, aria = {}, shown
 
 test('check reports the final document and only the requested element', () => {
   const check = checkPage({
-    '#price': [control({text: ' 12 EUR '}), control({text: 'other'})],
-    '#pass': [control({tag: 'input', type: 'password', value: 'secret'})],
-    '#agree': [control({tag: 'input', type: 'checkbox', value: 'on', checked: true, disabled: true})],
-    '#toggle': [control({tag: 'button', text: 'Dark', aria: {'aria-pressed': 'false'}, shown: false})],
-    '#long': [control({text: 'x'.repeat(2500)})],
+    '#price': [fakeElement({text: ' 12 EUR '}), fakeElement({text: 'other'})],
+    '#pass': [fakeElement({tag: 'input', type: 'password', value: 'secret'})],
+    '#agree': [fakeElement({tag: 'input', type: 'checkbox', value: 'on', checked: true, disabled: true})],
+    '#toggle': [fakeElement({tag: 'button', text: 'Dark', aria: {'aria-pressed': 'false'}, shown: false})],
+    '#long': [fakeElement({text: 'x'.repeat(2500)})],
   });
   assert.deepEqual({...check(null)}, {url: 'https://shop.test/item#saved', hash: '#saved', title: 'Item', status: 200});
   assert.deepEqual({...check('#price').element},
