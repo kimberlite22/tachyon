@@ -757,6 +757,18 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         def first(session, name, **args):
             return json.loads(request(session, name, **args)[0]["text"])
 
+        # The packaged build names the commit GitHub built it from. With no download in this
+        # run, asking for a restart shows nothing and leaves the browser running.
+        status = first("first", "browser_status")
+        assert status["commit"] == os.environ.get("GITHUB_SHA"), status
+        assert status["version"] and status["started_seconds_ago"] >= 0, status
+        assert status["update"]["downloaded"] is None and not status["update"]["checks_at_start"], status
+        if sys.platform != "darwin":
+            assert "game_running" not in status["restart"]["blocked_by"], status
+        asked = first("first", "browser_status", request_restart=True)
+        assert "prompt" not in status and asked["prompt"] == "no_update", asked
+        assert process.poll() is None
+
         a = request("first", "open", url=pages[0], label="Test A")
         info = json.loads(a[0]["text"])
         assert info["muted"] and info["mine"] and "Tachyon page 0" in a[1]["text"], a

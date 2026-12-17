@@ -86,6 +86,13 @@ pub enum Op {
     Target,
     /// Close the tab only if this session opened it and nobody else needs it.
     Close,
+    /// The running build, what the updater last found and what a restart would interrupt.
+    /// With `request_restart`, also shows the update notice again for Tim to confirm.
+    /// `game_running` comes from a process scan on the request thread.
+    BrowserStatus {
+        request_restart: bool,
+        game_running: Option<bool>,
+    },
 }
 
 type ResultValue = Result<Value, String>;
@@ -199,6 +206,14 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
         "cleanup" => return job.send(Op::Cleanup).map(result),
         "label" => return job.send(Op::Label).map(result),
+        "browser_status" => {
+            return job
+                .send(Op::BrowserStatus {
+                    request_restart: args["request_restart"] == true,
+                    game_running: crate::platform::game_running(),
+                })
+                .map(result)
+        }
         "downloads" => return job.downloads(args).map(result),
         "image" => return job.image(args),
         "canvas" => {

@@ -25,6 +25,25 @@ pub use imp::{create_singleton_window, destroy_singleton_window};
 
 pub use imp::open_file_dialog;
 
+pub use imp::game_running;
+
+/// The Roblox players and launcher that Desk also refuses to disturb, by executable name.
+pub fn is_game_process(name: &str) -> bool {
+    let stem = name
+        .len()
+        .checked_sub(4)
+        .filter(|&i| name.is_char_boundary(i) && name[i..].eq_ignore_ascii_case(".exe"))
+        .map_or(name, |i| &name[..i]);
+    [
+        "RobloxPlayerBeta",
+        "RobloxPlayerLauncher",
+        "RobloxPlayer",
+        "Windows10Universal",
+    ]
+    .iter()
+    .any(|game| stem.eq_ignore_ascii_case(game))
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -63,6 +82,36 @@ mod imp {
                 windows::Win32::Foundation::HLOCAL(output.pbData as *mut _),
             ));
             Some(data)
+        }
+    }
+
+    /// One snapshot of every process in every Windows session, taken only when asked.
+    /// `None` when Windows refuses the snapshot.
+    pub fn game_running() -> Option<bool> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = Process32FirstW(snapshot, &mut entry)
+                .is_ok()
+                .then_some(false);
+            while found == Some(false) {
+                let name = &entry.szExeFile;
+                let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                if is_game_process(&String::from_utf16_lossy(&name[..len])) {
+                    found = Some(true);
+                } else if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+            let _ = CloseHandle(snapshot);
+            found
         }
     }
 
@@ -624,6 +673,11 @@ mod imp {
         None
     }
 
+    /// Roblox has no Linux player. On macOS nothing checks yet, so the answer is unknown.
+    pub fn game_running() -> Option<bool> {
+        cfg!(target_os = "linux").then_some(false)
+    }
+
     pub fn system_memory() -> SystemMemory {
         #[cfg(target_os = "macos")]
         {
@@ -785,5 +839,32 @@ mod imp {
                 Ok(child.wait()?.success())
             })
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn games_match_by_executable_name_only() {
+        for name in [
+            "RobloxPlayerBeta.exe",
+            "robloxplayerlauncher.EXE",
+            "ROBLOXPLAYER",
+            "Windows10Universal.exe",
+        ] {
+            assert!(is_game_process(name), "{name}");
+        }
+        for name in [
+            "explorer.exe",
+            "RobloxCrashHandler.exe",
+            "RobloxStudioBeta.exe",
+            "RobloxPlayerBeta.exe.bak",
+            "exe",
+            "",
+        ] {
+            assert!(!is_game_process(name), "{name}");
+        }
     }
 }

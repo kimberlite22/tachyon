@@ -164,7 +164,8 @@ pub enum UpdateStep {
     Downloading(String),
     /// That release is staged for the next start.
     Ready(String),
-    UpToDate,
+    /// Nothing newer: the newest published tag, when the reply named one.
+    UpToDate(Option<String>),
     /// What went wrong, as the settings page shows it.
     Failed(String),
 }
@@ -1186,6 +1187,11 @@ struct App {
     update_checking: bool,
     /// Restart once the running update check is done, into what it downloaded if anything.
     restart_when_checked: bool,
+    /// When the last update check reported back, and the newest release it named.
+    update_seen: Option<Instant>,
+    latest_release: Option<String>,
+    /// When Tim last closed the notice that offered "Restart now".
+    update_notice_closed: Option<Instant>,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
     download_history: VecDeque<serde_json::Value>,
@@ -1325,6 +1331,9 @@ impl App {
             restart: false,
             update_checking: false,
             restart_when_checked: false,
+            update_seen: None,
+            latest_release: None,
+            update_notice_closed: None,
             downloads_running: HashSet::new(),
             download_history: VecDeque::new(),
             last_download: None,
@@ -2402,10 +2411,15 @@ impl App {
             }
             UiEvent::RestartApp => self.restart_app(),
             UiEvent::CheckUpdate => self.check_for_update(),
-            UiEvent::DismissNotice => self.each_ui(|ui| {
-                ui.set_notice(SharedString::new());
-                ui.set_update_ready(false);
-            }),
+            UiEvent::DismissNotice => {
+                if self.ui.get_update_ready() {
+                    self.update_notice_closed = Some(Instant::now());
+                }
+                self.each_ui(|ui| {
+                    ui.set_notice(SharedString::new());
+                    ui.set_update_ready(false);
+                });
+            }
             UiEvent::GeometryChanged => self.layout_views(),
             UiEvent::ToggleDevtools => self.toggle_devtools(),
             UiEvent::DockDevtools(side) => self.set_devtools_side(devtools_dock(side)),
@@ -4287,7 +4301,10 @@ impl App {
                 let _ = slint::invoke_from_event_loop(move || post(Event::Update(step)));
             };
             match update::check(update::VERSION) {
-                Ok(Some(release)) => {
+                Ok(update::Checked {
+                    update: Some(release),
+                    ..
+                }) => {
                     log!("update available: {}", release.version);
                     report(UpdateStep::Downloading(release.version.clone()));
                     match update::download(&release, &root) {
@@ -4301,9 +4318,12 @@ impl App {
                         }
                     }
                 }
-                Ok(None) => {
+                Ok(update::Checked {
+                    latest,
+                    update: None,
+                }) => {
                     log!("no update available");
-                    report(UpdateStep::UpToDate);
+                    report(UpdateStep::UpToDate(latest));
                 }
                 Err(e) => {
                     log!("update check failed: {e}");
@@ -4334,20 +4354,22 @@ impl App {
     }
 
     fn on_update(&mut self, step: UpdateStep) {
+        self.update_seen = Some(Instant::now());
         let status = match step {
             UpdateStep::Downloading(version) => {
                 self.set_update_status(format!("Downloading {version}...").into());
+                self.latest_release = Some(version);
                 return;
             }
             UpdateStep::Ready(version) => {
-                self.set_notice(
-                    format!("Downloaded Tachyon {version}. Restart to install.").into(),
-                );
-                self.set_update_ready(true);
+                self.offer_update_restart(&version);
                 self.set_update_downloaded(version.clone().into());
                 format!("Downloaded {version}, restart to install")
             }
-            UpdateStep::UpToDate => "Up to date".to_string(),
+            UpdateStep::UpToDate(latest) => {
+                self.latest_release = latest.or(self.latest_release.take());
+                "Up to date".to_string()
+            }
             UpdateStep::Failed(e) => e,
         };
         self.set_update_status(status.into());
