@@ -31,6 +31,7 @@ test('only the bridge can supply session metadata, including for aliases and old
 test('connection diagnostics handle absent, stale and rotated endpoints without replaying calls', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-status-'));
   let endpoint = null, reachable = false, running = true;
+  let checksProof = false;
   const messages = [], actions = [];
   const server = createServer(async (req,res) => {
     if (!reachable) return res.writeHead(503).end();
@@ -40,6 +41,14 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
     if (request.method === 'tools/call') actions.push(request.params.name);
     const result = request.method === 'tools/list' ? {tools:[tool('tabs')]} :
       {content:[{type:'text',text:'{"tabs":[]}'}]};
+    if (checksProof) {
+      const verified = !!request.params._meta?.['tachyon/sessionProof'];
+      result._meta = {'tachyon/sessionVerified':verified};
+      if (!verified && request.method === 'tools/call') {
+        result.isError = true;
+        result.content[0].text = 'This Tachyon MCP bridge is outdated.';
+      }
+    }
     res.end(JSON.stringify({id:request.id,result}));
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -75,6 +84,7 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   reachable = true;
   const online = await call();
   assert.equal(online.state,'connected');
+  assert.equal(online.isolation,'unavailable, update Tachyon');
   assert.ok(Date.parse(online.last_success));
   assert.equal(online.generation,1);
   assert.match(online.session,/^[a-f0-9]{24}$/);
@@ -86,8 +96,27 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   endpoint = null;
   assert.equal((await call()).last_success,empty.connection.last_success);
   endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'test-token2'};
-  assert.equal((await call()).generation,2);
-  assert.deepEqual(actions,['tabs']);
+  const second = await call('tabs');
+  assert.equal(second.connection.generation,2);
+  assert.equal(second.connection.isolation,'unavailable, update Tachyon');
+  assert.equal((await call('tabs')).connection.isolation,undefined);
+  checksProof = true;
+  endpoint = {...endpoint,token:'test-token3'};
+  await handle({id:4,method:'tools/call',params:{name:'tabs',arguments:{}}});
+  const refused = messages.at(-1).result;
+  assert.ok(refused.isError);
+  assert.match(refused.content[0].text,/outdated/);
+  const failure = JSON.parse(refused.content[1].text);
+  assert.equal(failure.connection.state,'session_error');
+  assert.equal(failure.browser_restart,undefined);
+  assert.match((await call()).message,/restart this session's browser MCP server/);
+  fs.writeFileSync(path.join(dir,'mcp-session.key'),Buffer.alloc(32,7));
+  endpoint = {...endpoint,token:'test-token4'};
+  const recovered = await call();
+  assert.equal(recovered.state,'connected');
+  assert.equal(recovered.isolation,undefined);
+  assert.equal((await call('tabs')).connection.isolation,undefined);
+  assert.deepEqual(actions,['tabs','tabs','tabs','tabs','tabs']);
 });
 
 test('each live bridge waits through the gap and recognizes a changed port only once', async t => {

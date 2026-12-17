@@ -5061,7 +5061,7 @@ impl App {
                 .iter()
                 .filter(|t| {
                     t.agent
-                        && who.is_none_or(|owner| !t.work.canvas && t.work.mine(owner))
+                        && who.is_none_or(|owner| t.work.cleanup(owner))
                         && group.is_none_or(|key| t.lane() == Lane::Group(key))
                 })
                 .map(|t| t.id)
@@ -5806,10 +5806,17 @@ impl App {
                         .collect();
                 windows.sort_by_key(|w| w.0);
                 let this = &*self;
+                let who = who.as_ref();
                 let tabs: Vec<serde_json::Value> = windows
                     .into_iter()
                     .flat_map(|(win, tabs, active)| {
                         tabs.iter().enumerate().map(move |(i, t)| {
+                            if let Some(mut row) = t.limited_status(who) {
+                                row["tab_id"] = serde_json::json!(t.id);
+                                row["agent"] = serde_json::json!(true);
+                                row["active"] = serde_json::json!(i == active);
+                                return row;
+                            }
                             let mut status = serde_json::json!({
                                 "tab_id": t.id,
                                 "title": t.title,

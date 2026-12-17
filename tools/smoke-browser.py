@@ -294,7 +294,7 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     print("Detached page has an independent top-level window", flush=True)
 
 
-def confirm_canvas_save(pid):
+def confirm_save(pid):
     """Accept Save As only in the isolated Windows runner's own browser."""
     import ctypes
     from ctypes import wintypes
@@ -314,7 +314,7 @@ def confirm_canvas_save(pid):
             if name.value == "#32770" and "save" in title.value.lower():
                 button = user.GetDlgItem(hwnd, 1)
                 if button and user.PostMessageW(button, 0x00F5, 0, 0):  # BM_CLICK
-                    print("Confirmed the Canvas Save As dialog", flush=True)
+                    print("Confirmed the Save As dialog", flush=True)
                     return False
         return True
 
@@ -426,7 +426,7 @@ def check_canvas(call, state, wait_for, pid):
                 if latest["state"] == "Completed":
                     return latest
                 assert latest["state"] == "InProgress", latest
-            confirm_canvas_save(pid)
+            confirm_save(pid)
             return None
 
         wait_for("Canvas HTML export", saved, 12)
@@ -781,32 +781,62 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
 
         # A caller cannot create a shared agent tab or claim a group by name.
         original = next(t["tab_id"] for t in state()["tabs"] if t["active"])
+        unsigned = {"tachyon/session": credentials("legacy")["tachyon/session"]}
+        outdated = ("This Tachyon MCP bridge is outdated. Ask the user to restart this session's "
+                    "browser MCP server (or start a new session), then call tabs to recover your pages. "
+                    "Restarting Tachyon alone does not update the bridge.")
+        for name in ["tabs", "list_tabs", "cleanup"]:
+            refused(outdated, name, meta=unsigned)
         for name in ["new_tab", "close_agent_tabs"]:
             refused("sessionKey", name)
         for action in ["open", "close-agent"]:
             assert "sessionKey" in api(action, group="same")["error"]
-            assert "Invalid session proof" in api(action, group="same",
-                _meta={"tachyon/session": credentials("legacy")["tachyon/session"]})["error"]
+            assert api(action, group="same", _meta=unsigned)["error"] == outdated
+        print("Unsigned bridge refused with instructions to restart the session's MCP server", flush=True)
         owner = {"tachyon/sessionKey": base64.b64encode(os.urandom(32)).decode()}
         signed = credentials("legacy")
         opened = json.loads(call("new_tab", meta=owner, url=pages[0], activate=False)["text"])
         tab = opened["tab_id"]
         wait_for("background agent page", lambda: any(
             t["agent"] and t["loaded"] and t["tab_id"] == tab and t["title"] == "Page 0"
-            for t in state()["tabs"]))
+            for t in state(meta=owner)["tabs"]))
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == original
         denial = "Use a tab opened by this session"
         for meta in [None, signed]:
+            listing = state(meta=meta)["tabs"]
+            limited = next(t for t in listing if t["tab_id"] == tab)
+            assert set(limited) == {"tab_id", "agent", "owner", "active", "loading", "loaded",
+                                    "working", "suspended"}, limited
+            personal = next(t for t in listing if t["tab_id"] == original)
+            assert personal["title"] == "Page 1" and personal["url"] == pages[1], personal
             refused(denial, "execute_js", meta=meta, tab_id=tab, script="1")
             refused(denial, "close_tab", meta=meta, tab_id=tab)
         refused(denial, "read", meta=signed, tab=tab)
         assert call("execute_js", meta=owner, tab_id=tab, script="document.title")["text"] == "Page 0"
         assert json.loads(call("close_agent_tabs", meta=signed)["text"])["closed"] == 0
+        call("review_tab", meta=owner, tab=tab, keep=True, label="Private review")
+        assert json.loads(call("close_agent_tabs", meta=owner)["text"])["closed"] == 0
+        call("review_tab", meta=owner, tab=tab, keep=False)
         assert json.loads(call("close_agent_tabs", meta=owner)["text"])["closed"] == 1
 
         tab = api("open", _meta=signed, group="same", label="First", url=pages[0], activate=True)["tab_id"]
         other = api("open", _meta=owner, group="same", label="Second", url=pages[1])["tab_id"]
-        assert next(t for t in state()["tabs"] if t["tab_id"] == tab)["group"] == "First"
+        assert next(t for t in state(meta=signed)["tabs"] if t["tab_id"] == tab)["group"] == "First"
+        if sys.platform == "win32":
+            # Confirm a real pending prompt is visible to the owner while both
+            # listing formats withhold the page and its dialog from others.
+            def row(meta):
+                listing = json.loads(call("tabs", meta=meta, details=True)["text"])
+                return next(t for t in listing["tabs"] if t["tab"] == tab)
+            wait_for("active prompt page", lambda: row(signed)["title"] == "Page 0")
+            call("execute_js", meta=signed, tab_id=tab,
+                 script="setTimeout(() => prompt('Private confirmation'), 100); true")
+            dialog = wait_for("JavaScript prompt", lambda: row(signed)["dialog"], 8)
+            assert dialog["message"] == "Private confirmation", dialog
+            assert set(row(owner)) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}
+            assert "title" not in next(t for t in state(meta=owner)["tabs"] if t["tab_id"] == tab)
+            call("dialog", meta=signed, tab=tab, accept=False)
+            print("Only the owner saw the JavaScript prompt and page details", flush=True)
         for meta in [None, owner]:
             refused(denial, "execute_js", meta=meta, script="1")  # defaults to active
             refused(denial, "close_tab", meta=meta, tab_id=tab)
@@ -839,6 +869,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         def first(session, name, **args):
             return json.loads(request(session, name, **args)[0]["text"])
 
+        connected = first("first", "connection_status")
+        assert connected["state"] == "connected" and "isolation" not in connected, connected
         # The packaged build names the commit GitHub built it from. With no download in this
         # run, asking for a restart shows nothing and leaves the browser running.
         status = first("first", "browser_status")
@@ -929,6 +961,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             # mismatch we want to detect, even on a broken build.
             def loaded():
                 for row in first("first", "tabs")["tabs"]:
+                    if not row["mine"]:
+                        continue
                     if target is not None and row["tab"] != target:
                         continue
                     if opener is not None and row["opener"] != opener:
@@ -981,7 +1015,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             by_id = {row["tab"]: row for row in listing["tabs"]}
             assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
             assert by_id[mine]["session"] == listing["session"], listing
-            assert by_id[other].get("session") is None and by_id[other]["owner"] == "Smoke"
+            assert by_id[mine]["title"] == "Page 0" and by_id[mine]["url"] == pages[0]
+            assert set(by_id[other]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}
+            assert by_id[other]["owner"] == "Smoke"
+            assert by_id[ids[2]]["title"] == "Page 1" and by_id[ids[2]]["url"] == pages[1]
+            assert listing["connection"]["state"] == "connected" and "isolation" not in listing["connection"]
             assert listing["session"] == credentials(session)["tachyon/session"]
             assert "sessionProof" not in json.dumps(listing)
         # Every request starts a new bridge. Even knowing the other client's
@@ -990,12 +1028,13 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         for name, args in [("read", {"tab": tab}), ("close_tab", {"tab": tab}), ("close_all_pages", {})]:
             error = request("second", name, refuse=True, session=stolen, **args)
             assert "Cannot change session" in error[0]["text"], error
-        for meta in [{"tachyon/session": stolen}, {**credentials("second"), "tachyon/session": stolen}]:
+        for meta, reason in [({"tachyon/session": stolen}, "This Tachyon MCP bridge is outdated"),
+                             ({**credentials("second"), "tachyon/session": stolen}, "Invalid session proof")]:
             try:
                 call("cleanup", meta=meta)
                 raise AssertionError("Native MCP accepted an unproven session")
             except RuntimeError as err:
-                assert "Invalid session proof" in str(err), err
+                assert reason in str(err), err
         for name, args in [("close_tab", {"tab_id": tab}), ("execute_js", {"tab_id": tab, "script": "1"})]:
             try:
                 call(name, **args)
@@ -1148,8 +1187,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         except OSError:
             return False
 
-    def state():
-        return json.loads(call("list_tabs")["text"])
+    def state(**auth):
+        return json.loads(call("list_tabs", **auth)["text"])
 
     def sample(label, inspect_tab=None):
         if benchmark:
@@ -1372,7 +1411,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                         tab = json.loads(call("new_tab", session="bench", url=pages[0], activate=False)["text"])["tab_id"]
                     wait_for("background animation page", lambda: any(
                         t["tab_id"] == tab and t["loaded"] and t["title"] == "Page 0"
-                        for t in state()["tabs"]))
+                        for t in state(session="bench")["tabs"]))
                     call("execute_js", session="bench", tab_id=tab, script=animation)
                     initial = background_frames(tab, "bench")
                     sample("Idle native agent" if native else "Always-drawing CDP agent")
@@ -1849,6 +1888,76 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
         raise
     print("F3 opened find in page, typing found the match, Esc gave the page its keys back",
           flush=True)
+    check_takeover_download(pid, pages, call, wait_for, key)
+
+
+def check_takeover_download(pid, pages, call, wait_for, key):
+    """Keep an agent transfer running across real keyboard input and a personal download."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    finish = threading.Event()
+
+    class Transfer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="before-takeover.txt"')
+            self.send_header("Content-Length", "65537")
+            self.end_headers()
+            self.wfile.write(b"x" * 65536)
+            finish.wait(30)
+            self.wfile.write(b"y")
+
+    def owner(name, **args):
+        return json.loads(call(name, session="transfer", **args)["text"])
+
+    tab = owner("open", url=pages[0], activate=True)["tab"]
+    def current():
+        return next(t for t in owner("tabs", mine=True)["tabs"] if t["tab"] == tab)
+    assert current()["active"] and not current()["important"]
+    with ThreadingHTTPServer(("127.0.0.1", 0), Transfer) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            call("execute_js", session="transfer", tab_id=tab,
+                 script=f"location.href='http://127.0.0.1:{server.server_port}/start'; true")
+            def started():
+                confirm_save(pid)
+                return next((d for d in owner("downloads") if d["received"] > 0), None)
+            transfer = wait_for("first download in progress", started, 15)
+            assert transfer["state"] == "InProgress" and not current()["important"]
+            def focused():
+                confirm_save(pid)
+                return call("execute_js", session="transfer", tab_id=tab,
+                            script="document.hasFocus()")["text"] == "true"
+            wait_for("focus after Save As", focused, 8)
+            key(ord("T"), 0x14)
+            wait_for("takeover by keyboard", lambda: current()["important"], 6)
+            assert owner("close_agent_tabs")["closed"] == 0
+        finally:
+            finish.set()
+            server.shutdown()
+    before = owner("downloads", wait_for=transfer["id"], timeout=8000)
+    assert before["state"] == "Completed" and before["received"] == 65537, before
+    owner("go", tab=tab, url=pages[1])
+    wait_for("personal navigation", lambda: current()["title"] == "Page 1")
+    assert current()["important"]
+    personal = Path(before["path"]).with_name("after-takeover.txt")
+    assert not personal.exists()
+    call("execute_js", session="transfer", tab_id=tab, script="""
+        const link = document.createElement('a');
+        link.download = 'after-takeover.txt';
+        link.href = URL.createObjectURL(new Blob(['personal file'], {type:'text/plain'}));
+        link.click(); true
+    """)
+    def saved():
+        confirm_save(pid)
+        assert owner("downloads") == [before], "Personal download reached agent history"
+        return personal.is_file()
+    wait_for("personal file saved", saved, 15)
+    assert personal.read_bytes() == b"personal file"
+    assert owner("downloads", tab=tab) == [before]
+    owner("close_tab", tab_id=tab)
+    print("Transfer kept its owner and the file downloaded after takeover stayed private", flush=True)
 
 
 def solid_png(width, height, rgb):

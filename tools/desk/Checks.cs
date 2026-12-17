@@ -211,6 +211,19 @@ static class Checks
         Require(Pool.Candidates(entries, 2).Single() == entries[1]);
         var tabs = JsonNode.Parse("""{"tabs":[{"url":"tachyon://desk","tab":22,"mine":false},{"url":"tachyon://desk/2","tab":31,"mine":true},{"url":"tachyon://desk","tab":27,"mine":true}]}""");
         Require(Mcp.FindViewer(tabs, 2) == 31 && Mcp.FindViewer(tabs, 1) == 27 && Mcp.FindViewer(tabs, 3) == null);
+        foreach (var (verified, text, restart) in new (bool?, string, bool)[] {
+            (false, "This Tachyon MCP bridge is outdated.", true),
+            (null, "Invalid session proof.", true),
+            (null, "Unrelated failure", false)
+        })
+        {
+            var failure = new JsonObject {
+                ["isError"] = true, ["_meta"] = new JsonObject { ["tachyon/sessionVerified"] = verified },
+                ["content"] = new JsonArray(new JsonObject { ["text"] = text })
+            };
+            try { Mcp.ViewerResult(failure); throw new InvalidOperationException("Accepted a failed viewer request."); }
+            catch (InvalidDataException e) { Require(e.Message.Contains("restart this session's Tachyon Desk MCP server") == restart); }
+        }
         Refuses(() => Pool.Candidates(entries, 5).ToArray());
         using var second = Mcp.ViewerRequest("operator", "Research", null, desktop: 2);
         Require(JsonNode.Parse(second.ReadAsStringAsync().Result)!["params"]!["arguments"]!["url"]!.ToString() == "tachyon://desk/2");
