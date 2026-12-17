@@ -1,4 +1,4 @@
-async ({op, args: a, session}, search, view, report, extra) => {
+async ({op, args: a, cacheKey}, search, view, report, extra) => {
   // IDs belong to one document. Never put attributes in the site's DOM or
   // resolve a stale ID to the element which happened to take its place.
   const key = Symbol.for('tachyon.page.v1');
@@ -119,7 +119,7 @@ async ({op, args: a, session}, search, view, report, extra) => {
       const fallback = root.innerText || '';
       rows.push((a.mask ? mask(fallback) : fallback).slice(0,limit));
     }
-    const scope = JSON.stringify([session, a.selector, a.element, offset, limit, !!a.mask, a.account_rows]);
+    const scope = JSON.stringify([cacheKey, a.selector, a.element, offset, limit, !!a.mask, a.account_rows]);
     const old = state.snapshots.get(scope);
     if (state.snapshots.size >= 12) state.snapshots.delete(state.snapshots.keys().next().value);
     state.snapshots.set(scope,rows);

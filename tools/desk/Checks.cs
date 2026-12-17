@@ -82,15 +82,16 @@ static class Checks
         try
         {
             string path = Path.Combine(directory.FullName, "claims.jsonl");
-            string session = Mcp.BrowserSession("private-caller");
+            var session = Guid.NewGuid();
             var history = new ClaimLog(session, directory.FullName);
             history.Write("requested", null);
             history.Write("acquired", 2);
             var lines = File.ReadAllLines(path);
-            Require(!history.Failed && lines.Length == 2 && !lines[0].Contains("private-caller"));
+            Require(!history.Failed && lines.Length == 2);
             var first = JsonNode.Parse(lines[0])!;
             var next = JsonNode.Parse(lines[1])!;
-            Require(first["session"]!.ToString() == session && first["desktop"] == null);
+            Require(first["session"]!.GetValue<Guid>() == session && first["desktop"] == null);
+            Require(next["session"]!.GetValue<Guid>() == session && first["claim"]!.GetValue<Guid>() != session);
             Require(first["claim"]!.ToString() == next["claim"]!.ToString());
             Require(next["desktop"]!.GetValue<int>() == 2 && next["stage"]!.ToString() == "acquired");
             File.WriteAllBytes(path, new byte[256 * 1024]);

@@ -1331,9 +1331,9 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
         restart::Handoff::default(),
     );
     let sleeper = |app: &mut App| {
-        let i = app.insert_agent_tab("https://example.test/".into(), "test", None);
+        let owner = mcp::agent::Identity::new("test", "Agent", "");
+        let i = app.insert_agent_tab("https://example.test/".into(), owner, None);
         let tab = &mut app.tabs[i];
-        tab.work.owner = Some(mcp::agent::Identity::new("test", "Agent", ""));
         tab.suspended = true;
         tab.muted = true;
         (i, tab.id)

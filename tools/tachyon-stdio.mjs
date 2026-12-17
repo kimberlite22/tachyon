@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
-function identity(env, name, directory) {
+export function identity(env, name, directory) {
   const thread = env.TACHYON_SESSION || env.T3CODE_THREAD_ID || env.CODEX_THREAD_ID ||
     env.CLAUDE_CODE_SESSION_ID || env.GEMINI_SESSION_ID || env.OPENCODE_SESSION_ID || randomUUID();
   const digest = createHash('sha256').update(thread).digest();
@@ -249,8 +249,9 @@ function reportChanges(content, fields) {
   content.push({type:'text',text:JSON.stringify(fields)});
 }
 
-export function nativeHandler(link, cache, output, clientName, running = processRunning) {
-  const {who,sign} = identity(process.env, clientName, path.dirname(cache));
+export function nativeHandler(link, cache, output, caller = identity(process.env, 'Agent', path.dirname(cache)),
+                              running = processRunning) {
+  const {who,sign} = caller;
   let last, pending, notice, discoveryFailed = false;
   let lastSuccess = null;
   function status(state) {

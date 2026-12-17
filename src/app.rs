@@ -1020,7 +1020,7 @@ impl Tab {
             AgentState::Running
         } else if !self.agent {
             AgentState::None
-        } else if self.work.owner.is_none()
+        } else if self.work.direct_cdp
             || self.work.canvas
             || !self.muted
             || self.creating
@@ -1035,7 +1035,7 @@ impl Tab {
     fn background_visibility(&self) -> PageVisibility {
         // Native tools bracket their work with Begin/End. A legacy CDP client
         // drives its own pages directly, so we can't tell when it needs frames.
-        if self.agent && (self.work.needs_frames() || self.work.owner.is_none()) {
+        if self.agent && (self.work.needs_frames() || self.work.direct_cdp) {
             PageVisibility::Covered
         } else {
             PageVisibility::Background
@@ -1264,7 +1264,7 @@ struct App {
     update_notice_closed: Option<Instant>,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
-    download_history: VecDeque<serde_json::Value>,
+    download_history: VecDeque<agent::Download>,
     /// Where the last finished download was saved.
     last_download: Option<PathBuf>,
 }
@@ -2958,9 +2958,16 @@ impl App {
 
     /// Assign the group before sorting. Sorting an agent tab as a personal
     /// tab first would move it in front of every existing agent tab.
-    fn insert_agent_tab(&mut self, url: String, key: &str, label: Option<&str>) -> usize {
+    fn insert_agent_tab(
+        &mut self,
+        url: String,
+        owner: mcp::agent::Identity,
+        group: Option<&str>,
+    ) -> usize {
         let idx = self.insert_unsettled(self.tabs.len(), url, String::new(), None);
-        self.join_group(idx, key, label)
+        let idx = self.join_group(idx, group.unwrap_or(&owner.session), Some(&owner.label));
+        self.tabs[idx].work.owner = Some(owner);
+        idx
     }
 
     fn insert_unsettled(
@@ -5030,15 +5037,19 @@ impl App {
     /// Closes the agent tabs of every window, or only the tabs of one agent's group; a window left
     /// with nothing closes too.
     fn close_agent_tabs(&mut self, group: Option<&str>) -> usize {
-        self.close_agent_tabs_matching(group, true, None)
+        self.close_agent_tabs_matching(group, None)
     }
 
     fn close_agent_tabs_matching(
         &mut self,
         group: Option<&str>,
-        manual: bool,
         who: Option<&mcp::agent::Identity>,
     ) -> usize {
+        let cause = if who.is_none() {
+            ResumeCause::UserInput
+        } else {
+            ResumeCause::Activation
+        };
         let home = self.win;
         let mut closed = 0;
         for win in self.window_ids() {
@@ -5050,10 +5061,7 @@ impl App {
                 .iter()
                 .filter(|t| {
                     t.agent
-                        && (manual
-                            || (!t.work.canvas
-                                && t.work.owner.as_ref().map(|o| &o.session)
-                                    == who.map(|o| &o.session)))
+                        && who.is_none_or(|owner| !t.work.canvas && t.work.mine(owner))
                         && group.is_none_or(|key| t.lane() == Lane::Group(key))
                 })
                 .map(|t| t.id)
@@ -5068,7 +5076,7 @@ impl App {
             }
             for id in ids {
                 if let Some(i) = self.index_of(id) {
-                    self.close_tab_for(i, if manual { ResumeCause::UserInput } else { ResumeCause::Activation });
+                    self.close_tab_for(i, cause);
                     closed += 1;
                 }
             }
@@ -5780,7 +5788,7 @@ impl App {
         if let Some(tab) = target {
             if let Err(e) = self
                 .mcp_tab_index(tab)
-                .and_then(|i| self.tabs[i].work.check_session(who.as_ref()))
+                .and_then(|i| self.tabs[i].check_session(who.as_ref()))
             {
                 return reply(&answer, Err(e));
             }
@@ -5834,26 +5842,18 @@ impl App {
                 url,
                 activate,
                 group,
-                label,
+                owner,
             }) => {
                 let url = url
                     .and_then(|u| {
                         url_input::to_url_with_bangs(&u, &self.cfg.search_url, &self.cfg.bangs)
                     })
                     .unwrap_or_else(|| "about:blank".to_string());
-                // Caller-chosen legacy groups must never rename a native group.
-                let key = if let Some(who) = &who {
-                    who.session.clone()
-                } else {
-                    let group = group
-                        .or_else(|| label.as_deref().map(agent_groups::clean_label))
-                        .unwrap_or_default();
-                    format!("legacy:{group}")
-                };
-                let idx = self.insert_agent_tab(url, &key, label.as_deref());
-                self.tabs[idx].work.owner = who;
+                let idx = self.insert_agent_tab(url, owner, group.as_deref());
+                self.tabs[idx].work.direct_cdp = true;
                 self.tabs[idx].muted = true;
                 let id = self.tabs[idx].id;
+                let label = self.group_label(&self.tabs[idx].group);
                 if activate {
                     self.activate(idx);
                 } else {
@@ -5862,9 +5862,7 @@ impl App {
                 }
                 reply(
                     &answer,
-                    Ok(
-                        serde_json::json!({ "tab_id": id, "agent": true, "group": self.group_label(&key) }),
-                    ),
+                    Ok(serde_json::json!({ "tab_id": id, "agent": true, "group": label })),
                 );
             }
             Call::CloseTab { tab } => match self.mcp_tab_index(Some(tab)) {
@@ -5874,9 +5872,8 @@ impl App {
                 }
                 Err(e) => reply(&answer, Err(e)),
             },
-            Call::CloseAgentTabs { group } => {
-                let group = group.map(|key| format!("legacy:{key}"));
-                let closed = self.close_agent_tabs_matching(group.as_deref(), false, who.as_ref());
+            Call::CloseAgentTabs { owner, group } => {
+                let closed = self.close_agent_tabs_matching(group.as_deref(), Some(&owner));
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));
             }
             Call::CdpInfo => {

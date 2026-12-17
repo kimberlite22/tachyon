@@ -42,6 +42,28 @@ fn clearing_site_block_requires_an_explicit_reason_and_cannot_be_batched() {
 }
 
 #[test]
+fn snapshot_cache_is_separate_per_owner_and_tab_without_exposing_the_session() {
+    let dispatch: Dispatcher = Arc::new(|_| panic!("only building a script"));
+    let script = |session, tab, action| {
+        Job {
+            dispatch: &dispatch,
+            who: Identity::new(session, "Agent", ""),
+            tab: Some(tab),
+            generation: None,
+            deadline: Instant::now(),
+        }
+        .script(action, &json!({}))
+    };
+    let id = "0123456789abcdef01234567";
+    let snapshot = script(id, 1, "snapshot");
+    assert!(!snapshot.contains(id));
+    assert_eq!(snapshot, script(id, 1, "snapshot"));
+    assert_ne!(snapshot, script(id, 2, "snapshot"));
+    assert_ne!(snapshot, script("other", 1, "snapshot"));
+    assert_eq!(script(id, 1, "read"), script("other", 1, "read"));
+}
+
+#[test]
 fn catalog_matches_dispatch_and_validates_every_step_before_input() {
     let tools = tools();
     let mut names = std::collections::HashSet::new();
