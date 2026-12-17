@@ -573,6 +573,10 @@ mod tests {
         for (name, args) in [
             ("tabs", json!({})),
             ("cleanup", json!({})),
+            (
+                "clear_site_block",
+                json!({"host":"site.test","reason":"Reviewed"}),
+            ),
             ("read", json!({"tab":1})),
             ("new_tab", json!({})),
             ("close_tab", json!({"tab_id":1})),

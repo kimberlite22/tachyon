@@ -525,7 +525,17 @@ impl Tab {
 
 impl App {
     pub(super) fn paced_call(&mut self, mut call: Call, mut answer: McpAnswer) {
-        match self.agent_request(&mut call) {
+        // Borrow the operation in place. A wait keeps both the authenticated
+        // wrapper and the exact tab ID pinned by agent_request.
+        let (owner, operation) = match &mut call {
+            Call::As(who, inner) => (Some(&*who), inner.as_mut()),
+            other => (None, other),
+        };
+        if let Err(error) = self.authorize_mcp_target(operation, owner) {
+            let _ = answer.send(Err(error));
+            return;
+        }
+        match self.agent_request(operation) {
             Decision::Allow => self.run_mcp_call(call, answer),
             Decision::Wait(wait) => {
                 let _ = answer.sender.send(Reply::Wait(Box::new(call), wait));
@@ -830,6 +840,10 @@ impl App {
 }
 
 pub(super) fn legacy_navigation(call: &Call) -> bool {
+    let call = match call {
+        Call::As(_, inner) => inner.as_ref(),
+        other => other,
+    };
     matches!(
         call,
         Call::NewTab(_)
