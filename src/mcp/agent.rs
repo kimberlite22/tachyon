@@ -71,6 +71,8 @@ pub enum Op {
         canvas: Option<Box<Value>>,
     },
     Begin(String),
+    /// Keep the whole batch drawable, but attribute its wake to the first step.
+    BeginBatch(String),
     End,
     Status,
     Audio(bool),
@@ -181,6 +183,21 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
     }
 }
 
+fn first_batch_action(args: &Value) -> Result<&str, String> {
+    let steps = args["actions"].as_array().ok_or("Provide actions")?;
+    if !(1..=40).contains(&steps.len()) {
+        return Err("Use 1 to 40 actions".into());
+    }
+    for (i, step) in steps.iter().enumerate() {
+        let action = string(step, "action")?;
+        if !catalog::batchable(action) {
+            return Err(format!("Unsupported action {action} at step {}", i + 1));
+        }
+        catalog::validate_step(action, step).map_err(|e| format!("Step {}: {e}", i + 1))?;
+    }
+    string(&steps[0], "action")
+}
+
 pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> ResultValue {
     catalog::validate(name, args)?;
     let session = meta["tachyon/session"]
@@ -243,7 +260,18 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         }
         _ => {}
     }
-    let start = job.send(Op::Begin(name.to_owned())).inspect_err(|_| {
+    let begin = if name == "perform" {
+        match first_batch_action(args) {
+            Ok(action) => Op::BeginBatch(action.to_owned()),
+            Err(error) => {
+                let info = json!({"tab":job.tab,"tool_errors":[error]});
+                return Ok(json!({"isError":true,"content":[text(info)]}));
+            }
+        }
+    } else {
+        Op::Begin(name.to_owned())
+    };
+    let start = job.send(begin).inspect_err(|_| {
         if name == "check" && args["keep"] != true {
             let _ = job.send(Op::Close);
         }
@@ -668,16 +696,6 @@ impl Job<'_> {
         }
         if name == "perform" {
             let steps = args["actions"].as_array().ok_or("Provide actions")?;
-            if !(1..=40).contains(&steps.len()) {
-                return Err("Use 1 to 40 actions".into());
-            }
-            for (i, step) in steps.iter().enumerate() {
-                let action = string(step, "action")?;
-                if !catalog::batchable(action) {
-                    return Err(format!("Unsupported action {action} at step {}", i + 1));
-                }
-                catalog::validate_step(action, step).map_err(|e| format!("Step {}: {e}", i + 1))?;
-            }
             for (i, step) in steps.iter().enumerate() {
                 let action = string(step, "action")?;
                 let v = self

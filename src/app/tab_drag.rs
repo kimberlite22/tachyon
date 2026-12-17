@@ -227,6 +227,6 @@ impl App {
         self.drop_window();
         let idx = self.adopt_tab(at, tab);
         win::bring_to_front(hwnd);
-        self.activate(idx);
+        self.activate_for(idx, ResumeCause::UserInput);
     }
 }
