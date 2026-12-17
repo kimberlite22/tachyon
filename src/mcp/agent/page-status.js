@@ -18,6 +18,25 @@ a => {
   };
   if (a.sections) result.sections = find(a.sections).length;
   if (a.confirmation) result.confirmation = find(a.confirmation).length > 0;
+  for (const key of ['consent','verification']) if (a[key]) result[key] = find(a[key]).length > 0;
+  if (a.checkbox_label) {
+    const normalize = s => (s || '').trim().replace(/\s+/g,' ');
+    const expected = normalize(a.checkbox_label);
+    const hits = find('input[type=checkbox],[role=checkbox],[role=switch]').filter(el => {
+      const refs = el.getAttribute('aria-labelledby')?.split(/\s+/).map(id =>
+        document.getElementById(id)?.textContent).join(' ');
+      const label = refs || el.getAttribute('aria-label') ||
+        Array.from(el.labels || []).filter(visible).map(l => l.innerText).join(' ') || el.innerText;
+      return normalize(label) === expected;
+    });
+    result.checkbox_matches = hits.length;
+    if (hits.length === 1) {
+      const el = hits[0], aria = el.getAttribute('aria-checked');
+      const checked = el.indeterminate || aria === 'mixed' ? null :
+        typeof el.checked === 'boolean' ? el.checked : aria === 'true' ? true : aria === 'false' ? false : null;
+      result.checkbox = {checked,disabled:el.matches(':disabled') || !!el.closest('[aria-disabled=true]')};
+    }
+  }
   if (a.current_handle) {
     const active = find(a.current_handle);
     const displayed = active.length===1 ? active[0].innerText?.trim() : '';

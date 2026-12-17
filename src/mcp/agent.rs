@@ -201,7 +201,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     let start = job.send(Op::Begin(name.to_owned()))?;
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
-    let wait_for_content = name == "wait" && args.get("ready").is_some();
+    let wait_for_content = matches!(name, "wait" | "page_status") && args.get("ready").is_some();
     let output = if name == "video_frames" && (start["mine"] != true || start["important"] == true)
     {
         Err("Only sample video on an untouched tab opened by this session".into())
@@ -381,6 +381,33 @@ impl Job<'_> {
                 && (page["url"] != "about:blank" || s["url"] == "about:blank"))
                 .then_some(page))
         })
+    }
+
+    fn page_markers(&self, args: &Value) -> ResultValue {
+        let started = Instant::now();
+        if args.get("ready").is_some() {
+            // Readiness includes private metadata. Keep it out of the marker result and errors.
+            self.wait_for_view(args, None)
+                .map_err(|_| "Requested page content did not settle")?;
+        }
+        let expression = format!("({})({args})", include_str!("agent/page-status.js"));
+        let read = || {
+            self.eval(&expression)
+                .map_err(|_| "Could not read the requested page markers".to_string())
+        };
+        if args.get("checkbox_label").is_none() {
+            return read();
+        }
+        let timeout = Duration::from_millis(args["timeout"].as_u64().unwrap_or(10000).min(60000));
+        let remaining = timeout.saturating_sub(started.elapsed()).as_millis() as u64;
+        self.until(
+            &json!({"timeout": remaining}),
+            "the labeled control",
+            || {
+                let markers = read()?;
+                Ok((markers["checkbox_matches"].as_u64().unwrap_or(0) > 0).then_some(markers))
+            },
+        )
     }
 
     fn wait_for_view(&self, args: &Value, previous: Option<&str>) -> ResultValue {
@@ -587,7 +614,7 @@ impl Job<'_> {
                 }
             }
             "read" | "snapshot" | "select" | "scroll" | "media" => self.page(name, args),
-            "page_status" => self.eval(&format!("({})({})",include_str!("agent/page-status.js"),args)),
+            "page_status" => self.page_markers(args),
             "wait" => self.until(args, "page condition", || {
                 let v = self.page("wait", args)?;
                 Ok((v["matched"] == true).then_some(v))
