@@ -19,7 +19,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
     Tool{name:"read",desc:"Read text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset with the same view. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask?"},
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit? mask? account_rows?"},
-    Tool{name:"page_status",desc:"Check visible markers without returning page text, names or URLs. A login button inside a dialog does not establish account status. Supply site-specific CSS selectors for reliable checks. This tool reports evidence only.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation?"},
+    Tool{name:"page_status",desc:"Check visible markers without returning page text, names or URLs. Use ready to wait for stable content before counting sections. Login links in dialogs do not establish account status. Blocker selectors describe visible evidence only.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
     Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport x,y. Optionally wait for the resulting panel before returning changes.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
     Tool{name:"hover",desc:"Hover an element or viewport point without moving the system cursor.",fields:"tab selector? element? x? y? snapshot?"},
@@ -139,6 +139,12 @@ fn describe(tool: &Tool) -> Value {
             }
             "confirmation" => {
                 json!({"type":"string","description":"CSS selector for the expected visible action confirmation. No submission is performed."})
+            }
+            "consent" | "verification" => {
+                json!({"type":"string","description":"CSS selector for a visible consent or verification prompt. No prompt is accepted or dismissed."})
+            }
+            "checkbox_label" => {
+                json!({"type":"string","description":"Wait for a checkbox or switch with this exact visible or accessible label. Return only checked and disabled state. Ambiguous matches are not selected."})
             }
             "current_handle" => {
                 json!({"type":"string","description":"CSS selector matching only the current channel handle. Requires expected_handle."})
@@ -307,6 +313,18 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
                 .is_none_or(|s| s.trim().is_empty()))
     {
         return Err("Supply a nonempty account_rows selector with mask=true".into());
+    }
+    if name == "page_status"
+        && (args["ready"]["scroll"] == true
+            || args.get("checkbox_label").is_some_and(|v| {
+                v.as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
+            })
+            || (args.get("timeout").is_some()
+                && args.get("ready").is_none()
+                && args.get("checkbox_label").is_none()))
+    {
+        return Err("Use a nonempty checkbox_label or ready conditions without scrolling for a timed page status check".into());
     }
     if name == "page_status"
         && (args.get("expected_handle").is_some() != args.get("current_handle").is_some()

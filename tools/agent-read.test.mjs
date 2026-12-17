@@ -226,6 +226,29 @@ test('page status reports only requested evidence and treats conflicting or dial
   assert.equal(status(options).handle_matches,null);
 });
 
+test('only an unambiguous visible setting returns state without page labels',()=>{
+  const label = control({}, {innerText:'Private   preference'});
+  const field = control({}, {checked:false, labels:[label], matches:s=>s===':disabled'});
+  const toggle = control({'aria-label':'Private preference','aria-checked':'mixed'});
+  const fields = [field,control({'aria-label':'Private preference'},{checkVisibility:()=>false})];
+  const status=runInNewContext('('+source('page-status.js')+')',{
+    document:{readyState:'complete',querySelectorAll:css=>css.startsWith('input')?fields:css==='#prompt'?[field]:[]}
+  });
+  const query={checkbox_label:'Private preference',consent:'#prompt',verification:'#missing'};
+  const result=status(query);
+  assert.equal(result.consent,true);
+  assert.equal(result.verification,false);
+  assert.equal(result.checkbox.checked,false);
+  assert.equal(result.checkbox.disabled,true);
+  assert.doesNotMatch(JSON.stringify(result),/preference|prompt/);
+  fields.push(toggle);
+  assert.equal(status(query).checkbox_matches,2);
+  assert.equal(status(query).checkbox,undefined);
+  fields.shift();
+  assert.equal(status(query).checkbox.checked,null);
+  assert.equal(status({checkbox_label:'missing'}).checkbox_matches,0);
+});
+
 test('a covered target is centered once and identifies the covering dialog', async () => {
   const scrolls = [];
   const target = control({}, {contains:()=>false,scrollIntoView:opts=>scrolls.push(opts),

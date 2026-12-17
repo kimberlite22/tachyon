@@ -128,6 +128,46 @@ fn private_checks_skip_personal_metadata_even_after_a_navigation() {
 }
 
 #[test]
+fn settled_page_status_keeps_readiness_details_private_and_does_not_scroll() {
+    let args = json!({"tab":1,"session":"agent","ready":{"selector":"main","absent":"loading"},
+        "checkbox_label":"Setting","sections":".section","timeout":5000});
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Cdp(_, params) => {
+                let expr = params["expression"].as_str().unwrap();
+                if expr.contains("checkbox_matches") {
+                    Ok(
+                        json!({"result":{"value":{"checkbox_matches":1,"checkbox":{"checked":false},"sections":2}}}),
+                    )
+                } else {
+                    Ok(
+                        json!({"result":{"value":{"matched":true,"title":"secret","url":"https://example.test/secret"}}}),
+                    )
+                }
+            }
+            Op::Begin(_) | Op::Status | Op::End => {
+                Ok(json!({"tab":1,"private":true,"title":"secret","loaded":true}))
+            }
+            _ => panic!(),
+        }
+    });
+    let response = call("page_status", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(response["isError"], false);
+    assert!(!response.to_string().contains("secret"));
+    let state: Value =
+        serde_json::from_str(response["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(state["checkbox"]["checked"], false);
+    assert_eq!(state["sections"], 2);
+    assert!(catalog::validate(
+        "page_status",
+        &json!({"tab":1,"ready":{"selector":"#test","scroll":true}})
+    )
+    .is_err());
+    assert!(catalog::validate("page_status", &json!({"tab":1,"checkbox_label":" "})).is_err());
+}
+
+#[test]
 fn read_views_require_explicit_table_context_for_hidden_rows() {
     let table = json!({"tab":4, "view":"tables", "collapsed":true,"mask":true});
     assert!(catalog::validate("read", &table).is_ok());
