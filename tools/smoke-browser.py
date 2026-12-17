@@ -1166,7 +1166,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 call("execute_js", script=f"localStorage.setItem('scope', '{tag}')")
             print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
             if sys.platform == "win32" and not restored:
-                check_renderer_cpu(call, pages, ids[3], wait_for)
+                check_renderer_cpu(call, pages, ids, wait_for, activate)
             if sys.platform == "win32":
                 def board(**args):
                     return json.loads(call("canvas", session="keep", **args)["text"])
@@ -1392,27 +1392,28 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     print(line)
 
 
-def check_renderer_cpu(call, pages, active, wait_for):
-    # The active profile, private context and ordinary context each need a
-    # different renderer despite identical URLs. Two ordinary tabs share one.
+def check_renderer_cpu(call, pages, personal, wait_for, activate):
+    # Separate private contexts need different renderers despite identical
+    # URLs. Two ordinary tabs share one across sessions.
     def agent(session, name, **args):
         return json.loads(call(name, session=session, **args)["text"])
 
-    idle, first, second = [
+    idle, first, second, media = [
         agent(session, "open", url=pages[2], private=private, snapshot=False)["tab"]
-        for session, private in [("cpu", True), ("cpu", False), ("other", False)]
+        for session, private in [("cpu", True), ("cpu", False), ("other", False), ("other", True)]
     ]
 
     def sleeping():
         rows = {r["tab"]: r for r in agent("cpu", "tabs")["tabs"]}
-        return all(rows[t]["suspended"] for t in (idle, first, second))
+        return all(rows[t]["suspended"] for t in (idle, first, second, media))
 
     wait_for("sleeping CPU fixtures", sleeping, 15)
     own = {r["tab"]: r for r in agent("cpu", "tabs", mine=True, details=True)["tabs"]}
     assert set(own) == {idle, first} and "renderer_cpu_percent" not in own[first], own
-    assert own[first]["renderer_shared_with_tabs"] >= 1, own
-    # Bounded work on the foreground page. Leave gaps for normal event handling.
-    call("execute_js", tab_id=active, script="""
+    assert own[first]["renderer_shared"] and "renderer_shared_with_tabs" not in own[first], own
+    # Bounded work on an agent page. Leave gaps for normal event handling.
+    busy = agent("cpu", "open", url=pages[2], private=True, activate=True, snapshot=False)["tab"]
+    call("execute_js", tab_id=busy, script="""
         const until = performance.now() + 5000;
         window.burn = setInterval(() => {
             if (performance.now() > until) return clearInterval(window.burn);
@@ -1423,23 +1424,47 @@ def check_renderer_cpu(call, pages, active, wait_for):
     try:
         sample = agent("cpu", "tabs", cpu_seconds=2)
     finally:
-        call("execute_js", tab_id=active, script="clearInterval(window.burn)")
+        call("execute_js", tab_id=busy, script="clearInterval(window.burn)")
     assert 2000 <= sample["cpu_sample_ms"] < 8000, sample
     rows = {r["tab"]: r for r in sample["tabs"]}
-    fields = ("renderer_pid", "renderer_shared_with_tabs", "renderer_cpu_percent", "renderer_note", "cpu_note")
+    def check_personal(rows):
+        for tab in personal:
+            assert "last_resume" not in rows[tab] and not any(
+                k.startswith(("renderer_", "cpu_")) for k in rows[tab]), rows[tab]
+
+    check_personal(rows)
+    fields = ("renderer_pid", "renderer_shared", "renderer_shared_with_tabs", "renderer_cpu_percent", "renderer_note", "cpu_note")
     print("Renderer sample (ms)", sample["cpu_sample_ms"],
-          [{k: rows[t].get(k) for k in fields} for t in (active, idle, first, second)], flush=True)
-    pids = {rows[t]["renderer_pid"] for t in (active, idle, first)}
+          [{k: rows[t].get(k) for k in fields} for t in (busy, idle, first, second)], flush=True)
+    pids = {rows[t]["renderer_pid"] for t in (busy, idle, first)}
     assert None not in pids and len(pids) == 3, pids
-    assert rows[active]["renderer_shared_with_tabs"] == rows[idle]["renderer_shared_with_tabs"] == 0
-    assert rows[active]["renderer_cpu_percent"] > rows[idle]["renderer_cpu_percent"] >= 0
+    assert rows[busy]["renderer_shared_with_tabs"] == rows[idle]["renderer_shared_with_tabs"] == 0
+    assert rows[busy]["renderer_cpu_percent"] > rows[idle]["renderer_cpu_percent"] >= 0
     assert rows[first]["renderer_pid"] == rows[second]["renderer_pid"] == own[first]["renderer_pid"]
     assert rows[first]["renderer_cpu_percent"] == rows[second]["renderer_cpu_percent"] >= 0
-    assert rows[first]["renderer_shared_with_tabs"] == rows[second]["renderer_shared_with_tabs"] >= 1
-    assert all(rows[t]["suspended"] for t in (idle, first, second))
+    assert rows[first]["renderer_shared_with_tabs"] == rows[second]["renderer_shared_with_tabs"] == 1
+    assert all(rows[t]["suspended"] for t in (idle, first, second, media))
     assert rows[idle]["last_resume"] == own[idle]["last_resume"]
-    assert any(not r["loaded"] and r["renderer_pid"] is None and r["renderer_cpu_percent"] is None
-               for r in rows.values())
+
+    # The ordinary personal tab joins the shared process. No count or identity
+    # should reveal its participation, even in a full inventory.
+    activate(0)
+    def details():
+        return {r["tab"]: r for r in agent("cpu", "tabs", details=True)["tabs"]}
+    shared = details()
+    check_personal(shared)
+    assert shared[first]["renderer_shared"] and "renderer_shared_with_tabs" not in shared[first], shared
+    assert shared[first]["renderer_note"] == "Shared renderer. Process total only.", shared
+
+    agent("other", "mute", tab=media, muted=False)
+    for tab, command in [(idle, "go_back"), (first, "go_forward"), (second, "reload")]:
+        call(command, tab_id=tab)
+    def resumed():
+        rows = details()
+        return all((rows[t]["last_resume"] or {}).get("cause") ==
+                   ("media" if t == media else "navigation") for t in (idle, first, second, media))
+    wait_for("confirmed media and navigation resumes", resumed, 5)
+    print("Personal tabs withheld, shared count hidden, unmute and three navigation wakes verified", flush=True)
     for session in ("cpu", "other"):
         agent(session, "cleanup")
 

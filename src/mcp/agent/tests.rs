@@ -501,7 +501,11 @@ fn tabs_cpu_sampling_is_explicit_and_bounded() {
             panic!("must not touch discarded tabs")
         };
         assert!(details);
-        Ok(json!({"tabs":[{"tab":12, "loaded":false}]}))
+        Ok(json!({"tabs":[
+            {"tab":12, "loaded":false, "renderer_client":null, "last_resume":null},
+            {"tab":13, "owner":"Tim", "loaded":true, "private":true},
+            {"tab":14, "owner":"Tim", "loaded":false}
+        ]}))
     });
     let r = call(
         "tabs",
@@ -512,10 +516,19 @@ fn tabs_cpu_sampling_is_explicit_and_bounded() {
     .unwrap();
     let result: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
     let row = &result["tabs"][0];
+    assert!(row.get("renderer_client").is_none());
     assert_eq!(row.get("renderer_pid"), Some(&Value::Null));
     assert_eq!(row["renderer_note"], "No loaded page");
     assert!(row.get("renderer_cpu_percent").is_none());
     assert!(result.get("cpu_sample_ms").is_none());
+    assert_eq!(
+        result["tabs"][1],
+        json!({"tab":13, "owner":"Tim", "loaded":true, "private":true})
+    );
+    assert_eq!(
+        result["tabs"][2],
+        json!({"tab":14, "owner":"Tim", "loaded":false})
+    );
 }
 
 #[test]

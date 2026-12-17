@@ -5589,7 +5589,11 @@ impl App {
 
     /// Returns the tab's WebView, creating it first if the tab was discarded.
     fn mcp_live_view(&mut self, idx: usize) -> Result<&WebView, String> {
-        self.wake_agent_page(idx, ResumeCause::Agent);
+        self.mcp_live_view_for(idx, ResumeCause::Agent)
+    }
+
+    fn mcp_live_view_for(&mut self, idx: usize, cause: ResumeCause) -> Result<&WebView, String> {
+        self.wake_agent_page(idx, cause);
         if self.tabs[idx].view.is_none() {
             if page_of(&self.tabs[idx].url) != Page::Web {
                 return Err("This tab does not contain a web page".into());
@@ -5742,7 +5746,7 @@ impl App {
                 let is_back = matches!(call, Call::Back { .. });
                 let is_forward = matches!(call, Call::Forward { .. });
                 let result = self.mcp_tab_index(tab).and_then(|idx| {
-                    let view = self.mcp_live_view(idx)?;
+                    let view = self.mcp_live_view_for(idx, ResumeCause::Navigation)?;
                     if is_back {
                         view.go_back();
                     } else if is_forward {
