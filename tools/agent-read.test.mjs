@@ -45,6 +45,57 @@ test('chart scales reject conflicting ticks, units, extrapolation and nonlinear 
   assert.equal(clipped.estimate(25),null);
 });
 
+test('chart hover settles and balances every hover in a page that draws no frames', async () => {
+  const area = (left,top,width,height) => ({x:left,y:top,left,top,width,height,right:left+width,bottom:top+height});
+  const rect = area(0,0,200,100);
+  const label = {innerText:'', getBoundingClientRect:()=>area(0,110,40,10)};
+  const tip = {hidden:true, dataset:{}, get innerText() { return label.innerText + ' views'; },
+    querySelectorAll:()=>[label], getBoundingClientRect:()=>area(0,110,80,20)};
+  let events = [], replies = true, observed = null;
+  const plot = {isConnected:true, parentElement:null, matches:()=>false, contains:()=>true,
+    getBoundingClientRect:()=>rect,
+    dispatchEvent(e) {
+      events.push(e.type);
+      // A chart that draws its tooltip in a frame callback never replies here.
+      if (e.type === 'mousemove' && replies) {
+        label.innerText = 'Day ' + (e.clientX / 100 + 1);
+        tip.hidden = false;
+        observed?.();
+      }
+      if (e.type === 'mouseleave') tip.hidden = true;
+    }};
+  class MouseEvent { constructor(type, init) { Object.assign(this, init, {type}); } }
+  class MutationObserver {
+    constructor(fn) { this.fn = fn; }
+    observe() { observed = this.fn; }
+    disconnect() { observed = null; }
+  }
+  const hover = runInNewContext('('+source('chart-hover.js')+')', {
+    document:{activeElement:null, querySelectorAll:()=>[tip], elementFromPoint:()=>plot},
+    scrollX:0, scrollY:0, innerWidth:800, innerHeight:600, MouseEvent, PointerEvent:MouseEvent,
+    MutationObserver, setTimeout, clearTimeout, requestAnimationFrame:()=>{}});
+  const run = async a => {
+    events = [];
+    const started = performance.now();
+    const result = await hover({a, plot, svg:null, rect, visible:el => !el.hidden,
+      exact:(value,source) => ({value,source,exact:true}), unsupported:reason => ({status:'unsupported',reason})});
+    assert.ok(performance.now() - started < 5000, 'a hover must settle well within the call timeout');
+    for (const [enter, leave] of [['over','out'],['enter','leave']])
+      for (const kind of ['pointer','mouse'])
+        assert.equal(events.filter(t => t === kind+enter).length, events.filter(t => t === kind+leave).length);
+    return result;
+  };
+  const shown = await run({positions:[0,0.5], tooltip_x:'b'});
+  assert.equal(shown.status,'ok');
+  assert.deepEqual([...shown.samples].map(s => s.actual_x.value),['Day 1','Day 2']);
+  replies = false;
+  const silent = await run({positions:[0,0.5], tooltip_x:'b'});
+  assert.equal(silent.status,'unsupported');
+  assert.deepEqual([...silent.samples].map(s => s.reason),
+    ['No unique visible tooltip on a stationary plot','An earlier hover did not yield a clear reading']);
+  assert.equal(events.filter(t => t === 'mousemove').length,1,'no hover follows an unanswered one');
+});
+
 function comparisonFixture(live=true) {
   const events = [], listeners = {}, changes = new Map([['src','current']]);
   const previous = {localName:'img',currentSrc:'earlier',complete:true,naturalWidth:480};

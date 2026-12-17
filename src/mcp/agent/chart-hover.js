@@ -2,7 +2,12 @@ async ({a, plot, svg, rect, axis, visible, exact, unsupported}) => {
   let scale = a.x_values && svg ? axis('x') : null;
   const requests = a.x_values ?? a.positions ??
     Array.from({length:a.count}, (_,i) => a.count === 1 ? 0.5 : i/(a.count-1));
-  const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  // A hidden or occluded page may run no frames at all. A reply after the
+  // timer leaves the sample pending, so it is never read as the next one.
+  const frame = () => new Promise(resolve => {
+    const timer = setTimeout(resolve, 250);
+    requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
+  });
   const inView = el => {
     if (!visible(el)) return false;
     const r = el.getBoundingClientRect();
