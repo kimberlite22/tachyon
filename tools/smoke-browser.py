@@ -227,6 +227,13 @@ def check_canvas(call, state, wait_for, pid):
         call("click", tab=tab, session="display", selector=selector, snapshot=False)
 
     assert js("document.querySelector('iframe').contentDocument === null") == "true"
+    if sys.platform == "win32":
+        # Save the first working sandbox before testing changes, selection and restart.
+        previews = Path("previews")
+        previews.mkdir(exist_ok=True)
+        initial = base64.b64decode(call("screenshot", tab_id=tab)["data"])
+        assert initial.startswith(b"\x89PNG\r\n\x1a\n"), "Expected the first Canvas screenshot"
+        (previews / "canvas-initial.png").write_bytes(initial)
     other = json.loads(call("canvas", session="other", title="Separate task",
                             html="<span id='count'>0</span>")["text"])["tab"]
     assert other != tab
@@ -242,8 +249,6 @@ def check_canvas(call, state, wait_for, pid):
     click("#pause")
     wait_for("the queued update", lambda: js("document.title") == "Windows checks - Tachyon Canvas")
     if sys.platform == "win32":
-        previews = Path("previews")
-        previews.mkdir(exist_ok=True)
         (previews / "canvas.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
 
     # A real click inside the sandbox returns the updated value. A script-driven
