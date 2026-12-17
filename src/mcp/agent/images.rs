@@ -7,37 +7,63 @@ impl Job<'_> {
         let token = super::super::generate_token();
         let end = Instant::now()
             + Duration::from_millis(args["timeout"].as_u64().unwrap_or(10000).min(60000));
-        // Scrolling moves the view, so it is decided again right before each
-        // step. Tabs where it is not allowed never pay for the extra check.
-        let scrolling = args["scroll"] != false && self.untouched()?;
         let mut start = args.clone();
         start["token"] = json!(token);
-        start["scroll"] = json!(scrolling);
-        self.page("images_start", &start)?;
-        let pass = (|| -> Result<(), String> {
-            let mut scroll = scrolling;
-            loop {
-                let left = end.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Ok(());
-                }
-                scroll = scroll && self.untouched()?;
-                let most = Duration::from_secs(if scroll { 2 } else { 8 });
-                let budget = left.min(most).as_millis() as u64;
-                let step = self.page(
-                    "images_step",
-                    &json!({"token":token,"budget":budget,"scroll":scroll}),
-                )?;
-                if step["done"] == true {
-                    return Ok(());
-                }
-            }
-        })();
+        // Every page step that may scroll is an owned evaluation, so it runs only
+        // while the UI thread still finds this session's untouched tab. When it is
+        // refused, the same step runs again without scrolling.
+        let mut scroll = args["scroll"] != false;
+        start["scroll"] = json!(scroll);
+        if !scroll || self.owned_page("images_start", &start)?.is_none() {
+            scroll = false;
+            start["scroll"] = json!(false);
+            self.page("images_start", &start)?;
+        }
+        let scrolled = scroll;
+        let pass = self.image_steps(&token, end, &mut scroll);
         // Always end the pass, also after a failed step. Scroll positions go
         // back only while Tim still has not used the tab.
-        let restore = scrolling && self.untouched().unwrap_or(false);
-        let report = self.page("images_finish", &json!({"token":token,"restore":restore}));
+        let mut finish = json!({"token":token,"restore":scrolled});
+        let owned = if scrolled {
+            self.owned_page("images_finish", &finish)
+        } else {
+            Ok(None)
+        };
+        let report = match owned {
+            Ok(Some(report)) => Ok(report),
+            Ok(None) => {
+                finish["restore"] = json!(false);
+                self.page("images_finish", &finish)
+            }
+            Err(e) => Err(e),
+        };
         pass.and(report)
+    }
+
+    fn image_steps(&self, token: &str, end: Instant, scroll: &mut bool) -> Result<(), String> {
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            // Short steps while scrolling, so a takeover is seen within two seconds.
+            let most = Duration::from_secs(if *scroll { 2 } else { 8 });
+            let mut step = json!({"token":token,"budget":left.min(most).as_millis() as u64,
+                "scroll":*scroll});
+            let mut done = if *scroll {
+                self.owned_page("images_step", &step)?
+            } else {
+                None
+            };
+            if done.is_none() {
+                *scroll = false;
+                step["scroll"] = json!(false);
+                done = Some(self.page("images_step", &step)?);
+            }
+            if done.is_some_and(|step| step["done"] == true) {
+                return Ok(());
+            }
+        }
     }
 
     /// Inspects one public image URL in a private background tab of its own,
@@ -80,12 +106,11 @@ impl Job<'_> {
     fn picture(&self, args: &Value) -> Result<(Value, Value), String> {
         self.ready(args)
             .map_err(|e| format!("Could not load the image: {e}"))?;
-        // Fitting the picture restyles the page, so check again right before.
-        if !self.untouched()? {
-            return Err("Tim switched to the inspection tab, so it was left as it is.".into());
-        }
+        // Fitting the picture restyles the page, so only while nobody else uses the tab.
         let max = args["max_size"].as_u64().unwrap_or(1600);
-        let mut info = self.eval(&format!("({})({max})", include_str!("image.js")))?;
+        let mut info = self
+            .owned_eval(&format!("({})({max})", include_str!("image.js")))?
+            .ok_or("Tim switched to the inspection tab, so it was left as it is.")?;
         let kind = info["type"].as_str().unwrap_or_default().to_owned();
         if let Some(status) = info["http_status"].as_u64().filter(|s| *s >= 400) {
             return Err(format!("HTTP {status} for this URL: {info}"));

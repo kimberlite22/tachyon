@@ -1,4 +1,4 @@
-use super::{json, text, Duration, Instant, Job, Op, ResultValue, Value};
+use super::{json, text, Duration, Instant, Job, ResultValue, Value};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 impl Job<'_> {
@@ -6,27 +6,18 @@ impl Job<'_> {
     /// error page or the dialog over the target. Popups made transparent on
     /// request come back right after the image, also when the capture fails.
     pub(super) fn checked_capture(&self, args: &Value) -> ResultValue {
-        // Hiding changes what Tim would see, so ask right before it.
-        if (args["hide_popups"] == true || args.get("hide").is_some()) && !self.untouched()? {
-            return Err(
-                "Popups and layers are hidden only in an untouched tab opened by this session. \
-                Capture without hide_popups and hide."
-                    .into(),
-            );
-        }
         let token = super::super::generate_token();
         let mut prepare = args.clone();
         prepare["token"] = json!(token);
-        let mut check = self.page("capture_prepare", &prepare)?;
-        if check["page"]["failed"] == "network" {
-            if let Some(error) = self
-                .send(Op::Status)?
-                .get("error")
-                .filter(|e| e.is_string())
-            {
-                check["page"]["error"] = error.clone();
-            }
-        }
+        // Hiding changes what Tim would see, so it runs as an owned evaluation.
+        let check = if args["hide_popups"] == true || args.get("hide").is_some() {
+            self.owned_page("capture_prepare", &prepare)?.ok_or(
+                "Popups and layers are hidden only in an untouched tab opened by this session. \
+                Capture without hide_popups and hide.",
+            )?
+        } else {
+            self.page("capture_prepare", &prepare)?
+        };
         let shot = refusal(args, &check).map_or_else(|| self.capture(args), Err);
         let restored = if check.get("hidden").is_some() {
             self.page("capture_restore", &json!({ "token": token }))

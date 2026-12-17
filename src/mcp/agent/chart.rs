@@ -24,7 +24,7 @@ impl Job<'_> {
             "userGesture":false, "timeout":10000
         });
         Self::eval_result(if hover {
-            self.send(Op::ChartHover(params))?
+            self.send(Op::OwnedEval(params))?
         } else {
             self.cdp("Runtime.evaluate", params)?
         })
@@ -132,7 +132,7 @@ mod tests {
                 let Call::Agent(cmd) = call else { panic!() };
                 match cmd.op {
                     Op::Begin(_) | Op::End => Ok(json!({"mine":mine,"important":important})),
-                    Op::ChartHover(params) if mine && !important => {
+                    Op::OwnedEval(params) if mine && !important => {
                         assert_eq!(params["userGesture"], false);
                         let script = params["expression"].as_str().unwrap();
                         assert!(script.contains("actual_x"));
@@ -165,7 +165,7 @@ mod tests {
                         .contains("dispatchEvent"));
                     Ok(json!({"result":{"value":{"matched":true}}}))
                 }
-                Op::ChartHover(_) => Err("Tim used the tab".into()),
+                Op::OwnedEval(_) => Err(TAKEN.into()),
                 Op::End => Ok(json!({"important":true})),
                 _ => panic!(),
             }

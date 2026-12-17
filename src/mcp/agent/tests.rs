@@ -609,6 +609,15 @@ fn page_op(params: &Value) -> String {
     .to_owned()
 }
 
+/// Splits a page evaluation into whether it was owned, its method and params.
+fn evaluation(op: Op) -> Option<(bool, String, Value)> {
+    match op {
+        Op::OwnedEval(params) => Some((true, "Runtime.evaluate".into(), params)),
+        Op::Cdp(method, params) => Some((false, method, params)),
+        _ => None,
+    }
+}
+
 #[test]
 fn covered_element_capture_reports_the_layer_and_restores_hidden_popups() {
     let shots = Arc::new(Mutex::new(0));
@@ -617,36 +626,29 @@ fn covered_element_capture_reports_the_layer_and_restores_hidden_popups() {
     let (s, r, tim) = (shots.clone(), restores.clone(), used.clone());
     let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
-        match cmd.op {
-            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
-                match page_op(&params).as_str() {
-                    "capture_prepare" => {
-                        assert!(!*tim.lock().unwrap(), "hid popups in a tab Tim used");
-                        assert!(params["expression"]
-                            .as_str()
-                            .unwrap()
-                            .contains("hide_popups"));
-                        Ok(json!({"result":{"value":{
-                            "covered":{"element":"a-1","role":"dialog","label":"Cookie choices"},
-                            "hidden":[{"element":"a-2","role":"listbox","label":"#tag"}]}}}))
-                    }
-                    "capture_restore" => {
-                        *r.lock().unwrap() += 1;
-                        Ok(json!({"result":{"value":{"restored":1}}}))
-                    }
-                    _ => {
-                        Ok(json!({"result":{"value":{"x":0,"y":0,"width":4,"height":4,"scale":1}}}))
-                    }
-                }
+        let Some((owned, method, params)) = evaluation(cmd.op) else {
+            return Ok(json!({"generation":0,"loaded":true,"mine":true}));
+        };
+        if method == "Page.captureScreenshot" {
+            *s.lock().unwrap() += 1;
+            return Ok(json!({"data":"aW1hZ2U="}));
+        }
+        // The UI thread refuses an owned evaluation once Tim used the tab.
+        if owned && *tim.lock().unwrap() {
+            return Err(TAKEN.into());
+        }
+        match page_op(&params).as_str() {
+            "capture_prepare" => {
+                assert!(owned, "popups were hidden without the ownership check");
+                Ok(json!({"result":{"value":{
+                    "covered":{"element":"a-1","role":"dialog","label":"Cookie choices"},
+                    "hidden":[{"element":"a-2","role":"listbox","label":"#tag"}]}}}))
             }
-            Op::Cdp(method, _) => {
-                assert_eq!(method, "Page.captureScreenshot");
-                *s.lock().unwrap() += 1;
-                Ok(json!({"data":"aW1hZ2U="}))
+            "capture_restore" => {
+                *r.lock().unwrap() += 1;
+                Ok(json!({"result":{"value":{"restored":1}}}))
             }
-            // Begin still reports an untouched tab. Only the fresh check sees Tim.
-            Op::Status => Ok(json!({"loaded":true,"mine":true,"important":*tim.lock().unwrap()})),
-            _ => Ok(json!({"generation":0,"loaded":true,"mine":true})),
+            _ => Ok(json!({"result":{"value":{"x":0,"y":0,"width":4,"height":4,"scale":1}}})),
         }
     });
     let mut args = json!({"tab":1,"session":"a","selector":"#photo","hide_popups":true});
@@ -664,6 +666,7 @@ fn covered_element_capture_reports_the_layer_and_restores_hidden_popups() {
         .contains("Cookie choices"));
     assert_eq!(blocks[2]["type"], "image");
     assert_eq!((*shots.lock().unwrap(), *restores.lock().unwrap()), (1, 2));
+    // Begin still reported an untouched tab. The check at dispatch sees Tim.
     *used.lock().unwrap() = true;
     for hide in [json!({"hide_popups":true}), json!({"hide":"#consent"})] {
         let mut args = json!({"tab":1,"session":"a","allow_blocked":true});
@@ -685,22 +688,25 @@ fn failed_pages_stop_element_captures_and_annotate_page_captures() {
     let back = restored.clone();
     let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
-        match cmd.op {
-            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
-                match page_op(&params).as_str() {
-                    "capture_prepare" => Ok(json!({"result":{"value":{
-                        "page":{"failed":"http_status","http_status":404,"title":"Error Page"},
-                        "hidden":[{"role":"menu"}]}}})),
-                    "capture_restore" => {
-                        *back.lock().unwrap() = true;
-                        Ok(json!({"result":{"value":{"restored":1}}}))
-                    }
-                    other => panic!("unexpected page op {other}"),
-                }
+        let Some((_, method, params)) = evaluation(cmd.op) else {
+            return Ok(json!({"generation":0,"loaded":true,"mine":true}));
+        };
+        if method != "Runtime.evaluate" {
+            return if *fail.lock().unwrap() {
+                Err("frame failed".into())
+            } else {
+                Ok(json!({"data":"aW1hZ2U="}))
+            };
+        }
+        match page_op(&params).as_str() {
+            "capture_prepare" => Ok(json!({"result":{"value":{
+                "page":{"failed":"http_status","http_status":404,"title":"Error Page"},
+                "hidden":[{"role":"menu"}]}}})),
+            "capture_restore" => {
+                *back.lock().unwrap() = true;
+                Ok(json!({"result":{"value":{"restored":1}}}))
             }
-            Op::Cdp(_, _) if *fail.lock().unwrap() => Err("frame failed".into()),
-            Op::Cdp(_, _) => Ok(json!({"data":"aW1hZ2U="})),
-            _ => Ok(json!({"generation":0,"loaded":true,"mine":true})),
+            other => panic!("unexpected page op {other}"),
         }
     });
     let element = json!({"tab":1,"session":"a","selector":"img","hide_popups":true});
@@ -724,8 +730,8 @@ fn failed_pages_stop_element_captures_and_annotate_page_captures() {
 
 #[test]
 fn image_pass_scrolls_only_while_the_tab_stays_untouched_and_always_finishes() {
-    // Ownership at the start, Tim using the tab after the first step, a failing step,
-    // then the scroll flag of each step and whether the view is put back.
+    // Ownership at the start, Tim using the tab after the first step, a failing
+    // step, then the scroll flag of each step that ran and whether the view is put back.
     for (mine, important, takeover, step_fails, scrolls, restore) in [
         (true, false, false, false, vec![true, true], true),
         (true, true, false, false, vec![false, false], false),
@@ -735,43 +741,43 @@ fn image_pass_scrolls_only_while_the_tab_stays_untouched_and_always_finishes() {
     ] {
         let finished = Arc::new(Mutex::new(None));
         let steps = Arc::new(Mutex::new(Vec::new()));
-        let (done, seen, ticks) = (finished.clone(), steps.clone(), steps.clone());
+        let (done, seen) = (finished.clone(), steps.clone());
         let dispatch: Dispatcher = Arc::new(move |c| {
             let Call::Agent(cmd) = c else { panic!() };
-            match cmd.op {
-                Op::Cdp(_, params) => {
-                    let expr = params["expression"].as_str().unwrap();
-                    match page_op(&params).as_str() {
-                        "images_start" => {
-                            let scroll = mine && !important;
-                            assert!(
-                                expr.contains(&format!("\"scroll\":{scroll}")),
-                                "{expr:.200}"
-                            );
-                            Ok(json!({"result":{"value":{"images":2}}}))
-                        }
-                        "images_step" if step_fails => Ok(
+            let Some((owned, _, params)) = evaluation(cmd.op) else {
+                return Ok(json!({"generation":0,"loaded":true,"mine":mine,"important":important}));
+            };
+            let mut seen = seen.lock().unwrap();
+            let used = !mine || important || (takeover && !seen.is_empty());
+            if owned && used {
+                return Err(TAKEN.into());
+            }
+            let expr = params["expression"].as_str().unwrap();
+            let flag = |key: &str| expr.contains(&format!("\"{key}\":true"));
+            match page_op(&params).as_str() {
+                "images_start" => {
+                    assert_eq!(flag("scroll"), owned, "{expr:.200}");
+                    assert_eq!(flag("scroll"), mine && !important);
+                    Ok(json!({"result":{"value":{"images":2}}}))
+                }
+                "images_step" => {
+                    assert_eq!(flag("scroll"), owned);
+                    if step_fails {
+                        return Ok(
                             json!({"exceptionDetails":{"text":"The page changed during the image pass"}}),
-                        ),
-                        "images_step" => {
-                            let mut seen = seen.lock().unwrap();
-                            seen.push(expr.contains("\"scroll\":true"));
-                            Ok(json!({"result":{"value":{"done":seen.len() == 2}}}))
-                        }
-                        "images_finish" => {
-                            *done.lock().unwrap() = Some(expr.contains("\"restore\":true"));
-                            Ok(json!({"result":{"value":{"images":2,
-                                "loaded":[{"i":0,"src":"https://example.test/a.jpg"}],
-                                "missing":[{"i":1,"reason":"no source"}]}}}))
-                        }
-                        other => panic!("unexpected page op {other}"),
+                        );
                     }
+                    seen.push(owned);
+                    Ok(json!({"result":{"value":{"done":seen.len() == 2}}}))
                 }
-                Op::Status => {
-                    let used = important || (takeover && !ticks.lock().unwrap().is_empty());
-                    Ok(json!({"loaded":true,"mine":mine,"important":used}))
+                "images_finish" => {
+                    assert_eq!(flag("restore"), owned);
+                    *done.lock().unwrap() = Some(flag("restore"));
+                    Ok(json!({"result":{"value":{"images":2,
+                        "loaded":[{"i":0,"src":"https://example.test/a.jpg"}],
+                        "missing":[{"i":1,"reason":"no source"}]}}}))
                 }
-                _ => Ok(json!({"generation":0,"loaded":true,"mine":mine,"important":important})),
+                other => panic!("unexpected page op {other}"),
             }
         });
         let args = json!({"tab":3,"session":"a","selector":".card","timeout":20000});
@@ -825,8 +831,23 @@ fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_
                     *count.lock().unwrap() += 1;
                     Ok(json!({"closed":!used}))
                 }
-                Op::Status => Ok(json!({"loaded":true,"loading":false,"mine":true,
-                    "important":used,"url":"https://x.test/a.png"})),
+                Op::Status => {
+                    Ok(json!({"loaded":true,"loading":false,"url":"https://x.test/a.png"}))
+                }
+                Op::OwnedEval(_) if used => Err(TAKEN.into()),
+                Op::OwnedEval(params) => {
+                    assert_eq!(tab, Some(5));
+                    assert!(params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("encodedBodySize"));
+                    Ok(json!({"result":{"value":if html {
+                        json!({"type":"text/html","http_status":200,"title":"Listing"})
+                    } else {
+                        json!({"type":"image/png","http_status":200,"width":40,"height":30,
+                            "clip":{"x":0,"y":0,"width":40,"height":30,"scale":1}})
+                    }}}))
+                }
                 Op::Cdp(method, params) => {
                     assert_eq!(tab, Some(5));
                     if method == "Page.captureScreenshot" {
@@ -834,20 +855,13 @@ fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_
                         assert_eq!(params["clip"]["width"], 40);
                         return Ok(json!({"data":"cG5n"}));
                     }
-                    let expr = params["expression"].as_str().unwrap();
-                    if expr.contains("encodedBodySize") {
-                        assert!(!used, "restyled a tab Tim switched to");
-                        Ok(json!({"result":{"value":if html {
-                            json!({"type":"text/html","http_status":200,"title":"Listing"})
-                        } else {
-                            json!({"type":"image/png","http_status":200,"width":40,"height":30,
-                                "clip":{"x":0,"y":0,"width":40,"height":30,"scale":1}})
-                        }}}))
-                    } else {
-                        Ok(
-                            json!({"result":{"value":{"state":"complete","url":"https://x.test/a.png"}}}),
-                        )
-                    }
+                    assert!(!params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("encodedBodySize"));
+                    Ok(
+                        json!({"result":{"value":{"state":"complete","url":"https://x.test/a.png"}}}),
+                    )
                 }
                 _ => Ok(json!({"generation":0,"loaded":true,"loading":false})),
             },

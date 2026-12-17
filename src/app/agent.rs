@@ -1,6 +1,6 @@
 //! Agent activity and ownership. Any session can work in a tab.
 use super::*;
-use crate::mcp::agent::{Command, Identity, Op};
+use crate::mcp::agent::{Command, Identity, Op, TAKEN};
 use serde_json::{json, Value};
 
 pub(super) fn id_base() -> u64 {
@@ -66,9 +66,9 @@ impl Activity {
         self.mine(who) && self.review.is_none() && !self.canvas && !self.important && !self.busy()
     }
 
-    fn chart_hover(&self, who: &Identity, params: Value) -> Result<Op, String> {
+    fn owned_eval(&self, who: &Identity, params: Value) -> Result<Op, String> {
         if !self.mine(who) || self.important {
-            return Err("Chart hover stopped because the tab changed owners or Tim used it".into());
+            return Err(TAKEN.into());
         }
         Ok(Op::Cdp("Runtime.evaluate".into(), params))
     }
@@ -464,7 +464,7 @@ impl App {
         }
         // A separate status request would leave a takeover window before dispatch.
         let op = match op {
-            Op::ChartHover(params) => t.work.chart_hover(&who, params)?,
+            Op::OwnedEval(params) => t.work.owned_eval(&who, params)?,
             op => op,
         };
         match op {
@@ -496,14 +496,12 @@ impl App {
                 self.set_tab_muted(idx, muted)?;
             }
             // Wait loops and media sampling only need the live page state.
-            // Avoid walking every window or serializing the full tab each tick. Work that
-            // changes the page reads ownership and Tim's use here right before acting.
+            // Avoid walking every window or serializing the full tab each tick.
             Op::Status => {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating,
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url,
-                    "mine":t.work.mine(&who), "important":t.work.important,
                 })))
             }
             Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),
@@ -620,13 +618,13 @@ mod tests {
         };
         work.begin(who.clone(), "chart_hover".into());
         assert!(
-            matches!(work.chart_hover(&who, Value::Null), Ok(Op::Cdp(method, _)) if method == "Runtime.evaluate")
+            matches!(work.owned_eval(&who, Value::Null), Ok(Op::Cdp(method, _)) if method == "Runtime.evaluate")
         );
         work.important = true;
-        assert!(work.chart_hover(&who, Value::Null).is_err());
+        assert!(work.owned_eval(&who, Value::Null).is_err());
         work.important = false;
         work.owner = Some(Identity::new("two", "Codex", "Research"));
-        assert!(work.chart_hover(&who, Value::Null).is_err());
+        assert!(work.owned_eval(&who, Value::Null).is_err());
         assert!(work.end());
         assert!(!work.busy());
     }
