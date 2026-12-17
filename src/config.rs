@@ -46,6 +46,11 @@ pub struct Config {
     pub mcp_host: String,
     /// Port for the MCP endpoint; 0 picks a free one.
     pub mcp_port: u16,
+    /// Minimum gap between agent page requests to the same host.
+    pub agent_interval_ms: u64,
+    pub agent_sensitive_interval_ms: u64,
+    pub agent_max_wait_ms: u64,
+    pub agent_cooldown_secs: u64,
     /// Remote debugging (CDP) port for CEF (e.g. 9222, or 0 for automatic). Needs a restart.
     pub cdp_port: u16,
     /// Reopen the tabs from last time (as discarded tabs, so they cost no memory until opened).
@@ -102,6 +107,10 @@ impl Default for Config {
             mcp_enabled: true,
             mcp_host: "127.0.0.1".into(),
             mcp_port: 9340,
+            agent_interval_ms: 1000,
+            agent_sensitive_interval_ms: 3000,
+            agent_max_wait_ms: 5000,
+            agent_cooldown_secs: 900,
             cdp_port: 9222,
             restore_session: true,
             show_bookmarks_bar: false,
@@ -138,6 +147,12 @@ impl Config {
     }
 
     pub fn sanitized(mut self) -> Self {
+        self.agent_interval_ms = self.agent_interval_ms.clamp(1, 60_000);
+        self.agent_sensitive_interval_ms = self
+            .agent_sensitive_interval_ms
+            .clamp(self.agent_interval_ms, 60_000);
+        self.agent_max_wait_ms = self.agent_max_wait_ms.min(10_000);
+        self.agent_cooldown_secs = self.agent_cooldown_secs.clamp(1, 86_400);
         self.max_live_tabs = self.max_live_tabs.clamp(1, 32);
         self.suspend_after_secs = self.suspend_after_secs.clamp(5, 24 * 3600);
         self.unload_after_mins = self.unload_after_mins.clamp(1, 24 * 60);

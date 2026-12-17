@@ -60,6 +60,10 @@ pub enum Op {
     Review(bool),
     Downloads,
     Cleanup,
+    ClearSiteBlock(String),
+    CheckScroll,
+    BatchRead,
+    PageIssue(&'static str, String),
     /// Sets the session's group label to `who.label`; empty clears it.
     Label,
     Open {
@@ -81,6 +85,9 @@ pub enum Op {
     OwnedEval(Value),
     /// Page.navigate to this URL, checked at dispatch like [`Op::OwnedEval`].
     OwnedNavigate(String),
+    /// An explicit Page.navigate target outside the main frame. CEF only
+    /// delivers the main frame's load events to the site budget.
+    ChildNavigate(Value),
     CanvasLibrary(Option<String>),
     CanvasRead(String),
     /// The composited viewport of this session's own Canvas, checked when taken.
@@ -107,7 +114,39 @@ type ResultValue = Result<Value, String>;
 /// Why an [`Op::OwnedEval`] was refused.
 pub const TAKEN: &str = "Stopped because the tab changed owners or Tim used it";
 
+pub fn page_read(action: &str) -> bool {
+    matches!(
+        action,
+        "read"
+            | "snapshot"
+            | "page_status"
+            | "evaluate"
+            | "capture"
+            | "video_frames"
+            | "media"
+            | "watch"
+            | "listen"
+            | "chart"
+            | "chart_hover"
+            | "images"
+    )
+}
+
+pub const BLOCK_CHECK: &str = include_str!("agent/block.js");
+pub fn page_reason(code: &str) -> Option<&'static str> {
+    [
+        "unusual_traffic",
+        "verification",
+        "consent",
+        "http_429",
+        "http_403",
+    ]
+    .into_iter()
+    .find(|r| *r == code)
+}
+
 struct Job<'a> {
+    agent_page: bool,
     dispatch: &'a Dispatcher,
     who: Identity,
     tab: Option<u64>,
@@ -195,6 +234,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         args["label"].as_str().unwrap_or(""),
     );
     let mut job = Job {
+        agent_page: false,
         dispatch,
         who,
         tab: args["tab"].as_u64(),
@@ -202,6 +242,14 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         deadline: Instant::now() + Duration::from_secs(90),
     };
     match name {
+        "clear_site_block" => {
+            if string(args, "reason")?.trim().is_empty() {
+                return Err("Explain why the site pause can be cleared".into());
+            }
+            return job
+                .send(Op::ClearSiteBlock(string(args, "host")?.into()))
+                .map(result);
+        }
         "tabs" => {
             let mut listing = job.send(Op::Tabs {
                 mine: args["mine"] == true,
@@ -250,6 +298,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
             let _ = job.send(Op::Close);
         }
     })?;
+    job.agent_page = start["agent_page"] == true;
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
     let wait_for_content = matches!(
@@ -416,7 +465,7 @@ impl Job<'_> {
             include_str!("agent/check.js"),
             json!({"selector": args["selector"]})
         );
-        self.eval(&expression)
+        self.inspect(&expression)
     }
 
     /// Runs a script that changes what Tim would see, only in an untouched tab of
@@ -429,11 +478,50 @@ impl Job<'_> {
     }
 
     fn cdp(&self, method: &str, params: Value) -> ResultValue {
+        if method == "Page.navigate" {
+            if let Some(target) = params.get("frameId") {
+                let id = target
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Invalid frameId")?;
+                let tree = self.send(Op::Cdp("Page.getFrameTree".into(), json!({})))?;
+                let root = &tree["frameTree"];
+                if id != root["frame"]["id"].as_str().ok_or("Missing main frame")? {
+                    fn contains_frame(node: &Value, id: &str) -> bool {
+                        node["frame"]["id"] == id
+                            || node["childFrames"].as_array().is_some_and(|children| {
+                                children.iter().any(|child| contains_frame(child, id))
+                            })
+                    }
+                    if !contains_frame(root, id) {
+                        return Err("Unknown frameId".into());
+                    }
+                    return self.send(Op::ChildNavigate(params));
+                }
+            }
+        }
         self.send(Op::Cdp(method.into(), params))
     }
 
     fn eval(&self, expression: &str) -> ResultValue {
         Self::eval_result(self.cdp("Runtime.evaluate", eval_params(expression))?)
+    }
+
+    // A site may replace the document with a challenge after it finished
+    // loading. Check in the same renderer round trip as the requested read.
+    fn inspect(&self, expression: &str) -> ResultValue {
+        if !self.agent_page {
+            return self.eval(expression);
+        }
+        let value = self.eval(&format!("(() => {{ const reason = /^https?:$/.test(location.protocol) && ({BLOCK_CHECK}); return reason ? {{tachyonBlock:reason,origin:location.origin}} : ({expression}); }})()"))?;
+        if let Some(reason) = value["tachyonBlock"].as_str().and_then(page_reason) {
+            self.send(Op::PageIssue(
+                reason,
+                value["origin"].as_str().unwrap_or_default().into(),
+            ))?;
+            return Err("The page requires review".into());
+        }
+        Ok(value)
     }
 
     fn eval_result(response: Value) -> ResultValue {
@@ -450,7 +538,12 @@ impl Job<'_> {
     }
 
     fn page(&self, action: &str, args: &Value) -> ResultValue {
-        self.eval(&self.script(action, args))
+        let expr = self.script(action, args);
+        if matches!(action, "read" | "snapshot" | "wait") {
+            self.inspect(&expr)
+        } else {
+            self.eval(&expr)
+        }
     }
 
     /// A page step that changes what Tim would see. See [`Job::owned_eval`].
@@ -525,7 +618,7 @@ impl Job<'_> {
             if s["loaded"] != true || s["loading"] == true {
                 return Ok(None);
             }
-            let page = self.eval("({state:document.readyState,url:location.href,title:document.title,language:document.documentElement?.lang})")?;
+            let page = self.eval("({state:document.readyState,url:location.href.split(/[?#]/)[0],title:document.title,language:document.documentElement?.lang})")?;
             Ok((page["state"] != "loading"
                 && (page["url"] != "about:blank" || s["url"] == "about:blank"))
                 .then_some(page))
@@ -541,7 +634,7 @@ impl Job<'_> {
         }
         let expression = format!("({})({args})", include_str!("agent/page-status.js"));
         let read = || {
-            self.eval(&expression)
+            self.inspect(&expression)
                 .map_err(|_| "Could not read the requested page markers".to_string())
         };
         if args.get("checkbox_label").is_none() {
@@ -586,7 +679,10 @@ impl Job<'_> {
                 }
                 committed = true;
             }
-            let mut view = match self.eval(&expr) {
+            if ready["scroll"] == true {
+                self.send(Op::CheckScroll)?;
+            }
+            let mut view = match self.inspect(&expr) {
                 Err(e)
                     if e.contains("Execution context was destroyed")
                         || e.contains("Cannot find context") =>
@@ -682,6 +778,9 @@ impl Job<'_> {
             }
             for (i, step) in steps.iter().enumerate() {
                 let action = string(step, "action")?;
+                if page_read(action) {
+                    self.send(Op::BatchRead)?;
+                }
                 let v = self
                     .step(action, step)
                     .map_err(|e| format!("Step {} ({action}) failed: {e}", i + 1))?;
@@ -734,6 +833,9 @@ impl Job<'_> {
     }
 
     fn step(&self, name: &str, args: &Value) -> ResultValue {
+        if name == "scroll" || (name == "images" && args["scroll"] != false) {
+            self.send(Op::CheckScroll)?;
+        }
         match name {
             "open" | "wait" if args.get("ready").is_some() => self.wait_for_view(args, None),
             "open" => {
@@ -778,7 +880,11 @@ impl Job<'_> {
             "capture" => self.checked_capture(args),
             "images" => self.images(args),
             "click" | "hover" => {
-                let point = self.page("point", args)?;
+                let mut target = args.clone();
+                if self.agent_page && (args.get("selector").is_some() || args.get("element").is_some()) {
+                    target["prevent_scroll"] = self.send(Op::Status)?["prevent_scroll"].clone();
+                }
+                let point = self.page("point", &target)?;
                 let (x, y) = (&point["x"], &point["y"]);
                 self.cdp(
                     "Input.dispatchMouseEvent",

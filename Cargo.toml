@@ -21,6 +21,8 @@ crate-type = ["rlib", "cdylib"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
+# Already in the dependency graph. Match Chromium's parsing of host escapes and IDNs.
+url = "2"
 # Browser-data import (bookmarks/history via SQLite; passwords encoded into our own store).
 # Cross-platform so the readers can be unit tested on any host.
 rusqlite = { version = "0.40", features = ["bundled"] }

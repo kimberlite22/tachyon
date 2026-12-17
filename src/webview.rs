@@ -16,6 +16,7 @@ use cef::rc::Rc as _;
 use cef::*;
 
 use crate::adblock::Blocklist;
+use crate::app::pacing::Navigation;
 use crate::app::{post, Event};
 use crate::crx;
 use crate::devtools;
@@ -23,6 +24,7 @@ use crate::logging::{debug, log};
 use crate::shortcuts::{self, Modifiers, Shortcut};
 use crate::tabs::TabId;
 use crate::win::{self, Bounds, NativeWindow, PageVisibility};
+use std::rc::Weak;
 
 mod audio;
 mod profiles;
@@ -102,7 +104,8 @@ pub enum EngineEvent {
         reload: bool,
     },
     /// Why the page did not load; None when it did, or when the navigation was superseded.
-    NavigationCompleted(Option<String>),
+    NavigationCompleted(Option<String>, Option<Instant>),
+    AgentChecked(Instant, Option<&'static str>),
     /// A renderer or helper process for this tab terminated abnormally.
     ProcessFailed {
         detail: String,
@@ -961,6 +964,7 @@ wrap_display_handler! {
 wrap_load_handler! {
     struct TachyonLoadHandler {
         tab: TabId,
+        navigation: Weak<Navigation>,
         cdp: Rc<RefCell<CdpState>>,
     }
 
@@ -980,7 +984,8 @@ wrap_load_handler! {
                 },
             );
             if is_loading == 0 {
-                post_engine(self.tab, EngineEvent::NavigationCompleted(None));
+                let token = self.navigation.upgrade().and_then(|n| n.completed());
+                post_engine(self.tab, EngineEvent::NavigationCompleted(None, token));
             }
         }
 
@@ -991,6 +996,7 @@ wrap_load_handler! {
             transition_type: TransitionType,
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
+                if let Some(nav) = self.navigation.upgrade() { nav.committed(); }
                 // Chromium can reset the speaker at document commit. Do this
                 // synchronously, even if nobody ever sends a command to this tab.
                 if self.cdp.borrow().speaker_muted {
@@ -1010,9 +1016,13 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             error_code: Errorcode,
             error_text: Option<&CefString>,
-            _failed_url: Option<&CefString>,
+            failed_url: Option<&CefString>,
         ) {
-            if frame.is_some_and(|f| f.is_main() != 0) && error_code != Errorcode::ABORTED {
+            if frame.is_some_and(|f| f.is_main() != 0) {
+                if let (Some(nav), Some(url)) = (self.navigation.upgrade(), failed_url) {
+                    nav.failed(&url.to_string());
+                }
+                if error_code == Errorcode::ABORTED {return;}
                 let msg = error_text
                     .map(|t| t.to_string())
                     .filter(|s| !s.is_empty())
@@ -1022,7 +1032,7 @@ wrap_load_handler! {
                     EngineEvent::NavigationCompleted(Some(format!(
                         "{msg} ({})",
                         error_code.get_raw()
-                    ))),
+                    )), None),
                 );
             }
         }
@@ -1064,10 +1074,24 @@ wrap_resource_request_handler! {
 wrap_request_handler! {
     struct TachyonRequestHandler {
         tab: TabId,
+        navigation: Weak<Navigation>,
         blocker: Option<ResourceRequestHandler>,
     }
 
     impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: i32,
+            is_redirect: i32,
+        ) -> i32 {
+            let (Some(nav), Some(request)) = (self.navigation.upgrade(), request) else {return 0;};
+            if !frame.is_some_and(|f| f.is_main() != 0) {return 0;}
+            nav.cancel_browse(self.tab, &CefString::from(&request.url()).to_string(), is_redirect != 0) as i32
+        }
+
         fn resource_request_handler(
             &self,
             _browser: Option<&mut Browser>,
@@ -1487,6 +1511,7 @@ impl Drop for WebView {
 }
 
 /// Starts creating an Alloy-style CEF child browser inside `parent`.
+#[allow(clippy::too_many_arguments)]
 pub fn create_view(
     initial_url: &str,
     parent: NativeWindow,
@@ -1494,6 +1519,7 @@ pub fn create_view(
     profile: Profile,
     tab: TabId,
     blocklist: Option<Arc<Blocklist>>,
+    navigation: Weak<Navigation>,
     done: impl FnOnce(Result<WebView, String>) + 'static,
 ) -> Result<(), String> {
     let cdp = Rc::new(RefCell::new(CdpState::new(tab, parent)));
@@ -1502,9 +1528,10 @@ pub fn create_view(
     let mut client = TachyonClient::new(
         TachyonLifeSpanHandler::new(tab, cdp.clone(), on_created),
         TachyonDisplayHandler::new(tab),
-        TachyonLoadHandler::new(tab, cdp.clone()),
+        TachyonLoadHandler::new(tab, navigation.clone(), cdp.clone()),
         TachyonRequestHandler::new(
             tab,
+            navigation,
             blocklist.map(|list| AdblockResourceHandler::new(tab, list)),
         ),
         TachyonDownloadHandler::new(tab, Arc::new(Mutex::new(HashMap::new()))),
@@ -1566,7 +1593,43 @@ fn restore_speaker_mute(host: &BrowserHost) {
     }
 }
 
+// CEF visits in history order on the UI thread. Keep only the adjacent URL.
+wrap_navigation_entry_visitor! {
+    struct AdjacentEntry {
+        forward: bool,
+        seen: Rc<Cell<bool>>,
+        url: Rc<RefCell<Option<String>>>,
+    }
+    impl NavigationEntryVisitor {
+        fn visit(&self, entry: Option<&mut NavigationEntry>, current: i32, _index: i32, _total: i32) -> i32 {
+            if current != 0 {
+                self.seen.set(true);
+                return i32::from(self.forward);
+            }
+            if self.seen.get() == self.forward {
+                *self.url.borrow_mut() = entry.map(|e| CefString::from(&e.url()).to_string());
+            }
+            i32::from(!self.seen.get())
+        }
+    }
+}
+
 impl WebView {
+    pub fn history_destination(&self, forward: bool) -> Option<String> {
+        let url = Rc::new(RefCell::new(None));
+        let mut visitor = AdjacentEntry::new(forward, Default::default(), url.clone());
+        self.host()?.navigation_entries(Some(&mut visitor), 0);
+        url.take()
+    }
+
+    pub fn http_status(&self) -> Option<i32> {
+        Some(self.host()?.visible_navigation_entry()?.http_status_code())
+    }
+
+    pub fn loading(&self) -> bool {
+        self.browser.is_loading() != 0
+    }
+
     pub fn host(&self) -> Option<BrowserHost> {
         self.browser.host()
     }
@@ -1619,12 +1682,14 @@ impl WebView {
         }
     }
 
-    pub fn navigate(&self, url: &str) {
+    pub fn navigate(&self, url: &str) -> bool {
         if let Some(frame) = self.browser.main_frame() {
             frame.load_url(Some(&CefString::from(url)));
             arm_pump(Instant::now());
+            true
         } else {
             log!("Cannot navigate: CEF has no main frame");
+            false
         }
     }
 

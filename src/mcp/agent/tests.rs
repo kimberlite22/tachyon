@@ -2,6 +2,46 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn explicit_page_navigation_only_reserves_the_main_frame() {
+    let dispatch: Dispatcher = Arc::new(|call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({"generation":7})),
+            Op::Cdp(method, _) if method == "Page.getFrameTree" => Ok(json!({
+                "frameTree":{"frame":{"id":"root"},"childFrames":[
+                    {"frame":{"id":"child"},"childFrames":[{"frame":{"id":"nested"}}]}
+                ]}
+            })),
+            Op::Cdp(method, params) if method == "Page.navigate" => {
+                assert_eq!(params["frameId"], "root");
+                Ok(json!({}))
+            }
+            Op::ChildNavigate(params) => {
+                assert_eq!(params["frameId"], "nested");
+                Ok(json!({}))
+            }
+            other => panic!("unexpected operation: {other:?}"),
+        }
+    });
+    for frame in ["root", "nested", "missing"] {
+        let args = json!({"session":"a","tab":9,"method":"Page.navigate",
+            "params":{"frameId":frame,"url":"https://example.org/"}});
+        let result = call("devtools", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(result["isError"], frame == "missing", "{result}");
+    }
+}
+
+#[test]
+fn clearing_site_block_requires_an_explicit_reason_and_cannot_be_batched() {
+    let dispatch: Dispatcher = Arc::new(|_| panic!("missing reason reached browser"));
+    for reason in ["", "  "] {
+        let args = json!({"session":"a","host":"site.test","reason":reason});
+        assert!(call("clear_site_block", &args, &Value::Null, &dispatch).is_err());
+    }
+    assert!(!catalog::batchable("clear_site_block"));
+}
+
+#[test]
 fn catalog_matches_dispatch_and_validates_every_step_before_input() {
     let tools = tools();
     let mut names = std::collections::HashSet::new();

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 pub(crate) mod agent;
+pub(crate) mod pacing;
 
 /// What an LLM asked the browser to do. Executed on the UI thread. `CloseAgentTabs` closes every
 /// agent tab, or with a `group` only that agent session's.
@@ -118,8 +119,19 @@ fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
             group: text("group").filter(|g| !g.is_empty()),
             label: text("label"),
         });
-        let body = match dispatch(call) {
-            Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+        let response = dispatch(call);
+        let report = pacing::take();
+        let body = match response {
+            Ok(mut res) => {
+                report.annotate(&mut res);
+                serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
+            }
+            Err(_) if report.stop.is_some() => {
+                let mut status = report.stop.unwrap();
+                status["waited_ms"] = json!(report.waited.as_millis());
+                status["error"] = json!(status.to_string());
+                status.to_string().into_bytes()
+            }
             Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
                 .unwrap_or_else(|_| b"{}".to_vec()),
         };
@@ -258,7 +270,15 @@ pub fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => call_tool(&params, dispatch),
+        "tools/call" => {
+            let result = call_tool(&params, dispatch);
+            let report = pacing::take();
+            let raw = matches!(
+                params["name"].as_str(),
+                Some("get_page_text" | "get_page_html" | "execute_js" | "screenshot")
+            );
+            result.map(|reply| report.finish(reply, raw))
+        }
         _ if is_notification => return None,
         _ => Err((-32601, format!("unknown method: {method}"))),
     };

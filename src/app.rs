@@ -54,6 +54,7 @@ mod desk;
 #[cfg(test)]
 mod horizon_tests;
 mod menu;
+pub(crate) mod pacing;
 mod restart;
 mod roblox;
 pub(crate) mod tab_drag;
@@ -760,9 +761,28 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
 // The MCP server runs on its own thread, but CEF may only be touched on the UI thread, so
 // every call hops across with `invoke_from_event_loop` and waits for the answer on a channel.
 
-type McpAnswer = std::sync::mpsc::Sender<Result<serde_json::Value, String>>;
+use pacing::{McpAnswer, Reply};
 
-fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
+fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
+    let mut resume = None;
+    loop {
+        match dispatch_once(call, resume)? {
+            Reply::Done(result) => return result,
+            Reply::Stop(status) => {
+                mcp::pacing::record(Duration::ZERO, Some(status));
+                return Err("Agent page request stopped".into());
+            }
+            Reply::Wait(pending, wait) => {
+                resume = wait.resume;
+                wait.run()?;
+                call = *pending;
+            }
+        }
+    }
+}
+
+fn dispatch_once(call: mcp::Call, resume: Option<pacing::WaitToken>) -> Result<Reply, String> {
+    let legacy = pacing::legacy_navigation(&call);
     let timeout = match &call {
         mcp::Call::Agent(mcp::agent::Command {
             op: mcp::agent::Op::CanvasRead(_),
@@ -771,6 +791,10 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    let tx = McpAnswer {
+        sender: tx,
+        navigation: None,
+    };
     slint::invoke_from_event_loop(move || {
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
             Ok(mut app) => match app.as_mut() {
@@ -778,7 +802,14 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
                     // Calls that name no tab act on the window the user is in.
                     let focused = app.focused;
                     app.enter(focused);
-                    app.run_mcp_call(call, tx.clone());
+                    if resume.is_some_and(|token| !app.all_tabs().any(|t| t.wait_token() == token))
+                    {
+                        let _ = tx.send(Err(
+                            "Tab changed while waiting. Observe it again before continuing.".into(),
+                        ));
+                    } else {
+                        app.paced_call(call, tx.clone());
+                    }
                     true
                 }
                 None => false,
@@ -791,8 +822,17 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     })
     .map_err(|e| format!("Could not dispatch to browser UI thread: {e}"))?;
     // Long enough for a page to load and a script to run, short enough not to hang the model.
-    rx.recv_timeout(Duration::from_secs(timeout))
-        .map_err(|_| "Browser did not respond in time".to_string())?
+    let reply = rx
+        .recv_timeout(Duration::from_secs(timeout))
+        .map_err(|_| "Browser did not respond in time".to_string())?;
+    // Legacy calls acknowledge starting a load. An agent load retains one
+    // sender until its page check completes. Otherwise this channel is closed.
+    if legacy && matches!(reply, Reply::Done(Ok(_))) {
+        if let Ok(blocked) = rx.recv_timeout(Duration::from_secs(3)) {
+            return Ok(blocked);
+        }
+    }
+    Ok(reply)
 }
 
 /// An event as the log shows it: in full, or only its name when its fields are typed text or
@@ -891,8 +931,23 @@ impl Tab {
         }
     }
 
+    fn navigate_view(&mut self) {
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|view| !view.navigate(&self.url))
+        {
+            self.loading = false;
+            self.work.load_error = Some("Cannot navigate: CEF has no main frame".into());
+            if let Some(nav) = &self.work.navigation {
+                nav.failed(&self.url);
+            }
+        }
+    }
+
     /// Lets go of the WebView and of everything that only lived in its page.
     fn drop_view(&mut self) {
+        self.work.navigation = None;
         self.view = None;
         self.suspended = false;
         self.suspending = false;
@@ -1100,6 +1155,8 @@ struct App {
     /// Per window.
     active: usize,
     next_id: TabId,
+    sites: Rc<RefCell<pacing::Sites>>,
+    pending_load: Option<(TabId, Rc<pacing::Flight>)>,
     closed: Vec<SessionTab>,
     roblox: roblox::Accounts,
     bookmarks: Bookmarks,
@@ -1282,6 +1339,8 @@ impl App {
             tabs: Vec::new(),
             active: 0,
             next_id: handoff.first_id(),
+            sites: Default::default(),
+            pending_load: None,
             closed: Vec::new(),
             suggestions_open: false,
             address_focused: false,
@@ -2184,7 +2243,10 @@ impl App {
                 | UiEvent::SaveBookmark { .. }
                 | UiEvent::OpenUrlFromOtherInstance(_)
         );
-        let private = self.tabs.get(self.active).is_some_and(|t| t.private);
+        let private = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.private || t.agent);
         let text = describe(
             event,
             !personal || (logging::enabled(Level::Trace) && !private),
@@ -2205,7 +2267,10 @@ impl App {
             | UiEvent::ToggleMute(i)
             | UiEvent::MoveTab(i, _)
             | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
-            UiEvent::Navigate(_) | UiEvent::Command(_) => self.user_touch(self.active),
+            UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
+            UiEvent::AddressEdited(_) | UiEvent::Stop | UiEvent::Command(_) => {
+                self.user_touch(self.active)
+            }
             _ => {}
         }
         match event {
@@ -2234,7 +2299,7 @@ impl App {
                 if let Some(url) =
                     url_input::to_url_with_bangs(&text, &self.cfg.search_url, &self.cfg.bangs)
                 {
-                    self.navigate_active(url);
+                    self.open_url(url);
                 }
             }
             UiEvent::NavigateWith {
@@ -2473,6 +2538,10 @@ impl App {
     fn run_shortcut(&mut self, shortcut: Shortcut) {
         let count = self.tabs.len();
         match shortcut {
+            Shortcut::Back | Shortcut::Forward | Shortcut::Reload | Shortcut::HardReload => {
+                self.user_navigation(self.active)
+            }
+            Shortcut::Stop | Shortcut::Escape => self.user_touch(self.active),
             Shortcut::NextTab => self.user_touch((self.active + 1) % count),
             Shortcut::PrevTab => self.user_touch((self.active + count - 1) % count),
             Shortcut::SelectTab(i) => self.user_touch(i),
@@ -2564,7 +2633,7 @@ impl App {
             }
             Shortcut::Back => self.with_active_view(WebView::go_back),
             Shortcut::Forward => self.with_active_view(WebView::go_forward),
-            Shortcut::Home => self.navigate_active(String::new()),
+            Shortcut::Home => self.open_url(String::new()),
             Shortcut::HardReload => match self.page() {
                 Page::Web => self.reload_tab(self.active, true),
                 _ => self.reload_active(),
@@ -2649,7 +2718,7 @@ impl App {
             return;
         };
         if !shift && !alt {
-            self.navigate_active(url);
+            self.open_url(url);
             return;
         }
         // This tab's bar shows its own page again.
@@ -2673,7 +2742,7 @@ impl App {
             return;
         };
         if let Some(url) = url_input::to_url(&path.to_string_lossy(), &self.cfg.search_url) {
-            self.navigate_active(url);
+            self.open_url(url);
         }
     }
 
@@ -3084,6 +3153,7 @@ impl App {
     /// Opens a URL from the bookmarks bar, a suggestion or an internal page, in the active tab like
     /// Chrome's history and bookmarks pages do.
     fn open_url(&mut self, url: String) {
+        self.user_navigation(self.active);
         self.navigate_active(url);
     }
 
@@ -3119,9 +3189,10 @@ impl App {
             return;
         }
         tab.loading = true;
-        match &tab.view {
-            Some(view) => view.navigate(&tab.url),
-            None => self.ensure_view(idx),
+        if tab.view.is_some() {
+            tab.navigate_view();
+        } else {
+            self.ensure_view(idx);
         }
     }
 
@@ -3133,6 +3204,16 @@ impl App {
         if tab.view.is_some() || tab.creating || page_of(&tab.url) != Page::Web {
             return;
         }
+        if tab.agent && tab.work.navigation.is_none() {
+            let nav = pacing::Navigation::new(&self.sites, &self.cfg);
+            if let Some((_, flight)) = self.pending_load.take_if(|(id, _)| *id == tab.id) {
+                nav.reserve(flight);
+            } else if tab.work.important {
+                nav.takeover();
+            }
+            self.tabs[idx].work.navigation = Some(nav);
+        }
+        let tab = &self.tabs[idx];
         if self.env.is_none() || self.hwnd.is_none() {
             if tab.agent {
                 self.tabs[idx].loading = true;
@@ -3168,6 +3249,12 @@ impl App {
             profile,
             id,
             blocklist,
+            self.tabs[idx]
+                .work
+                .navigation
+                .as_ref()
+                .map(Rc::downgrade)
+                .unwrap_or_default(),
             move |result| {
                 post(Event::ViewCreated {
                     tab: id,
@@ -3185,6 +3272,7 @@ impl App {
     }
 
     fn show_view_error(&mut self, idx: usize, error: &str) {
+        self.tabs[idx].work.navigation = None;
         if self.tabs[idx].roblox_profile != 0 {
             self.ui
                 .set_notice(format!("Could not open Roblox profile. {error}").into());
@@ -3232,10 +3320,10 @@ impl App {
                 let tab = &mut self.tabs[idx];
                 // Navigate muted tabs for the first time here. Other tabs only
                 // need this when the URL changed while creating the view.
-                if tab.url != requested {
-                    view.navigate(&tab.url);
-                }
                 tab.view = Some(view);
+                if tab.url != requested {
+                    tab.navigate_view();
+                }
                 tab.suspended = false;
                 self.apply_zoom(idx);
                 self.layout_views();
@@ -3622,9 +3710,7 @@ impl App {
                 }
                 let tab = &mut self.tabs[idx];
                 if tab.url != url {
-                    if url != mcp::agent::canvas::URL {
-                        tab.work.canvas = false;
-                    }
+                    tab.canvas_source_changed(&url);
                     tab.url = url;
                     debug!("tab {id}: now on {}", tab.site());
                     tab.favicon = Image::default();
@@ -3679,7 +3765,13 @@ impl App {
                     self.refresh_toolbar();
                 }
             }
-            EngineEvent::NavigationCompleted(error) => {
+            EngineEvent::AgentChecked(started, reason) => {
+                self.finish_agent_load(idx, started, reason)
+            }
+            EngineEvent::NavigationCompleted(error, navigation) => {
+                if let Some(started) = navigation {
+                    self.check_agent_load(idx, started);
+                }
                 if error.is_some() {
                     self.tabs[idx].work.load_error = error.clone();
                 }
@@ -3927,11 +4019,15 @@ impl App {
             self.open_window(url, private);
             return;
         }
+        if agent && !self.popup_allowed(opener_idx, &url) {
+            return;
+        }
         // insert_tab keeps it in the opener's private or agent session.
         let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(id));
         if req.background || agent {
             if agent {
                 self.ensure_view(idx);
+                self.pending_load = None;
             }
             self.refresh_all();
         } else {
@@ -4844,9 +4940,10 @@ impl App {
         match action {
             TabAction::KeepTab => self.user_touch(idx),
             TabAction::StopAgent => {
+                let busy = self.tabs[idx].work.busy();
                 self.user_touch(idx);
                 let tab = &mut self.tabs[idx];
-                if tab.work.busy() {
+                if busy {
                     if let Some(view) = &tab.view {
                         view.cancel_capture();
                         if tab.loading {
@@ -4860,7 +4957,10 @@ impl App {
             TabAction::Pin => self.toggle_pin(idx),
             TabAction::Duplicate => self.duplicate_tab(idx),
             TabAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
-            TabAction::Reload => self.reload_tab(idx, false),
+            TabAction::Reload => {
+                self.user_navigation(idx);
+                self.reload_tab(idx, false);
+            }
             TabAction::Mute => self.toggle_mute(idx),
             TabAction::Discard => {
                 self.discard(tab);
@@ -5591,8 +5691,8 @@ impl App {
 
     fn run_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
         use mcp::Call;
-        // URLs and scripts only at trace.
-        debug!("mcp {}", describe(&call, logging::enabled(Level::Trace)));
+        // Even trace logs must not contain agent URLs, scripts or session tokens.
+        debug!("mcp {}", describe(&call, false));
         let reply = |answer: &McpAnswer, value: Result<serde_json::Value, String>| {
             let _ = answer.send(value);
         };
@@ -5612,7 +5712,7 @@ impl App {
                     .into_iter()
                     .flat_map(|(win, tabs, active)| {
                         tabs.iter().enumerate().map(move |(i, t)| {
-                            serde_json::json!({
+                            let mut status = serde_json::json!({
                                 "tab_id": t.id,
                                 "title": t.title,
                                 "url": t.url,
@@ -5627,7 +5727,9 @@ impl App {
                                 "loaded": t.view.is_some(),
                                 "suspended": t.suspended,
                                 "task_bytes": t.bytes,
-                            })
+                            });
+                            this.sites.borrow().redact(t, &mut status);
+                            status
                         })
                     })
                     .collect();
@@ -5719,7 +5821,10 @@ impl App {
                             self.load(idx, url.clone());
                             self.refresh_all();
                         }
-                        reply(&answer, Ok(serde_json::json!({ "url": url })));
+                        reply(
+                            &answer,
+                            Ok(serde_json::json!({ "url": url.split(['?', '#']).next() })),
+                        );
                     }
                     Err(e) => reply(&answer, Err(e)),
                 }
@@ -5811,7 +5916,7 @@ impl App {
             // (as Chrome does for about:blank) and let it open once that page has loaded.
             Page::NewTab => {
                 self.devtools_tabs.insert(id);
-                self.navigate_active("about:blank".into());
+                self.open_url("about:blank".into());
             }
             Page::Web => {
                 self.devtools_tabs.insert(id);
@@ -5872,6 +5977,7 @@ impl App {
                 webview::Profile::Default,
                 0,
                 None,
+                Default::default(),
                 move |result| post(Event::DevtoolsViewCreated(win, generation, result)),
             )
         });
@@ -5953,6 +6059,7 @@ impl App {
             }
             MenuKind::Navigation(tab) => {
                 if self.tabs.get(self.active).is_some_and(|t| t.id == tab) {
+                    self.user_navigation(self.active);
                     self.with_active_view(|view| {
                         view.agent_cdp(
                             "Page.navigateToHistoryEntry",

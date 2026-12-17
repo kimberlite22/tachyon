@@ -398,7 +398,7 @@ async function fromClient(line) {
             content: [
               {
                 type: 'text',
-                text: `Opened Tachyon tab (tab_id=${opened.tab_id}) for ${url} in your "${opened.group || groupLabel || 'Agent'}" tab group. Call list_pages to select it over CDP.`,
+                text: `Opened Tachyon tab (tab_id=${opened.tab_id}) in your "${opened.group || groupLabel || 'Agent'}" tab group.${opened.waited_ms ? ' Waited ' + opened.waited_ms + ' ms.' : ''} Call list_pages to select it over CDP.`,
               },
             ],
           },

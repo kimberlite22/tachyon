@@ -4759,6 +4759,7 @@ dependencies = [
  "tempfile",
  "toml",
  "ttf-parser",
+ "url",
  "windows",
  "zip",
 ]

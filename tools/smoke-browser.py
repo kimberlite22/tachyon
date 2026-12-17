@@ -641,14 +641,15 @@ def check_canvas(call, state, wait_for, pid):
 
 
 
-def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0, agent_only=False):
+def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0, agent_only=False, proxy=None):
     settings = f"mcp_port = {mcp_port}\ncdp_port = 0\n"
     if not defaults:
         settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
     if not benchmark and not profile_case:
+        settings += "agent_interval_ms = 350\nagent_max_wait_ms = 1800\n"
         # Exercise sound in the first script, before any agent can interact.
-        settings += 'extra_browser_args = "--autoplay-policy=no-user-gesture-required"\n'
-    settings += 'log_level = "trace"\n' if benchmark else 'log_level = "info"\n'
+        settings += f'extra_browser_args = "--autoplay-policy=no-user-gesture-required --proxy-server={proxy}"\n'
+    settings += 'log_level = "trace"\n' if benchmark or proxy else 'log_level = "info"\n'
     (root / "config.toml").write_text(settings, encoding="utf-8")
     if not benchmark:
         (root / "user.css").write_text("h1 { color: rgb(17, 34, 51) !important; }", encoding="utf-8")
@@ -1299,6 +1300,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert [t["tab_id"] for t in state()["tabs"]] == ids
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
+                from smoke_pacing import check_pacing
+                check_pacing(endpoint, call, wait_for, ids[2], pages[1], root / "tachyon.log")
                 check_canvas(call, state, wait_for, process.pid)
                 activate(1)  # Two protected canvases can evict an idle page at the two-view limit.
                 # A script setting input.value is not a trusted edit. Send real input
@@ -1791,6 +1794,9 @@ def check_fill_and_visitor(root):
             if path == "/accept":
                 self.reply(200, "<title>Accepted</title>", [("Set-Cookie", "SOCS=1; Path=/")])
             elif path == "/start":
+                # The script starts a second same-host navigation. Serve the
+                # first document after the smoke profile's 350 ms interval.
+                time.sleep(.5)
                 self.reply(200, "<title>Start</title><script>location.replace('/home?from=start&token=secret')</script>")
             elif path == "/home" and accepted:
                 self.reply(200, home)
@@ -2012,8 +2018,12 @@ if __name__ == "__main__":
         defaults = "--benchmark-defaults" in sys.argv or agent_only
         executable = Path(sys.argv[1]).resolve()
         benchmark = "--benchmark" in sys.argv or defaults
-        smoke(executable, Path(scratch), benchmark, defaults, agent_only=agent_only)
-        if not benchmark:
+        if benchmark:
+            smoke(executable, Path(scratch), benchmark, defaults, agent_only=agent_only)
+        else:
+            from smoke_pacing import synthetic_proxy
+            with synthetic_proxy() as proxy:
+                smoke(executable, Path(scratch), proxy=proxy)
             profiles = Path(scratch) / "profiles"
             profiles.mkdir()
             check_profiles(executable, profiles)
