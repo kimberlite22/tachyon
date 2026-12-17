@@ -292,6 +292,7 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     assert detached and user.IsWindowVisible(detached)
     assert not user.GetWindow(detached, 4), "Detached browser window still has an owner"  # GW_OWNER
     print("Detached page has an independent top-level window", flush=True)
+    return lambda: user.PostMessageW(detached, 16, 0, 0)  # WM_CLOSE
 
 
 def confirm_save(pid):
@@ -436,7 +437,7 @@ def check_canvas(call, state, wait_for, pid):
         assert "still here" in exported and "Content-Security-Policy" in exported
         print("Canvas HTML saved with latest patch and sandbox", flush=True)
     call("navigate", tab_id=tab, url="data:text/html,Other%20page")
-    wait_for("regular page after Canvas", lambda: js("document.body.innerText") == "Other page")
+    wait_for("regular page after Canvas", lambda: js("document.body?.innerText ?? ''") == "Other page")
     listing = json.loads(call("tabs", session="display")["text"])
     assert not next(t for t in listing["tabs"] if t["tab"] == tab).get("canvas")
     call("activate_tab", tab_id=original)
@@ -523,7 +524,7 @@ def check_canvas(call, state, wait_for, pid):
     print(f"Canvas pin release to listener, {len(samples)} samples, "
           f"median {statistics.median(samples):.2f} ms, max {max(samples):.2f} ms", flush=True)
     call("activate_tab", tab_id=original)
-    call("close_tab", tab_id=tab)
+    call("close_tab", session="display", tab_id=tab)
     print("Canvas background open, routing, pause, feedback, reload and sketch passed", flush=True)
     # A visual review starts with a real selection before anyone has clicked.
     review = Path(__file__).with_name("canvas-review.html").read_text(encoding="utf-8")
@@ -607,7 +608,7 @@ def check_canvas(call, state, wait_for, pid):
         assert js("window.goodFrame === document.querySelector('iframe')") == "true"
         assert js("document.querySelector('#state').textContent") == "Check"
     assert canvas(tab=tab)["revision"] == 1
-    call("close_tab",tab_id=tab)
+    call("close_tab", session="display", tab_id=tab)
     resumed = canvas(restore=item["id"],activate=True)
     tab = resumed["tab"]
     assert tab != item["previous_tab"] and resumed["kept"], resumed
@@ -656,9 +657,268 @@ def check_canvas(call, state, wait_for, pid):
     wait_for("the late exception",lambda: js("document.querySelector('#state').textContent") == "Check",5)
     assert not canvas(tab=tab)["health"]["ready"]
     call("activate_tab",tab_id=original)
-    call("close_tab",tab_id=tab)
+    call("close_tab", session="display", tab_id=tab)
     print("Canvas default selections, control bounds, crop, last good frame and recovery passed",flush=True)
 
+
+
+def sample_pdf(hostile=False):
+    import zlib
+
+    def jpeg(size, count=1):
+        # A constant gray block with a one-symbol DC and AC table. The
+        # refusal cases change the frame header before any scan is read.
+        table = b"\x01" + bytes(16)
+        components = b"".join(bytes([i, 0x11, 0]) for i in range(1, count + 1))
+        return (b"\xff\xd8\xff\xdb\x00\x43\x00" + b"\x01" * 64
+                + b"\xff\xc0\x00" + bytes([8 + len(components), 8]) + size.to_bytes(2, "big") * 2
+                + bytes([count]) + components + b"\xff\xc4\x00\x26\x00" + table + b"\x10" + table
+                + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x3f\xff\xd9")
+
+    def image(width, height, options, data):
+        return (b"<< /Type /XObject /Subtype /Image /Width %d /Height %d %s /Length %d >>\nstream\n"
+                % (width, height, options, len(data)) + data + b"\nendstream")
+
+    def stream(options, data):
+        return b"<< %s /Length %d >>\nstream\n" % (options, len(data)) + data + b"\nendstream"
+
+    gray = b"/ColorSpace /DeviceGray /BitsPerComponent 8 "
+    dct = gray + b"/Filter /DCTDecode"
+    streams = [
+        b"BT /F1 24 Tf 30 200 Td (First page) Tj ET",
+        b"0 1 0 rg 0 0 320 240 re f BT /F1 24 Tf 30 120 Td 0 g (Second page) Tj ET",
+        b"q 320 0 0 240 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q",
+    ]
+    images = [image(1, 1, dct, jpeg(1))]
+    resources = b"/XObject << /Photo 4 0 R >>"
+    if hostile:
+        # Page 2 declares a 4-gigapixel image but has only one pixel of data.
+        # Page 3 has 80,000 repeated characters in a tiny compressed stream.
+        streams = [streams[0], b"q 320 0 0 240 0 0 cm /Huge Do Q",
+                   b"BT /F1 1 Tf 0 230 Td 1 TL " + (b"(" + b"A" * 400 + b") Tj T* ") * 200 + b"ET",
+                   b"BT /F1 1 Tf (" + b"X" * 80000 + b") Tj ET",
+                   # Keep the new fixtures out of the viewer's opening pages.
+                   # 320 KiB of adjacent strings exceeds both operand caps.
+                   *([streams[0]] * 86),
+                   b"/Mismatch Do", b"/Soft Do", b"/Masked Do",
+                   b"BT /F1 1 Tf [" + (b"(" + b"A" * 512 + b")") * 640 + b"] TJ ET",
+                   b"/Coefficients Do", b"/JPX Do", b"/JBIG Do", b"/Fax Do",
+                   b"/Bad Do", b"/Predict Do", b"/Lzw Do", b"/Ramp sh", b"/Mesh sh",
+                   b"BT /F1 1 Tf (" + b"A" * 8192 + b") Tj ET", streams[0], streams[0]]
+        predictor = b" /DecodeParms << /Predictor 12 /Columns 536870913 /Colors 1 /BitsPerComponent 8 >>"
+        cmap = (b"begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+                b"1 beginbfchar\n<41> <" + b"0041" * 64 + b">\nendbfchar\nendcmap")
+        resources = (b"/XObject << /Mismatch 5 0 R /Soft 6 0 R /Masked 8 0 R "
+                     b"/Coefficients 10 0 R /JPX 11 0 R /JBIG 12 0 R /Fax 13 0 R "
+                     b"/Bad 14 0 R /Predict 15 0 R /Lzw 16 0 R >> "
+                     b"/Shading << /Ramp << /ShadingType 2 /ColorSpace /DeviceGray "
+                     b"/Coords [0 0 320 0] /Function 17 0 R >> /Mesh 18 0 R >>")
+        images = [
+            image(65536, 65536, gray, b"\xff"),
+            image(1, 1, dct, jpeg(30000)),
+            image(1, 1, gray + b"/SMask 7 0 R", b"\xff"),
+            # Each raster fits, but the mask, unpacked samples and RGBA
+            # output together leave no space for the page stream.
+            image(4096, 2048, b"/ColorSpace /DeviceGray /BitsPerComponent 16", b"\xff"),
+            image(1, 1, gray + b"/Mask 9 0 R", b"\xff"),
+            image(1, 1, b"/ImageMask true /BitsPerComponent 1 /Filter /DCTDecode", jpeg(30000)),
+            image(2800, 2800, b"/ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode", jpeg(2800, 4)),
+            *(image(1, 1, gray + b"/Filter /" + codec, b"\x00")
+              for codec in (b"JPXDecode", b"JBIG2Decode", b"CCITTFaxDecode")),
+            image(1, 1, dct, b"\xff\xd8\xff\xd9"),
+            image(1, 1, gray + b"/Filter /FlateDecode" + predictor, zlib.compress(b"\x00\xff")),
+            image(1, 1, gray + b"/Filter /LZWDecode" + predictor, b"\x80\x40\x40"),
+            stream(b"/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [16777216] /BitsPerSample 8", b"\x00"),
+            stream(b"/ShadingType 5 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 "
+                   b"/VerticesPerRow 16777216 /Decode [0 1 0 1 0 1]", b"\x00\x00\x00"),
+            stream(b"", cmap),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 19 0 R >>",
+        ]
+    else:
+        streams.append(b"q 320 0 0 240 0 0 cm /Photo Do Q")
+    kids = b" ".join(b"%d 0 R" % (4 + len(images) + 2 * i) for i in range(len(streams)))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count %d /Kids [%s] >>" % (len(streams), kids),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        *images,
+    ]
+    for page, data in enumerate(streams, 1):
+        xobjects = resources
+        if hostile and not 91 <= page <= 103:
+            xobjects = b"/XObject << /Huge 4 0 R >>" if page == 2 else b""
+        data = zlib.compress(data)
+        objects.extend([
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 240] /Resources "
+            b"<< /Font << /F1 %d 0 R >> %s >> /Contents %d 0 R >>"
+            % (20 if page == 104 else 3, xobjects, len(objects) + 2),
+            b"<< /Filter /FlateDecode /Length %d >>\nstream\n" % len(data) + data + b"\nendstream",
+        ])
+    pdf = b"%PDF-1.4\n"
+    xref = b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    for index, obj in enumerate(objects, 1):
+        xref += b"%010d 00000 n \n" % len(pdf)
+        pdf += b"%d 0 obj\n" % index + obj + b"\nendobj\n"
+    return pdf + xref + b"trailer << /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1, len(pdf))
+
+
+def check_pdf(call, personal, root):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    import zlib
+
+    requests = []
+    class Manual(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in ("/manual", "/hostile"):
+                return self.send_error(404)
+            requests.append(self.path)
+            data = sample_pdf(self.path == "/hostile")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Manual) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/manual"
+            status, snapshot = call("open", session="pdf", url=url, all_blocks=True)
+            assert json.loads(snapshot["text"])["format"] == "PDF"
+            tab = json.loads(status["text"])["tab"]
+
+            def refused(name, message, **args):
+                try:
+                    call(name, **args)
+                except RuntimeError as error:
+                    assert message in str(error), error
+                else:
+                    raise AssertionError(f"{name} unexpectedly succeeded")
+
+            # Only the signed session that opened the tab can close, read or capture it.
+            for name in ("close_tab", "close_page"):
+                refused(name, "opened by this session", session="other", tab_id=tab)
+                refused(name, "opened by this session", session="pdf", tab_id=personal)
+                refused(name, "sessionKey", tab_id=tab)
+            for name in ("read", "capture"):
+                refused(name, "opened by this session", session="other", tab=tab, page=1)
+                refused(name, "Invalid session proof", tab=tab, page=1)
+            refused("read", "opened by this session", session="other", tab=tab)
+            refused("capture", "tab changed owners or Tim used it", session="pdf", tab=personal, page=1)
+            assert json.loads(call("close_agent_tabs", session="pdf-other")["text"])["closed"] == 0
+
+            def read(**args):
+                return json.loads(call("read", session="pdf", tab=tab, all_blocks=True, **args)[1]["text"])
+
+            doc = read()
+            print("PDF read", doc, flush=True)
+            assert doc["format"] == "PDF" and doc["page_count"] == 4
+            assert "Page 1" in doc["text"] and "First page" in doc["text"] and "Second page" in doc["text"]
+            assert "no text layer" in read(page=3)["text"]
+            assert "no text layer" in read(page=3, limit=1)["notice"]
+            assert len(read(page=2, find="Second")["matches"]) == 1
+            part = read(page=2, end_page=3, limit=9)
+            assert len(part["text"]) == part["next"] == 9
+            rest = read(page=2, end_page=3, offset=part["next"])["text"]
+            assert "Second page" in part["text"] + rest and "First page" not in rest
+            image = call("capture", session="pdf", tab=tab, page=2, all_blocks=True)[1]
+            assert image["_meta"]["page"] == 2 and image["mimeType"] == "image/png"
+            png = base64.b64decode(image["data"])
+            assert png.startswith(b"\x89PNG") and png[24:26] in (b"\x08\x02", b"\x08\x06")
+            # The first pixel of the first row is literal for all PNG filters.
+            # Only page 2 is green. Reject blank frames and wrong-page captures.
+            first = png.index(b"IDAT") + 4
+            assert zlib.decompressobj().decompress(png[first:], 4)[1:] == b"\x00\xff\x00"
+            # A normal image remains visible with the decoder limits enabled.
+            photo = call("capture", session="pdf", tab=tab, page=3, all_blocks=True)[1]
+            pixels = base64.b64decode(photo["data"])
+            first = pixels.index(b"IDAT") + 4
+            assert zlib.decompressobj().decompress(pixels[first:], 4)[1:] == b"\xff\x00\x00"
+            jpeg = call("capture", session="pdf", tab=tab, page=4, all_blocks=True)[1]
+            pixels = base64.b64decode(jpeg["data"])
+            first = pixels.index(b"IDAT") + 4
+            assert zlib.decompressobj().decompress(pixels[first:], 4)[1:] == b"\x80\x80\x80"
+            assert requests == ["/manual"], requests
+            call("close_page", session="pdf", tab_id=tab)
+            print("Background PDF ownership, text, pagination, missing text and capture passed", flush=True)
+
+            marker = "window.pdfPersonalMarker"
+            assert call("execute_js", tab_id=personal, script=f"{marker} = 741")["text"] == "741"
+
+            def responsive():
+                start = time.monotonic()
+                assert call("execute_js", tab_id=personal, script=marker)["text"] == "741"
+                ms = (time.monotonic() - start) * 1000
+                assert ms < 1500, ms
+                return ms
+
+            status = call("open", session="pdf", url=url.replace("/manual", "/hostile"))
+            tab = json.loads(status["text"])["tab"]
+            started = time.monotonic()
+            refused("capture", "maximum allowed size", session="pdf", tab=tab, page=2)
+            doc = read(page=3, end_page=22, limit=50000)
+            assert doc["page_count"] == 106 and doc["truncated_page"] == 3, str(doc)[:400]
+            assert doc["truncated"] and len(doc["text"]) == 50000 and "truncated" in doc["notice"]
+            assert "Page 4" not in doc["text"] and doc["next"] is None
+            refused("read", "token exceeds", session="pdf", tab=tab, page=4)
+            assert read(page=105, end_page=106)["next_page"] is None
+            assert requests == ["/manual", "/hostile"], requests
+            elapsed = time.monotonic() - started
+            assert elapsed < 10, elapsed
+            print(f"PDF image refused and long text truncated in {elapsed:.2f}s", flush=True)
+            for name, page, reason in [
+                ("capture", 91, "JPEG dimensions"),
+                ("capture", 92, "decoded stream budget"),
+                ("capture", 93, "JPEG dimensions"),
+                ("read", 94, "text operand budget"),
+                ("capture", 94, "text operand budget"),
+                ("capture", 95, "decoded stream budget"),
+                ("capture", 96, "Unsupported PDF filter: JPXDecode"),
+                ("capture", 97, "Unsupported PDF filter: JBIG2Decode"),
+                ("capture", 98, "Unsupported PDF filter: CCITTFaxDecode"),
+                ("capture", 99, "image decoding failed"),
+                ("capture", 100, "predictor row"),
+                ("capture", 101, "predictor row"),
+                ("capture", 102, "decoded stream budget"),
+                ("capture", 103, "mesh shading"),
+                ("read", 104, "expanded text budget"),
+            ]:
+                started = time.monotonic()
+                refused(name, reason, session="pdf", tab=tab, page=page)
+                elapsed = time.monotonic() - started
+                assert elapsed < 3, (page, elapsed)
+                assert "First page" in read(page=1)["text"]
+                print(f"PDF {name} page {page} refused ({reason}) in {elapsed:.2f}s, "
+                      f"personal tab responded in {responsive():.0f} ms", flush=True)
+            # Run a non-cooperative loop in the isolated renderer. A JS
+            # timeout or a detached debugger cannot pass this process check.
+            port = (root / "cdp-port.txt").read_text().strip()
+            with subprocess.Popen(["node", Path(__file__).with_name("smoke-pdf.mjs"), port],
+                                  stdout=subprocess.PIPE, text=True) as watcher:
+                assert watcher.stdout.readline().strip() == "armed"
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    started = time.monotonic()
+                    request = pool.submit(refused, "read", "PDF decoding timed out", session="pdf", tab=tab, page=3)
+                    pid = watcher.stdout.readline().strip()
+                    assert pid.startswith("decoder PID"), pid
+                    time.sleep(.5)
+                    print(f"Blocked {pid}, personal tab responded in {responsive():.0f} ms", flush=True)
+                    assert not request.done()
+                    request.result(timeout=11)
+                    elapsed = time.monotonic() - started
+                    assert 7.5 <= elapsed <= 11, elapsed
+                assert watcher.wait(timeout=4) == 0
+                print(watcher.stdout.read().strip(), f"in {elapsed:.2f}s, personal tab still "
+                      f"responsive in {responsive():.0f} ms", flush=True)
+            assert "Stopped PDF decoder task" in (root / "tachyon.log").read_text(encoding="utf-8")
+            assert "First page" in read(page=1)["text"]
+            assert requests == ["/manual", "/hostile"], requests
+            call("close_tab", session="pdf", tab_id=tab)
+        finally:
+            server.shutdown()
 
 
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0, agent_only=False, proxy=None):
@@ -691,6 +951,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     resume = profile_case and restored
     session_file = root / "session.json"
     startup = {"tabs": tabs, "active": 0}
+    two_windows = sys.platform == "darwin" and resume
+    if two_windows:
+        # A second native new-tab window keeps startup free of renderers.
+        startup["windows"] = [{"tabs": [tabs[0]], "active": 0}]
     if resume and sys.platform == "win32":
         prior_session = json.loads(session_file.read_text(encoding="utf-8"))
         startup["canvases"] = prior_session["canvases"]
@@ -815,7 +1079,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             personal = next(t for t in listing if t["tab_id"] == original)
             assert personal["title"] == "Page 1" and personal["url"] == pages[1], personal
             refused(denial, "execute_js", meta=meta, tab_id=tab, script="1")
-            refused(denial, "close_tab", meta=meta, tab_id=tab)
+            # Closing needs a verified owner. Unsigned callers get the key instructions.
+            refused(denial if meta else "sessionKey", "close_tab", meta=meta, tab_id=tab)
         refused(denial, "read", meta=signed, tab=tab)
         assert call("execute_js", meta=owner, tab_id=tab, script="document.title")["text"] == "Page 0"
         assert json.loads(call("close_agent_tabs", meta=signed)["text"])["closed"] == 0
@@ -844,7 +1109,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             print("Only the owner saw the JavaScript prompt and page details", flush=True)
         for meta in [None, owner]:
             refused(denial, "execute_js", meta=meta, script="1")  # defaults to active
-            refused(denial, "close_tab", meta=meta, tab_id=tab)
+            refused(denial if meta else "sessionKey", "close_tab", meta=meta, tab_id=tab)
         refused(denial, "read", meta=owner, tab=tab)
         assert api("close-agent", _meta=owner, group="same")["closed"] == 1
         assert [t["tab_id"] for t in state()["tabs"]] == [*ids, tab] and other != tab
@@ -867,7 +1132,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                                  timeout=35, check=True, env={**os.environ, "TACHYON_DATA": str(root),
                                  "TACHYON_SESSION": thread, "TACHYON_MCP": "native"})
             replies = {r["id"]: r["result"] for r in map(json.loads, run.stdout.splitlines())}
-            assert {"open", "tabs", "perform", "close_all_pages"} <= {t["name"] for t in replies[2]["tools"]}
+            names = [t["name"] for t in replies[2]["tools"]]
+            assert {"open", "tabs", "perform", "close_all_pages", "close_tab", "close_page"} <= set(names)
+            assert len(names) == len(set(names))
             assert bool(replies[3].get("isError")) == refuse, str(replies[3])[:1000]
             return replies[3]["content"]
 
@@ -888,6 +1155,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         assert "prompt" not in status and asked["prompt"] == "no_update", asked
         assert process.poll() is None
 
+        check_pdf(call, ids[2], root)
         a = request("first", "open", url=pages[0], label="Test A")
         info = json.loads(a[0]["text"])
         assert info["muted"] and info["mine"] and "Tachyon page 0" in a[1]["text"], a
@@ -1012,7 +1280,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         fourth = first("first", "new_page", url=pages[0], label="Test A")["tab"]
         assert [row["tab"] for row in first("first", "tabs")["tabs"]] == [*ids, tab, third, fourth, second]
         request("first", "close_tab", tab=third)
-        request("first", "close_tab", tab=fourth)
+        request("first", "close_page", tab=fourth)
         assert [row["tab_id"] for row in state()["tabs"]] == [*ids, tab, second]
         # Check both sides by ID, including after each launcher has restarted.
         for session, mine, other in [("first", tab, second), ("second", second, tab)]:
@@ -1040,12 +1308,14 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 raise AssertionError("Native MCP accepted an unproven session")
             except RuntimeError as err:
                 assert reason in str(err), err
-        for name, args in [("close_tab", {"tab_id": tab}), ("execute_js", {"tab_id": tab, "script": "1"})]:
+        for name, args, reason in [("close_tab", {"tab_id": tab}, "sessionKey"),
+                                   ("close_page", {"tab_id": tab}, "sessionKey"),
+                                   ("execute_js", {"tab_id": tab, "script": "1"}, "opened by this session")]:
             try:
                 call(name, **args)
                 raise AssertionError("Legacy MCP bypassed ownership")
             except RuntimeError as err:
-                assert "opened by this session" in str(err), err
+                assert reason in str(err), err
         assert json.loads(call("close_agent_tabs", session="third")["text"])["closed"] == 0
         assert first("first", "tabs", mine=True)["tabs"][0]["tab"] == tab
         check_targets_and_rechecks(request, first, info, tab, second)
@@ -1292,7 +1562,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert tab["previous_tab"] == 44 and tab["tab"] >= 45
             assert not tab["active"] and tab["muted"] and tab["task"] == "Research"
             try:
-                call("close_tab", tab_id=44)
+                call("close_tab", session="first", tab_id=44)
                 raise AssertionError("A stale command closed a restored tab")
             except RuntimeError as error:
                 assert f"now tab {tab['tab']}" in str(error)
@@ -1303,6 +1573,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             info = state()
             print("Agent page resumed on demand with fresh ID and session ownership", flush=True)
         ids = [t["tab_id"] for t in info["tabs"]]
+        if two_windows:
+            assert len({t["window"] for t in info["tabs"]}) == 2
+            ids = [t["tab_id"] for t in info["tabs"] if t["window"] == info["tabs"][0]["window"]]
         assert len(ids) == len(pages) + 1
 
         def activate(index):
@@ -1310,16 +1583,16 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             call("activate_tab", tab_id=ids[index + 1])
             wait_for("page title", lambda: any(
                 t["active"] and t["loaded"] and t["title"] == f"Page {index}" for t in state()["tabs"]))
-            wait_for("document", lambda: f"Tachyon page {index}" in call("get_page_text")["text"])
+            wait_for("document", lambda: f"Tachyon page {index}" in call("get_page_text", tab_id=ids[index + 1])["text"])
 
         if profile_case:
             # One origin, three profiles. Any fallback to the ordinary browser
             # context or to a temporary context must fail this check.
             for index, tag in enumerate(["ordinary", "first", "second"]):
                 activate(index)
-                prior = call("execute_js", script="localStorage.getItem('scope') || 'empty'")["text"]
+                prior = call("execute_js", tab_id=ids[index + 1], script="localStorage.getItem('scope') || 'empty'")["text"]
                 assert prior == (tag if restored else "empty"), (index, tag, prior)
-                call("execute_js", script=f"localStorage.setItem('scope', '{tag}')")
+                call("execute_js", tab_id=ids[index + 1], script=f"localStorage.setItem('scope', '{tag}')")
             print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
             if sys.platform == "win32" and not restored:
                 check_renderer_cpu(call, pages, ids, wait_for, activate, process.pid)
@@ -1365,7 +1638,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     assert kept["health"]["state"]["restored"] == "48", kept
                     assert json.loads(kept["health"]["editors"][0]["json"]) == {"x":48,"art":"A"*800+"</script>"}
                     print("Kept Canvas restored on its display after real restart", flush=True)
-                call("close_tab",session="keep",tab_id=kept["tab"])
+                call("close_tab", session="keep", tab_id=kept["tab"])
                 if not restored:
                     sticky=json.loads(call("canvas", session="automatic",title="Sticky draft",
                                            activate=True)["text"])["tab"]
@@ -1495,7 +1768,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 if sys.platform in ("win32", "linux"):
                     call("execute_js", script="window.detachMarker = 81")
                     if sys.platform == "win32":
-                        detach_windows_tab(process.pid, 2, len(ids), wait_for, call)
+                        close_detached = detach_windows_tab(process.pid, 2, len(ids), wait_for, call)
                     else:
                         original = detach_linux_tab(2, len(ids), wait_for)
                     wait_for("the detached tab", lambda: len({t["window"] for t in state()["tabs"]}) == 2)
@@ -1513,7 +1786,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                         assert call("execute_js", tab_id=ids[2], script="window.detachMarker")["text"] == "81"
                         assert call("execute_js", tab_id=ids[2], script="document.querySelector('input').value")["text"] == "Draft"
                         print("The live tab rejoined the original window with its draft intact", flush=True)
-                    call("close_tab", tab_id=ids[2])
+                        subprocess.run(["xdotool", "key", "ctrl+w"], check=True, timeout=4)
+                    else:
+                        assert close_detached()
                     wait_for("closing the moved tab", lambda: len(state()["tabs"]) == 3)
                 if sys.platform == "win32":
                     check_windows_page_input(process.pid, pages, activate, call, wait_for, state,
@@ -1523,10 +1798,19 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             subprocess.run(["pwsh", "-NoProfile", "-Command",
                             f"if (-not (Get-Process -Id {process.pid}).CloseMainWindow()) {{ exit 1 }}"],
                            check=True)
+        elif sys.platform == "linux":
+            subprocess.run(["xdotool", "key", "alt+F4"], check=True, timeout=4)
         else:
-            for tab in state()["tabs"]:
-                call("close_tab", tab_id=tab["tab_id"])
+            subprocess.run(["osascript", "-l", "JavaScript", "-e",
+                            "ObjC.import('AppKit'); $.NSRunningApplication."
+                            f"runningApplicationWithProcessIdentifier({process.pid}).terminate"],
+                           check=True, timeout=5)
         assert process.wait(timeout=15) == 0
+        if two_windows:
+            saved = json.loads(session_file.read_text(encoding="utf-8"))
+            assert [t["url"] for t in saved["tabs"]] == ["", *pages], saved
+            assert len(saved["windows"]) == 1 and len(saved["windows"][0]["tabs"]) == 1, saved
+            print("macOS Quit saved both browser windows", flush=True)
         assert "did not finish closing" not in (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
     finally:
         if process.poll() is None:
@@ -1630,6 +1914,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
         hidden(details(mine=True)[second])
         protected(mixed[temporary])
         call("close_tab", session="other", tab_id=temporary)
+        assert temporary not in details()
         assert not sampling.done()
         changed = sampling.result()
     assert changed[first]["renderer_shared_with_tabs"] == 1, changed[first]

@@ -34,8 +34,8 @@ export function identity(env, name, directory) {
 }
 
 // Older integrations can still use the full Chrome DevTools server by selecting
-// TACHYON_MCP=devtools. Keep the two common lifecycle calls for existing instructions.
-const aliases = { new_page: 'open', close_all_pages: 'cleanup', list_pages: 'tabs' };
+// TACHYON_MCP=devtools. Map close_page to the wire name older browsers also accept.
+const aliases = { new_page: 'open', close_page: 'close_tab', close_all_pages: 'cleanup', list_pages: 'tabs' };
 const legacy = new Set(['new_tab', 'close_agent_tabs', 'list_tabs', 'get_page_text',
   'get_page_html', 'execute_js', 'screenshot', 'navigate']);
 const usesId = new Set(['close_tab','activate_tab','go_back','go_forward','reload']);
@@ -65,7 +65,7 @@ function processRunning() {
 export function catalog(tools) {
   const result = tools.filter(tool => !legacy.has(tool.name));
   for (const {name,inputSchema} of result) {
-    if (usesId.has(name)) {
+    if (usesId.has(name) || name === 'close_page') {
       inputSchema.properties = {tab:{type:'integer',description:'Tab ID from open or tabs'}};
       inputSchema.required = ['tab'];
     }
@@ -75,9 +75,11 @@ export function catalog(tools) {
     delete inputSchema.properties.session;
   }
   for (const [name,native] of Object.entries(aliases)) {
+    if (result.some(t => t.name === name)) continue;
     const tool = structuredClone(result.find(t => t.name === native));
     if (!tool) continue;
     tool.name = name;
+    if (name === 'close_page') tool.description = 'Close an agent tab opened by this session.';
     if (name === 'new_page') {
       delete tool.inputSchema.properties.activate;
       tool.inputSchema.properties.background = {type:'boolean',default:true};
@@ -106,7 +108,7 @@ export function translate(message, who) {
     parameters.activate = args.background === false;
     delete parameters.background;
   }
-  if (usesId.has(name)) {
+  if (usesId.has(command)) {
     if (!Number.isSafeInteger(args.tab)) throw Error('Provide the tab ID');
     parameters.tab_id = args.tab;
     delete parameters.tab;

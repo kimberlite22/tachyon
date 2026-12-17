@@ -273,6 +273,8 @@ pub enum UiEvent {
     CloseWindow,
     /// Alt+F4, or "close window" from the taskbar or Task Manager.
     SystemCloseWindow,
+    #[cfg(target_os = "macos")]
+    QuitApplication,
     RefreshImport,
     ImportRun {
         bookmarks: bool,
@@ -2518,6 +2520,8 @@ impl App {
             UiEvent::SystemCloseWindow => self.close_window(
                 "the window was closed by the system (Alt+F4, taskbar or Task Manager)",
             ),
+            #[cfg(target_os = "macos")]
+            UiEvent::QuitApplication => self.quit("macOS Quit"),
             UiEvent::RefreshImport => self.refresh_import(),
             UiEvent::ImportRun { bookmarks, history } => self.run_import(bookmarks, history),
             UiEvent::ImportPasswordsCsv => self.import_passwords_csv(),
@@ -5891,13 +5895,16 @@ impl App {
                     Ok(serde_json::json!({ "tab_id": id, "agent": true, "group": label })),
                 );
             }
-            Call::CloseTab { tab } => match self.mcp_tab_index(Some(tab)) {
-                Ok(idx) => {
+            Call::CloseTab { tab } => {
+                // close_page and close_tab never reach a personal or another session's tab.
+                let result = self.mcp_tab_index(Some(tab)).and_then(|idx| {
+                    let who = who.as_ref().ok_or("Use a verified agent session")?;
+                    self.tabs[idx].require_owner(who)?;
                     self.close_tab(idx);
-                    reply(&answer, Ok(serde_json::json!({ "closed": tab })));
-                }
-                Err(e) => reply(&answer, Err(e)),
-            },
+                    Ok(serde_json::json!({ "closed": tab }))
+                });
+                reply(&answer, result);
+            }
             Call::CloseAgentTabs { owner, group } => {
                 let closed = self.close_agent_tabs_matching(group.as_deref(), Some(&owner));
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));

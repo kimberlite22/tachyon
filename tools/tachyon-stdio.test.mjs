@@ -16,8 +16,10 @@ test('only the bridge can supply session metadata, including for aliases and old
   const who = {'tachyon/session':'mine','tachyon/sessionProof':'issued'};
   const stale = tool('tabs');
   stale.inputSchema.properties.session = {type:'string'};
-  assert.ok(catalog([stale]).every(t=>!t.inputSchema.properties.session));
-  for (const name of ['tabs','read','close_tab','close_all_pages','new_page']) {
+  const closer = tool('close_tab');
+  closer.inputSchema.properties.session = {type:'string'};
+  assert.ok(catalog([stale,closer]).every(t=>!t.inputSchema.properties.session));
+  for (const name of ['tabs','read','close_tab','close_page','close_all_pages','new_page']) {
     const message = {method:'tools/call',params:{name,arguments:{tab:5,session:'other'},
       _meta:{'tachyon/session':'other','tachyon/sessionProof':'fake'}}};
     assert.throws(()=>translate(message,who),/Cannot change session/);
@@ -25,6 +27,21 @@ test('only the bridge can supply session metadata, including for aliases and old
     const {params} = translate(message,who);
     assert.deepEqual(params._meta,who);
     assert.ok(!Object.hasOwn(params.arguments,'session'));
+  }
+});
+
+test('new and cached catalogs expose one close_page and preserve close_tab', () => {
+  for (const names of [['close_tab'], ['close_page','close_tab']]) {
+    const tools = catalog(names.map(tool));
+    for (const name of ['close_page','close_tab']) {
+      const entries = tools.filter(t => t.name === name);
+      assert.equal(entries.length, 1);
+      assert.deepEqual(entries[0].inputSchema.required, ['tab']);
+      const send = tab => translate({method:'tools/call', params:{name,arguments:{tab}}}, {}).params;
+      assert.equal(send(19).name, 'close_tab');
+      assert.deepEqual(send(19).arguments, {tab_id:19});
+      assert.throws(() => send(undefined));
+    }
   }
 });
 

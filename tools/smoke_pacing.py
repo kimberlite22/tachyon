@@ -34,6 +34,7 @@ def synthetic_proxy():
 def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
     entered, release, take_over = Event(), Event(), Event()
     personal_response = Event()
+    dismiss_popup = Event()
     provider = b'<script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>'
     hits = []
 
@@ -46,6 +47,8 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
                 release.wait(10)
             if path == "/signal":
                 take_over.wait(5)
+            if path == "/dismiss-popup":
+                dismiss_popup.wait(5)
             if path == "/canvas-link":
                 if not personal_response.wait(10):
                     return
@@ -92,6 +95,8 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
                     }, 25);
                     </script>""",
                 "/manual": b"<title>Personal document</title><h1>Sign in to confirm you're not a bot</h1>",
+                "/personal-popup": b"""<title>Personal popup</title>
+                    <script>fetch('/dismiss-popup').then(() => window.close())</script>""",
                 "/traffic": b"<h1>Unusual traffic from your computer network</h1>",
             }.get(path, b"<title>Local fixture</title><p>Ordinary article about CAPTCHA systems</p>"))
 
@@ -199,9 +204,14 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
             wait_for("personal tab unaffected", lambda: personal_has("Ordinary article"))
             popup(personal, "personal-popup")
             wait_for("personal popup on paused host", lambda: "/personal-popup" in hits, 5)
-            child = next(t for t in json.loads(call("list_tabs")["text"])["tabs"]
-                         if t.get("url", "").endswith("/personal-popup"))
-            call("close_tab", tab_id=child["tab_id"])
+            # close_tab never closes a personal tab, so the synthetic popup closes itself.
+            child = wait_for("personal popup loaded", lambda: next((
+                t["tab_id"] for t in json.loads(call("list_tabs")["text"])["tabs"]
+                if t.get("url", "").endswith("/personal-popup") and t.get("title") == "Personal popup"
+            ), None), 5)
+            dismiss_popup.set()
+            wait_for("personal popup closed", lambda: all(
+                t["tab_id"] != child for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
             assert "/forbidden" not in hits, hits
             call("navigate", tab_id=personal, url=restore)
             wait_for("personal tab restored", lambda: personal_has("Tachyon page 1"))
@@ -344,6 +354,7 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
             assert "private-token" not in trace and "private-fragment" not in trace
             print("Agent pacing, redirects, 403 scope, timeout exclusion, Canvas and tab takeover, regional search and redaction passed", flush=True)
         finally:
+            dismiss_popup.set()
             personal_response.set()
             take_over.set()
             release.set()

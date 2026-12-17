@@ -27,6 +27,7 @@ use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use std::rc::Weak;
 
 mod audio;
+mod pdf;
 mod profiles;
 pub use profiles::{purge_removed_profiles, Profile};
 
@@ -618,6 +619,7 @@ struct CdpState {
     tab: TabId,
     parent: NativeWindow,
     pending: HashMap<i32, CdpCallback>,
+    pdf_session: Option<Box<str>>,
     dialog: Option<serde_json::Value>,
     audio: Arc<Mutex<audio::Tap>>,
     // Per-view intent, independent of whether agent audio capture is enabled.
@@ -633,6 +635,7 @@ impl CdpState {
             tab,
             parent,
             pending: HashMap::new(),
+            pdf_session: None,
             dialog: None,
             audio: Default::default(),
             speaker_muted: false,
@@ -738,6 +741,42 @@ wrap_dev_tools_message_observer! {
     }
 }
 
+// CEF's normal method-result callback does not include the child session.
+// Register only for the lifetime of a single out-of-process frame request.
+wrap_dev_tools_message_observer! {
+    struct FrameObserver {
+        state: std::rc::Weak<RefCell<CdpState>>,
+        id: i32,
+        session: String,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            message: Option<&[u8]>,
+        ) -> ::std::os::raw::c_int {
+            let Some(state) = self.state.upgrade() else { return 0 };
+            let Ok(reply) = serde_json::from_slice::<serde_json::Value>(message.unwrap_or_default()) else { return 0 };
+            // Navigation can discard a frame without a Runtime.evaluate reply.
+            let detached = reply["method"] == "Target.detachedFromTarget"
+                && reply["params"]["sessionId"] == self.session;
+            if !detached && (reply["id"] != self.id || reply["sessionId"] != self.session) {
+                return 0;
+            }
+            let cb = state.borrow_mut().pending.remove(&-self.id);
+            if let Some(cb) = cb {
+                cb(match reply.get("result") {
+                    Some(value) => Ok(value.to_string()),
+                    None if detached => Err("PDF frame closed during the request".into()),
+                    None => Err("PDF frame command failed".into()),
+                });
+            }
+            1
+        }
+    }
+}
+
 fn send_cdp(
     host: &BrowserHost,
     state: &Rc<RefCell<CdpState>>,
@@ -829,6 +868,7 @@ wrap_life_span_handler! {
             }
             let view = WebView {
                 browser,
+                decoder: RefCell::default(),
                 cdp: self.cdp.clone(),
                 _cdp_reg: registration,
                 bounds: Cell::new(Bounds::default()),
@@ -1575,6 +1615,7 @@ fn frame_client(id: &str) -> Option<u32> {
 
 pub struct WebView {
     browser: Browser,
+    decoder: RefCell<Option<Rc<pdf::Decoder>>>,
     cdp: Rc<RefCell<CdpState>>,
     _cdp_reg: Option<Registration>,
     bounds: Cell<Bounds>,
@@ -1583,6 +1624,7 @@ pub struct WebView {
 
 impl Drop for WebView {
     fn drop(&mut self) {
+        self.close_pdf_decoder(None);
         self._cdp_reg = None;
         let mut state = self.cdp.borrow_mut();
         if state.closing {
@@ -1976,7 +2018,66 @@ impl WebView {
         );
     }
 
+    pub fn evaluate_frame(
+        &self,
+        session: &str,
+        params: serde_json::Value,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
+    ) {
+        let Some(host) = self.host() else {
+            return done(Err("Browser host unavailable".into()));
+        };
+        if self.cdp.borrow().pdf_session.is_some() {
+            return done(Err("A PDF request is already running on this tab".into()));
+        }
+        // Store the registration under -id so the main observer, which sees
+        // the same wire id but no session, cannot consume this callback.
+        let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
+        let mut observer = FrameObserver::new(Rc::downgrade(&self.cdp), id, session.to_owned());
+        let Some(registration) = host.add_dev_tools_message_observer(Some(&mut observer)) else {
+            return done(Err("Could not observe the PDF frame".into()));
+        };
+        self.cdp.borrow_mut().pdf_session = Some(session.into());
+        let state = Rc::downgrade(&self.cdp);
+        self.cdp.borrow_mut().pending.insert(
+            -id,
+            Box::new(move |result| {
+                if let Some(state) = state.upgrade() {
+                    state.borrow_mut().pdf_session = None;
+                }
+                drop(registration);
+                done(
+                    result.and_then(|body| serde_json::from_str(&body).map_err(|e| e.to_string())),
+                );
+            }),
+        );
+        let mut message =
+            serde_json::json!({"id":id, "sessionId":session, "method":"Runtime.evaluate"});
+        message["params"] = params;
+        let message = message.to_string();
+        if host.send_dev_tools_message(Some(message.as_bytes())) == 0 {
+            let cb = self.cdp.borrow_mut().pending.remove(&-id);
+            if let Some(cb) = cb {
+                cb(Err("Cannot reach the PDF frame".into()));
+            }
+        } else {
+            arm_pump(Instant::now());
+        }
+    }
+
     pub fn cancel_capture(&self) {
+        self.close_pdf_decoder(None);
+        let session = self.cdp.borrow().pdf_session.clone();
+        if let (Some(session), Some(host)) = (session, self.host()) {
+            let message = serde_json::json!({
+                "id":NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed),
+                "sessionId":session, "method":"Runtime.evaluate",
+                "params":{"expression":"window[Symbol.for('tachyon.pdf.v1')]?.()"}
+            })
+            .to_string();
+            host.send_dev_tools_message(Some(message.as_bytes()));
+            arm_pump(Instant::now());
+        }
         if let Ok(mut tap) = self.cdp.borrow().audio.lock() {
             tap.cancel();
         }
@@ -2182,6 +2283,11 @@ impl WebView {
     pub fn task_memory(&self, env: &CefEnvironment) -> Option<u64> {
         let manager = env.tasks.as_ref()?;
         let id = manager.task_id_for_browser_id(self.browser.identifier());
+        let info = Self::task_info(manager, id)?;
+        (info.memory > 0).then_some(info.memory as u64)
+    }
+
+    fn task_info(manager: &TaskManager, id: i64) -> Option<TaskInfo> {
         if id < 0 {
             return None;
         }
@@ -2198,7 +2304,7 @@ impl WebView {
             sys::cef_string_utf16_clear(&mut info.title);
             result != 0
         };
-        (ok && info.memory > 0).then_some(info.memory as u64)
+        ok.then(|| info.into())
     }
 }
 

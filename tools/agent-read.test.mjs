@@ -661,6 +661,16 @@ test('sections retain headings and article reads can mask emails before filterin
   assert.equal(result.matches[0].text,'Billing\thttps://example.com/doc#billing\tNext payment');
 });
 
+test('only the document MIME type marks a PDF, including extensionless URLs', async () => {
+  const document = {contentType:'application/pdf'};
+  const run = runInNewContext('(' + page + ')', {document});
+  assert.equal((await run({op:'snapshot',args:{}})).format, 'PDF');
+  assert.equal((await run({op:'read',args:{}})).pdf, true);
+  document.contentType = 'text/html';
+  document.URL = 'https://site/doc.pdf';
+  await assert.rejects(run({op:'read',args:{page:1}}), /not a PDF/);
+});
+
 test('literal search in an element returns original reusable offsets', async () => {
   const text = 'İ\u{1f4d6} A.\u200bB+(x)\u00ad/1 and ACB';
   const args = {selector:'main', find:'a.b+(X)/1', context:0};
@@ -996,4 +1006,145 @@ test('direct image inspection reports the original size and fits the capture wit
   const listing = await inspect({contentType: 'text/html', title: ' Item  page ', images: [], body: {childElementCount: 4}, documentElement: {}});
   assert.equal(listing.title, 'Item page');
   assert.equal(listing.clip, undefined);
+});
+
+function pdfFixture({silent=false, stall=false, stallDestroy=false, sizeOnly=false, nullImage=false,
+                     content='a'.repeat(80000)}={}) {
+  const timers = new Map(), listeners = new Set(), window = {};
+  const stats = {pages:[],blocks:[],reads:0,cancels:0,workers:0,fontCleanups:0,filterCleanups:0,images:[]};
+  let evaluator;
+  const plugin = {
+    addEventListener(type, fn) { listeners.add(fn); },
+    removeEventListener(type, fn) { listeners.delete(fn); },
+    postMessage({token,offset,blockSize}) {
+      if (silent) return;
+      stats.blocks.push([offset,blockSize]);
+      const dataToSave = new ArrayBuffer(sizeOnly && !blockSize ? 0 : 1);
+      for (const fn of listeners) fn({stopImmediatePropagation(){},
+        data:{type:'saveDataBlock',token,totalFileSize:1,dataToSave}});
+    }
+  };
+  class PDFWorker {
+    constructor({port}) { assert.ok(port); stats.workers++; }
+    destroy() { stats.workers--; }
+  }
+  const pdf = {numPages:100, getPage(n) {
+    stats.pages.push(n);
+    return {cleanup(){},streamTextContent:()=>({getReader:()=>({
+      read() {
+        stats.reads++;
+        if (stall) return new Promise(()=>{});
+        assert.equal(stats.reads,1);
+        // PDF.js catches a decoder exception and sends a null image, then keeps going.
+        if (nullImage) evaluator._sendImgData('img_p0_1', null);
+        return {value:{items:[{str:content}]}};
+      },
+      async cancel() { stats.cancels++; }
+    })})};
+  }};
+  function load(scope) {
+    if (nullImage) {
+      // Install the request's real guard on stand-ins for the PDF.js classes it wraps.
+      const classes = Object.fromEntries(['DecodeStream','Lexer','TimeSlotManager','PartialEvaluator',
+        'Font','PDFImage','JpegStream','JpxImage','JpxStream','Jbig2Stream','CCITTFaxStream',
+        'BrotliStream','PredictorStream','PDFFunction','Pattern'].map(name => [name, class {}]));
+      classes.PartialEvaluator.prototype._sendImgData = (id, image) => { stats.images.push(image); };
+      scope.guard({...classes, prepareComponents(){}, getBlockBufferOffset(){}});
+      evaluator = new classes.PartialEvaluator();
+    }
+    scope.pdfjsWorker = {WorkerMessageHandler:{initializeFromPort(port) { assert.ok(port); }}};
+    scope.pdfjsLib = {PDFWorker, getDocument(options) {
+      assert.ok(options.worker instanceof PDFWorker);
+      assert.ok(options.maxImageSize > 0 && options.maxImageSize <= 8*1024*1024);
+      assert.ok(options.canvasMaxAreaInBytes > 0 && options.canvasMaxAreaInBytes <= 32*1024*1024);
+      return {
+        promise:Promise.resolve(pdf),
+        _transport:{fontLoader:{clear(){ stats.fontCleanups++; }},
+          filterFactory:{destroy(){ stats.filterCleanups++; }}},
+        async destroy() {
+          if (stallDestroy) return new Promise(()=>{});
+          await new Promise(resolve=>setImmediate(resolve));
+          assert.equal(stats.workers,1);
+          this._transport.fontLoader.clear();
+          this._transport.filterFactory.destroy();
+          this._transport = null;
+        }
+      };
+    }};
+  }
+  const context = {
+    document:{querySelector:()=>plugin},window,crypto:webcrypto,AbortController,performance,
+    Uint8Array:class extends Uint8Array { toBase64() { return Buffer.from(this).toString('base64'); } },
+    navigator:{},TextDecoder,CSSStyleSheet:null,ImageBitmap:null,devicePixelRatio:1,MessageChannel,
+    setTimeout(fn,ms){timers.set(ms,fn);return ms;},clearTimeout(ms){timers.delete(ms);}
+  };
+  const block = runInNewContext('('+source('pdf-block.js')+')',context);
+  const run = runInNewContext('('+source('pdf.js')+')',context);
+  return {stats,window,timers,read:async args=>{
+      const {bytes} = await block(0,0);
+      return run(args,false,null,load,Buffer.from(bytes,'base64'));
+    },
+    clean() {
+      assert.equal(listeners.size,0);
+      assert.equal(timers.size,0);
+      assert.equal(stats.workers,0);
+      assert.equal(stats.fontCleanups, silent ? 0 : 1);
+      assert.equal(stats.filterCleanups, silent ? 0 : 1);
+      assert.equal(Reflect.ownKeys(window).length,0);
+    }};
+}
+
+test('PDF size-only probes request the first range explicitly', async () => {
+  const f = pdfFixture({sizeOnly:true});
+  assert.equal((await f.read({limit:9})).text, 'Page 1\naa');
+  assert.deepEqual(f.stats.blocks,[[0,0],[0,1]]);
+  f.clean();
+});
+
+test('a PDF image the decoder dropped fails the request instead of a blank result', async () => {
+  const f = pdfFixture({nullImage:true});
+  await assert.rejects(f.read({limit:9}), /PDF image decoding failed/);
+  // PDF.js still received the null image, so nothing else waits on it.
+  assert.deepEqual(f.stats.images, [null]);
+  f.clean();
+});
+
+test('PDF text stops inside a chunk without reading later pages', async () => {
+  for (const limit of [9,50000]) {
+    const f = pdfFixture();
+    const doc = await f.read({page:3,end_page:22,limit});
+    assert.equal(doc.text.length,limit);
+    assert.equal(doc.next,limit===9 ? 9 : null);
+    assert.equal(doc.total,null);
+    if (limit===50000) assert.equal(doc.truncated_page,3);
+    assert.deepEqual(f.stats.pages,[3]);
+    assert.equal(f.stats.cancels,1);
+    f.clean();
+  }
+});
+
+test('missing PDF data, page and total deadlines and Stop all release the request', async () => {
+  for (const ms of [2000,3000,8000,0]) {
+    const f = pdfFixture({silent:ms===2000,stall:true});
+    const result = f.read({});
+    await new Promise(resolve=>setImmediate(resolve));
+    if (ms) f.timers.get(ms)();
+    else f.window[Symbol.for('tachyon.pdf.v1')]();
+    await assert.rejects(result,ms===2000 ? /plugin timed out/ : ms ? /timed out/ : /cancelled/);
+    assert.equal(f.stats.cancels,ms===2000 ? 0 : 1);
+    f.clean();
+  }
+});
+
+test('Stop clears request fonts, styles and SVG filters even when PDF termination stalls', async () => {
+  const f = pdfFixture({stall:true,stallDestroy:true});
+  const result = f.read({});
+  await new Promise(resolve=>setImmediate(resolve));
+  f.window[Symbol.for('tachyon.pdf.v1')]();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.stats.workers,1);
+  assert.equal(f.stats.fontCleanups,0);
+  f.timers.get(250)();
+  await assert.rejects(result,/cancelled/);
+  f.clean();
 });

@@ -65,6 +65,34 @@ fn snapshot_cache_is_separate_per_owner_and_tab_without_exposing_the_session() {
 }
 
 #[test]
+fn pdf_arguments_are_checked_before_batch_input() {
+    for invalid in [
+        json!({"page":0}),
+        json!({"page":-1}),
+        json!({"page":1.5}),
+        json!({"page":9,"end_page":4}),
+        json!({"page":2,"end_page":22}),
+        json!({"end_page":4}),
+        json!({"page":1,"selector":"main"}),
+    ] {
+        assert!(catalog::validate_step("read", &invalid).is_err());
+        assert!(catalog::validate_step("capture", &invalid).is_err());
+    }
+    let range = json!({"page":21,"end_page":40});
+    assert!(catalog::validate_step("read", &range).is_ok());
+    assert!(catalog::validate_step("capture", &range).is_err());
+    assert!(catalog::validate_step("capture", &json!({"page":2})).is_ok());
+    for mixed in [
+        json!({"page":1,"region":{}}),
+        json!({"page":1,"hide_popups":true}),
+        json!({"page":1,"hide":"aside"}),
+        json!({"page":1,"allow_blocked":true}),
+    ] {
+        assert!(catalog::validate_step("capture", &mixed).is_err());
+    }
+}
+
+#[test]
 fn catalog_matches_dispatch_and_validates_every_step_before_input() {
     let tools = tools();
     let mut names = std::collections::HashSet::new();
@@ -166,7 +194,7 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
         let Call::Agent(cmd) = call else { panic!() };
         let params = match cmd.op {
             Op::Begin(_) | Op::End => return Ok(json!({"mine":true})),
-            Op::OwnedEval(params) => params,
+            Op::OwnedEval(params, None) => params,
             _ => panic!("video frames must check ownership before every page step"),
         };
         let (phase, time) = video_step(&params);
@@ -223,7 +251,7 @@ fn a_refused_video_still_reports_its_error_and_playback_support() {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
             Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
-            Op::OwnedEval(_) => Ok(json!({"result":{"value":{"error_code":4,
+            Op::OwnedEval(_, None) => Ok(json!({"result":{"value":{"error_code":4,
                 "error":"unsupported source","error_message":"MEDIA_ELEMENT_ERROR: Format error",
                 "support":{"avc":"unsupported"},"unavailable":"Video failed to load"}}})),
             _ => panic!("a failed player must not be sought"),
@@ -249,7 +277,7 @@ fn park_records_the_place_only_while_the_tab_is_still_this_sessions() {
             let Call::Agent(cmd) = call else { panic!() };
             match cmd.op {
                 Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
-                Op::OwnedEval(params) => {
+                Op::OwnedEval(params, None) => {
                     assert!(params["expression"]
                         .as_str()
                         .unwrap()
@@ -943,7 +971,7 @@ fn page_op(params: &Value) -> String {
 /// Splits a page evaluation into whether it was owned, its method and params.
 fn evaluation(op: Op) -> Option<(bool, String, Value)> {
     match op {
-        Op::OwnedEval(params) => Some((true, "Runtime.evaluate".into(), params)),
+        Op::OwnedEval(params, None) => Some((true, "Runtime.evaluate".into(), params)),
         Op::Cdp(method, params) => Some((false, method, params)),
         _ => None,
     }
@@ -1165,8 +1193,8 @@ fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_
                 Op::Status => {
                     Ok(json!({"loaded":true,"loading":false,"url":"https://x.test/a.png"}))
                 }
-                Op::OwnedEval(_) if used => Err(TAKEN.into()),
-                Op::OwnedEval(params) => {
+                Op::OwnedEval(_, None) if used => Err(TAKEN.into()),
+                Op::OwnedEval(params, None) => {
                     assert_eq!(tab, Some(5));
                     assert!(params["expression"]
                         .as_str()
@@ -1241,8 +1269,8 @@ fn a_hidden_fill_target_moves_to_its_visible_match_only_in_an_untouched_own_tab(
             let Call::Agent(cmd) = c else { panic!() };
             match cmd.op {
                 // The UI thread refuses the retry once the tab is not this session's own.
-                Op::OwnedEval(_) if used => Err(TAKEN.into()),
-                Op::OwnedEval(params) => {
+                Op::OwnedEval(_, None) if used => Err(TAKEN.into()),
+                Op::OwnedEval(params, None) => {
                     let expr = params["expression"].as_str().unwrap();
                     assert!(
                         expr.contains(r#""element":"p-2""#) && expr.contains(r#""retry":false"#)

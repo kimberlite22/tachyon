@@ -35,6 +35,8 @@ uint64_t tachyon_available_memory(void) {
 @property(nonatomic, getter=isHandlingSendEvent) BOOL handlingSendEvent;
 @end
 
+static void (*request_quit)(void);
+
 @implementation TachyonApplication
 - (void)sendEvent:(NSEvent *)event {
     BOOL previous = self.isHandlingSendEvent;
@@ -46,11 +48,13 @@ uint64_t tachyon_available_memory(void) {
     }
 }
 - (void)terminate:(id)sender {
-    [self.mainWindow performClose:sender];
+    // Quit saves all windows, including when mainWindow is nil.
+    request_quit();
 }
 @end
 
-void tachyon_prepare_app(void) {
+void tachyon_prepare_app(void (*quit)(void)) {
+    request_quit = quit;
     [TachyonApplication sharedApplication];
 }
 

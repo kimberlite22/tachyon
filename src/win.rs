@@ -972,8 +972,12 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     pub fn select_backend(_disable_gpu: bool) -> Result<(), slint::PlatformError> {
+        extern "C" fn request_quit() {
+            use crate::app::{post, Event, UiEvent, ANY_WINDOW};
+            post(Event::Ui(ANY_WINDOW, UiEvent::QuitApplication));
+        }
         unsafe {
-            tachyon_prepare_app();
+            tachyon_prepare_app(request_quit);
         }
         slint::BackendSelector::new()
             .with_winit_window_attributes_hook(|attrs| match MAKING_MENU.get() {
@@ -1194,7 +1198,7 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     extern "C" {
-        fn tachyon_prepare_app();
+        fn tachyon_prepare_app(request_quit: extern "C" fn());
         fn tachyon_remove_view(child: *mut libc::c_void);
         fn tachyon_layout_view(
             child: *mut libc::c_void,
