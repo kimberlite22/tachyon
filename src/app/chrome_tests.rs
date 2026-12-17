@@ -1394,6 +1394,58 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
 }
 
 #[test]
+fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        Paths {
+            root: dir.path().into(),
+        },
+        None,
+        Ok(Config::default()),
+        Horizon::default(),
+        restart::Handoff::default(),
+    );
+    let who = mcp::agent::Identity::new("test", "Agent", "");
+    let open = |app: &mut App| {
+        let i = app.insert_agent_tab("https://example.test/".into(), who.clone(), None);
+        app.tabs[i].id
+    };
+    let close = |app: &mut App, tab| {
+        let (sender, replies) = std::sync::mpsc::channel();
+        let call = mcp::Call::As(who.clone(), Box::new(mcp::Call::CloseTab { tab }));
+        app.run_mcp_call(
+            call,
+            McpAnswer {
+                sender,
+                navigation: None,
+            },
+        );
+        match replies.try_recv() {
+            Ok(Reply::Done(result)) => result,
+            _ => panic!("a close answers at once"),
+        }
+    };
+    // Tim keeps the tab between the agent opening and closing it.
+    let kept = open(&mut app);
+    app.tab_menu_picked(kept, TabAction::KeepTab);
+    assert_eq!(close(&mut app, kept).unwrap_err(), agent::USED_BY_TIM);
+    assert!(app.index_of(kept).is_some());
+
+    // The agent's own last tab closes, but the window stays with a blank tab.
+    let last = open(&mut app);
+    while app.tabs.len() > 1 {
+        let other = app.tabs.iter().position(|t| t.id != last).unwrap();
+        app.close_tab(other);
+    }
+    assert_eq!(close(&mut app, last).unwrap()["closed"], last);
+    assert!(!app.forget_session, "an agent close must not quit Tachyon");
+    assert_eq!(app.tabs.len(), 1);
+    assert!(!app.tabs[0].agent && app.tabs[0].id != last);
+}
+
+#[test]
 fn address_completes_only_the_selected_suffix() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();

@@ -30,19 +30,72 @@ test('only the bridge can supply session metadata, including for aliases and old
   }
 });
 
-test('new and cached catalogs expose one close_page and preserve close_tab', () => {
-  for (const names of [['close_tab'], ['close_page','close_tab']]) {
-    const tools = catalog(names.map(tool));
-    for (const name of ['close_page','close_tab']) {
-      const entries = tools.filter(t => t.name === name);
-      assert.equal(entries.length, 1);
-      assert.deepEqual(entries[0].inputSchema.required, ['tab']);
-      const send = tab => translate({method:'tools/call', params:{name,arguments:{tab}}}, {}).params;
-      assert.equal(send(19).name, 'close_tab');
-      assert.deepEqual(send(19).arguments, {tab_id:19});
-      assert.throws(() => send(undefined));
-    }
+test('only a browser with close_page gets either close, each under its own name', () => {
+  // Before close_page, a browser's close_tab could close any tab, even Tim's.
+  const old = catalog(['tabs','cleanup','close_tab'].map(tool)).map(t => t.name);
+  assert.ok(!old.includes('close_page') && !old.includes('close_tab') && old.includes('close_all_pages'));
+  const tools = catalog(['close_page','close_tab'].map(tool));
+  for (const name of ['close_page','close_tab']) {
+    const entries = tools.filter(t => t.name === name);
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0].inputSchema.required, ['tab']);
+    const send = tab => translate({method:'tools/call', params:{name,arguments:{tab}}}, {}).params;
+    assert.equal(send(19).name, name);
+    assert.deepEqual(send(19).arguments, {tab_id:19});
+    assert.throws(() => send(undefined));
   }
+});
+
+test('a new bridge refuses both closes on an older browser and sends them to a current one', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-close-'));
+  let tools = ['tabs','cleanup','close_tab'];
+  const calls = [], messages = [];
+  const server = createServer(async (req,res) => {
+    let input = '';
+    for await (const chunk of req) input += chunk;
+    const request = JSON.parse(input);
+    if (request.method === 'tools/call') calls.push(request.params);
+    const result = request.method === 'tools/list' ? {tools:tools.map(tool)} :
+      {content:[{type:'text',text:'{"closed":3}'}]};
+    res.end(JSON.stringify({id:request.id,result}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  let endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'old-browser'};
+  const output = message=>messages.push(message);
+  const link = connection(dir,()=>endpoint,endpoint,output);
+  const handle = nativeHandler(link,path.join(dir,'cache'),output,undefined,()=>true);
+  t.after(()=>{
+    link.close();
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  const listed = async () => {
+    await handle({id:1,method:'tools/list'});
+    return messages.at(-1).result.tools.map(t => t.name);
+  };
+  const close = async name => {
+    await handle({id:2,method:'tools/call',params:{name,arguments:{tab:3}}});
+    return messages.at(-1).result;
+  };
+  // Also before the client ever listed tools.
+  for (const name of ['close_page','close_tab']) {
+    const refused = await close(name);
+    assert.ok(refused.isError);
+    assert.match(refused.content[0].text,/^Update Tachyon/);
+  }
+  const old = await listed();
+  assert.ok(!old.includes('close_page') && !old.includes('close_tab') && old.includes('close_all_pages'));
+  assert.ok((await close('close_tab')).isError);
+  assert.deepEqual(calls,[]);
+
+  tools = ['tabs','cleanup','close_page','close_tab'];
+  endpoint = {...endpoint,token:'current-browser'};
+  const current = await listed();
+  assert.ok(current.includes('close_page') && current.includes('close_tab'));
+  for (const name of ['close_page','close_tab']) assert.ok(!(await close(name)).isError);
+  assert.deepEqual(calls.map(c => [c.name,c.arguments]),
+    [['close_page',{tab_id:3}],['close_tab',{tab_id:3}]]);
 });
 
 test('connection diagnostics handle absent, stale and rotated endpoints without replaying calls', async t => {

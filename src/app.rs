@@ -5896,10 +5896,15 @@ impl App {
                 );
             }
             Call::CloseTab { tab } => {
-                // close_page and close_tab never reach a personal or another session's tab.
+                // close_page and close_tab never reach a personal tab, another
+                // session's tab or one Tim used.
                 let result = self.mcp_tab_index(Some(tab)).and_then(|idx| {
                     let who = who.as_ref().ok_or("Use a verified agent session")?;
-                    self.tabs[idx].require_owner(who)?;
+                    self.tabs[idx].require_closable(who)?;
+                    // Like cleanup, an agent close never quits the browser.
+                    if self.tabs.len() == 1 && self.parked.is_empty() {
+                        self.push_tab(String::new(), String::new());
+                    }
                     self.close_tab(idx);
                     Ok(serde_json::json!({ "closed": tab }))
                 });

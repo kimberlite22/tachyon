@@ -99,6 +99,8 @@ pub enum Op {
     CanvasRead(String),
     /// The composited viewport of this session's own Canvas, checked when taken.
     CanvasShot,
+    /// Refuses a PDF page request before Begin can resume or restore a tab it may not read.
+    PdfOwner,
     PdfCdp(&'static str, Value),
     PdfStart(String, Instant),
     PdfEval(String, String),
@@ -381,6 +383,13 @@ pub(crate) fn call_as(
             job.tab = opened["tab"].as_u64();
         }
         _ => {}
+    }
+    // Begin wakes and may reload a discarded tab. Check a PDF page request
+    // first, so a tab this session may not decode is never loaded for it.
+    if matches!(name, "read" | "capture")
+        && (args.get("page").is_some() || args.get("end_page").is_some())
+    {
+        job.send(Op::PdfOwner)?;
     }
     let begin = if name == "perform" {
         match first_batch_action(args) {

@@ -9,6 +9,8 @@ type Pending = Box<dyn FnOnce(Reply)>;
 
 pub(super) struct Decoder {
     session: String,
+    /// The PDF tab's state, whose frame request this decoder's stop must end.
+    source: Weak<RefCell<CdpState>>,
     view: RefCell<Option<Rc<WebView>>>,
     tasks: TaskManager,
     task: Cell<Option<i64>>,
@@ -41,7 +43,17 @@ impl Decoder {
             }
         }
         self.view.take();
+        // The byte relay waits on the PDF frame, whose renderer may never
+        // answer. End it with the decoder, not at the dispatch timeout.
+        if let Some(source) = self.source.upgrade() {
+            fail_frame_call(&source, reason);
+        }
         self.reply(Err(reason.into()));
+    }
+
+    /// Frame requests for this session run only while the decoder can still end them.
+    pub(super) fn accepts(&self, session: &str) -> bool {
+        self.session == session && self.error.borrow().is_none() && self.task.get().is_some()
     }
 
     fn ready(&self, browser: &Browser, expected: &RequestContext) {
@@ -132,6 +144,7 @@ impl WebView {
         }
         let decoder = Rc::new(Decoder {
             session,
+            source: Rc::downgrade(&self.cdp),
             view: RefCell::default(),
             tasks: task_manager_get().ok_or("PDF task manager unavailable")?,
             task: Cell::default(),

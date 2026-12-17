@@ -175,6 +175,7 @@ mod tests {
                 panic!("unexpected bridge call")
             };
             match cmd.op {
+                Op::PdfOwner => Ok(json!({})),
                 Op::Begin(_) | Op::End => Ok(json!({"generation":1})),
                 Op::PdfCdp("Page.getFrameTree", _) => Ok(json!({
                     "frameTree":{"frame":{"id":"root","mimeType":"application/pdf"}}
@@ -195,6 +196,83 @@ mod tests {
         assert_eq!(reply["isError"], true);
         assert!(reply.to_string().contains("ownership changed"));
         assert_eq!(*attempts.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_stalled_plugin_and_a_stalled_decoder_each_end_and_detach() {
+        use super::super::{call, Call, Dispatcher};
+        use std::sync::{Arc, Mutex};
+
+        // When the decoder stops, the browser fails whichever request was
+        // waiting: the plugin's byte relay or the decoder's own evaluation.
+        for plugin_stalls in [true, false] {
+            let detached = Arc::new(Mutex::new(Vec::new()));
+            let seen = detached.clone();
+            let dispatch: Dispatcher = Arc::new(move |cmd| {
+                let Call::Agent(cmd) = cmd else {
+                    panic!("unexpected bridge call")
+                };
+                match cmd.op {
+                    Op::PdfOwner | Op::PdfStart(..) => Ok(json!({})),
+                    Op::Begin(_) | Op::End => Ok(json!({"generation":1})),
+                    Op::PdfCdp("Page.getFrameTree", _) => Ok(json!({
+                        "frameTree":{"frame":{"id":"root","mimeType":"application/pdf"}}
+                    })),
+                    Op::PdfCdp("Target.getTargets", _) => Ok(json!({"targetInfos":[
+                        {"targetId":"viewer","url":VIEWER,"parentFrameId":"root"},
+                        {"targetId":"file","url":"https://site/doc","parentFrameId":"viewer"},
+                    ]})),
+                    Op::PdfCdp("Target.attachToTarget", _) => Ok(json!({"sessionId":"plugin"})),
+                    Op::OwnedEval(_, Some(_)) if plugin_stalls => {
+                        Err("PDF decoding timed out".into())
+                    }
+                    Op::OwnedEval(_, Some(_)) => Ok(json!({"result":{"value":{
+                        "size":1,"length":1,"bytes":"JQ=="
+                    }}})),
+                    Op::PdfEval(..) if !plugin_stalls => Err("PDF decoding timed out".into()),
+                    Op::PdfDetach(session) => {
+                        seen.lock().unwrap().push(session);
+                        Ok(json!({}))
+                    }
+                    op => panic!("unexpected {op:?}"),
+                }
+            });
+            let args = json!({"tab":1,"session":"one","page":1});
+            let reply = call("capture", &args, &Value::Null, &dispatch).unwrap();
+            assert_eq!(reply["isError"], true);
+            assert!(reply.to_string().contains("PDF decoding timed out"));
+            assert_eq!(*detached.lock().unwrap(), ["plugin"]);
+        }
+    }
+
+    #[test]
+    fn pdf_pages_check_ownership_before_waking_or_restoring_the_tab() {
+        use super::super::{call, Call, Dispatcher, TAKEN};
+        use std::sync::Arc;
+
+        let dispatch: Dispatcher = Arc::new(|cmd| {
+            let Call::Agent(cmd) = cmd else {
+                panic!("unexpected bridge call")
+            };
+            match cmd.op {
+                Op::PdfOwner => Err(TAKEN.into()),
+                op => panic!("{op:?} ran before the ownership check"),
+            }
+        });
+        for (name, pages) in [
+            ("read", json!({"page":2})),
+            ("read", json!({"page":1,"end_page":3})),
+            ("capture", json!({"page":2})),
+        ] {
+            let mut args = json!({"tab":1,"session":"one"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(pages.as_object().unwrap().clone());
+            assert_eq!(
+                call(name, &args, &Value::Null, &dispatch).unwrap_err(),
+                TAKEN
+            );
+        }
     }
 
     #[test]

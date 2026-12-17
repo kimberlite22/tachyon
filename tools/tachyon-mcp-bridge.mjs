@@ -204,7 +204,7 @@ async function closeAgentTabs(sign) {
     ownTabs.clear();
     return { content: [{ type: 'text', text: 'You had no open tabs in Tachyon.' }] };
   }
-  let closed = 0;
+  let closed = 0, kept = 0;
   for (const tab_id of [...ownTabs]) {
     const r = await fetch(`${ep.origin}/mcp/${ep.token}`, {
       method: 'POST', redirect: 'error',
@@ -217,16 +217,18 @@ async function closeAgentTabs(sign) {
     if (!r.ok || body.error) {
       throw new Error(body.error?.message || `status ${r.status}`);
     }
-    // Missing tabs are already closed. Never report a refusal as success.
-    if (body.result?.isError && !/^Tab \d+ not found$/.test(body.result.content?.[0]?.text)) {
-      throw new Error(body.result.content?.[0]?.text || 'Could not close the tab');
-    }
+    // Missing tabs are already closed and tabs Tim used stay open for him.
+    // Never report any other refusal as success.
+    const text = body.result?.content?.[0]?.text ?? '';
     if (!body.result?.isError) closed += 1;
+    else if (text.startsWith('Tim used this tab')) kept += 1;
+    else if (!/^Tab \d+ not found$/.test(text)) throw new Error(text || 'Could not close the tab');
     ownTabs.delete(tab_id);
   }
-  return {
-    content: [{ type: 'text', text: closed ? `Closed ${closed} Tachyon tab${closed === 1 ? '' : 's'}.` : 'Your tabs were already closed.' }],
-  };
+  const tabs = n => `${n} Tachyon tab${n === 1 ? '' : 's'}`;
+  const text = kept ? `Closed ${tabs(closed)} and kept ${kept} that Tim used.` :
+    closed ? `Closed ${tabs(closed)}.` : 'Your tabs were already closed.';
+  return { content: [{ type: 'text', text }] };
 }
 
 // Discovery must never open a window. A native install leaves a token-free

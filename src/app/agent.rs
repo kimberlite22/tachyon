@@ -3,6 +3,9 @@ use super::*;
 use crate::mcp::agent::{Command, Identity, Op, TAKEN};
 use serde_json::{json, Value};
 
+/// Bridges match this prefix to keep a tab Tim used without failing the whole close.
+pub(super) const USED_BY_TIM: &str = "Tim used this tab, so it stays open for him";
+
 pub(super) fn id_base() -> u64 {
     // Don't retarget old tool calls after a restart. Keep IDs exact in JavaScript.
     let mut bytes = [0; 4];
@@ -277,12 +280,15 @@ impl Tab {
         !std::mem::replace(&mut self.work.important, true)
     }
 
-    pub(super) fn require_owner(&self, who: &Identity) -> Result<(), String> {
-        if self.agent && self.work.mine(who) {
-            Ok(())
-        } else {
-            Err("Use an agent tab opened by this session".into())
+    /// An explicit close, like cleanup, leaves a tab Tim used. He may have work in it.
+    pub(super) fn require_closable(&self, who: &Identity) -> Result<(), String> {
+        if !self.agent || !self.work.mine(who) {
+            return Err("Use an agent tab opened by this session".into());
         }
+        if self.work.important {
+            return Err(USED_BY_TIM.into());
+        }
+        Ok(())
     }
 
     fn require_untouched_owner(&self, who: &Identity) -> Result<(), String> {
@@ -732,6 +738,11 @@ impl App {
                 }
                 Op::Cdp("Runtime.evaluate".into(), params)
             }
+            // Checked before Begin, so it never resumes or restores the tab.
+            Op::PdfOwner => {
+                t.require_untouched_owner(&who)?;
+                return Ok(Some(json!({})));
+            }
             Op::PdfStart(session, deadline) => {
                 t.require_untouched_owner(&who)?;
                 let tx = answer.clone();
@@ -1097,19 +1108,21 @@ mod tests {
         let mut tab = Tab::new(1, String::new(), String::new());
         let who = Identity::new("one", "Agent", "PDF");
         tab.work.owner = Some(who.clone());
-        assert!(tab.require_owner(&who).is_err());
+        assert!(tab.require_closable(&who).is_err());
         assert!(tab.require_untouched_owner(&who).is_err());
         tab.agent = true;
-        assert!(tab.require_owner(&who).is_ok());
+        assert!(tab.require_closable(&who).is_ok());
         assert!(tab.require_untouched_owner(&who).is_ok());
-        tab.work.important = true;
+        // Tim's click or Keep between open and close keeps the tab for him.
+        assert!(tab.user_input(false));
+        assert_eq!(tab.require_closable(&who).unwrap_err(), USED_BY_TIM);
         assert!(tab.require_untouched_owner(&who).is_err());
         tab.work.important = false;
         tab.work.owner = Some(Identity::new("two", "Agent", "PDF"));
         assert!(tab.require_untouched_owner(&who).is_err());
-        assert!(tab.require_owner(&who).is_err());
+        assert!(tab.require_closable(&who).is_err());
         tab.work.owner = None;
-        assert!(tab.require_owner(&who).is_err());
+        assert!(tab.require_closable(&who).is_err());
     }
 
     #[test]

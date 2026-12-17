@@ -1595,7 +1595,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 call("execute_js", tab_id=ids[index + 1], script=f"localStorage.setItem('scope', '{tag}')")
             print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
             if sys.platform == "win32" and not restored:
-                check_renderer_cpu(call, pages, ids, wait_for, activate, process.pid)
+                check_renderer_cpu(call, pages, ids, wait_for, activate, process.pid, root)
             if sys.platform == "win32":
                 def board(**args):
                     return json.loads(call("canvas", session="keep", **args)["text"])
@@ -1829,8 +1829,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     print(line)
 
 
-def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
+def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
     from concurrent.futures import ThreadPoolExecutor
+    from smoke_pacing import close_as_tim
 
     # Separate private contexts need different renderers despite identical
     # URLs. Two ordinary tabs in one session can report their shared process.
@@ -1981,7 +1982,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
     print("Address suggestion hid the wake and cleanup kept both tabs", flush=True)
     call("activate_tab", session="cpu", tab_id=personal[0])
     for tab in (suggest, menu):
-        call("close_tab", session="cpu", tab_id=tab)
+        close_as_tim(call, "cpu", tab, root, wait_for)
     assert details()[first]["renderer_shared_with_tabs"] == 1
 
     # A busy personal page joins the idle agent pair. Even a full inventory
@@ -2271,7 +2272,8 @@ def check_takeover_download(pid, pages, call, wait_for, root):
     wait_for("personal file saved", saved, 15)
     assert personal.read_bytes() == b"personal file"
     assert owner("downloads", tab=tab) == [before]
-    owner("close_tab", tab_id=tab)
+    from smoke_pacing import close_as_tim
+    close_as_tim(call, "transfer", tab, root, wait_for)
     print("Transfer kept its owner and the file downloaded after takeover stayed private", flush=True)
 
 

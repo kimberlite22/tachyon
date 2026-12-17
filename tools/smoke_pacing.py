@@ -31,6 +31,23 @@ def synthetic_proxy():
             server.shutdown()
 
 
+def close_as_tim(call, session, tab, root, wait_for):
+    """Agent closes leave a tab Tim used. Close it the way his own tab close does."""
+    try:
+        call("close_tab", session=session, tab_id=tab)
+        raise AssertionError("An agent closed a tab Tim used")
+    except RuntimeError as err:
+        assert "Tim used this tab" in str(err), err
+    row = next(t for t in json.loads(call("tabs", session=session, mine=True)["text"])["tabs"]
+               if t["tab"] == tab)
+    # The page target closes as with window.close, outside any agent command.
+    port = (root / "cdp-port.txt").read_text().strip()
+    with urlopen(f"http://127.0.0.1:{port}/json/close/{row['cdp_target']}", timeout=5) as response:
+        assert response.status == 200
+    wait_for("Tim's tab close", lambda: all(
+        t["tab_id"] != tab for t in json.loads(call("list_tabs", session=session)["text"])["tabs"]), 5)
+
+
 def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
     entered, release, take_over = Event(), Event(), Event()
     personal_response = Event()
@@ -317,7 +334,7 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
             assert "tab" in request("b", "open", url=origin + "/after-takeover")
             assert "tab" in request("b", "open", url=other + "/personal-host")
             assert "/forbidden" not in hits
-            call("close_tab", session="a", tab_id=manual)
+            close_as_tim(call, "a", manual, log.parent, wait_for)
 
             # Canvas review input keeps the editor alive but any subsequent
             # personal page must bypass pacing, even if it looks like a bot wall.
@@ -343,7 +360,7 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
             call("close_tab", session="b", tab_id=blocker)
             after_canvas = request("b", "open", url=origin + "/after-canvas")
             assert "status" not in after_canvas and "/after-canvas" in hits, (after_canvas, hits)
-            call("close_tab", session="a", tab_id=board)
+            close_as_tim(call, "a", board, log.parent, wait_for)
             call("activate_tab", tab_id=personal)
 
             search = request("a", "open", url="http://www.google.zz/search?q=private-token")
