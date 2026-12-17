@@ -161,7 +161,7 @@ impl Activity {
 
     fn begin(&mut self, who: Identity, action: String) {
         self.page_work = self.page_work.max(match action.as_str() {
-            "read" | "snapshot" | "page_status" => PageWork::Inspect,
+            "read" | "snapshot" | "page_status" | "chart" => PageWork::Inspect,
             "diagnostics" | "mute" => PageWork::RunHidden,
             _ => PageWork::Draw,
         });
@@ -556,7 +556,7 @@ mod tests {
     fn inspections_do_not_extend_idle_time_or_cancel_overlapping_work() {
         let who = Identity::new("one", "Codex", "Research");
         let mut work = Activity::default();
-        for action in ["read", "snapshot", "page_status"] {
+        for action in ["read", "snapshot", "page_status", "chart"] {
             work.begin(who.clone(), action.into());
             assert!(work.page_work == PageWork::Inspect);
             assert!(!work.end());
@@ -568,6 +568,7 @@ mod tests {
             "evaluate",
             "watch",
             "capture",
+            "chart_hover",
             "perform",
         ] {
             work.begin(who.clone(), "read".into());

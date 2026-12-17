@@ -23,6 +23,8 @@ const TOOLS:&[Tool]=&[
     Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport x,y. Optionally wait for the resulting panel before returning changes.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
     Tool{name:"hover",desc:"Hover an element or viewport point without moving the system cursor.",fields:"tab selector? element? x? y? snapshot?"},
+    Tool{name:"chart",desc:"Read one SVG chart by selector or element. Returns visible ticks, named series and up to 256 points in viewport CSS pixels. Values carry exact and source. Linear estimates are rounded, unsupported values stay unknown. For canvas use chart_hover.",fields:"tab selector? element? plot? x_ticks? y_ticks? points? report? ready? timeout?"},
+    Tool{name:"chart_hover",desc:"Sample a visible SVG or canvas plot in your untouched tab. Choose count, positions or x_values. Returns requested positions separately from actual tooltip labels and text. Uses synthetic hover and leave without moving the cursor, focusing or scrolling. Unsupported if no fresh DOM tooltip.",fields:"tab selector? element? plot? x_ticks? count? positions? x_values? y? tooltip? tooltip_x? report? ready? timeout?"},
     Tool{name:"fill",desc:"Replace the contents of an input, textarea or editable element.",fields:"tab selector? element? text snapshot?"},
     Tool{name:"type_text",desc:"Type at the caret, optionally focusing an element first.",fields:"tab selector? element? text snapshot?"},
     Tool{name:"press",desc:"Send a key or chord like Enter, ArrowDown or Ctrl+A.",fields:"tab key snapshot?"},
@@ -56,6 +58,8 @@ pub fn batchable(name: &str) -> bool {
                 | "tabs"
                 | "review_tab"
                 | "page_status"
+                | "chart"
+                | "chart_hover"
                 | "perform"
                 | "downloads"
                 | "listen"
@@ -68,13 +72,13 @@ fn kind(field: &str) -> &'static str {
     match field {
         "seconds" | "frames" | "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track"
         | "after" | "wait_ms" | "context" | "padding" | "stable_ms" | "frame_width"
-        | "frame_timeout_ms" => "integer",
+        | "frame_timeout_ms" | "count" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
         | "details" | "keep" | "collapsed" | "mask" | "summary" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" => "object",
-        "marks" | "actions" | "times" => "array",
+        "marks" | "actions" | "times" | "positions" | "x_values" => "array",
         _ => "string",
     }
 }
@@ -91,6 +95,33 @@ fn describe(tool: &Tool) -> Value {
             required.push(key);
         }
         properties[key] = match key {
+            "plot" => {
+                json!({"type":"string","description":"CSS selector for one plot inside the selected panel, e.g. svg, an SVG group or canvas. Defaults to its single chart. Hover positions use this element's bounds."})
+            }
+            "x_ticks" | "y_ticks" => {
+                json!({"type":"string","description":"CSS selector for SVG tick text inside the chart. Defaults to common axis classes and data-axis groups."})
+            }
+            "points" => {
+                json!({"type":"string","description":"CSS selector for plotted circles, polylines or straight line paths inside the plot."})
+            }
+            "count" => {
+                json!({"type":"integer","minimum":1,"maximum":32,"description":"Evenly spaced samples from left to right. One samples the center."})
+            }
+            "positions" => {
+                json!({"type":"array","minItems":1,"maxItems":32,"items":{"type":"number","minimum":0,"maximum":1},"description":"Fractions of plot width from the left."})
+            }
+            "x_values" => {
+                json!({"type":"array","minItems":1,"maxItems":32,"items":{"type":["number","string"]},"description":"SVG only. Exact tick labels or numbers in linear x-axis units (seconds for m:ss or h:mm:ss)."})
+            }
+            "y" if tool.name == "chart_hover" => {
+                json!({"type":"number","minimum":0,"maximum":1,"default":0.5,"description":"Fraction of plot height from the top."})
+            }
+            "tooltip" => {
+                json!({"type":"string","description":"Document CSS selector for a tooltip that appears on hover. Defaults to [role=tooltip] or .tooltip."})
+            }
+            "tooltip_x" => {
+                json!({"type":"string","description":"CSS selector inside the tooltip for the actual x label. Otherwise use data-x, time, or a single timestamp in the text."})
+            }
             "summary" => {
                 json!({"type":"boolean","description":"Group requests by host and outcome. Pending means no response or failure in the retained events. Includes document protocol and verified-format Test stage headers."})
             }
@@ -427,7 +458,10 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
             return Err("Put all wait conditions inside ready".into());
         }
     }
-    if name == "read" {
+    if matches!(name, "chart" | "chart_hover") {
+        super::chart::check(name, args)?;
+    }
+    if matches!(name, "read" | "chart" | "chart_hover") {
         if args["ready"]["scroll"] == true
             || (args.get("timeout").is_some() && args.get("ready").is_none())
         {

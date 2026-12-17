@@ -10,6 +10,37 @@ const search = source('find.js');
 const ready = source('ready.js');
 const view = source('view.js');
 
+test('chart scales reject conflicting ticks, units, extrapolation and nonlinear intervals', async () => {
+  const box = {checkVisibility:()=>true,getClientRects:()=>[{}],getBoundingClientRect:()=>({width:0,height:0})};
+  function scale(labels) {
+    const ticks = labels.map((textContent,i) => ({...box,textContent,closest:()=>null,
+      getBoundingClientRect:()=>({x:i*50,width:0})}));
+    const svg = {...box, isConnected:true, matches:()=>true, closest:s=>s==='svg' ? svg : null,
+      querySelectorAll:s=>s==='text' ? ticks : []};
+    const chart = runInNewContext('('+source('chart.js')+')',{document:{querySelectorAll:()=>[svg]}});
+    return chart({selector:'svg',x_ticks:'text'}, ({axis}) => axis('x'));
+  }
+  const time = await scale(['0:01:00','0:01:05','0:01:10']);
+  assert.equal(time.locate(68),80);
+  assert.equal(time.locate('0:01:05'),50);
+  assert.equal(time.estimate(25).value,62.5);
+  assert.equal(time.estimate(25).exact,false);
+  assert.equal(time.locate(71),null);
+  assert.equal(time.estimate(-1),null);
+  const reversed = await scale(['100%','50%','0%']);
+  assert.equal(reversed.estimate(75).value,25);
+  for (const labels of [[],['1'],['1','10','100'],['1','1'],['1','2%'],['Mon','Tue'],['1,200','2,400']]) {
+    const result = await scale(labels);
+    assert.equal(result.estimate(25),null);
+    assert.equal(result.locate(1),null);
+  }
+  assert.equal((await scale(['Mon','Tue'])).locate('Tue'),50);
+  assert.equal((await scale(['Mon','Mon'])).locate('Mon'),null);
+  const clipped = await scale(Array.from({length:65},(_,i)=>String(i)));
+  assert.equal(clipped.truncated,true);
+  assert.equal(clipped.estimate(25),null);
+});
+
 function comparisonFixture(live=true) {
   const events = [], listeners = {}, changes = new Map([['src','current']]);
   const previous = {localName:'img',currentSrc:'earlier',complete:true,naturalWidth:480};
