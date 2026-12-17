@@ -13,6 +13,7 @@ mod media;
 mod preview;
 #[cfg(test)]
 mod tests;
+mod visitor;
 pub use catalog::{known, tools};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -77,6 +78,8 @@ pub enum Op {
     /// not used it. The UI thread checks both as it dispatches, so a takeover during
     /// an earlier wait is never missed. Refused with [`TAKEN`].
     OwnedEval(Value),
+    /// Page.navigate to this URL, checked at dispatch like [`Op::OwnedEval`].
+    OwnedNavigate(String),
     CanvasLibrary(Option<String>),
     CanvasRead(String),
     /// The composited viewport of this session's own Canvas, checked when taken.
@@ -224,11 +227,14 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
             return Ok(answer);
         }
         "open" | "check" => {
+            let url = string(args, "url")?;
+            let visitor = args["visitor"] == true;
             let opened = job.send(Op::Open {
-                url: string(args, "url")?.into(),
+                // A visitor tab starts empty, so its first request is recorded too.
+                url: if visitor { "about:blank" } else { url }.into(),
                 activate: args["activate"] == true,
                 muted: args["muted"] != false,
-                private: args["private"] == true,
+                private: visitor || args["private"] == true,
                 canvas: None,
             })?;
             job.tab = opened["tab"].as_u64();
@@ -298,6 +304,12 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     };
     if !errors.is_empty() {
         info["tool_errors"] = json!(errors);
+    }
+    // A visitor's address can carry a consent or sign-in return URL.
+    if name == "check" && args["visitor"] == true {
+        if let Some(url) = info["url"].as_str() {
+            info["url"] = json!(visitor::without_query(url));
+        }
     }
     if info["loading"] == true && info.get("title").is_some() {
         info["title_pending"] = json!(true);
@@ -380,11 +392,19 @@ impl Job<'_> {
 
     /// Wait like open, then read the final page and one element once.
     fn check(&self, args: &Value) -> ResultValue {
+        if args["visitor"] == true {
+            return self.visit(args);
+        }
         if args.get("ready").is_some() {
             self.wait_for_view(args, None)?;
         } else if self.ready(args)?["dialog"].is_object() {
             return Err("A dialog is blocking the page".into());
         }
+        self.checked_page(args)
+    }
+
+    /// The final document and the one requested element.
+    fn checked_page(&self, args: &Value) -> ResultValue {
         let expression = format!(
             "({})({})",
             include_str!("agent/check.js"),
@@ -786,14 +806,23 @@ impl Job<'_> {
                 Ok(point)
             }
             "fill" | "type_text" => {
+                let mut answer = json!({});
                 if name == "fill" || args.get("element").is_some() || args.get("selector").is_some()
                 {
-                    self.page(name, args)?;
+                    if let Some(moved) = self.focus(name, args)? {
+                        answer["retargeted"] = moved;
+                    }
                 }
-                let text=string(args,"text")?;
-                if name=="fill" && text.is_empty(){self.press("Backspace")}else{
-                    self.cdp("Input.insertText",json!({"text":text}))
+                let text = string(args, "text")?;
+                let typed = if name == "fill" && text.is_empty() {
+                    self.press("Backspace")?
+                } else {
+                    self.cdp("Input.insertText", json!({"text": text}))?
+                };
+                if args.get("ready").is_some() {
+                    answer["ready"] = self.wait_for_view(args, None)?;
                 }
+                Ok(if answer == json!({}) { typed } else { answer })
             }
             "press" => self.press(string(args, "key")?),
             "diagnostics" => {
@@ -821,6 +850,25 @@ impl Job<'_> {
                 args.get("params").cloned().unwrap_or(json!({})),
             ),
             _ => Err(format!("Unsupported action: {name}")),
+        }
+    }
+
+    /// Focuses the requested field. When it was hidden, a visible field with its ID
+    /// or label is tried once, decided at dispatch in this session's untouched tab.
+    fn focus(&self, name: &str, args: &Value) -> Result<Option<Value>, String> {
+        let first = self.page(name, args)?;
+        let Some(next) = first["retry"].as_str() else {
+            return Ok(None);
+        };
+        let report = json!({"target":first["target"],"matches":first["matches"],
+            "match_count":first["match_count"]});
+        match self.owned_page(name, &json!({"element":next,"retry":false}))? {
+            Some(_) => Ok(Some(json!({"from":first["target"],"to":next,
+                "reason":"The requested field was hidden"}))),
+            None => Err(format!(
+                "Cannot focus element. The visible match {next} was not tried because another \
+                 session opened this tab or Tim used it: {report}"
+            )),
         }
     }
 
@@ -915,7 +963,22 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
     };
     let detail = match method {
         "Network.requestWillBeSent" => {
-            json!({"method":v["request"]["method"],"url":diagnostics::url(&v["request"]["url"])})
+            let mut detail = json!({"method":v["request"]["method"],"url":diagnostics::url(&v["request"]["url"])});
+            // Page loads keep how and why they happened, for a visitor's redirect chain.
+            if v["type"] == "Document" {
+                detail["document"] = json!(true);
+                detail["frame"] = json!(short(&v["frameId"]));
+                if let Some(status) = v["redirectResponse"]["status"].as_u64() {
+                    detail["redirect"] = json!(status);
+                }
+                if let Some(reason) = v["request"]["url"]
+                    .as_str()
+                    .and_then(diagnostics::navigation_reason)
+                {
+                    detail["reason"] = json!(reason);
+                }
+            }
+            detail
         }
         "Network.responseReceived" => {
             diagnostics::response(&v["response"], v["type"] == "Document")

@@ -21,7 +21,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"read",desc:"Read text, optionally in an element. Use ready to wait for the selected tab and changed panel text. Use find for up to 20 excerpts. Reuse next as offset with the same view. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask? report? ready? timeout?"},
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible markers without returning page text, names or URLs. Use ready to wait for stable content before counting sections. Login links in dialogs do not establish account status. Blocker selectors describe visible evidence only.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
-    Tool{name:"check",desc:"Load a URL in a new muted background tab of this session, wait, and return the final URL, hash, title, HTTP status when known and the state of one element: count, exists, visible, text, value and checked. Never touches existing tabs and closes its tab unless keep is set. Add ready, for example with the same selector, to wait for content rendered after load.",fields:"url selector? ready? keep? private? label? timeout?"},
+    Tool{name:"check",desc:"Load a URL in a new muted background tab of this session, wait, and return the final URL, hash, title, HTTP status when known and the state of one element: count, exists, visible, text, value and checked. Never touches existing tabs and closes its tab unless keep is set. Add ready, for example with the same selector, to wait for content rendered after load. Set visitor to load it as a signed-out visitor in a new temporary private profile, closed afterward: adds whether the visit was signed out, every page load from the first request with its HTTP status or page redirect and reason where known (consent, sign-in, region, https, www), and the section count once content settles. Query strings are removed.",fields:"url selector? ready? keep? private? label? timeout? visitor? sections? signed_in? signed_out? consent?"},
     Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. An element capture stops and reports a failed page or the dialog or fixed layer covering the target. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout? hide_popups? hide? allow_blocked?"},
     Tool{name:"images",desc:"Load the images of a selector or of snapshot element IDs, up to 200, and report loaded and missing ones separately with a reason. Lazy images load in place. Images waiting for the site's loader are scrolled into view only in an untouched tab opened by this session, and every scroll position is restored unless Tim used the tab meanwhile.",fields:"tab selector? elements? limit? scroll? timeout?"},
     Tool{name:"image",desc:"Inspect a public image URL directly, without opening the page that lists it: type, pixel size, HTTP status and a capture. Uses a temporary private background tab without personal cookies and closes it.",fields:"url max_size? timeout?"},
@@ -29,7 +29,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"hover",desc:"Hover an element or viewport point without moving the system cursor.",fields:"tab selector? element? x? y? snapshot?"},
     Tool{name:"chart",desc:"Read one SVG chart by selector or element. Returns visible ticks, named series and up to 256 points in viewport CSS pixels. Values carry exact and source. Linear estimates are rounded, unsupported values stay unknown. For canvas use chart_hover.",fields:"tab selector? element? plot? x_ticks? y_ticks? points? report? ready? timeout?"},
     Tool{name:"chart_hover",desc:"Sample a visible SVG or canvas plot in your untouched tab. Choose count, positions or x_values. Returns requested positions separately from actual tooltip labels and text. Uses synthetic hover and leave without moving the cursor, focusing or scrolling. Unsupported if no fresh DOM tooltip.",fields:"tab selector? element? plot? x_ticks? count? positions? x_values? y? tooltip? tooltip_x? report? ready? timeout?"},
-    Tool{name:"fill",desc:"Replace the contents of an input, textarea or editable element.",fields:"tab selector? element? text snapshot?"},
+    Tool{name:"fill",desc:"Replace the contents of an input, textarea or editable element. When focus fails, reports whether the target and other fields with its ID or label are visible, offscreen, covered or hidden. A hidden target is replaced once by such a visible field, only in an untouched tab of this session, and the result names both. Use ready with count for result items and stable_ms longer than the site's search delay to return the visible result count once it settles.",fields:"tab selector? element? text snapshot? ready? timeout?"},
     Tool{name:"type_text",desc:"Type at the caret, optionally focusing an element first.",fields:"tab selector? element? text snapshot?"},
     Tool{name:"press",desc:"Send a key or chord like Enter, ArrowDown or Ctrl+A.",fields:"tab key snapshot?"},
     Tool{name:"select",desc:"Choose an option by value in a select element.",fields:"tab selector? element? value snapshot?"},
@@ -85,7 +85,7 @@ fn kind(field: &str) -> &'static str {
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
         | "details" | "keep" | "collapsed" | "mask" | "summary" | "hide_popups"
-        | "allow_blocked" | "scroll" | "request_restart" => "boolean",
+        | "allow_blocked" | "scroll" | "request_restart" | "visitor" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "marks" | "actions" | "times" | "positions" | "x_values" | "elements" => "array",
         _ => "string",
@@ -216,6 +216,12 @@ fn describe(tool: &Tool) -> Value {
             }
             "keep" if tool.name == "check" => {
                 json!({"type":"boolean","description":"Leave the tab open and return its tab and cdp_target instead of closing it."})
+            }
+            "visitor" => {
+                json!({"type":"boolean","description":"Visit without cookies or sign-in in a new private profile, then close it. Content waits for stable_ms 1000 unless ready sets it. Not with keep."})
+            }
+            "sections" if tool.name == "check" => {
+                json!({"type":"string","description":"CSS selector for rendered sections. The visible count must hold still before it is reported."})
             }
             "sections" => {
                 json!({"type":"string","description":"CSS selector for rendered sections to count."})
@@ -353,7 +359,8 @@ fn readiness() -> Value {
             "selected":{"type":"string","description":"CSS selector for a separate active tab, pressed button or checked option"},
             "min_chars":{"type":"integer","minimum":1,"description":"Minimum visible text length, excluding surrounding whitespace"},
             "stable_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"Require stable text, URL and title for this many milliseconds"},
-            "scroll":{"type":"boolean","description":"Scroll the selected element into view to populate lazy content"}
+            "scroll":{"type":"boolean","description":"Scroll the selected element into view to populate lazy content"},
+            "count":{"type":"string","description":"CSS selector for items such as search results. Returns their visible count, which stable_ms also requires to hold still"}
         }
     })
 }
@@ -365,7 +372,7 @@ fn check_ready(args: &Value, ready: &Value) -> Result<(), String> {
     }
     for (key, value) in fields {
         let valid = match key.as_str() {
-            "selector" | "text" | "absent" | "url" | "label" | "selected" => {
+            "selector" | "text" | "absent" | "url" | "label" | "selected" | "count" => {
                 value.as_str().is_some_and(|s| !s.trim().is_empty())
             }
             "min_chars" => value.as_u64().is_some_and(|n| n > 0),
@@ -544,15 +551,40 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
             return Err("Use a limit of 1 to 200 images".into());
         }
     }
-    if name == "image" {
-        if let Some(url) = args.get("url").and_then(Value::as_str) {
-            let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
-            if !matches!(scheme.as_deref(), Some("http" | "https"))
-                || url.len() > 8192
-                || url.contains(char::is_whitespace)
-            {
-                return Err("Use an absolute http or https image URL".into());
+    let web_url = |url: &str| {
+        let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+        matches!(scheme.as_deref(), Some("http" | "https"))
+            && url.len() <= 8192
+            && !url.contains(char::is_whitespace)
+    };
+    if name == "check" {
+        let visitor = args["visitor"] == true;
+        let markers = ["sections", "signed_in", "signed_out", "consent"];
+        if !visitor && markers.iter().any(|key| args.get(key).is_some()) {
+            return Err("Use sections, signed_in, signed_out and consent with visitor".into());
+        }
+        if visitor && (args["keep"] == true || args["private"] == false) {
+            return Err(
+                "A visitor check always uses a temporary private profile and closes its tab".into(),
+            );
+        }
+        for key in markers {
+            if args.get(key).is_some_and(|v| {
+                v.as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
+            }) {
+                return Err(format!(
+                    "Supply a nonempty {key} selector up to 512 characters"
+                ));
             }
+        }
+        if visitor && args["url"].as_str().is_some_and(|url| !web_url(url)) {
+            return Err("Use an absolute http or https URL for a visitor check".into());
+        }
+    }
+    if name == "image" {
+        if args["url"].as_str().is_some_and(|url| !web_url(url)) {
+            return Err("Use an absolute http or https image URL".into());
         }
         if args
             .get("max_size")

@@ -355,11 +355,86 @@ test('a covered target is centered once and identifies the covering dialog', asy
   assert.equal(scrolls[0].block,'center');
 });
 
-test('focus errors show hidden duplicate IDs without echoing field values', async () => {
-  const input = control({}, {id:'find',value:'private text',focus:()=>{}});
-  const doc = {querySelector:()=>input,querySelectorAll:()=>[control({}, {checkVisibility:()=>false}),input]};
-  await assert.rejects(inspect('fill',doc,{selector:'#find'}), error =>
-    error.message.includes('visible=true') && error.message.includes('hidden=1') && !error.message.includes(input.value));
+// Search fields at rows 10, 40 and 70 of a 100 pixel viewport. A dialog covers row 40.
+function searchPage(hiddenTarget) {
+  const doc = {activeElement:null};
+  const field = (attrs, top, fields = {}) => {
+    const el = control(attrs, {
+      localName:'input', id:'find', value:'private text', focus:()=>{},
+      getBoundingClientRect:()=>({left:10,right:60,top,bottom:top+20,width:50,height:20}),
+      getRootNode:()=>doc, ...fields});
+    el.contains = node => node === el;
+    return el;
+  };
+  const target = field({'aria-label':'Search playlists'}, 10, hiddenTarget ? {checkVisibility:()=>false} : {});
+  const covered = field({'aria-label':'Search playlists'}, 40, {id:'other'});
+  const old = field({'aria-label':'Old search'}, 70, {checkVisibility:()=>false});
+  const shown = field({'aria-label':'Old search'}, 70, {readOnly:false});
+  const dialog = control({role:'dialog','aria-label':'Cookie choices'}, {contains:()=>false});
+  doc.querySelector = () => target;
+  doc.querySelectorAll = css => css === '#find' ? [old, target, ...(hiddenTarget ? [shown] : [])] :
+    [target, covered, old, ...(hiddenTarget ? [shown] : [])];
+  doc.elementFromPoint = (x, y) => y === 50 ? dialog : y === 80 ? shown : target;
+  return {doc, target, shown};
+}
+
+test('focus errors place fields with the same ID or label without echoing values', async () => {
+  const {doc} = searchPage(false);
+  await assert.rejects(inspect('fill',doc,{selector:'#find'}), error => {
+    const report = JSON.parse(error.message.replace('Cannot focus element ', ''));
+    assert.equal(report.target.state, 'visible');
+    assert.equal(report.target.label, 'Search playlists');
+    assert.deepEqual(report.matches.map(m => [m.state, m.same_id, m.same_label]),
+      [['covered', false, true], ['hidden', true, false]]);
+    assert.match(report.matches[0].covered_by, /dialog "Cookie choices"/);
+    assert.equal(report.match_count, 2);
+    return !error.message.includes('private text');
+  });
+});
+
+test('a hidden fill target names its visible match once for an owned retry', async () => {
+  const {doc, shown} = searchPage(true);
+  const first = await inspect('fill',doc,{selector:'#find'});
+  assert.equal(first.focused, false);
+  assert.equal(first.target.state, 'hidden');
+  assert.equal(first.retry, first.matches[0].element);
+  assert.equal(first.matches[0].same_id, true);
+  // The retry focuses that field only, and a second miss is reported instead.
+  await assert.rejects(inspect('fill',doc,{selector:'#find',retry:false}), /Cannot focus element/);
+  let selected = false;
+  shown.focus = () => { doc.activeElement = shown; };
+  shown.select = () => { selected = true; };
+  doc.querySelector = () => shown;
+  assert.equal(await inspect('fill',doc,{selector:'#find',retry:false}), true);
+  assert.ok(selected);
+});
+
+test('a host that delegates focus fills the field in its shadow root', async () => {
+  let selected = false;
+  const doc = {activeElement:null};
+  const host = control({}, {focus:()=>{ doc.activeElement = host; }});
+  const root = {delegatesFocus:true, host};
+  const inner = {parentNode:root, select:()=>{ selected = true; }};
+  root.activeElement = inner;
+  host.shadowRoot = root;
+  doc.querySelector = () => host;
+  assert.equal(await inspect('fill',doc,{selector:'search-box'}), true);
+  assert.ok(selected);
+});
+
+test('ready counts visible items as part of the settled view', () => {
+  const item = shown => ({checkVisibility:()=>shown, getClientRects:()=>[{}]});
+  let items = [item(true), item(false)];
+  const document = {title:'Search', documentElement:{}, readyState:'complete',
+    body:{innerText:'Results', checkVisibility:()=>true, getClientRects:()=>[{}]},
+    querySelector:()=>null, querySelectorAll:()=>items};
+  const check = runInNewContext('(' + ready + ')', {document, location:{href:'https://example.com/'},
+    performance:{timeOrigin:1}});
+  assert.equal(check({count:'.result', stable_ms:100}).count, 1);
+  items = [item(true), item(true)];
+  assert.equal(check({count:'.result'}).count, 2);
+  document.querySelectorAll = () => { throw Error('bad selector'); };
+  assert.throws(() => check({count:'['}), /ready.count/);
 });
 
 test('a panel and selection must be ready together even before load completes', () => {

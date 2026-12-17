@@ -930,3 +930,323 @@ fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_
     }
     assert!(catalog::validate("image", &json!({"url":"https://x.test/a","max_size":32})).is_err());
 }
+
+#[test]
+fn a_hidden_fill_target_moves_to_its_visible_match_only_in_an_untouched_own_tab() {
+    for used in [false, true] {
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let typed = inputs.clone();
+        let dispatch: Dispatcher = Arc::new(move |c| {
+            let Call::Agent(cmd) = c else { panic!() };
+            match cmd.op {
+                // The UI thread refuses the retry once the tab is not this session's own.
+                Op::OwnedEval(_) if used => Err(TAKEN.into()),
+                Op::OwnedEval(params) => {
+                    let expr = params["expression"].as_str().unwrap();
+                    assert!(
+                        expr.contains(r#""element":"p-2""#) && expr.contains(r#""retry":false"#)
+                    );
+                    Ok(json!({"result":{"value":true}}))
+                }
+                Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap();
+                    let value = if expr.contains(r#""op":"fill""#) {
+                        json!({"focused":false,"retry":"p-2","match_count":1,
+                            "target":{"element":"p-1","state":"hidden","label":"Search playlists"},
+                            "matches":[{"element":"p-2","state":"visible","same_id":true}]})
+                    } else {
+                        assert!(expr.contains(r#""count":".result""#), "{expr:.300}");
+                        json!({"matched":true,"url":"https://a.test/","count":2})
+                    };
+                    Ok(json!({"result":{"value":value}}))
+                }
+                Op::Cdp(method, params) => {
+                    typed.lock().unwrap().push((method, params));
+                    Ok(json!({}))
+                }
+                Op::Status => Ok(json!({"loaded":true,"loading":false,"url":"https://a.test/"})),
+                _ => Ok(json!({"generation":0,"loaded":true,"mine":!used})),
+            }
+        });
+        let args = json!({"tab":1,"session":"a","selector":"#q","text":"alpha","snapshot":false,
+            "ready":{"count":".result","stable_ms":0}});
+        let r = call("fill", &args, &Value::Null, &dispatch).unwrap();
+        let text = r.to_string();
+        assert_eq!(r["isError"], used, "{text}");
+        let inputs = inputs.lock().unwrap();
+        if used {
+            assert!(text.contains("not tried") && text.contains("p-2") && text.contains("hidden"));
+            assert!(inputs.is_empty(), "typed after a refused retry");
+        } else {
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].0, "Input.insertText");
+            assert_eq!(inputs[0].1["text"], "alpha");
+            let answer: Value =
+                serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(answer["retargeted"]["to"], "p-2");
+            assert_eq!(answer["retargeted"]["from"]["state"], "hidden");
+            assert_eq!(answer["ready"]["count"], 2);
+        }
+    }
+    let step = |args: Value| catalog::validate_step("fill", &args);
+    assert!(step(
+        json!({"selector":"#q","text":"a","ready":{"count":".r","stable_ms":800},"timeout":5000})
+    )
+    .is_ok());
+    assert!(step(json!({"selector":"#q","text":"a","ready":{"count":" "}})).is_err());
+    assert!(step(json!({"selector":"#q","text":"a","retry":false})).is_err());
+}
+
+fn page_load(id: &str, frame: &str, url: &str, redirect: Option<u64>) -> Value {
+    let mut request = json!({"requestId":id,"frameId":frame,"type":"Document",
+        "request":{"method":"GET","url":url}});
+    if let Some(status) = redirect {
+        request["redirectResponse"] = json!({"status":status,"url":"https://hidden.test/?secret"});
+    }
+    diagnostic(
+        "Network.requestWillBeSent",
+        &serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn page_loads_name_their_reason_and_keep_no_queries() {
+    for (url, reason) in [
+        ("https://consent.youtube.com/m?continue=x", Some("consent")),
+        ("https://example.org/cookie-settings", Some("consent")),
+        (
+            "https://accounts.google.com/ServiceLogin?continue=x",
+            Some("sign-in"),
+        ),
+        ("https://example.org/en-US/login.html", Some("sign-in")),
+        ("https://www.youtube.com/?gl=DE", Some("region")),
+        ("https://example.org/de-de/home", Some("region")),
+        ("https://example.org/tv/home?q=consent", None),
+    ] {
+        assert_eq!(diagnostics::navigation_reason(url), reason, "{url}");
+    }
+    let image = diagnostic(
+        "Network.requestWillBeSent",
+        &serde_json::to_vec(&json!({"requestId":"9","frameId":"F","type":"Image",
+            "request":{"method":"GET","url":"https://example.org/a.png?secret"}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let events = json!([
+        page_load("1", "F", "http://example.org/start?secret", None),
+        image,
+        page_load("2", "A", "https://ads.test/frame?secret", None),
+        page_load("1", "F", "https://example.org/start?secret", Some(301)),
+        page_load("1", "F", "https://www.example.org/start", Some(301)),
+        page_load("1", "F", "https://www.example.de/start", Some(302)),
+        page_load("3", "F", "http://127.0.0.2/next?secret", None),
+    ]);
+    let chain = visitor::redirects(&events, "F");
+    assert_eq!(
+        json!(chain),
+        json!([
+            {"url":"http://example.org/start"},
+            {"url":"https://example.org/start","status":301,"reason":"https"},
+            {"url":"https://www.example.org/start","status":301,"reason":"www"},
+            {"url":"https://www.example.de/start","status":302,"reason":"region"},
+            {"url":"http://127.0.0.2/next","via":"page"},
+        ])
+    );
+    assert!(!json!(chain).to_string().contains("secret"));
+    // A page load is not counted as a document response in a summary.
+    let summary = diagnostics::report(json!({"events":events}), &json!({"summary":true}));
+    assert_eq!(summary["documents"], json!([]));
+}
+
+/// A fake browser for a visitor check of `target` in new tab 7. `takeover` makes
+/// the UI thread refuse the navigation as if Tim switched to the tab.
+fn visitor_browser(
+    target: &'static str,
+    takeover: bool,
+    log: Arc<Mutex<Vec<String>>>,
+) -> Dispatcher {
+    let events = json!([
+        page_load("1", "F", target, None),
+        page_load("2", "G", "https://ads.test/frame?secret", None),
+        page_load("3", "F", "https://site.test/home?from=start&secret", None),
+        page_load(
+            "3",
+            "F",
+            "https://site.test/intl/de/home?gl=DE&secret",
+            Some(302)
+        ),
+        page_load(
+            "3",
+            "F",
+            "https://site.test/consent?continue=%2Fhome%3Fsecret",
+            Some(303)
+        ),
+    ]);
+    Arc::new(move |c| {
+        let Call::Agent(Command { op, tab, .. }) = c else {
+            panic!()
+        };
+        let mut log = log.lock().unwrap();
+        let navigated = log.iter().any(|step| step == "navigate");
+        let address = if navigated {
+            "https://site.test/consent?continue=secret"
+        } else {
+            "about:blank"
+        };
+        if !matches!(op, Op::Open { .. }) {
+            assert_eq!(tab, Some(7), "the visitor check touched another tab");
+        }
+        match op {
+            Op::Open {
+                url,
+                private,
+                muted,
+                activate,
+                ..
+            } => {
+                assert!(url == "about:blank" && private && muted && !activate);
+                log.push("open".into());
+                Ok(json!({"tab":7}))
+            }
+            Op::Events(Some(true), true) => {
+                log.push("record".into());
+                Ok(json!({"events":null}))
+            }
+            Op::Events(Some(false), false) => {
+                log.push("stop".into());
+                Ok(json!({"events":events.clone(),"enabled":true}))
+            }
+            Op::OwnedNavigate(_) if takeover => Err(TAKEN.into()),
+            Op::OwnedNavigate(url) => {
+                assert_eq!(url, target);
+                log.push("navigate".into());
+                Ok(json!({"frameId":"F","loaderId":"L2"}))
+            }
+            Op::Close => {
+                log.push("close".into());
+                Ok(json!({"closed":!takeover}))
+            }
+            Op::Status => Ok(json!({"loaded":true,"loading":false,"url":address})),
+            Op::Cdp(method, params) => match method.as_str() {
+                "Network.getCookies" => {
+                    assert_eq!(params["urls"], json!([target]));
+                    Ok(json!({"cookies":[]}))
+                }
+                "Page.getFrameTree" => Ok(json!({"frameTree":{"frame":{"id":"F",
+                    "loaderId":if navigated {"L2"} else {"L1"}}}})),
+                "Network.enable" | "Network.disable" => {
+                    log.push(method.clone());
+                    Ok(json!({}))
+                }
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap();
+                    let value = if expr.contains("checkbox_label") {
+                        log.push("markers".into());
+                        assert!(expr.contains(r#""sections":".shelf""#));
+                        json!({"state":"complete","account":"signed_out_marker",
+                            "dialog_sign_in":false,"sections":3,"consent":true})
+                    } else if expr.contains("responseStatus") {
+                        json!({"url":"https://site.test/consent?continue=secret#top","hash":"#top",
+                            "title":"Before you continue","status":200})
+                    } else if expr.contains("stable_ms") {
+                        // The default settle time also holds the section count still.
+                        assert!(
+                            expr.contains(r#""count":".shelf""#)
+                                && expr.contains(r#""stable_ms":1000"#)
+                        );
+                        json!({"matched":true,"url":address,"count":3})
+                    } else {
+                        json!({"state":"complete","url":address})
+                    };
+                    Ok(json!({"result":{"value":value}}))
+                }
+                other => panic!("unexpected {other}"),
+            },
+            Op::Begin(_) | Op::End => Ok(json!({"tab":7,"mine":true,"private":true,
+                "generation":0,"loaded":true,"loading":false,"url":address,"title":"Consent"})),
+            other => panic!("unexpected {other:?}"),
+        }
+    })
+}
+
+#[test]
+fn a_visitor_check_records_every_page_load_in_a_closed_private_tab_without_queries() {
+    let target = "https://site.test/start?ref=secret";
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = visitor_browser(target, false, log.clone());
+    let args = json!({"session":"a","url":target,"visitor":true,"sections":".shelf",
+        "consent":"#consent","signed_out":"#signin"});
+    let r = call("check", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(!r.to_string().contains("secret"), "{r}");
+    let result = &r["structuredContent"]["result"];
+    assert_eq!(result["url"], "https://site.test/consent");
+    let visitor = &result["visitor"];
+    assert_eq!(
+        visitor["redirects"],
+        json!([
+            {"url":"https://site.test/start"},
+            {"url":"https://site.test/home","via":"page"},
+            {"url":"https://site.test/intl/de/home","status":302,"reason":"region"},
+            {"url":"https://site.test/consent","status":303,"reason":"consent"},
+        ])
+    );
+    assert_eq!(visitor["signed_out"], true);
+    assert_eq!(visitor["account"], "signed_out_marker");
+    assert_eq!(
+        (&visitor["sections"], &visitor["consent"]),
+        (&json!(3), &json!(true))
+    );
+    assert_eq!(visitor["settled"], true);
+    let info = &r["structuredContent"]["metadata"];
+    assert_eq!(
+        (&info["closed"], &info["private"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "open",
+            "record",
+            "Network.enable",
+            "navigate",
+            "stop",
+            "Network.disable",
+            "markers",
+            "close"
+        ]
+    );
+
+    // Tim switched to the tab before it loaded: nothing loads, recording stops and it stays.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = visitor_browser(target, true, log.clone());
+    let r = call("check", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], true);
+    assert!(r.to_string().contains("Tim used the visitor tab"));
+    assert!(!r.to_string().contains("secret"), "{r}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "open",
+            "record",
+            "Network.enable",
+            "stop",
+            "Network.disable",
+            "close"
+        ]
+    );
+
+    for bad in [
+        json!({"url":"https://a.test","visitor":true,"keep":true}),
+        json!({"url":"https://a.test","visitor":true,"private":false}),
+        json!({"url":"https://a.test","sections":"section"}),
+        json!({"url":"https://a.test","visitor":true,"consent":" "}),
+        json!({"url":"file:///C:/a.html","visitor":true}),
+    ] {
+        assert!(catalog::validate("check", &bad).is_err(), "{bad}");
+    }
+    let good = json!({"url":"https://a.test","visitor":true,"sections":"section",
+        "signed_in":"#avatar","ready":{"count":"section","stable_ms":500}});
+    assert!(catalog::validate("check", &good).is_ok());
+}

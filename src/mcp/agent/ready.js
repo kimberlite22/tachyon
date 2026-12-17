@@ -1,5 +1,5 @@
 // Evaluated only while an agent is waiting for a particular view.
-({selector, text, absent, url, selected, min_chars, label, scroll, stable_ms}) => {
+({selector, text, absent, url, selected, min_chars, label, scroll, stable_ms, count}) => {
   const visible = el => el?.checkVisibility({visibilityProperty:true}) && el.getClientRects().length > 0;
   const root = selector ? document.querySelector(selector) : document.body;
   const status = {url:location.href, title:document.title, language:document.documentElement?.lang,
@@ -27,6 +27,13 @@
     if (name !== label && content !== label) return {...status, reason:'label pending'};
     status.label = name.slice(0,240);
     status.rendered = content.slice(0,240);
+  }
+  if (count) {
+    // Part of the view, so stable_ms also waits for the number to hold still.
+    let items;
+    try { items = document.querySelectorAll(count); }
+    catch { throw Error('Invalid ready.count selector'); }
+    status.count = Array.from(items).filter(visible).length;
   }
   if (stable_ms) {
     // Keep the text in the renderer. Only its change marker crosses the bridge.
