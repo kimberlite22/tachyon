@@ -49,7 +49,8 @@ async ({op, args: a, session}, search, view, report) => {
   }
   if (op === 'snapshot') {
     const rows = [];
-    const elements = 'a[href],button,input:not([type=hidden]),textarea,select,summary,dialog,[role],[aria-label],[tabindex],[contenteditable=true],video,audio,iframe,h1,h2,h3,h4,h5,h6,p,li,pre,td,th,label';
+    const dialogs = 'dialog,[role=dialog],[role=alertdialog],tp-yt-paper-dialog';
+    const elements = 'a[href],button,input:not([type=hidden]),textarea,select,summary,dialog,tp-yt-paper-dialog,[role],[aria-label],[tabindex],[contenteditable=true],video,audio,iframe,h1,h2,h3,h4,h5,h6,p,li,pre,td,th,label';
     let size = 0, index = 0, next = null;
     const add = el => {
       if (!visible(el)) return;
@@ -68,8 +69,12 @@ async ({op, args: a, session}, search, view, report) => {
             (attr === 'disabled' && el.disabled) || (attr === 'selected' && el.selected)) flags.push(attr);
         else if (attrValue) flags.push(attr + '=' + compact(attrValue));
       }
-      const dialog = el.closest('dialog,[role=dialog],[role=alertdialog]');
+      const dialog = el.closest(dialogs);
       if (dialog && dialog !== el) flags.push('in-dialog');
+      if (dialog === el && !a.account_rows) {
+        const warning = compact(el.innerText);
+        if (warning && warning !== label) flags.push(warning);
+      }
       const parts = [interactive ? '['+id(el)+']' : '', kind, label, ...flags,
         !hide && tag === 'a' && (a.mask ? el.href?.split(/[?#]/)[0] : el.href)?.slice(0,200)].filter(Boolean).join(' ');
       const line = a.mask ? mask(parts) : parts;
@@ -77,10 +82,37 @@ async ({op, args: a, session}, search, view, report) => {
       rows.push(line);
       size += line.length + 1;
     };
-    if (root.matches(elements)) add(root);
-    for (const el of root.querySelectorAll(elements)) {
+    // A confirmation can be at the end of a long page. Keep its warning and
+    // controls together ahead of background rows, without focusing the page.
+    const first = new Set();
+    const prioritize = el => {
+      if (first.has(el)) return;
+      first.add(el);
       add(el);
-      if (next != null) break;
+    };
+    if (!a.account_rows && root.querySelector(dialogs)) {
+      for (const dialog of root.querySelectorAll(dialogs)) {
+        if (!visible(dialog) || dialog.closest('[aria-hidden=true],[inert]')) continue;
+        prioritize(dialog);
+        if (next != null) break;
+        for (const action of dialog.querySelectorAll('button,[role=button],input[type=button],input[type=submit]')) {
+          prioritize(action);
+          if (next != null) break;
+        }
+        if (next != null) break;
+        for (const item of dialog.querySelectorAll(elements)) {
+          prioritize(item);
+          if (next != null) break;
+        }
+        if (next != null) break;
+      }
+    }
+    if (next == null && root.matches(elements)) add(root);
+    if (next == null) {
+      for (const el of root.querySelectorAll(elements)) {
+        if (!first.has(el)) add(el);
+        if (next != null) break;
+      }
     }
     if (!rows.length && !offset && !a.account_rows) {
       const fallback = root.innerText || '';
