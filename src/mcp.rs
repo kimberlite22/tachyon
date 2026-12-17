@@ -15,24 +15,51 @@ use serde_json::{json, Value};
 
 pub(crate) mod agent;
 pub(crate) mod pacing;
+mod session;
 
-/// What an LLM asked the browser to do. Executed on the UI thread. `CloseAgentTabs` closes every
-/// agent tab, or with a `group` only that agent session's.
+/// What an LLM asked the browser to do. Executed on the UI thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
+    /// The authenticated owner for a legacy tool. Without this wrapper a
+    /// legacy operation cannot touch a tab owned by any session.
+    As(agent::Identity, Box<Call>),
     ListTabs,
     NewTab(NewTab),
-    CloseTab { tab: u64 },
-    CloseAgentTabs { group: Option<String> },
-    ActivateTab { tab: u64 },
-    Navigate { tab: Option<u64>, url: String },
-    Back { tab: Option<u64> },
-    Forward { tab: Option<u64> },
-    Reload { tab: Option<u64> },
-    PageText { tab: Option<u64> },
-    PageHtml { tab: Option<u64> },
-    ExecuteJs { tab: Option<u64>, script: String },
-    Screenshot { tab: Option<u64> },
+    CloseTab {
+        tab: u64,
+    },
+    CloseAgentTabs {
+        group: Option<String>,
+    },
+    ActivateTab {
+        tab: u64,
+    },
+    Navigate {
+        tab: Option<u64>,
+        url: String,
+    },
+    Back {
+        tab: Option<u64>,
+    },
+    Forward {
+        tab: Option<u64>,
+    },
+    Reload {
+        tab: Option<u64>,
+    },
+    PageText {
+        tab: Option<u64>,
+    },
+    PageHtml {
+        tab: Option<u64>,
+    },
+    ExecuteJs {
+        tab: Option<u64>,
+        script: String,
+    },
+    Screenshot {
+        tab: Option<u64>,
+    },
     CdpInfo,
     Agent(agent::Command),
 }
@@ -69,7 +96,12 @@ fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 
 /// Starts the server, preferring `addr`, and returns the address it actually bound.
 /// The listener thread runs until the process exits.
-pub fn serve(addr: SocketAddr, token: String, dispatch: Dispatcher) -> std::io::Result<SocketAddr> {
+pub fn serve(
+    addr: SocketAddr,
+    token: String,
+    key: [u8; 32],
+    dispatch: Dispatcher,
+) -> std::io::Result<SocketAddr> {
     let listener = bind_listener(addr)?;
     let bound = listener.local_addr()?;
     std::thread::spawn(move || {
@@ -78,13 +110,13 @@ pub fn serve(addr: SocketAddr, token: String, dispatch: Dispatcher) -> std::io::
             let dispatch = dispatch.clone();
             // One connection at a time is plenty for a single LLM session, but a slow page should
             // not wedge the listener, so each connection gets its own thread.
-            std::thread::spawn(move || handle_connection(stream, &token, &dispatch));
+            std::thread::spawn(move || handle_connection(stream, &token, &key, &dispatch));
         }
     });
     Ok(bound)
 }
 
-fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
+fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &Dispatcher) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -163,7 +195,7 @@ fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
         return;
     }
     let response = match serde_json::from_str::<Value>(&request.body) {
-        Ok(message) => handle_message(&message, dispatch),
+        Ok(message) => handle_message(&message, key, dispatch),
         Err(e) => Some(error_response(
             Value::Null,
             -32700,
@@ -246,7 +278,7 @@ fn write_response(
 }
 
 /// Handles one JSON-RPC message. Returns `None` for notifications (no reply expected).
-pub fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
+fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Option<Value> {
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     let method = message
         .get("method")
@@ -271,7 +303,7 @@ pub fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
-            let result = call_tool(&params, dispatch);
+            let result = call_tool(&params, key, dispatch);
             let report = pacing::take();
             let raw = matches!(
                 params["name"].as_str(),
@@ -298,16 +330,32 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 
 /// Runs a `tools/call`. Tool failures are reported as `isError` results, not JSON-RPC errors,
 /// so the model sees the message and can adjust.
-fn call_tool(params: &Value, dispatch: &Dispatcher) -> Result<Value, (i64, String)> {
+fn call_tool(
+    params: &Value,
+    key: &[u8; 32],
+    dispatch: &Dispatcher,
+) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    let session = match session::verify(&params["_meta"], &args, key) {
+        Ok(id) => id,
+        Err(e) => return Ok(tool_error(e)),
+    };
+    let who = session.map(|id| {
+        agent::Identity::new(
+            &id,
+            params["_meta"]["tachyon/agent"].as_str().unwrap_or("Agent"),
+            args["label"].as_str().unwrap_or(""),
+        )
+    });
     if agent::known(name) {
-        return Ok(
-            agent::call(name, &args, &params["_meta"], dispatch).unwrap_or_else(|e| tool_error(&e))
-        );
+        let Some(who) = who else {
+            return Ok(tool_error(session::RECONNECT));
+        };
+        return Ok(agent::call_as(name, &args, who, dispatch).unwrap_or_else(|e| tool_error(&e)));
     }
     let tab = args.get("tab_id").and_then(Value::as_u64);
     let text_arg = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
@@ -350,6 +398,10 @@ fn call_tool(params: &Value, dispatch: &Dispatcher) -> Result<Value, (i64, Strin
     };
 
     let is_screenshot = matches!(call, Call::Screenshot { .. });
+    let call = match who {
+        Some(who) => Call::As(who, Box::new(call)),
+        None => call,
+    };
     Ok(match dispatch(call) {
         Ok(value) if is_screenshot => {
             let data = value
@@ -407,7 +459,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "Close a tab by id.",
             "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
         }),
-        no_args("close_agent_tabs", "Close every tab opened by an agent.", false),
+        no_args("close_agent_tabs", "Close this session's agent tabs, keeping Canvases open.", false),
         json!({
             "name": "activate_tab",
             "description": "Bring a tab to the foreground by id.",
@@ -467,6 +519,10 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::sync::Mutex;
 
+    fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
+        super::handle_message(message, &[7; 32], dispatch)
+    }
+
     /// Records the calls it receives and answers with a canned value.
     fn recorder() -> (Dispatcher, Arc<Mutex<Vec<Call>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -485,6 +541,70 @@ mod tests {
     fn call(name: &str, arguments: Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
                 "params": { "name": name, "arguments": arguments } })
+    }
+
+    #[test]
+    fn only_a_proven_session_reaches_dispatch_including_legacy_calls() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use hmac::{Hmac, Mac};
+        let (dispatch, seen) = recorder();
+        let id = "0123456789abcdef01234567";
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&[7; 32]).unwrap();
+        mac.update(id.as_bytes());
+        let signed = json!({"tachyon/session":id, "tachyon/sessionProof":STANDARD.encode(mac.finalize().into_bytes())});
+        for (name, args) in [
+            ("tabs", json!({})),
+            ("cleanup", json!({})),
+            ("read", json!({"tab":1})),
+            ("close_tab", json!({"tab_id":1})),
+            ("close_agent_tabs", json!({})),
+        ] {
+            let mut msg = call(name, args);
+            msg["params"]["arguments"]["session"] = json!(id);
+            for meta in [
+                Value::Null,
+                json!({"tachyon/session":id}),
+                json!({"tachyon/session":id,"tachyon/sessionKey":STANDARD.encode([1;32])}),
+                json!({"tachyon/session":id,"tachyon/sessionProof":STANDARD.encode([0;32])}),
+            ] {
+                msg["params"]["_meta"] = meta;
+                let reply = handle_message(&msg, &dispatch).unwrap();
+                assert_eq!(reply["result"]["isError"], true);
+                assert!(!reply.to_string().contains(id));
+            }
+            msg["params"]["_meta"] = signed.clone();
+            let rotated = super::handle_message(&msg, &[8; 32], &dispatch).unwrap();
+            assert_eq!(rotated["result"]["isError"], true);
+            msg["params"]["arguments"]["session"] = json!("another");
+            assert_eq!(
+                handle_message(&msg, &dispatch).unwrap()["result"]["isError"],
+                true
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        let mut msg = call("tabs", json!({}));
+        msg["params"]["_meta"] = signed;
+        handle_message(&msg, &dispatch).unwrap();
+        let caller = |key| {
+            let mut msg = call("tabs", json!({}));
+            msg["params"]["_meta"] = json!({"tachyon/sessionKey":STANDARD.encode([key;32])});
+            handle_message(&msg, &dispatch).unwrap();
+        };
+        caller(1u8);
+        caller(2);
+        caller(1);
+        let seen = seen.lock().unwrap();
+        let ids: Vec<_> = seen
+            .iter()
+            .map(|call| {
+                let Call::Agent(cmd) = call else { panic!() };
+                cmd.who.session.as_str()
+            })
+            .collect();
+        assert_eq!(ids[0], id);
+        assert!(ids[1].starts_with("http-"));
+        assert_ne!(ids[1], ids[2]);
+        assert_eq!(ids[1], ids[3]);
     }
 
     #[test]
@@ -645,7 +765,13 @@ mod tests {
     fn the_endpoint_requires_the_token_and_answers_json_rpc() {
         let (dispatch, _) = recorder();
         let token = generate_token();
-        let addr = serve((Ipv4Addr::LOCALHOST, 0).into(), token.clone(), dispatch).unwrap();
+        let addr = serve(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            token.clone(),
+            [7; 32],
+            dispatch,
+        )
+        .unwrap();
 
         let post = |path: &str, body: &str| -> String {
             let mut stream = TcpStream::connect(addr).unwrap();

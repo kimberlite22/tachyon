@@ -29,6 +29,8 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 getrandom = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
 # A Chrome Web Store .crx is a small header followed by a plain zip.
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Windowed Alloy. The Windows bootstrap loads tachyon.dll and supplies the sandbox.
@@ -50,7 +52,6 @@ png = "0.17"
 slint = { version = "1.18", default-features = false, features = ["renderer-femtovg-wgpu", "unstable-wgpu-30"] }
 bytemuck = "1"
 spin_on = "0.1"
-sha2 = "0.10"
 tempfile = "3"
 windows = { version = "0.62", features = [
     "Win32_Foundation",

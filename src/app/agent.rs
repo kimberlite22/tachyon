@@ -1,4 +1,4 @@
-//! Agent activity and ownership. Any session can work in a tab.
+//! Agent activity and ownership. A session's tabs stay with that session.
 use super::*;
 use crate::mcp::agent::{Command, Identity, Op, TAKEN};
 use serde_json::{json, Value};
@@ -63,6 +63,13 @@ impl Activity {
         self.owner
             .as_ref()
             .is_some_and(|o| o.session == who.session)
+    }
+
+    pub(super) fn check_session(&self, who: Option<&Identity>) -> Result<(), String> {
+        if self.owner.is_some() && !who.is_some_and(|who| self.mine(who)) {
+            return Err("Use a tab opened by this session".into());
+        }
+        Ok(())
     }
 
     fn cleanup(&self, who: &Identity) -> bool {
@@ -218,7 +225,7 @@ impl Activity {
     fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
         json!({
             "tab":tab.id, "owner":self.owner(tab.agent), "mine":self.mine(who), "private":tab.private,
-            "session":self.owner.as_ref().map(|o| &o.session),
+            "session":self.mine(who).then_some(&who.session),
             "task":(!task.is_empty()).then_some(task),
             "important":self.important,
             "user_interacted_ms_ago":self.last_user.map(|t| t.elapsed().as_millis()),
@@ -535,6 +542,7 @@ impl App {
             _ => {}
         }
         let idx = self.mcp_tab_index(Some(tab.ok_or("Provide tab from tabs or open")?))?;
+        self.tabs[idx].work.check_session(Some(&who))?;
         let geometry = if self.tabs[idx].work.canvas
             && self.tabs[idx].work.mine(&who)
             && matches!(

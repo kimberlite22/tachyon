@@ -7,10 +7,26 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { connection, nativeHandler } from './tachyon-stdio.mjs';
+import { catalog, connection, nativeHandler, translate } from './tachyon-stdio.mjs';
 
 const bridge = fileURLToPath(new URL('./tachyon-mcp-bridge.mjs', import.meta.url));
 const tool = name => ({ name, inputSchema: { type:'object', properties:{} } });
+
+test('only the bridge can supply session metadata, including for aliases and old catalogs', () => {
+  const who = {'tachyon/session':'mine','tachyon/sessionProof':'issued'};
+  const stale = tool('tabs');
+  stale.inputSchema.properties.session = {type:'string'};
+  assert.ok(catalog([stale]).every(t=>!t.inputSchema.properties.session));
+  for (const name of ['tabs','read','close_tab','close_all_pages','new_page']) {
+    const message = {method:'tools/call',params:{name,arguments:{tab:5,session:'other'},
+      _meta:{'tachyon/session':'other','tachyon/sessionProof':'fake'}}};
+    assert.throws(()=>translate(message,who),/Cannot change session/);
+    message.params.arguments.session='mine';
+    const {params} = translate(message,who);
+    assert.deepEqual(params._meta,who);
+    assert.ok(!Object.hasOwn(params.arguments,'session'));
+  }
+});
 
 test('connection diagnostics handle absent, stale and rotated endpoints without replaying calls', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-status-'));
@@ -139,20 +155,20 @@ test('Canvas wakes once per unread gesture without replaying writes or publishin
   });
   const handle = nativeHandler(link,path.join(dir,'cache'),output);
   const call = (id,name,args)=>handle({id,method:'tools/call',params:{name,arguments:args}});
-  await call(1,'canvas',{title:'Idea',session:'sketch'});
+  await call(1,'canvas',{title:'Idea'});
   await waiting;
-  await call(2,'canvas',{tab:5,marks:[],session:'sketch'});
+  await call(2,'canvas',{tab:5,marks:[]});
   assert.equal(reads.length,1);
-  assert.equal(reads[0]._meta['tachyon/session'],'sketch');
-  assert.deepEqual(Object.keys(reads[0].arguments).sort(),['after','session','tab','wait_ms']);
+  assert.deepEqual(reads[0]._meta,writes[0]._meta);
+  assert.deepEqual(Object.keys(reads[0].arguments).sort(),['after','tab','wait_ms']);
   assert.equal(reads[0].arguments.after,3);
   assert.equal(reads[0].arguments.tab,5);
   release();
   const hint = {tab:5,after:3,cursor:4};
   assert.deepEqual((await notified).params.data,hint);
-  await call(3,'read',{tab:9,session:'sketch'});
+  await call(3,'read',{tab:9});
   assert.deepEqual(JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback,[hint]);
-  await call(4,'read',{tab:9,session:'sketch'});
+  await call(4,'read',{tab:9});
   assert.equal(JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback,undefined);
   assert.equal(writes.length,4);
   assert.equal(reads.length,1);
@@ -199,20 +215,22 @@ test('successive canvas selections reach only the originating session, even with
   });
   const handle=nativeHandler(link,path.join(dir,'cache'),output);
   await handle({id:1,method:'logging/setLevel',params:{level:'error'}});
-  await handle({id:2,method:'tools/call',params:{name:'canvas',arguments:{title:'Review',session:'one',follow:true}}});
+  await handle({id:2,method:'tools/call',params:{name:'canvas',arguments:{title:'Review',follow:true}}});
   await received;
   assert.deepEqual(waits,[0,1,2]);
   assert.ok(messages.every(m=>m.id));
-  const read=async (id,session)=>{
-    await handle({id,method:'tools/call',params:{name:'read',arguments:{tab:11,session}}});
+  await handle({id:3,method:'tools/call',params:{name:'read',arguments:{tab:11,session:'two'}}});
+  assert.equal(messages.at(-1).result.isError,true);
+  assert.doesNotMatch(JSON.stringify(messages.at(-1)),/draft2|canvas_feedback/);
+  const read=async id=>{
+    await handle({id,method:'tools/call',params:{name:'read',arguments:{tab:11}}});
     return JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback;
   };
-  assert.equal(await read(3,'two'),undefined);
-  const [detail]=await read(4,'one');
+  const [detail]=await read(4);
   assert.equal(detail.selection.target.id,'draft2');
   assert.deepEqual(detail.events.map(e=>e.id),[1,2]);
   assert.equal(detail.untrusted,true);
-  assert.equal(await read(5,'one'),undefined);
+  assert.equal(await read(5),undefined);
 });
 
 for (const mode of ['native', 'offline', 'legacy']) {
@@ -247,6 +265,7 @@ for (const mode of ['native', 'offline', 'legacy']) {
     });
     await new Promise(resolve=>endpoint.listen(0,'127.0.0.1',resolve));
     function publish() {
+      fs.writeFileSync(file('mcp-session.key'),Buffer.alloc(32,version));
       fs.writeFileSync(file('endpoint.tmp'),'http://127.0.0.1:'+endpoint.address().port+'/mcp/'+version);
       fs.renameSync(file('endpoint.tmp'),file('mcp-url.txt'));
     }
@@ -314,7 +333,9 @@ for (const mode of ['native', 'offline', 'legacy']) {
     }
     assert.equal(sessions.length,2);
     assert.equal(sessions[0]['tachyon/agent'],'Sample');
-    assert.deepEqual(sessions[0],sessions[1]);
+    assert.equal(sessions[0]['tachyon/session'],sessions[1]['tachyon/session']);
+    assert.ok(sessions[0]['tachyon/sessionProof']);
+    assert.notEqual(sessions[0]['tachyon/sessionProof'],sessions[1]['tachyon/sessionProof']);
     // A client that ignores notifications must learn about changed arguments
     // even if another client has already updated the shared cache.
     const calls = lists;
@@ -349,7 +370,8 @@ for (const mode of ['native', 'offline', 'legacy']) {
     assert.match(same.browser_restart,/Tachyon restarted/);
     assert.equal(same.tool_changes,undefined);
     assert.equal(sessions.length,5);
-    assert.deepEqual(sessions.at(-1),sessions[0]);
+    assert.equal(sessions.at(-1)['tachyon/session'],sessions[0]['tachyon/session']);
+    assert.deepEqual(sessions.at(-2),sessions.at(-3));
     const lost = await request('tools/call',{name:'interrupted'});
     assert.equal(lost.isError,true);
     assert.match(lost.content[0].text,/outcome is unknown/);
@@ -364,7 +386,8 @@ for (const mode of ['native', 'offline', 'legacy']) {
     assert.match(JSON.parse(resumed.content[0].text).browser_restart,/Tachyon restarted/);
     assert.equal((await read()).content[0].text,'{"tab":12}');
     assert.equal(sessions.length,7,'the interrupted action was never repeated');
-    assert.deepEqual(sessions.at(-1),sessions[0]);
+    assert.equal(sessions.at(-1)['tachyon/session'],sessions[0]['tachyon/session']);
+    assert.notEqual(sessions.at(-1)['tachyon/sessionProof'],sessions.at(-2)['tachyon/sessionProof']);
     assert.ok(!fs.readFileSync(file('mcp-tools.json'),'utf8').includes('/mcp/'));
     child.stdin.end();
     assert.equal((await lines.next()).done,true);

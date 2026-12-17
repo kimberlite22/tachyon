@@ -97,7 +97,7 @@ fn kind(field: &str) -> &'static str {
 }
 
 fn describe(tool: &Tool) -> Value {
-    let mut properties = json!({"session":{"type":"string","description":"Stable thread identity for direct HTTP clients. Automatically supplied by the stdio launcher."}});
+    let mut properties = json!({});
     if reports_status(tool) {
         properties["verbose"] = json!({"type":"boolean","description":"Include full tab metadata even when unchanged."});
     }
