@@ -30,7 +30,6 @@ impl McpAnswer {
 }
 
 pub(super) enum Reply {
-    Reserved(TabId, Instant),
     Done(Result<Value, String>),
     Stop(Value),
     Wait(Box<Call>, Wait),
@@ -123,6 +122,11 @@ pub(super) fn prevent_scroll(t: &Tab) -> bool {
 }
 
 impl Site {
+    fn forbidden(&self, tab: TabId) -> Value {
+        json!({"status":"forbidden","reason":"http_403","host":self.host,"url":self.origin,"tab":tab,
+            "message":"Access to this page was denied. Other pages on this site are still available."})
+    }
+
     fn parse(url: &str) -> Option<Self> {
         if !url
             .trim_start()
@@ -184,6 +188,27 @@ struct Slot {
     block: Option<(Instant, Value)>,
 }
 
+impl Slot {
+    fn busy(&self, now: Instant) -> Option<(Duration, Option<Rc<Flight>>)> {
+        let delay = self.next.unwrap_or(now).saturating_duration_since(now);
+        let flight = self
+            .flight
+            .upgrade()
+            .filter(|f| now.saturating_duration_since(f.started) < MAX_LOAD);
+        (!delay.is_zero() || flight.is_some()).then_some((delay, flight))
+    }
+
+    fn blocked(&self, now: Instant) -> Option<Value> {
+        let (until, status) = self.block.as_ref()?;
+        (*until > now).then(|| status.clone())
+    }
+}
+
+fn paced_redirect(host: &str, delay: Duration) -> Value {
+    json!({"status":"paced","host":host,"retry_after_ms":delay.as_millis().max(1),
+        "message":"The destination is busy. Retry later."})
+}
+
 #[derive(Default)]
 pub(super) struct Sites(HashMap<String, Slot>);
 
@@ -214,8 +239,7 @@ impl Sites {
     }
 
     fn blocked(&self, site: &Site, now: Instant) -> Option<Value> {
-        let (until, status) = self.0.get(&site.host)?.block.as_ref()?;
-        (*until > now).then(|| status.clone())
+        self.0.get(&site.host)?.blocked(now)
     }
 
     fn block(&mut self, site: &Site, reason: &str, secs: u64) {
@@ -246,12 +270,7 @@ impl Sites {
             });
         }
         let slot = self.0.entry(site.host.clone()).or_default();
-        let delay = slot.next.unwrap_or(now).saturating_duration_since(now);
-        let flight = slot
-            .flight
-            .upgrade()
-            .filter(|f| now.saturating_duration_since(f.started) < MAX_LOAD);
-        if !delay.is_zero() || flight.is_some() {
+        if let Some((delay, flight)) = slot.busy(now) {
             return Decision::Wait(Wait {
                 resume: None,
                 host: site.host,
@@ -296,13 +315,18 @@ enum Phase {
     Checking,
 }
 
+enum Refusal {
+    Redirect(String),
+    Forbidden(Value),
+}
+
 // Only an agent tab owns this object. CEF holds weak references, so closing
 // or discarding a tab releases all reservations even if Chromium hangs.
 pub(crate) struct Navigation {
     sites: Rc<RefCell<Sites>>,
     rates: Rates,
     flight: RefCell<Option<Rc<Flight>>>,
-    refused: RefCell<Option<Value>>,
+    refused: RefCell<Option<Refusal>>,
     manual: Cell<bool>,
 }
 
@@ -339,6 +363,24 @@ impl Navigation {
         self.current().is_some()
     }
 
+    fn refusal(&self, now: Instant) -> Option<Value> {
+        let mut refused = self.refused.borrow_mut();
+        let host = match refused.as_ref()? {
+            Refusal::Forbidden(status) => return Some(status.clone()),
+            Refusal::Redirect(host) => host,
+        };
+        // A cancelled redirect never commits. Consult the current destination
+        // budget without reserving it or enrolling another waiter.
+        let status = self.sites.borrow().0.get(host).and_then(|slot| {
+            slot.blocked(now)
+                .or_else(|| slot.busy(now).map(|(delay, _)| paced_redirect(host, delay)))
+        });
+        if status.is_none() {
+            *refused = None;
+        }
+        status
+    }
+
     // Synchronous main-frame admission, before the next request goes out.
     // Redirects share the same lifetime across every host in the chain.
     pub(crate) fn cancel_browse(&self, tab: TabId, url: &str, redirect: bool) -> bool {
@@ -348,8 +390,10 @@ impl Navigation {
         let Some(site) = Site::parse(url) else {
             if url != "about:blank" {
                 self.flight.take();
-                self.refused.take();
             }
+            // A provisional blank page can precede a reserved HTTP load, but
+            // a new document must never inherit an old page's refusal.
+            self.refused.take();
             return false;
         };
         let now = Instant::now();
@@ -383,15 +427,13 @@ impl Navigation {
                 self.reserve(flight);
                 return false;
             }
-            Decision::Wait(wait) => json!({"status":"paced","host":host,
-                "retry_after_ms":wait.delay.as_millis().max(1),
-                "message":"The destination is busy. Retry later."}),
+            Decision::Wait(wait) => paced_redirect(&host, wait.delay),
             Decision::Stop(status) => status,
         };
         if let Some(tx) = self.flight.take().and_then(|f| f.legacy.take()) {
             let _ = tx.send(Reply::Stop(status.clone()));
         }
-        self.refused.replace(Some(status));
+        self.refused.replace(Some(Refusal::Redirect(host)));
         true
     }
 
@@ -461,7 +503,8 @@ impl App {
                 } else if legacy_navigation(&call) {
                     flight.legacy.set(Some(answer.sender.clone()));
                 }
-                let _ = answer.sender.send(Reply::Reserved(id, flight.started));
+                // A caller can time out while Chromium keeps loading. Only the
+                // navigation owns the reservation through its document check.
                 // Existing views can call back synchronously during dispatch.
                 // New tabs receive their initial reservation before CEF creation.
                 let existing = self
@@ -525,7 +568,7 @@ impl App {
                     Op::Begin(action) if action == "go" => return Decision::Allow,
                     Op::Begin(_) => Request::Resume,
                     Op::BatchRead => Request::Read,
-                    Op::BlockPage(reason, origin) => {
+                    Op::PageIssue(reason, origin) => {
                         let Ok(idx) = self.mcp_tab_index(cmd.tab) else {
                             return Decision::Allow;
                         };
@@ -534,6 +577,9 @@ impl App {
                             if let Some(site) =
                                 Site::parse(&t.url).filter(|site| site.origin == *origin)
                             {
+                                if *reason == "http_403" {
+                                    return Decision::Stop(site.forbidden(t.id));
+                                }
                                 self.sites.borrow_mut().block(
                                     &site,
                                     reason,
@@ -576,12 +622,7 @@ impl App {
             return Decision::Allow;
         }
         if !navigating {
-            if let Some(stop) = t
-                .work
-                .navigation
-                .as_ref()
-                .and_then(|n| n.refused.borrow().clone())
-            {
+            if let Some(stop) = t.work.navigation.as_ref().and_then(|n| n.refusal(now)) {
                 return Decision::Stop(stop);
             }
         }
@@ -662,13 +703,9 @@ impl App {
             nav.flight.take();
             return;
         }
-        let reason = match view.http_status() {
-            Some(429) => Some("http_429"),
-            Some(403) => Some("http_403"),
-            _ => None,
-        };
-        if reason.is_some() {
-            self.finish_agent_load(idx, started, reason);
+        let status = view.http_status();
+        if status == Some(429) {
+            self.finish_agent_load(idx, started, Some("http_429"));
             return;
         }
         let id = tab.id;
@@ -677,7 +714,8 @@ impl App {
                 .ok()
                 .and_then(|v| serde_json::from_str::<String>(&v).ok())
                 .as_deref()
-                .and_then(mcp::agent::block_reason);
+                .and_then(mcp::agent::page_reason)
+                .or((status == Some(403)).then_some("http_403"));
             post(Event::Engine(
                 id,
                 EngineEvent::AgentChecked(started, reason),
@@ -701,12 +739,20 @@ impl App {
         else {
             return;
         };
-        sites.block(&final_site, reason, self.cfg.agent_cooldown_secs);
-        sites.block(&flight.site, reason, self.cfg.agent_cooldown_secs);
-        if let Some(tx) = flight.legacy.take() {
-            if let Some(mut status) = sites.blocked(&flight.site, Instant::now()) {
-                status["tab"] = json!(tab.id);
-                let _ = tx.send(Reply::Stop(status));
+        if reason == "http_403" {
+            let status = final_site.forbidden(tab.id);
+            if let Some(tx) = flight.legacy.take() {
+                let _ = tx.send(Reply::Stop(status.clone()));
+            }
+            nav.refused.replace(Some(Refusal::Forbidden(status)));
+        } else {
+            sites.block(&final_site, reason, self.cfg.agent_cooldown_secs);
+            sites.block(&flight.site, reason, self.cfg.agent_cooldown_secs);
+            if let Some(tx) = flight.legacy.take() {
+                if let Some(mut status) = sites.blocked(&flight.site, Instant::now()) {
+                    status["tab"] = json!(tab.id);
+                    let _ = tx.send(Reply::Stop(status));
+                }
             }
         }
     }
@@ -872,6 +918,58 @@ mod tests {
                 .0
                 .values()
                 .all(|slot| slot.flight.strong_count() == 0));
+        }
+    }
+
+    #[test]
+    fn blank_document_does_not_inherit_the_previous_pages_forbidden_result() {
+        let sites = Rc::new(RefCell::new(Sites::default()));
+        let nav = Navigation::new(&sites, &Config::default());
+        let denied = site("https://example.org/private?key=secret");
+        nav.refused
+            .replace(Some(Refusal::Forbidden(denied.forbidden(1))));
+        let status = nav.refusal(Instant::now()).unwrap();
+        assert_eq!(status["status"], "forbidden");
+        assert_eq!(status["url"], "https://example.org");
+        assert!(!nav.cancel_browse(1, "about:blank", false));
+        assert!(nav.refusal(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn refused_redirects_follow_live_destination_limits_without_extending_them() {
+        let cfg = Config::default();
+        let sites = Rc::new(RefCell::new(Sites::default()));
+        let nav = Navigation::new(&sites, &cfg);
+        let url = "https://destination.example/private?token=secret";
+        let now = Instant::now();
+        let Decision::Load(_, flight) =
+            sites
+                .borrow_mut()
+                .admit(site(url), Some(2), (&cfg).into(), now)
+        else {
+            panic!()
+        };
+        assert!(!nav.cancel_browse(1, "https://source.example", false));
+        assert!(nav.cancel_browse(1, url, true));
+        let later = now + Duration::from_secs(5);
+        assert_eq!(nav.refusal(later).unwrap()["status"], "paced");
+        drop(flight);
+        assert_eq!(nav.refusal(now).unwrap()["status"], "paced");
+        assert!(nav.refusal(later).is_none());
+        assert!(nav.refused.borrow().is_none());
+
+        for clear in [true, false] {
+            sites.borrow_mut().block(&site(url), "verification", 900);
+            assert!(nav.cancel_browse(1, url, true));
+            let status = nav.refusal(Instant::now()).unwrap();
+            assert_eq!(status["status"], "blocked");
+            assert!(!status.to_string().contains("secret"));
+            if clear {
+                sites.borrow_mut().clear("destination.example").unwrap();
+            }
+            let elapsed = Duration::from_secs(if clear { 5 } else { 901 });
+            assert!(nav.refusal(Instant::now() + elapsed).is_none());
+            assert!(nav.refused.borrow().is_none());
         }
     }
 

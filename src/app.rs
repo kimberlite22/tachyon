@@ -767,7 +767,6 @@ fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
     let mut resume = None;
     loop {
         match dispatch_once(call, resume)? {
-            Reply::Reserved(..) => unreachable!("consumed by dispatch_once"),
             Reply::Done(result) => return result,
             Reply::Stop(status) => {
                 mcp::pacing::record(Duration::ZERO, Some(status));
@@ -825,17 +824,9 @@ fn dispatch_once(call: mcp::Call, resume: Option<(TabId, u64)>) -> Result<Reply,
     })
     .map_err(|e| format!("Could not dispatch to browser UI thread: {e}"))?;
     // Long enough for a page to load and a script to run, short enough not to hang the model.
-    let receive = || {
-        rx.recv_timeout(Duration::from_secs(timeout))
-            .map_err(|_| "Browser did not respond in time".to_string())
-    };
-    let reply = match receive()? {
-        Reply::Reserved(id, started) => {
-            mcp::pacing::reserved(id, started);
-            receive()?
-        }
-        reply => reply,
-    };
+    let reply = rx
+        .recv_timeout(Duration::from_secs(timeout))
+        .map_err(|_| "Browser did not respond in time".to_string())?;
     // Legacy calls acknowledge starting a load. An agent load retains one
     // sender until its page check completes. Otherwise this channel is closed.
     if legacy && matches!(reply, Reply::Done(Ok(_))) {
@@ -2264,14 +2255,10 @@ impl App {
             | UiEvent::ToggleMute(i)
             | UiEvent::MoveTab(i, _)
             | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
-            UiEvent::Navigate(_)
-            | UiEvent::NavigateWith { .. }
-            | UiEvent::AddressEdited(_)
-            | UiEvent::Back
-            | UiEvent::Forward
-            | UiEvent::Reload
-            | UiEvent::Stop
-            | UiEvent::Command(_) => self.user_touch(self.active),
+            UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
+            UiEvent::AddressEdited(_) | UiEvent::Stop | UiEvent::Command(_) => {
+                self.user_touch(self.active)
+            }
             _ => {}
         }
         match event {
@@ -2300,7 +2287,7 @@ impl App {
                 if let Some(url) =
                     url_input::to_url_with_bangs(&text, &self.cfg.search_url, &self.cfg.bangs)
                 {
-                    self.navigate_active(url);
+                    self.open_url(url);
                 }
             }
             UiEvent::NavigateWith {
@@ -2539,13 +2526,10 @@ impl App {
     fn run_shortcut(&mut self, shortcut: Shortcut) {
         let count = self.tabs.len();
         match shortcut {
-            Shortcut::Back
-            | Shortcut::Forward
-            | Shortcut::Reload
-            | Shortcut::HardReload
-            | Shortcut::Home
-            | Shortcut::Stop
-            | Shortcut::Escape => self.user_touch(self.active),
+            Shortcut::Back | Shortcut::Forward | Shortcut::Reload | Shortcut::HardReload => {
+                self.user_navigation(self.active)
+            }
+            Shortcut::Stop | Shortcut::Escape => self.user_touch(self.active),
             Shortcut::NextTab => self.user_touch((self.active + 1) % count),
             Shortcut::PrevTab => self.user_touch((self.active + count - 1) % count),
             Shortcut::SelectTab(i) => self.user_touch(i),
@@ -2637,7 +2621,7 @@ impl App {
             }
             Shortcut::Back => self.with_active_view(WebView::go_back),
             Shortcut::Forward => self.with_active_view(WebView::go_forward),
-            Shortcut::Home => self.navigate_active(String::new()),
+            Shortcut::Home => self.open_url(String::new()),
             Shortcut::HardReload => match self.page() {
                 Page::Web => self.reload_tab(self.active, true),
                 _ => self.reload_active(),
@@ -2722,7 +2706,7 @@ impl App {
             return;
         };
         if !shift && !alt {
-            self.navigate_active(url);
+            self.open_url(url);
             return;
         }
         // This tab's bar shows its own page again.
@@ -2746,7 +2730,7 @@ impl App {
             return;
         };
         if let Some(url) = url_input::to_url(&path.to_string_lossy(), &self.cfg.search_url) {
-            self.navigate_active(url);
+            self.open_url(url);
         }
     }
 
@@ -3157,7 +3141,7 @@ impl App {
     /// Opens a URL from the bookmarks bar, a suggestion or an internal page, in the active tab like
     /// Chrome's history and bookmarks pages do.
     fn open_url(&mut self, url: String) {
-        self.user_touch(self.active);
+        self.user_navigation(self.active);
         self.navigate_active(url);
     }
 
@@ -4963,7 +4947,7 @@ impl App {
             TabAction::Duplicate => self.duplicate_tab(idx),
             TabAction::NewPrivateTab => self.run_shortcut(Shortcut::NewPrivateTab),
             TabAction::Reload => {
-                self.user_touch(idx);
+                self.user_navigation(idx);
                 self.reload_tab(idx, false);
             }
             TabAction::Mute => self.toggle_mute(idx),
@@ -5921,7 +5905,7 @@ impl App {
             // (as Chrome does for about:blank) and let it open once that page has loaded.
             Page::NewTab => {
                 self.devtools_tabs.insert(id);
-                self.navigate_active("about:blank".into());
+                self.open_url("about:blank".into());
             }
             Page::Web => {
                 self.devtools_tabs.insert(id);
@@ -6064,7 +6048,7 @@ impl App {
             }
             MenuKind::Navigation(tab) => {
                 if self.tabs.get(self.active).is_some_and(|t| t.id == tab) {
-                    self.user_touch(self.active);
+                    self.user_navigation(self.active);
                     self.with_active_view(|view| {
                         view.agent_cdp(
                             "Page.navigateToHistoryEntry",

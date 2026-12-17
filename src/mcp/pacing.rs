@@ -3,29 +3,22 @@
 //! errors and structured values that could contain a challenge URL or token.
 use super::*;
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct Report {
     pub waited: Duration,
     pub stop: Option<Value>,
-    reservation: Option<(u64, Instant)>,
 }
 
 // Each connection runs synchronously on its own request thread. No shared lock
 // or per-client state. The browser-wide host table lives on the UI thread.
 thread_local! {
-    static REPORT: Cell<Report> = const { Cell::new(Report { waited: Duration::ZERO, stop: None, reservation: None }) };
+    static REPORT: Cell<Report> = const { Cell::new(Report { waited: Duration::ZERO, stop: None }) };
 }
 
 pub fn take() -> Report {
     REPORT.take()
-}
-
-pub fn reserved(id: u64, started: Instant) {
-    let mut report = take();
-    report.reservation = Some((id, started));
-    REPORT.set(report);
 }
 
 pub fn waited() -> Duration {
@@ -52,18 +45,6 @@ impl Report {
     }
 
     pub(super) fn finish(mut self, mut reply: Value, raw: bool) -> Value {
-        // Only the request that dispatched this load can cancel it. A
-        // different session exhausting its wait budget must not free it.
-        if reply["isError"] == true || self.stop.is_some() {
-            if let Some((id, started)) = self.reservation {
-                let _ = slint::invoke_from_event_loop(move || {
-                    crate::app::post(crate::app::Event::Engine(
-                        id,
-                        crate::webview::EngineEvent::AgentChecked(started, None),
-                    ));
-                });
-            }
-        }
         if let Some(mut status) = self.stop.take() {
             status["waited_ms"] = json!(self.waited.as_millis());
             return json!({"isError":true,"structuredContent":status,

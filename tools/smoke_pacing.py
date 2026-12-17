@@ -49,12 +49,15 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 self.send_header("Location", origin + path.removeprefix("/redirect") + "?q=private-token#private-fragment")
                 self.end_headers()
                 return
-            self.send_response({"/limit": 429, "/denied": 403}.get(path, 200))
+            self.send_response({"/limit": 429, "/denied": 403, "/denied-challenge": 403}.get(path, 200))
             self.send_header("Content-Type", "text/html")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write({
                 "/slow-captcha": b"<title>Captcha</title><h1>Complete the puzzle</h1>private-token",
+                "/slow-timeout": b"<h1>Sign in to confirm you're not a bot</h1>",
+                "/denied": b"<title>Access denied</title><h1 id=login>Sign in to view this private page</h1>",
+                "/denied-challenge": b'<script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
                 "/consent": b"<title>Consent</title><dialog open>Accept all cookies</dialog>",
                 "/captcha-article": b"<title>CAPTCHA Explained</title><h1>CAPTCHA Explained</h1>",
                 "/security": b"<title>Security Check Settings</title><p>Security Check Settings</p>",
@@ -146,13 +149,22 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert "/forbidden" not in hits, hits
             call("navigate", tab_id=personal, url=restore)
             wait_for("personal tab restored", lambda: "Tachyon page 1" in call("get_page_text", tab_id=personal)["text"])
-            for path, reason in [("limit", "http_429"), ("denied", "http_403"), ("traffic", "unusual_traffic"),
+            for path, reason in [("limit", "http_429"), ("denied-challenge", "verification"), ("traffic", "unusual_traffic"),
                                  ("bot", "verification"), ("challenge", "verification"), ("provider", "verification"),
                                  ("consent", "consent")]:
                 request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic fixture")
                 info = request("a", "open", url=f"{origin}/{path}?key=private-token")
                 assert info["status"] == "blocked" and info["reason"] == reason, info
             request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic consent")
+            login = request("a", "open", url=origin + "/denied?key=private-token#private-fragment")
+            assert login["status"] == "forbidden" and login["reason"] == "http_403", login
+            assert login["url"] == origin and "until_unix_seconds" not in login, login
+            assert request("a", "read", tab=login["tab"])["status"] == "forbidden"
+            public = request("b", "open", url=origin + "/public")
+            assert "tab" in public and "/public" in hits, (public, hits)
+            assert request("a", "navigate", tab_id=public["tab"], url=origin + "/denied")["status"] == "forbidden"
+            retry = request("a", "go", tab=login["tab"], url=origin + "/public")
+            assert "tool_errors" not in retry and "status" not in retry and hits.count("/public") == 2, retry
             for path in ["captcha-article", "security", "subframe"]:
                 article = request("a", "open", url=f"{origin}/{path}")
                 assert "tab" in article and "status" not in article and "tool_errors" not in article, article
@@ -180,9 +192,15 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             entered.clear()
             release.clear()
             timeout = request("a", "open", url=origin + "/slow-timeout?key=private-token", timeout=600)
-            assert "Timed out" in str(timeout), timeout
-            assert "tab" in request("b", "open", url=origin + "/after-timeout")
+            assert "Timed out" in str(timeout) and entered.wait(5), (timeout, hits)
+            paced = request("b", "open", url=origin + "/after-timeout")
+            assert paced["status"] == "paced" and "/after-timeout" not in hits, (paced, hits)
             release.set()
+            blocked = request("b", "open", url=origin + "/after-timeout")
+            assert blocked["status"] == "blocked" and blocked["reason"] == "verification", blocked
+            assert "/after-timeout" not in hits, hits
+            request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed timed-out challenge")
+            assert "tab" in request("b", "open", url=origin + "/after-timeout")
             call("close_tab", tab_id=timeout["tab"])
 
             entered.clear()
@@ -205,6 +223,19 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert "tab" in request("b", "open", url=other + "/personal-host")
             assert "/forbidden" not in hits
             call("close_tab", tab_id=manual)
+
+            # Canvas review input keeps the editor alive but any subsequent
+            # personal page must bypass pacing, even if it looks like a bot wall.
+            board = request("a", "canvas", title="Review", html="<p>Local canvas</p>", activate=True)["tab"]
+            call("execute_js", tab_id=board, script="window.__tachyonInteraction('1'); true")
+            wait_for("Canvas interaction", lambda: any(t["tab_id"] == board and t["important"]
+                     for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
+            call("execute_js", tab_id=board, script=f"setTimeout(() => location.href = '{origin}/manual', 50); true")
+            wait_for("personal page replacing Canvas", lambda: any(t["tab_id"] == board and
+                     t["title"] == "Personal document" for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
+            after_canvas = request("b", "open", url=origin + "/after-canvas")
+            assert "status" not in after_canvas and "/after-canvas" in hits, (after_canvas, hits)
+            call("close_tab", tab_id=board)
             call("activate_tab", tab_id=personal)
 
             search = request("a", "open", url="http://www.google.zz/search?q=private-token")
@@ -213,7 +244,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert request("b", "open", url="http://www.google.zz/search")["status"] == "paced"
             trace = log.read_text(encoding="utf-8", errors="replace")
             assert "private-token" not in trace and "private-fragment" not in trace
-            print("Agent pacing, destination checks, timeout, takeover, regional search and redaction passed", flush=True)
+            print("Agent pacing, redirects, 403 scope, timeout exclusion, Canvas and tab takeover, regional search and redaction passed", flush=True)
         finally:
             take_over.set()
             release.set()

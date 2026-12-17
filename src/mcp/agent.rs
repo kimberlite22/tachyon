@@ -63,7 +63,7 @@ pub enum Op {
     ClearSiteBlock(String),
     CheckScroll,
     BatchRead,
-    BlockPage(&'static str, String),
+    PageIssue(&'static str, String),
     /// Sets the session's group label to `who.label`; empty clears it.
     Label,
     Open {
@@ -130,7 +130,7 @@ pub fn page_read(action: &str) -> bool {
 }
 
 pub const BLOCK_CHECK: &str = include_str!("agent/block.js");
-pub fn block_reason(code: &str) -> Option<&'static str> {
+pub fn page_reason(code: &str) -> Option<&'static str> {
     [
         "unusual_traffic",
         "verification",
@@ -489,8 +489,8 @@ impl Job<'_> {
             return self.eval(expression);
         }
         let value = self.eval(&format!("(() => {{ const reason = /^https?:$/.test(location.protocol) && ({BLOCK_CHECK}); return reason ? {{tachyonBlock:reason,origin:location.origin}} : ({expression}); }})()"))?;
-        if let Some(reason) = value["tachyonBlock"].as_str().and_then(block_reason) {
-            self.send(Op::BlockPage(
+        if let Some(reason) = value["tachyonBlock"].as_str().and_then(page_reason) {
+            self.send(Op::PageIssue(
                 reason,
                 value["origin"].as_str().unwrap_or_default().into(),
             ))?;

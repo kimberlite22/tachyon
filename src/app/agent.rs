@@ -230,6 +230,23 @@ impl Activity {
     }
 }
 
+impl Tab {
+    fn user_input(&mut self, navigating: bool) -> bool {
+        self.work.last_user = Some(Instant::now());
+        if !self.agent {
+            return false;
+        }
+        if navigating || (self.agent_page() && !self.work.canvas) {
+            self.work.interrupt();
+        } else if let Some(nav) = &self.work.navigation {
+            // Canvas review input can follow a link, but must leave the
+            // editor's pending work intact until the user actually navigates.
+            nav.takeover();
+        }
+        !std::mem::replace(&mut self.work.important, true)
+    }
+}
+
 impl App {
     pub(super) fn refresh_agent_activity(&self, idx: usize) {
         let tab = &self.tabs[idx];
@@ -242,17 +259,21 @@ impl App {
     }
 
     pub(super) fn user_touch(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return;
-        };
-        tab.work.last_user = Some(Instant::now());
-        if tab.agent_page() && !tab.work.canvas {
-            tab.work.interrupt();
-        }
-        if tab.agent && !tab.work.important {
-            tab.work.important = true;
+        self.record_user_input(idx, false);
+    }
+
+    pub(super) fn user_navigation(&mut self, idx: usize) {
+        self.record_user_input(idx, true);
+    }
+
+    fn record_user_input(&mut self, idx: usize, navigating: bool) {
+        if self
+            .tabs
+            .get_mut(idx)
+            .is_some_and(|tab| tab.user_input(navigating))
+        {
             // Tim's use gets the site's own behavior, autoplay included.
-            if let Some(view) = &tab.view {
+            if let Some(view) = &self.tabs[idx].view {
                 view.execute_script("window[Symbol.for('tachyon.ended.v1')]?.off()", |_| {});
             }
             self.session_dirty = true;
@@ -522,7 +543,7 @@ impl App {
             op => op,
         };
         match op {
-            Op::CheckScroll | Op::BatchRead | Op::BlockPage(..) => return Ok(Some(Value::Null)),
+            Op::CheckScroll | Op::BatchRead | Op::PageIssue(..) => return Ok(Some(Value::Null)),
             Op::Begin(action) => {
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
@@ -677,6 +698,35 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_navigation_cancels_pacing_even_on_an_already_touched_canvas() {
+        for canvas in [false, true] {
+            let sites = Rc::new(RefCell::new(pacing::Sites::default()));
+            let nav = pacing::Navigation::new(&sites, &Config::default());
+            let mut tab = Tab::new(1, String::new(), String::new());
+            tab.agent = true;
+            tab.work.canvas = canvas;
+            tab.work.navigation = Some(nav.clone());
+            assert!(!nav.cancel_browse(1, "https://agent.example/", false));
+            nav.committed();
+            let generation = tab.work.generation;
+            if canvas {
+                tab.work
+                    .begin(Identity::new("one", "Agent", ""), "canvas".into());
+                assert!(tab.user_input(false));
+                assert!(tab.work.busy());
+                assert_eq!(tab.work.generation, generation);
+            }
+            tab.user_input(true);
+            tab.work.canvas = false;
+            assert!(tab.work.important && !tab.agent_page() && !tab.work.busy());
+            assert_ne!(tab.work.generation, generation);
+            assert!(nav.completed().is_none());
+            assert!(!nav.cancel_browse(1, "https://personal.example/", false));
+            assert!(!nav.loading());
+        }
+    }
 
     #[test]
     fn chart_hover_checks_the_current_owner_and_takeover_at_dispatch() {
