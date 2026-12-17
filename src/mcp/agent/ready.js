@@ -2,9 +2,9 @@
 ({selector, text, absent, url, selected, min_chars, label, scroll, stable_ms, count}) => {
   const visible = el => el?.checkVisibility({visibilityProperty:true}) && el.getClientRects().length > 0;
   const root = selector ? document.querySelector(selector) : document.body;
-  const status = {url:location.href, title:document.title, language:document.documentElement?.lang,
+  const status = {url:location.href.split(/[?#]/)[0], title:document.title, language:document.documentElement?.lang,
     state:document.readyState, matched:false};
-  if (url && !status.url.includes(url)) return {...status, reason:'URL pending'};
+  if (url && !location.href.includes(url)) return {...status, reason:'URL pending'};
   if (!root) return {...status, reason:'element missing'};
   if (scroll) root.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'});
   if (!visible(root)) return {...status, reason:'element hidden'};

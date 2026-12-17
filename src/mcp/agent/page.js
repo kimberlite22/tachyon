@@ -28,7 +28,7 @@ async ({op, args: a, session}, search, view, report, extra) => {
       (a.url == null || location.href.includes(a.url)) &&
       (a.selector == null || visible(target)) &&
       (a.text != null || a.url != null || a.selector != null || document.readyState === 'complete');
-    return {matched: !!matched, url: location.href};
+    return {matched: !!matched, url: location.href.split(/[?#]/)[0]};
   }
   if ((byId || a.selector != null) && !target?.isConnected)
     throw Error('Element missing or stale. Request a fresh snapshot.');

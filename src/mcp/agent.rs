@@ -505,7 +505,7 @@ impl Job<'_> {
 
     fn page(&self, action: &str, args: &Value) -> ResultValue {
         let expr = self.script(action, args);
-        if matches!(action, "read" | "snapshot") {
+        if matches!(action, "read" | "snapshot" | "wait") {
             self.inspect(&expr)
         } else {
             self.eval(&expr)
@@ -584,7 +584,7 @@ impl Job<'_> {
             if s["loaded"] != true || s["loading"] == true {
                 return Ok(None);
             }
-            let page = self.eval("({state:document.readyState,url:location.href,title:document.title,language:document.documentElement?.lang})")?;
+            let page = self.eval("({state:document.readyState,url:location.href.split(/[?#]/)[0],title:document.title,language:document.documentElement?.lang})")?;
             Ok((page["state"] != "loading"
                 && (page["url"] != "about:blank" || s["url"] == "about:blank"))
                 .then_some(page))

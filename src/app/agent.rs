@@ -23,7 +23,7 @@ enum PageWork {
 
 #[derive(Default)]
 pub(super) struct Activity {
-    pub flight: Option<Rc<pacing::Flight>>,
+    pub navigation: Option<Rc<pacing::Navigation>>,
     pub owner: Option<Identity>,
     pub canvas: bool,
     pub board: Option<Box<canvas::Board>>,
@@ -173,6 +173,9 @@ impl Activity {
     }
 
     pub(super) fn interrupt(&mut self) {
+        if let Some(nav) = &self.navigation {
+            nav.takeover();
+        }
         self.generation += 1;
         self.running = 0;
         self.page_work = PageWork::Inspect;
@@ -243,6 +246,9 @@ impl App {
             return;
         };
         tab.work.last_user = Some(Instant::now());
+        if tab.agent_page() && !tab.work.canvas {
+            tab.work.interrupt();
+        }
         if tab.agent && !tab.work.important {
             tab.work.important = true;
             // Tim's use gets the site's own behavior, autoplay included.
@@ -304,7 +310,7 @@ impl App {
             op,
         } = cmd;
         match op {
-            Op::ClearSiteBlock(host) => return self.sites.clear(&host).map(Some),
+            Op::ClearSiteBlock(host) => return self.sites.borrow_mut().clear(&host).map(Some),
             Op::Tabs { mine, details } => {
                 let mut tabs = Vec::new();
                 for (id, list, selected, ui) in
@@ -321,7 +327,7 @@ impl App {
                             continue;
                         }
                         let mut v = t.work.status(t, &who, &self.task_of(t));
-                        self.sites.redact(t, &mut v);
+                        self.sites.borrow().redact(t, &mut v);
                         v["active"] = json!(i == selected);
                         v["suspended"] = json!(t.suspended);
                         if let Some(old) = t.work.previous_tab {
@@ -557,7 +563,7 @@ impl App {
             // Avoid walking every window or serializing the full tab each tick.
             Op::Status => {
                 return Ok(Some(json!({
-                    "loaded":t.view.is_some(), "loading":t.loading || t.creating || t.work.flight.is_some(),
+                    "loaded":t.view.is_some(), "loading":t.loading || t.creating || t.work.navigation.as_ref().is_some_and(|n| n.loading()),
                     "prevent_scroll":pacing::prevent_scroll(t),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url,
@@ -643,7 +649,8 @@ impl App {
         }
         let t = &self.tabs[idx];
         let mut status = t.work.status(t, &who, &self.task_of(t));
-        if generation.is_none() && t.agent {
+        self.sites.borrow().redact(t, &mut status);
+        if generation.is_none() && t.agent_page() {
             status["agent_page"] = json!(true);
         }
         if let Some(geometry) = geometry {

@@ -8,10 +8,21 @@
   const visible = el => el?.checkVisibility({visibilityProperty:true}) && el.getClientRects().length;
   const dialog = [...document.querySelectorAll('dialog[open],[role=dialog][aria-modal=true]')].find(visible);
   const text = (dialog || document.body)?.innerText?.slice(0, 2048).trim() || '';
-  if (/unusual traffic from your computer network|^unusual traffic\b/i.test(text) ||
-      /^unusual traffic\b/i.test(title)) return 'unusual_traffic';
-  if (/^(captcha\b|security (check|verification)\b|verify (that )?you('re| are) (a )?human|are you a robot|human verification)/i.test(title) ||
-      /^(captcha\b|verify (that )?you('re| are) (a )?human|please verify (that )?you|confirm you.re not a bot|complete the (captcha|puzzle)|drag the slider to)/i.test(text) ||
+  if (/unusual traffic from your computer network/i.test(text)) return 'unusual_traffic';
+  // A title (or an article heading) mentioning CAPTCHA is not a wall.
+  // Ignore invisible background widgets such as reCAPTCHA analytics.
+  const challenge = [...document.querySelectorAll('iframe[src]')].some(frame => {
+    if (!visible(frame)) return false;
+    try {
+      const url = new URL(frame.src);
+      return (url.hostname === 'challenges.cloudflare.com' && url.pathname.startsWith('/cdn-cgi/challenge-platform/')) ||
+        (/^(www\.)?(google\.com|recaptcha\.net)$/.test(url.hostname) && url.pathname.startsWith('/recaptcha/')) ||
+        /^(newassets\.hcaptcha\.com|geo\.captcha-delivery\.com)$/.test(url.hostname);
+    } catch { return false; }
+  });
+  if (challenge || document.querySelector('script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]') ||
+      /\bsign in to confirm you['\u2019]re not a bot\b/i.test(text) ||
+      /^(verify (that )?you('re| are) (a )?human|please verify (that )?you are (a )?human|confirm you.re not a bot|complete the (captcha|puzzle)|drag the slider to)/i.test(text) ||
       visible(document.querySelector('#captcha-form,#captcha_container,#challenge-running,#verify-bar-box')))
     return 'verification';
   if (/^before you continue to (google|youtube)/i.test(title + ' ' + text) ||

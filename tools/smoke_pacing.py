@@ -1,13 +1,37 @@
 """Exercise the browser's shared site budget against loopback only."""
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import contextmanager
 import json
 from threading import Event, Thread
 import time
 from urllib.request import Request, urlopen
 
 
-def check_pacing(endpoint, call, wait_for, personal, restore):
+@contextmanager
+def synthetic_proxy():
+    # .zz is an unassigned test country code. Never forward a request.
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if not self.path.startswith("http://www.google.zz/search"):
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<title>Regional search fixture</title><p>Local results</p>")
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+
+
+def check_pacing(endpoint, call, wait_for, personal, restore, log):
     entered, release = Event(), Event()
     hits = []
 
@@ -18,13 +42,31 @@ def check_pacing(endpoint, call, wait_for, personal, restore):
             if path.startswith("/slow"):
                 entered.set()
                 release.wait(10)
-            self.send_response(429 if path == "/limit" else 200)
+            if path.startswith("/redirect/"):
+                self.send_response(302)
+                self.send_header("Location", origin + path.removeprefix("/redirect") + "?q=private-token#private-fragment")
+                self.end_headers()
+                return
+            self.send_response({"/limit": 429, "/denied": 403}.get(path, 200))
             self.send_header("Content-Type", "text/html")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write({
                 "/slow-captcha": b"<title>Captcha</title><h1>Complete the puzzle</h1>private-token",
                 "/consent": b"<title>Consent</title><dialog open>Accept all cookies</dialog>",
+                "/captcha-article": b"<title>CAPTCHA Explained</title><h1>CAPTCHA Explained</h1>",
+                "/security": b"<title>Security Check Settings</title><p>Security Check Settings</p>",
+                "/bot": b"<h1>Sign in to confirm you're not a bot</h1>",
+                "/challenge": b"<form id=captcha-form><p>Challenge</p></form>",
+                "/takeover": b"""<img src="/slow-image"><script>
+                    const timer = setInterval(() => {
+                      if (!window.__tachyonInteraction) return;
+                      clearInterval(timer);
+                      window.__tachyonInteraction('1');
+                      setTimeout(() => location.href = '/manual', 150);
+                    }, 25);
+                    </script>""",
+                "/manual": b"<title>Personal document</title><h1>Sign in to confirm you're not a bot</h1>",
                 "/traffic": b"<h1>Unusual traffic from your computer network</h1>",
             }.get(path, b"<title>Local fixture</title><p>Ordinary article about CAPTCHA systems</p>"))
 
@@ -38,13 +80,19 @@ def check_pacing(endpoint, call, wait_for, personal, restore):
         with urlopen(Request(endpoint, data=data), timeout=15) as response:
             result = json.load(response)["result"]
         info = json.loads(result["content"][0]["text"])
-        if result.get("isError"):
-            assert result["structuredContent"] == info and "private-token" not in str(result), result
+        assert "private-token" not in str(result) and "private-fragment" not in str(result), result
+        if result.get("isError") and "tool_errors" not in info:
+            assert result["structuredContent"] == info, result
         return info
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Pages) as server, ThreadPoolExecutor() as pool:
         Thread(target=server.serve_forever, daemon=True).start()
         origin = f"http://127.0.0.1:{server.server_port}"
+        other = origin.replace("127.0.0.1", "localhost")
+
+        def popup(opener, path):
+            call("evaluate", session="a", tab=opener, script=f"window.open('{origin}/{path}'); true")
+
         try:
             tab = request("a", "open", url=origin + "/slow", wait=False)["tab"]
             assert entered.wait(5)
@@ -53,6 +101,8 @@ def check_pacing(endpoint, call, wait_for, personal, restore):
             paced = queued.result(timeout=5)
             assert paced["status"] == "paced" and paced["waited_ms"] >= 1700, paced
             assert "/forbidden" not in hits
+            rejected = request("b", "open", url=other + "/redirect/forbidden")
+            assert rejected["status"] == "paced" and "/forbidden" not in hits, (rejected, hits)
             release.set()
             request("a", "read", tab=tab)
             read = request("b", "snapshot", tab=tab)
@@ -72,26 +122,80 @@ def check_pacing(endpoint, call, wait_for, personal, restore):
                 assert blocked["url"] == origin and blocked["until_unix_seconds"] > time.time(), blocked
             assert "/forbidden" not in hits
             assert request("b", "reload", tab_id=tab)["status"] == "blocked"
+            assert request("b", "wait", tab=tab, verbose=True)["status"] == "blocked"
+            rejected = request("b", "open", url=other + "/redirect/forbidden")
+            assert rejected["status"] == "blocked", rejected
+            opener = request("a", "open", url=other + "/opener")["tab"]
+            popup(opener, "forbidden")
             assert "private-token" not in call("tabs", session="a", mine=True)["text"]
             assert "private-token" not in call("list_tabs")["text"]
             # A normal tab in the isolated runner profile remains fully usable.
             call("navigate", tab_id=personal, url=origin + "/personal")
             wait_for("personal tab unaffected", lambda: "Ordinary article" in call("get_page_text", tab_id=personal)["text"])
+            popup(personal, "personal-popup")
+            wait_for("personal popup on paused host", lambda: "/personal-popup" in hits, 5)
+            child = next(t for t in json.loads(call("list_tabs")["text"])["tabs"]
+                         if t["url"].endswith("/personal-popup"))
+            call("close_tab", tab_id=child["tab_id"])
+            assert "/forbidden" not in hits, hits
             call("navigate", tab_id=personal, url=restore)
             wait_for("personal tab restored", lambda: "Tachyon page 1" in call("get_page_text", tab_id=personal)["text"])
-            for path, reason in [("limit", "http_429"), ("traffic", "unusual_traffic"), ("consent", "consent")]:
+            for path, reason in [("limit", "http_429"), ("denied", "http_403"), ("traffic", "unusual_traffic"),
+                                 ("bot", "verification"), ("challenge", "verification"), ("consent", "consent")]:
                 request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic fixture")
                 info = request("a", "open", url=f"{origin}/{path}?key=private-token")
                 assert info["status"] == "blocked" and info["reason"] == reason, info
             request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic consent")
-            late = request("a", "open", url=origin + "/late?key=private-token")["tab"]
-            call("evaluate", session="a", tab=late, script="document.title = 'Captcha'")
+            for path in ["captcha-article", "security"]:
+                assert "tab" in request("a", "open", url=f"{origin}/{path}")
+            late = request("a", "open", url=origin + "/late?key=private-token#private-fragment")["tab"]
+            request("a", "wait", tab=late, verbose=True)
+            call("evaluate", session="a", tab=late, script="document.body.innerText = \"Sign in to confirm you're not a bot\"")
             assert request("a", "read", tab=late, structured=True)["status"] == "blocked"
             request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed late challenge")
             legacy = request("b", "navigate", tab_id=late, url=origin + "/limit?key=private-token")
             assert legacy["reason"] == "http_429", legacy
             assert "/forbidden" not in hits
-            print("Agent pacing, load exclusion, queue cancellation, private blocks and personal tab passed", flush=True)
+            request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic limit")
+            time.sleep(.4)
+            popup(opener, "allowed-popup")
+            wait_for("admitted agent popup", lambda: "/allowed-popup" in hits, 5)
+            time.sleep(.4)
+            entered.clear()
+            release.clear()
+            redirect = pool.submit(request, "a", "open", url=other + "/redirect/slow-final")
+            assert entered.wait(5), hits
+            assert request("b", "open", url=origin + "/forbidden")["status"] == "paced"
+            release.set()
+            assert "tab" in redirect.result() and "/forbidden" not in hits
+
+            entered.clear()
+            release.clear()
+            timeout = request("a", "open", url=origin + "/slow-timeout?key=private-token", timeout=600)
+            assert "Timed out" in str(timeout), timeout
+            assert "tab" in request("b", "open", url=origin + "/after-timeout")
+            release.set()
+            call("close_tab", tab_id=timeout["tab"])
+
+            entered.clear()
+            release.clear()
+            manual = request("a", "open", url=origin + "/takeover", wait=False, activate=True)["tab"]
+            assert entered.wait(5), hits
+            wait_for("replacement after human input", lambda: "/manual" in hits, 5)
+            wait_for("personal document", lambda: any(t["tab_id"] == manual and t["title"] == "Personal document"
+                     and t["important"] for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
+            release.set()
+            assert "tab" in request("b", "open", url=origin + "/after-takeover")
+            call("close_tab", tab_id=manual)
+            call("activate_tab", tab_id=personal)
+
+            search = request("a", "open", url="http://www.google.zz/search?q=private-token")
+            assert search["title"] == "Regional search fixture", search
+            assert request("a", "scroll", tab=search["tab"])["status"] == "scroll_refused"
+            assert request("b", "open", url="http://www.google.zz/search")["status"] == "paced"
+            trace = log.read_text(encoding="utf-8", errors="replace")
+            assert "private-token" not in trace and "private-fragment" not in trace
+            print("Agent pacing, destination checks, timeout, takeover, regional search and redaction passed", flush=True)
         finally:
             release.set()
             call("cleanup", session="a")

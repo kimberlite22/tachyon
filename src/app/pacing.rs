@@ -1,5 +1,5 @@
-//! Only MCP calls can acquire a slot. The UI thread owns both the host table
-//! and the tabs, so reservation and dispatch cannot race. Never wait here.
+//! MCP dispatch and CEF's before-browse callback share one UI-thread host table.
+//! Neither waits or re-enters App. Only HTTP request threads may wait.
 use super::*;
 use mcp::agent::Op;
 use mcp::Call;
@@ -30,6 +30,7 @@ impl McpAnswer {
 }
 
 pub(super) enum Reply {
+    Reserved(TabId, Instant),
     Done(Result<Value, String>),
     Stop(Value),
     Wait(Box<Call>, Wait),
@@ -71,14 +72,53 @@ impl Wait {
     }
 }
 
+// Even a renderer that never responds cannot keep a host indefinitely.
+const MAX_LOAD: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct Rates {
+    ordinary: u64,
+    sensitive: u64,
+    wait: u64,
+}
+
+impl From<&Config> for Rates {
+    fn from(cfg: &Config) -> Self {
+        Self {
+            ordinary: cfg.agent_interval_ms,
+            sensitive: cfg.agent_sensitive_interval_ms,
+            wait: cfg.agent_max_wait_ms,
+        }
+    }
+}
+
+fn google_search(host: &str, path: &str) -> bool {
+    if path != "/search" && !path.starts_with("/search/") {
+        return false;
+    }
+    let Some(suffix) = host
+        .strip_prefix("www.")
+        .unwrap_or(host)
+        .strip_prefix("google.")
+    else {
+        return false;
+    };
+    let cc = suffix
+        .strip_prefix("co.")
+        .or_else(|| suffix.strip_prefix("com."))
+        .unwrap_or(suffix);
+    cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase())
+}
+
 struct Site {
     host: String,
     origin: String,
     sensitive: bool,
+    document: u64,
 }
 
 pub(super) fn prevent_scroll(t: &Tab) -> bool {
-    t.agent && Site::parse(&t.url).is_some_and(|s| s.sensitive)
+    t.agent_page() && Site::parse(&t.url).is_some_and(|s| s.sensitive)
 }
 
 impl Site {
@@ -108,12 +148,18 @@ impl Site {
             } else if matches!(
                 host,
                 "google.com" | "www.google.com" | "consent.google.com" | "sorry.google.com"
-            ) {
+            ) || google_search(host, url.path())
+            {
                 Some("google.com")
             } else {
                 None
             };
+        // Match the exact requested document without retaining query tokens.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        url[..url::Position::AfterQuery].hash(&mut hash);
         Some(Self {
+            document: hash.finish(),
             host: family.unwrap_or(host).into(),
             origin: url.origin().ascii_serialization(),
             sensitive: family.is_some(),
@@ -124,6 +170,7 @@ impl Site {
 pub(super) struct Flight {
     site: Site,
     started: Instant,
+    phase: Cell<Phase>,
     legacy: Cell<Option<Sender<Reply>>>,
     listeners: RefCell<Vec<(Instant, Sender<()>)>>,
 }
@@ -147,7 +194,10 @@ enum Decision {
 
 impl Sites {
     pub fn redact(&self, t: &Tab, status: &mut Value) {
-        if t.agent && !self.0.is_empty() {
+        if t.agent_page() && !self.0.is_empty() {
+            if let Some(end) = t.url.find(['?', '#']) {
+                status["url"] = json!(&t.url[..end]);
+            }
             if let Some(block) = Site::parse(&t.url).and_then(|s| self.blocked(&s, Instant::now()))
             {
                 status["url"] = block["url"].clone();
@@ -182,7 +232,7 @@ impl Sites {
         Ok(json!({"status":"cleared","host":host}))
     }
 
-    fn admit(&mut self, site: Site, tab: Option<TabId>, cfg: &Config, now: Instant) -> Decision {
+    fn admit(&mut self, site: Site, tab: Option<TabId>, rates: Rates, now: Instant) -> Decision {
         if let Some(status) = self.blocked(&site, now) {
             return Decision::Stop(status);
         }
@@ -195,25 +245,28 @@ impl Sites {
         }
         let slot = self.0.entry(site.host.clone()).or_default();
         let delay = slot.next.unwrap_or(now).saturating_duration_since(now);
-        let flight = slot.flight.upgrade();
+        let flight = slot
+            .flight
+            .upgrade()
+            .filter(|f| now.saturating_duration_since(f.started) < MAX_LOAD);
         if !delay.is_zero() || flight.is_some() {
             return Decision::Wait(Wait {
                 host: site.host,
-                budget: Duration::from_millis(cfg.agent_max_wait_ms),
+                budget: Duration::from_millis(rates.wait),
                 delay,
                 loading: flight.map(|f| {
                     let (tx, rx) = mpsc::channel();
                     let mut listeners = f.listeners.borrow_mut();
                     listeners.retain(|(until, _)| *until > now);
-                    listeners.push((now + Duration::from_millis(cfg.agent_max_wait_ms), tx));
+                    listeners.push((now + Duration::from_millis(rates.wait), tx));
                     rx
                 }),
             });
         }
         let interval = if site.sensitive {
-            cfg.agent_sensitive_interval_ms
+            rates.sensitive
         } else {
-            cfg.agent_interval_ms
+            rates.ordinary
         };
         slot.next = Some(now + Duration::from_millis(interval));
         let Some(tab) = tab else {
@@ -222,11 +275,158 @@ impl Sites {
         let flight = Rc::new(Flight {
             site,
             started: now,
+            phase: Cell::new(Phase::Pending),
             legacy: Default::default(),
             listeners: Default::default(),
         });
         slot.flight = Rc::downgrade(&flight);
         Decision::Load(tab, flight)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Pending,
+    Loading,
+    Committed,
+    Checking,
+}
+
+// Only an agent tab owns this object. CEF holds weak references, so closing
+// or discarding a tab releases all reservations even if Chromium hangs.
+pub(crate) struct Navigation {
+    sites: Rc<RefCell<Sites>>,
+    rates: Rates,
+    flight: RefCell<Option<Rc<Flight>>>,
+    refused: RefCell<Option<Value>>,
+    manual: Cell<bool>,
+}
+
+impl Navigation {
+    pub(super) fn new(sites: &Rc<RefCell<Sites>>, cfg: &Config) -> Rc<Self> {
+        Rc::new(Self {
+            sites: sites.clone(),
+            rates: cfg.into(),
+            flight: Default::default(),
+            refused: Default::default(),
+            manual: Cell::new(false),
+        })
+    }
+
+    pub(super) fn reserve(&self, flight: Rc<Flight>) {
+        self.manual.set(false);
+        self.refused.take();
+        self.flight.replace(Some(flight));
+    }
+
+    pub(super) fn takeover(&self) {
+        self.manual.set(true);
+        self.flight.take();
+        self.refused.take();
+    }
+
+    fn current(&self) -> Option<Rc<Flight>> {
+        let mut active = self.flight.borrow_mut();
+        active.take_if(|f| f.started.elapsed() >= MAX_LOAD);
+        active.clone()
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.current().is_some()
+    }
+
+    // Synchronous main-frame admission, before the next request goes out.
+    // Redirects share the same lifetime across every host in the chain.
+    pub(crate) fn cancel_browse(&self, tab: TabId, url: &str, redirect: bool) -> bool {
+        if self.manual.get() {
+            return false;
+        }
+        let Some(site) = Site::parse(url) else {
+            if url != "about:blank" {
+                self.flight.take();
+            }
+            return false;
+        };
+        let now = Instant::now();
+        let mut sites = self.sites.borrow_mut();
+        let previous = self.current();
+        if let Some(f) = &previous {
+            if !redirect && f.phase.get() == Phase::Pending && site.document == f.site.document {
+                f.phase.set(Phase::Loading);
+                return false;
+            }
+            if redirect && f.phase.get() == Phase::Loading && sites.owns(&site, f) {
+                return false;
+            }
+        }
+        let chain = previous.filter(|f| redirect && f.phase.get() == Phase::Loading);
+        if chain.is_none() {
+            self.flight.take();
+        }
+        let host = site.host.clone();
+        let status = match sites.admit(site, chain.is_none().then_some(tab), self.rates, now) {
+            Decision::Allow => {
+                sites.0.get_mut(&host).unwrap().flight = Rc::downgrade(chain.as_ref().unwrap());
+                return false;
+            }
+            Decision::Load(_, flight) => {
+                flight.phase.set(Phase::Loading);
+                self.reserve(flight);
+                return false;
+            }
+            Decision::Wait(wait) => json!({"status":"paced","host":host,
+                "retry_after_ms":wait.delay.as_millis().max(1),
+                "message":"The destination is busy. Retry later."}),
+            Decision::Stop(status) => status,
+        };
+        if let Some(tx) = self.flight.take().and_then(|f| f.legacy.take()) {
+            let _ = tx.send(Reply::Stop(status.clone()));
+        }
+        self.refused.replace(Some(status));
+        true
+    }
+
+    pub(crate) fn committed(&self) {
+        if let Some(f) = self.current().filter(|f| f.phase.get() == Phase::Loading) {
+            f.phase.set(Phase::Committed);
+        }
+    }
+
+    pub(crate) fn completed(&self) -> Option<Instant> {
+        let f = self.current()?;
+        if f.phase.get() != Phase::Committed {
+            return None;
+        }
+        f.phase.set(Phase::Checking);
+        Some(f.started)
+    }
+
+    pub(crate) fn failed(&self, url: &str) {
+        if let Some(site) = Site::parse(url) {
+            self.flight
+                .borrow_mut()
+                .take_if(|f| self.sites.borrow().owns(&site, f));
+        }
+    }
+}
+
+impl Sites {
+    fn owns(&self, site: &Site, f: &Rc<Flight>) -> bool {
+        self.0
+            .get(&site.host)
+            .and_then(|s| s.flight.upgrade())
+            .is_some_and(|active| Rc::ptr_eq(&active, f))
+    }
+}
+
+impl Tab {
+    pub(super) fn agent_page(&self) -> bool {
+        self.agent
+            && self
+                .work
+                .navigation
+                .as_ref()
+                .map_or(!self.work.important, |n| !n.manual.get())
     }
 }
 
@@ -252,13 +452,20 @@ impl App {
                 } else if legacy_navigation(&call) {
                     flight.legacy.set(Some(answer.sender.clone()));
                 }
-                self.run_mcp_call(call, answer);
-                if let Some(tab) = self
-                    .all_tabs_mut()
-                    .find(|t| t.id == id && t.agent && (t.view.is_some() || t.loading))
-                {
-                    tab.work.flight = Some(flight);
+                let _ = answer.sender.send(Reply::Reserved(id, flight.started));
+                // Existing views can call back synchronously during dispatch.
+                // New tabs receive their initial reservation before CEF creation.
+                let existing = self
+                    .all_tabs()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.work.navigation.clone());
+                if let Some(nav) = existing {
+                    nav.reserve(flight);
+                } else {
+                    self.pending_load = Some((id, flight));
                 }
+                self.run_mcp_call(call, answer);
+                self.pending_load = None;
             }
         }
     }
@@ -278,12 +485,15 @@ impl App {
                 .unwrap_or_default()
         };
         let open = |sites: &mut Sites, url: &str| match Site::parse(&expand(url)) {
-            Some(site) => sites.admit(site, Some(self.next_id), &self.cfg, now),
+            Some(site) => sites.admit(site, Some(self.next_id), (&self.cfg).into(), now),
             None => Decision::Allow,
         };
         let (tab, request) = match call {
             Call::NewTab(new) => {
-                return open(&mut self.sites, new.url.as_deref().unwrap_or_default())
+                return open(
+                    &mut self.sites.borrow_mut(),
+                    new.url.as_deref().unwrap_or_default(),
+                )
             }
             Call::Navigate { tab, url } => (tab, Request::Load(expand(url))),
             Call::Back { tab } => (tab, Request::History(false)),
@@ -297,8 +507,9 @@ impl App {
                 let request = match &cmd.op {
                     Op::Open {
                         url, canvas: None, ..
-                    } => return open(&mut self.sites, url),
+                    } => return open(&mut self.sites.borrow_mut(), url),
                     Op::Begin(action) if mcp::agent::page_read(action) => Request::Read,
+                    Op::Begin(action) if action == "go" => return Decision::Allow,
                     Op::Begin(_) => Request::Resume,
                     Op::BatchRead => Request::Read,
                     Op::BlockPage(reason) => {
@@ -306,10 +517,13 @@ impl App {
                             return Decision::Allow;
                         };
                         let t = &self.tabs[idx];
-                        if t.agent && cmd.generation == Some(t.work.generation) {
+                        if t.agent_page() && cmd.generation == Some(t.work.generation) {
                             if let Some(site) = Site::parse(&t.url) {
-                                self.sites
-                                    .block(&site, reason, self.cfg.agent_cooldown_secs);
+                                self.sites.borrow_mut().block(
+                                    &site,
+                                    reason,
+                                    self.cfg.agent_cooldown_secs,
+                                );
                             }
                         }
                         Request::Check
@@ -337,14 +551,24 @@ impl App {
             return Decision::Allow;
         };
         let t = &self.tabs[idx];
-        if !t.agent {
+        let navigating = matches!(request, Request::Load(_) | Request::History(_));
+        if !t.agent || (!t.agent_page() && !navigating) {
             return Decision::Allow;
+        }
+        if !navigating {
+            if let Some(stop) = t
+                .work
+                .navigation
+                .as_ref()
+                .and_then(|n| n.refused.borrow().clone())
+            {
+                return Decision::Stop(stop);
+            }
         }
         // An omitted legacy ID must not follow focus to a personal tab while waiting.
         *tab = Some(t.id);
         let restore = t.view.is_none() && !t.creating && !t.loading;
         let destination = match request {
-            Request::Resume if !restore => return Decision::Allow,
             Request::Load(ref url) if !url.is_empty() => Some(url.clone()),
             Request::History(forward) if !restore => {
                 let Some(url) = t.view.as_ref().and_then(|v| v.history_destination(forward)) else {
@@ -357,7 +581,7 @@ impl App {
         let Some(site) = Site::parse(destination.as_deref().unwrap_or(&t.url)) else {
             return Decision::Allow;
         };
-        if let Some(mut status) = self.sites.blocked(&site, now) {
+        if let Some(mut status) = self.sites.borrow().blocked(&site, now) {
             status["tab"] = json!(t.id);
             return Decision::Stop(status);
         }
@@ -365,25 +589,61 @@ impl App {
             return Decision::Stop(json!({"status":"scroll_refused","host":site.host,
                 "message":"Automated scrolling is disabled on this site."}));
         }
-        if matches!(request, Request::Check | Request::Scroll) {
+        if matches!(request, Request::Check | Request::Scroll)
+            || (matches!(request, Request::Resume) && !restore)
+        {
             return Decision::Allow;
         }
         let load = restore || matches!(request, Request::Load(_) | Request::History(_));
-        self.sites.admit(site, load.then_some(t.id), &self.cfg, now)
+        self.sites
+            .borrow_mut()
+            .admit(site, load.then_some(t.id), (&self.cfg).into(), now)
     }
 
-    pub(super) fn check_agent_load(&mut self, idx: usize, success: bool) {
-        let tab = &mut self.tabs[idx];
-        let Some(view) = tab.view.as_ref().filter(|_| success) else {
-            tab.work.flight = None;
+    pub(super) fn popup_allowed(&mut self, opener: usize, url: &str) -> bool {
+        if !self.tabs[opener].agent_page() {
+            return true;
+        }
+        let Some(site) = Site::parse(url) else {
+            return true;
+        };
+        let decision = self.sites.borrow_mut().admit(
+            site,
+            Some(self.next_id),
+            (&self.cfg).into(),
+            Instant::now(),
+        );
+        let Decision::Load(id, flight) = decision else {
+            return false;
+        };
+        self.pending_load = Some((id, flight));
+        true
+    }
+
+    pub(super) fn check_agent_load(&mut self, idx: usize, started: Instant) {
+        let tab = &self.tabs[idx];
+        let Some(nav) = &tab.work.navigation else {
             return;
         };
-        if view.loading() {
+        let Some(flight) = nav.current().filter(|f| f.started == started) else {
+            return;
+        };
+        let Some(view) = tab.view.as_ref() else {
+            return;
+        };
+        if view.loading()
+            || !Site::parse(&tab.url).is_some_and(|site| self.sites.borrow().owns(&site, &flight))
+        {
+            nav.flight.take();
             return;
         }
-        let started = tab.work.flight.as_ref().unwrap().started;
-        if view.http_status() == Some(429) {
-            self.finish_agent_load(idx, started, Some("http_429"));
+        let reason = match view.http_status() {
+            Some(429) => Some("http_429"),
+            Some(403) => Some("http_403"),
+            _ => None,
+        };
+        if reason.is_some() {
+            self.finish_agent_load(idx, started, reason);
             return;
         }
         let id = tab.id;
@@ -401,23 +661,27 @@ impl App {
     }
 
     pub(super) fn finish_agent_load(&mut self, idx: usize, started: Instant, reason: Option<&str>) {
-        let tab = &mut self.tabs[idx];
-        let Some(flight) = tab.work.flight.take_if(|f| f.started == started) else {
+        let tab = &self.tabs[idx];
+        let Some(nav) = &tab.work.navigation else {
             return;
         };
-        if let Some(reason) = reason {
-            self.sites
-                .block(&flight.site, reason, self.cfg.agent_cooldown_secs);
-            if let Some(tx) = flight.legacy.take() {
-                if let Some(mut status) = self.sites.blocked(&flight.site, Instant::now()) {
-                    status["tab"] = json!(tab.id);
-                    let _ = tx.send(Reply::Stop(status));
-                }
-            }
-            // A YouTube request may end at Google's unusual-traffic check.
-            if let Some(final_site) = Site::parse(&tab.url) {
-                self.sites
-                    .block(&final_site, reason, self.cfg.agent_cooldown_secs);
+        let Some(flight) = nav.flight.borrow_mut().take_if(|f| f.started == started) else {
+            return;
+        };
+        let Some(reason) = reason.filter(|_| started.elapsed() < MAX_LOAD) else {
+            return;
+        };
+        let mut sites = self.sites.borrow_mut();
+        let Some(final_site) = Site::parse(&tab.url).filter(|site| sites.owns(site, &flight))
+        else {
+            return;
+        };
+        sites.block(&final_site, reason, self.cfg.agent_cooldown_secs);
+        sites.block(&flight.site, reason, self.cfg.agent_cooldown_secs);
+        if let Some(tx) = flight.legacy.take() {
+            if let Some(mut status) = sites.blocked(&flight.site, Instant::now()) {
+                status["tab"] = json!(tab.id);
+                let _ = tx.send(Reply::Stop(status));
             }
         }
     }
@@ -450,9 +714,22 @@ mod tests {
         assert_eq!(site("https://%79outu.be/path").host, s.host);
         assert!(site("https://www.google.com/search?q=term").sensitive);
         assert!(site("https://www.tiktok.com/").sensitive);
+        for country in [
+            "www.google.de",
+            "google.co.uk",
+            "www.google.com.br",
+            "google.fr",
+        ] {
+            let search = site(&format!("https://{country}/search?q=private"));
+            assert!(search.sensitive);
+            assert_eq!(search.host, "google.com");
+        }
         for safe in [
             "https://nottiktok.com/",
             "https://docs.google.com/",
+            "https://docs.google.de/search",
+            "https://google.co.uk.example/search",
+            "https://www.google.de/maps",
             "https://youtube.com.example/",
         ] {
             assert!(!site(safe).sensitive);
@@ -467,21 +744,22 @@ mod tests {
         let cfg = Config::default();
         let now = Instant::now();
         let url = "https://www.youtube.com/";
-        let Decision::Load(_, flight) = sites.admit(site(url), Some(1), &cfg, now) else {
+        let Decision::Load(_, flight) = sites.admit(site(url), Some(1), (&cfg).into(), now) else {
             panic!()
         };
-        let Decision::Wait(wait) = sites.admit(site("https://youtu.be/"), Some(2), &cfg, now)
+        let Decision::Wait(wait) =
+            sites.admit(site("https://youtu.be/"), Some(2), (&cfg).into(), now)
         else {
             panic!()
         };
         assert_eq!(wait.delay, Duration::from_secs(3));
         assert!(matches!(
-            sites.admit(site("https://other.example"), None, &cfg, now),
+            sites.admit(site("https://other.example"), None, (&cfg).into(), now),
             Decision::Allow
         ));
         let later = now + Duration::from_secs(5);
         assert!(matches!(
-            sites.admit(site(url), Some(2), &cfg, later),
+            sites.admit(site(url), Some(2), (&cfg).into(), later),
             Decision::Wait(_)
         ));
         drop(flight);
@@ -490,9 +768,59 @@ mod tests {
             Err(mpsc::TryRecvError::Disconnected)
         ));
         assert!(matches!(
-            sites.admit(site(url), None, &cfg, later),
+            sites.admit(site(url), None, (&cfg).into(), later),
             Decision::Allow
         ));
+    }
+
+    #[test]
+    fn stalled_renderer_expires_without_a_timer_or_a_late_block() {
+        let cfg = Config::default();
+        let sites = Rc::new(RefCell::new(Sites::default()));
+        let nav = Navigation::new(&sites, &cfg);
+        let url = "https://stalled.example/";
+        let now = Instant::now();
+        let Decision::Load(_, flight) =
+            sites
+                .borrow_mut()
+                .admit(site(url), Some(1), (&cfg).into(), now - MAX_LOAD)
+        else {
+            panic!()
+        };
+        nav.reserve(flight);
+        assert!(matches!(
+            sites
+                .borrow_mut()
+                .admit(site(url), Some(2), (&cfg).into(), now),
+            Decision::Load(..)
+        ));
+        assert!(!nav.loading());
+        assert_eq!(nav.completed(), None);
+    }
+
+    #[test]
+    fn navigation_tokens_do_not_survive_user_input_or_a_replacement_document() {
+        let cfg = Config::default();
+        let sites = Rc::new(RefCell::new(Sites::default()));
+        let nav = Navigation::new(&sites, &cfg);
+        assert!(!nav.cancel_browse(1, "https://first.example/", false));
+        nav.committed();
+        let token = nav.completed().unwrap();
+        assert!(!nav.cancel_browse(1, "https://second.example/", false));
+        assert_ne!(nav.current().unwrap().started, token);
+        nav.takeover();
+        sites
+            .borrow_mut()
+            .block(&site("https://tim.example"), "verification", 900);
+        assert!(!nav.cancel_browse(1, "https://tim.example/", false));
+        nav.committed();
+        assert_eq!(nav.completed(), None);
+        assert!(!nav.loading());
+        assert!(sites
+            .borrow()
+            .0
+            .values()
+            .all(|slot| slot.flight.strong_count() == 0));
     }
 
     #[test]
@@ -501,9 +829,9 @@ mod tests {
         let cfg = Config::default();
         let url = "https://example.org/secret?key=private";
         let now = Instant::now();
-        sites.admit(site(url), None, &cfg, now);
+        sites.admit(site(url), None, (&cfg).into(), now);
         sites.block(&site(url), "verification", 900);
-        let Decision::Stop(result) = sites.admit(site(url), Some(2), &cfg, now) else {
+        let Decision::Stop(result) = sites.admit(site(url), Some(2), (&cfg).into(), now) else {
             panic!()
         };
         assert_eq!(result["url"], "https://example.org");
@@ -514,7 +842,7 @@ mod tests {
         assert!(sites.clear("example.com").is_err());
         sites.clear("example.org").unwrap();
         assert!(matches!(
-            sites.admit(site(url), Some(2), &cfg, now),
+            sites.admit(site(url), Some(2), (&cfg).into(), now),
             Decision::Wait(_)
         ));
     }
