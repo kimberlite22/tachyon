@@ -408,8 +408,16 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
           canvas_feedback.push(events?{...hint,revision,selection,events,untrusted:true}:hint);
           unread.delete(tab);
         }
-        if (browser_restart || tool_changes || canvas_feedback) {
-          reportChanges(result.content,{browser_restart,tool_changes,canvas_feedback});
+        // An older Tachyon ignores proofs. Say so on the first result from
+        // each browser, not only in tabs and connection_status.
+        let isolation;
+        if (!local && !sessionError && !result.isError && last?.verified === undefined &&
+            sameEndpoint(last?.endpoint,endpoint) && warnedGeneration !== link.generation) {
+          isolation = 'unavailable, update Tachyon';
+          warnedGeneration = link.generation;
+        }
+        if (browser_restart || tool_changes || canvas_feedback || isolation) {
+          reportChanges(result.content,{browser_restart,tool_changes,canvas_feedback,isolation});
         }
         if (tool_changes) notice = undefined;
       }

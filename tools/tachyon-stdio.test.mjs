@@ -100,6 +100,10 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   assert.equal(second.connection.generation,2);
   assert.equal(second.connection.isolation,'unavailable, update Tachyon');
   assert.equal((await call('tabs')).connection.isolation,undefined);
+  // Agents that never call tabs still learn once per browser that isolation is off.
+  endpoint = {...endpoint,token:'test-token2b'};
+  assert.equal((await call('cleanup')).isolation,'unavailable, update Tachyon');
+  assert.equal((await call('cleanup')).isolation,undefined);
   checksProof = true;
   endpoint = {...endpoint,token:'test-token3'};
   await handle({id:4,method:'tools/call',params:{name:'tabs',arguments:{}}});
@@ -116,7 +120,7 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   assert.equal(recovered.state,'connected');
   assert.equal(recovered.isolation,undefined);
   assert.equal((await call('tabs')).connection.isolation,undefined);
-  assert.deepEqual(actions,['tabs','tabs','tabs','tabs','tabs']);
+  assert.deepEqual(actions,['tabs','tabs','tabs','cleanup','cleanup','tabs','tabs']);
 });
 
 test('each live bridge waits through the gap and recognizes a changed port only once', async t => {
