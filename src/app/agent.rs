@@ -102,7 +102,7 @@ impl Activity {
                 "watch" => "Watching",
                 "canvas" => "Updating Canvas",
                 "listen" => "Listening",
-                "capture" => "Taking a screenshot",
+                "capture" | "canvas-capture" => "Taking a screenshot",
                 "fill" | "type_text" | "press" => "Typing",
                 "click" => "Clicking",
                 "wait" => "Waiting",
@@ -448,8 +448,10 @@ impl App {
         let idx = self.mcp_tab_index(Some(tab.ok_or("Provide tab from tabs or open")?))?;
         let geometry = if self.tabs[idx].work.canvas
             && self.tabs[idx].work.mine(&who)
-            && matches!(&op, Op::CanvasRead(_) | Op::Begin(_) | Op::End)
-        {
+            && matches!(
+                &op,
+                Op::CanvasRead(_) | Op::CanvasShot | Op::Begin(_) | Op::End
+            ) {
             let mut geometry = self.canvas_window();
             geometry["active"] = json!(self.active == idx);
             Some(geometry)
@@ -467,7 +469,7 @@ impl App {
         };
         match op {
             Op::Begin(action) => {
-                if action == "canvas" && !(t.work.canvas && t.work.mine(&who)) {
+                if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
                 t.work.begin(who.clone(), action);
@@ -543,6 +545,22 @@ impl App {
                 view.agent_cdp("Target.getTargetInfo", json!({}), move |reply| {
                     let _ = tx.send(reply.map(|r| json!(devtools::page_target(&r))));
                 });
+                return Ok(None);
+            }
+            // Check the owner when the frame is taken, not before an earlier
+            // wait: Tim may have navigated this tab to another page meanwhile.
+            Op::CanvasShot => {
+                if !(t.work.canvas && t.work.mine(&who)) {
+                    return Err("Use a Canvas tab opened by this session".into());
+                }
+                let tx = answer.clone();
+                self.mcp_live_view(idx)?.agent_cdp(
+                    "Page.captureScreenshot",
+                    json!({"format":"png","fromSurface":true,"captureBeyondViewport":false}),
+                    move |v| {
+                        let _ = tx.send(v);
+                    },
+                );
                 return Ok(None);
             }
             Op::Cdp(method, params) => {

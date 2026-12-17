@@ -9,6 +9,7 @@ mod catalog;
 mod chart;
 mod diagnostics;
 mod media;
+mod preview;
 #[cfg(test)]
 mod tests;
 pub use catalog::{known, tools};
@@ -75,6 +76,8 @@ pub enum Op {
     ChartHover(Value),
     CanvasLibrary(Option<String>),
     CanvasRead(String),
+    /// The composited viewport of this session's own Canvas, checked when taken.
+    CanvasShot,
     Cdp(String, Value),
     /// The page's Chromium DevTools target ID, or null without a live page. Never wakes it.
     Target,
@@ -181,20 +184,10 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         "label" => return job.send(Op::Label).map(result),
         "downloads" => return job.downloads(args).map(result),
         "canvas" => {
-            let state = job.canvas(args)?;
-            let mut answer = result(state.clone());
-            if args["crop"] == true {
-                let area = state["selection"]["region"]
-                    .as_object()
-                    .ok_or("Select an area on Canvas first")?;
-                if state["selection"]["revision"] != state["revision"] {
-                    return Err(
-                        "Selection belongs to an earlier revision. Select the area again.".into(),
-                    );
-                }
-                let image = job.capture(&json!({"region":area}))?;
-                answer["content"].as_array_mut().unwrap().push(image);
-            }
+            let mut state = job.canvas(args)?;
+            let images = job.canvas_images(args, &mut state)?;
+            let mut answer = result(state);
+            answer["content"].as_array_mut().unwrap().extend(images);
             return Ok(answer);
         }
         "open" | "check" => {

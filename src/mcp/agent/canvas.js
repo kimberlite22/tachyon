@@ -13,7 +13,7 @@ function mount(url, toolbar, colors, content, token) {
   let frame = document.querySelector('iframe'), health;
   const pause = el('pause'), save = el('save');
   let shown, pending, paused = false, revision = 0, cursor = 0;
-  let port, busy = false, problem = '';
+  let port, busy = false, problem = '', loads = 0;
   const events = [], listeners = new Set();
 
   function source(doc, live) {
@@ -261,6 +261,7 @@ function mount(url, toolbar, colors, content, token) {
         };
         frame.remove();
         frame = candidate;
+        loads++;
         frame.removeAttribute('style');
         frame.removeAttribute('inert');
         health = report;
@@ -310,13 +311,26 @@ function mount(url, toolbar, colors, content, token) {
   // Convert content-relative rectangles to coordinates for click and capture.
   function review() {
     const b = frame.getBoundingClientRect();
-    const controls = health?.controls?.map(({rect,...item})=>{
+    const place = list => list?.map(({rect,...item})=>{
       if (!rect) return {...item,visible:false};
       const [x,y,width,height] = rect;
       return {...item,bounds:{x:b.left+x,y:b.top+y,width,height},
         visible:x+width>0 && y+height>0 && x<b.width && y<b.height};
     });
-    return {...health,controls,ready:!!health?.ready && !problem && !busy};
+    return {...health,controls:place(health?.controls),choices:place(health?.choices),
+      ready:!!health?.ready && !problem && !busy};
+  }
+
+  // Replayed patches are capped. Report what is left so an agent can split
+  // its work, or send fresh html, before a patch is refused.
+  const PATCH_BYTES = 524288, PATCH_TARGETS = 128, patchSizes = new WeakMap();
+  function patchBytes(doc) {
+    if (!patchSizes.has(doc)) patchSizes.set(doc, new TextEncoder().encode(JSON.stringify(doc.patch)).length);
+    return patchSizes.get(doc);
+  }
+  function budget() {
+    const doc = pending?.doc || shown;
+    return doc && {bytes:PATCH_BYTES - patchBytes(doc), targets:PATCH_TARGETS - Object.keys(doc.patch).length};
   }
 
   // Private by default. Persist the replayable document, opted-in controls
@@ -455,11 +469,18 @@ function mount(url, toolbar, colors, content, token) {
       .finally(() => { busy = false; render(); });
   };
   render();
-  window.__tachyonCanvas = async ({title, html, patch: changes, after, wait, marks, saved}) => {
+  window.__tachyonCanvas = async ({title, html, patch: changes, after, wait, marks, saved, choose}) => {
     await restored;
+    let chosen;
     if (saved && !shown) {
       await display(saved.doc,true);
       recover(saved);
+    } else if (choose != null) {
+      // Pause means Tim is looking at this version. Never switch it under him.
+      if (busy || !shown) throw Error('Another canvas update is in progress. Retry this choice.');
+      if (paused) throw Error('Tim paused this Canvas. Choose again after he resumes.');
+      chosen = await query({choose});
+      changed();
     } else if (title || html || changes || marks) {
       if (busy) throw Error('Another canvas update is in progress. Retry this update.');
       const base = pending?.doc || shown;
@@ -468,8 +489,10 @@ function mount(url, toolbar, colors, content, token) {
       const doc = {title: title?.trim() || base.title, html: html || base.html, blank: html ? blank : base.blank,
         marks: marks || (html ? [] : base.marks),
         patch: html ? {} : {...base.patch, ...changes}};
-      if (Object.keys(doc.patch).length > 128 || JSON.stringify(doc.patch).length > 524288) {
-        throw Error('Send fresh html after 128 distinct patch targets or 512 KiB of patches');
+      const targets = Object.keys(doc.patch).length, bytes = patchBytes(doc);
+      if (targets > PATCH_TARGETS || bytes > PATCH_BYTES) {
+        throw Error('Patches would total ' + bytes + ' bytes in ' + targets + ' targets. ' +
+          'Send fresh html after 128 distinct patch targets or 512 KiB of patches');
       }
       if (paused) {
         pending = {doc, replace: Boolean(html || pending?.replace),
@@ -491,9 +514,41 @@ function mount(url, toolbar, colors, content, token) {
     }
     render();
     return {revision, paused, pending: Boolean(pending), cursor,
-      kept,selection:selectedArea(),health:review(),
+      kept,selection:selectedArea(),health:review(),chosen,patch_budget:budget(),
       viewport: [frame.clientWidth, frame.clientHeight],
       missed: Math.max(0, cursor - events.length - after),
       events: events.filter(e => e.id > after), error: problem || firstIssue(health) || saveIssue || undefined};
+  };
+
+  // Measure a capture without scrolling, resizing or recording anything. The
+  // same answer before and after the screenshot shows the frame held this
+  // Canvas, unchanged, while it was taken.
+  window.__tachyonCanvasShot = async spec => {
+    await restored;
+    if (busy || !shown) throw Error('Canvas is updating. Retry the capture.');
+    const b = frame.getBoundingClientRect();
+    const shot = {revision, loads, view:{x:0,y:0,width:innerWidth,height:innerHeight}};
+    if (spec.selection) {
+      const area = selectedArea();
+      if (!area) throw Error('Select an area on Canvas first');
+      if (area.revision !== revision) throw Error('Selection belongs to an earlier revision. Select the area again.');
+      shot.clip = area.region;
+      return shot;
+    }
+    const found = await query({measure:spec});
+    const [x,y,width,height] = found.rect;
+    const clip = shot.clip = {x:b.left+x, y:b.top+y, width, height};
+    shot.found = found;
+    // Marks, a selection or a message drawn over the target are in the image too.
+    const over = n => {
+      const r = n.getBoundingClientRect();
+      return r.width && r.height && r.left < clip.x + width && r.right > clip.x &&
+        r.top < clip.y + height && r.bottom > clip.y;
+    };
+    const layers = [['marks',[...el('agent').children,...mine.children]],['selection',[...focus.children]],
+      ['message',[el('error')].filter(n => !n.hidden)],['hint',[hint].filter(n => !n.hidden)]]
+      .filter(([,nodes]) => nodes.some(over)).map(([name]) => name);
+    if (layers.length) shot.drawn_over = layers;
+    return shot;
   };
 }

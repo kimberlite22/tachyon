@@ -48,6 +48,26 @@ fn validate(args: &Value) -> Result<(), String> {
     if args["crop"] == true && (creating || !read_only(args)) {
         return Err("Use crop on a Canvas read".into());
     }
+    if let Some(preview) = args.get("preview") {
+        if creating || !read_only(args) {
+            return Err("Use preview on a Canvas read".into());
+        }
+        check_preview(preview)?;
+    }
+    if let Some(choice) = args.get("choose") {
+        let others = ["title", "html", "patch", "marks"];
+        if creating
+            || others.iter().any(|k| args.get(k).is_some())
+            || choice
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 200)
+        {
+            return Err(
+                "Use choose alone on an open Canvas with a label or ID of 1 to 200 characters"
+                    .into(),
+            );
+        }
+    }
     if creating && !restoring && (title.is_none() || patch.is_some()) {
         return Err("Supply title to open a canvas, or tab to patch one".into());
     }
@@ -92,9 +112,41 @@ fn validate(args: &Value) -> Result<(), String> {
 }
 
 fn read_only(args: &Value) -> bool {
-    ["title", "html", "patch", "marks"]
+    ["title", "html", "patch", "marks", "choose"]
         .iter()
         .all(|k| args.get(k).is_none())
+}
+
+fn check_preview(spec: &Value) -> Result<(), String> {
+    let fields = spec.as_object().ok_or("Use a preview object")?;
+    let number =
+        |v: &Value, min: f64, max: f64| v.as_f64().is_some_and(|n| (min..=max).contains(&n));
+    let valid = fields.iter().all(|(key, v)| match key.as_str() {
+        "width" => v.as_u64().is_some_and(|n| (48..=1600).contains(&n)),
+        "target" => v
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 128),
+        "pixel_ratio" => number(v, 1.0, 3.0),
+        "phone" => v.is_boolean(),
+        "safe_area" => v
+            .as_array()
+            .is_some_and(|m| m.len() == 4 && m.iter().all(|n| number(n, 0.0, 2000.0))),
+        "badge" => v.as_object().is_some_and(|b| {
+            b.iter().all(|(k, n)| match k.as_str() {
+                "width" | "height" => number(n, 1.0, 2000.0),
+                "right" | "bottom" => number(n, 0.0, 2000.0),
+                _ => false,
+            }) && b.contains_key("width")
+                && b.contains_key("height")
+        }),
+        _ => false,
+    });
+    let pixels =
+        spec["width"].as_f64().unwrap_or_default() * spec["pixel_ratio"].as_f64().unwrap_or(1.0);
+    if !valid || spec.get("width").is_none() || pixels > 2048.0 {
+        return Err("Use a preview width of 48 to 1600 CSS pixels, at most 2048 image pixels wide, with an optional target, pixel_ratio 1 to 3, badge {width,height,right,bottom}, safe_area [top,right,bottom,left] and phone".into());
+    }
+    Ok(())
 }
 
 // Rendering can be healthy in a background tab or a minimized window.
@@ -187,7 +239,8 @@ impl Job<'_> {
         // tab must fail even if the UI has not yet received its address change.
         let request = json!({
             "saved":saved, "title":args["title"], "html":args["html"], "patch":args["patch"],
-            "after":args["after"], "wait":args["wait_ms"], "marks":args["marks"]
+            "after":args["after"], "wait":args["wait_ms"], "marks":args["marks"],
+            "choose":args["choose"]
         });
         let expression = format!(
             "location.href === {} && window.__tachyonCanvas?.(JSON.parse({}))",
@@ -251,6 +304,20 @@ mod tests {
             json!({"title":"Sketch","marks":[{"points":[[12,13]],"label":3}]}),
             json!({"tab":1, "activate":true}),
             json!({"tab":1, "html":"hello", "wait_ms":10}),
+            json!({"tab":1, "preview":{"width":20}}),
+            json!({"tab":1, "preview":{"width":1000,"pixel_ratio":3}}),
+            json!({"tab":1, "preview":{"width":168,"badge":{"width":30}}}),
+            json!({"tab":1, "preview":{"width":168,"safe_area":[1,2,3]}}),
+            json!({"tab":1, "preview":{"width":168,"zoom":2}}),
+            json!({"tab":1, "preview":{"target":"cover"}}),
+            json!({"tab":1, "preview":true}),
+            json!({"title":"Sketch", "preview":{"width":168}}),
+            json!({"tab":1, "patch":{"a":"b"}, "preview":{"width":168}}),
+            json!({"tab":1, "choose":" "}),
+            json!({"tab":1, "choose":"A", "patch":{"a":"b"}}),
+            json!({"title":"Sketch", "choose":"A"}),
+            json!({"tab":1, "choose":"A", "wait_ms":100}),
+            json!({"tab":1, "choose":"A", "crop":true}),
         ] {
             assert!(call(
                 "canvas",
@@ -261,6 +328,44 @@ mod tests {
             .is_err());
         }
         assert!(!catalog::batchable("canvas"));
+        for good in [
+            json!({"tab":1,"preview":{"width":168,"target":"cover","pixel_ratio":2.5,
+                "badge":{"width":34,"height":18,"right":4},"safe_area":[0,0,8,8],"phone":false}}),
+            json!({"tab":1,"after":3,"wait_ms":500,"crop":true,"preview":{"width":390}}),
+            json!({"tab":1,"choose":"Branch 3","after":2}),
+        ] {
+            assert!(catalog::validate("canvas", &good).is_ok() && validate(&good).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_choice_is_an_update_checked_when_it_is_made() {
+        let dispatch: Dispatcher = Arc::new(|request| {
+            let Call::Agent(Command { op, generation, .. }) = request else {
+                panic!()
+            };
+            match op {
+                Op::Begin(action) => {
+                    assert_eq!(action, "canvas");
+                    Ok(json!({"loaded":true,"generation":4}))
+                }
+                Op::End => Ok(json!({})),
+                Op::Cdp(_, args) => {
+                    assert_eq!(generation, Some(4));
+                    let expression = args["expression"].as_str().unwrap();
+                    assert!(
+                        expression.contains("Branch 3") && expression.starts_with("location.href")
+                    );
+                    Ok(
+                        json!({"result":{"value":{"revision":2,"chosen":{"label":"Branch 3","selected":true}}}}),
+                    )
+                }
+                _ => panic!("a choice must not use the unchecked read"),
+            }
+        });
+        let args = json!({"session":"one","tab":7,"choose":"Branch 3"});
+        let reply = call("canvas", &args, &Value::Null, &dispatch).unwrap();
+        assert!(reply.to_string().contains("selected"));
     }
 
     #[test]

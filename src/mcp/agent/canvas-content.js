@@ -49,6 +49,41 @@ function content(replay, live, saved, editors) {
     }
     if (n.classList.contains('selected') || n.classList.contains('active')) return true;
   }
+  // Choices are listed by their linked label, with or without data-send, so an
+  // agent can read and pick one without a screenshot or coordinates.
+  const words = (s,n=120) => short(String(s ?? '').replace(/\s+/g,' '),n);
+  const pickable = 'input[type=radio],input[type=checkbox],[role=radio],[role=checkbox],[role=switch],[role=tab]';
+  const choiceList = all => all(pickable).filter(n => !n.closest('[data-compare]'));
+  const labelOf = n => n.labels?.[0] || n.closest('label');
+  const choiceId = n => short(n.dataset.canvasId || labelOf(n)?.dataset.canvasId || n.id,128);
+  function choiceLabel(n) {
+    const named = n.getAttribute('aria-labelledby')?.split(/\s+/)
+      .map(key => n.getRootNode().getElementById?.(key)?.textContent).join(' ');
+    return words(n.getAttribute('aria-label') || named || labelOf(n)?.textContent ||
+      (n.localName === 'input' ? '' : n.textContent) || n.title || (n.value !== 'on' && n.value));
+  }
+  const disabled = n => n.disabled || n.getAttribute('aria-disabled') === 'true';
+  const shownRect = n => {
+    const b = n.getBoundingClientRect();
+    return n.checkVisibility({opacityProperty:true,visibilityProperty:true}) && b.width && b.height ?
+      [b.x,b.y,b.width,b.height].map(Math.round) : null;
+  };
+  function choose(name) {
+    if (held) throw Error('Tim is holding a comparison. Choose again after he lets go.');
+    const options = choiceList(scopes().all);
+    const byId = options.filter(n => choiceId(n) === name);
+    const wanted = words(name).toLowerCase();
+    const found = byId.length ? byId : options.filter(n => choiceLabel(n).toLowerCase() === wanted);
+    if (found.length !== 1) {
+      throw Error(found.length ? found.length + ' choices match ' + words(name,80) + '. Use its data-canvas-id.' :
+        'No radio, checkbox or tab is labeled ' + words(name,80));
+    }
+    const n = found[0];
+    if (disabled(n)) throw Error('Choice ' + words(name,80) + ' is disabled');
+    // An untrusted click runs the page's own handlers and never counts as Tim's feedback.
+    if (!selected(n)) n.click();
+    return {id:choiceId(n) || undefined,label:choiceLabel(n),selected:!!selected(n)};
+  }
   function report(e) {
     const msg = short(e.message || e.reason?.message || e.reason || 'Script error',240);
     const error = e.lineno ? msg + ' (line ' + e.lineno + ')' : msg;
@@ -81,12 +116,125 @@ function content(replay, live, saved, editors) {
       }
     }
     const layouts = readEditors(all);
+    const options = choiceList(all);
+    const choices = options.slice(0,64).map(n => ({id:choiceId(n) || undefined,label:choiceLabel(n),
+      group:n.name || undefined,type:n.getAttribute('role') || n.type,selected:!!selected(n),
+      disabled:disabled(n) || undefined,rect:shownRect(n) || (labelOf(n) && shownRect(labelOf(n)))}));
     return {ready:!pending && !broken.length && !errors.length,errors,
       layout:{width:root.scrollWidth,height:root.scrollHeight,elements,
         surfaces:surfaces.length,renderedSurfaces:surfaces.filter(visible).length},
       images:{total:images.length,rendered,pending,failed:broken.length,
         failures:broken.slice(0,6).map(i=>label(i)||'Image '+(images.indexOf(i)+1))},
-      controls,controlCount:buttons.length,state,editors:layouts.length ? layouts : undefined};
+      controls,controlCount:buttons.length,choices:choices.length ? choices : undefined,
+      choiceCount:options.length > 64 ? options.length : undefined,
+      state,editors:layouts.length ? layouts : undefined};
+  }
+  // Measure one element, or the visible board, for a preview at `width` CSS
+  // pixels. Never scroll. Name the letters and layers under each overlay.
+  function measure({target, width, badge, safe}) {
+    const root = document.documentElement;
+    let el = root, r = {x:0,y:0,width:root.clientWidth,height:root.clientHeight};
+    if (target) {
+      const {all} = scopes();
+      let found = all('[data-canvas-id]').filter(n => n.dataset.canvasId === target);
+      if (!found.length) found = all('[id]').filter(n => n.id === target);
+      if (found.length !== 1) {
+        throw Error((found.length ? 'Several elements use ' : 'Missing canvas element ') + words(target,80));
+      }
+      el = found[0];
+      if (!el.checkVisibility({opacityProperty:true,visibilityProperty:true})) throw Error('Preview target is hidden');
+      r = el.getBoundingClientRect();
+    }
+    if (!(r.width >= 1 && r.height >= 1)) throw Error('Preview target has no size');
+    const outside = c => r.x < c.x - .5 || r.y < c.y - .5 || r.x + r.width > c.x + c.width + .5 ||
+      r.y + r.height > c.y + c.height + .5;
+    let clipped = outside({x:0,y:0,width:root.clientWidth,height:root.clientHeight});
+    for (let p = el.parentElement || el.getRootNode().host; p && p !== root && !clipped;
+         p = p.parentElement || p.getRootNode().host) {
+      const s = getComputedStyle(p);
+      if (s.overflowX !== 'visible' || s.overflowY !== 'visible') clipped = outside(p.getBoundingClientRect());
+    }
+    if (clipped) throw Error('Preview target is partly out of view. Preview it while it is fully on screen.');
+    const report = {rect:[r.x,r.y,r.width,r.height],scroll:[scrollX,scrollY],page:[root.scrollWidth,root.scrollHeight]};
+    const scale = r.width / width, areas = [];
+    if (badge) {
+      const {right = 4, bottom = 4} = badge;
+      areas.push(['badge',[r.x + r.width - (right + badge.width) * scale, r.y + r.height - (bottom + badge.height) * scale,
+        badge.width * scale, badge.height * scale],true]);
+    }
+    if (safe) {
+      const [top, right, bottom, left] = safe;
+      areas.push(['safe_area',[r.x + left * scale, r.y + top * scale, r.width - (left + right) * scale,
+        r.height - (top + bottom) * scale],false]);
+    }
+    if (areas.length) report.covered = covered(el, areas);
+    return report;
+  }
+  // Under a badge means touching it. Outside a safe area means not fully inside.
+  function share(box, [x,y,w,h], under) {
+    const ix = Math.max(0, Math.min(box.x + box.width, x + w) - Math.max(box.x, x));
+    const iy = Math.max(0, Math.min(box.y + box.height, y + h) - Math.max(box.y, y));
+    const inside = ix * iy / (box.width * box.height || 1);
+    return under ? inside : 1 - inside;
+  }
+  function covered(el, areas) {
+    const out = Object.fromEntries(areas.map(([name]) => [name, []]));
+    const owner = n => short(n.closest('[data-canvas-id]')?.dataset.canvasId || n.closest('[id]')?.id,128) || undefined;
+    const range = document.createRange();
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let budget = 4000;
+    for (let node; budget > 0 && (node = walker.nextNode());) {
+      const parent = node.parentElement;
+      if (!node.data.trim() || !parent || parent.closest('script,style,title,desc,defs,symbol') ||
+          !parent.checkVisibility({opacityProperty:true,visibilityProperty:true})) continue;
+      const boxes = letters(node, parent, range);
+      budget -= boxes.length;
+      for (const [name, rect, under] of areas) {
+        const chars = boxes.filter(([,box]) => share(box, rect, under) > .001).map(([c]) => c).join('');
+        if (chars && out[name].length < 24) out[name].push({id:owner(parent),text:words(node.data,80),chars:chars.slice(0,80)});
+      }
+    }
+    for (const n of [...el.querySelectorAll('[data-canvas-id]')].slice(0,64)) {
+      const box = n.getBoundingClientRect();
+      if (!box.width || !box.height) continue;
+      for (const [name, rect, under] of areas) {
+        const part = share(box, rect, under);
+        if (part > .001 && out[name].length < 48) out[name].push({id:short(n.dataset.canvasId,128),area:Math.round(part * 1000) / 1000});
+      }
+    }
+    return out;
+  }
+  // SVG text can be rotated, stretched or fitted with textLength. Use each
+  // glyph's own extent there, and a one-character range in HTML.
+  function letters(node, parent, range) {
+    const boxes = [];
+    if (parent instanceof SVGTextContentElement && parent.childNodes.length === 1) {
+      const text = node.data.replace(/\s+/g,' ').trim(), m = parent.getScreenCTM();
+      if (m && parent.getNumberOfChars() === text.length) {
+        try {
+          for (let i = 0; i < text.length; i++) {
+            const e = parent.getExtentOfChar(i);
+            const p = [[e.x,e.y],[e.x + e.width,e.y],[e.x,e.y + e.height],[e.x + e.width,e.y + e.height]]
+              .map(([x,y]) => new DOMPoint(x,y).matrixTransform(m));
+            const xs = p.map(q => q.x), ys = p.map(q => q.y);
+            const x = Math.min(...xs), y = Math.min(...ys);
+            if (text[i] !== ' ') boxes.push([text[i],{x,y,width:Math.max(...xs) - x,height:Math.max(...ys) - y}]);
+          }
+          return boxes;
+        } catch { boxes.length = 0; }
+      }
+    }
+    let i = 0;
+    for (const c of node.data) {
+      if (c.trim()) {
+        range.setStart(node, i);
+        range.setEnd(node, i + c.length);
+        const box = range.getBoundingClientRect();
+        if (box.width || box.height) boxes.push([c, box]);
+      }
+      i += c.length;
+    }
+    return boxes;
   }
   // Persist only explicitly exported layouts. Keep JSON as text to avoid
   // rounding numeric IDs, changing property names or truncating a document.
@@ -229,14 +377,14 @@ function content(replay, live, saved, editors) {
     addEventListener('canvaschange',()=>post({dirty:true}));
     addEventListener('click',send,true);
     addEventListener('change',send,true);
-    channel.port1.onmessage = async ({data:{id,patch,at}}) => {
+    channel.port1.onmessage = async ({data:{id,patch,at,choose:pick,measure:spec}}) => {
       try {
         if (patch) {
           release();
           apply(patch);
           await painted();
         }
-        post({id,result:at ? hit(at) : inspect()});
+        post({id,result:pick != null ? choose(pick) : spec ? measure(spec) : at ? hit(at) : inspect()});
       } catch (e) { post({id,error:short(e.message,240)}); }
     };
   }
