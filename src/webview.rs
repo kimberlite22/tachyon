@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crate::crx;
 use crate::devtools;
 use crate::logging::{debug, log};
 use crate::shortcuts::{self, Modifiers, Shortcut};
-use crate::tabs::TabId;
+use crate::tabs::{Resume, ResumeCause, TabId};
 use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use std::rc::Weak;
 
@@ -123,6 +123,7 @@ pub enum EngineEvent {
     RendererGone,
     Shortcut(Shortcut),
     SuspendFinished(bool),
+    Resumed(Resume),
     /// PNG bytes of the page's favicon; empty when the page has none.
     Favicon(Vec<u8>),
     /// The page entered or left HTML5 full screen.
@@ -1438,6 +1439,75 @@ wrap_find_handler! {
     }
 }
 
+// Endpoint snapshots alone miss a frame that joined and left between them.
+// Only track the renderers in a live CPU request. Overlapping requests have
+// independent intervals. No frame IDs, URLs or history are kept at rest.
+type WatchedClients = Arc<HashMap<u32, AtomicBool>>;
+static WATCHES: Mutex<Vec<WatchedClients>> = Mutex::new(Vec::new());
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
+pub struct FrameWatch(WatchedClients);
+
+impl FrameWatch {
+    pub fn start(clients: impl Iterator<Item = u32>) -> Self {
+        let clients = Arc::new(clients.map(|id| (id, AtomicBool::new(false))).collect());
+        let mut watches = WATCHES.lock().unwrap();
+        watches.push(Arc::clone(&clients));
+        WATCHING.store(true, Ordering::Release);
+        Self(clients)
+    }
+
+    pub fn unchanged(&self, client: u32) -> bool {
+        self.0
+            .get(&client)
+            .is_some_and(|changed| !changed.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for FrameWatch {
+    fn drop(&mut self) {
+        let mut watches = WATCHES.lock().unwrap();
+        watches.retain(|w| !Arc::ptr_eq(w, &self.0));
+        WATCHING.store(!watches.is_empty(), Ordering::Release);
+    }
+}
+
+fn frame_changed(frame: Option<&mut Frame>) {
+    if !WATCHING.load(Ordering::Acquire) {
+        return;
+    }
+    let client = frame.and_then(|f| frame_client(&CefString::from(&f.identifier()).to_string()));
+    for watch in WATCHES.lock().unwrap().iter() {
+        if let Some(id) = client {
+            if let Some(changed) = watch.get(&id) {
+                changed.store(true, Ordering::Release);
+            }
+        } else {
+            for changed in watch.values() {
+                changed.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+wrap_frame_handler! {
+    struct TachyonFrameHandler;
+    impl FrameHandler {
+        fn on_frame_created(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
+            frame_changed(frame);
+        }
+        fn on_frame_attached(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _reattached: i32) {
+            frame_changed(frame);
+        }
+        fn on_frame_detached(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
+            frame_changed(frame);
+        }
+        fn on_frame_destroyed(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
+            frame_changed(frame);
+        }
+    }
+}
+
 /// One field per CEF handler, and the macro's constructor takes them all: past clippy's limit of
 /// seven arguments, which the macro gives no place to allow except around it.
 #[allow(clippy::too_many_arguments)]
@@ -1457,6 +1527,9 @@ mod client {
         }
 
         impl Client {
+            fn frame_handler(&self) -> Option<FrameHandler> {
+                Some(TachyonFrameHandler::new())
+            }
             fn life_span_handler(&self) -> Option<LifeSpanHandler> {
                 Some(self.life_span.clone())
             }
@@ -1486,6 +1559,19 @@ use client::TachyonClient;
 
 // ---------------------------------------------------------------------------------------------
 // WebView handle (one per live tab or docked DevTools pane)
+
+// CEF libcef/common/frame_util.cc MakeFrameIdentifier: hex child ID,
+// a dash and the 128-bit local frame token. Fail closed if that format changes.
+fn frame_client(id: &str) -> Option<u32> {
+    let (client, token) = id.split_once('-')?;
+    if token.len() != 32
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || !client.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    u32::from_str_radix(client, 16).ok().filter(|&id| id > 0)
+}
 
 pub struct WebView {
     browser: Browser,
@@ -1799,16 +1885,22 @@ impl WebView {
         );
     }
 
-    pub fn resume(&self) {
+    pub fn resume(&self, tab: TabId, cause: Option<ResumeCause>) {
         if let Some(host) = self.browser.host() {
             send_cdp(
                 &host,
                 &self.cdp,
                 "Page.setWebLifecycleState",
                 serde_json::json!({ "state": "active" }),
-                Some(Box::new(|result| {
+                Some(Box::new(move |result| {
                     if let Err(e) = result {
                         log!("CEF could not resume a page: {e}");
+                    } else if let Some(cause) = cause {
+                        let unix_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        post_engine(tab, EngineEvent::Resumed(Resume { unix_ms, cause }));
                     }
                 })),
             );
@@ -2054,6 +2146,39 @@ impl WebView {
         }
     }
 
+    /// Browser-side CEF metadata only. An out-of-process iframe can share
+    /// another tab's main renderer even when these two main frames don't.
+    pub fn renderer_clients(&self) -> (Option<u32>, Vec<u32>) {
+        let main = self
+            .browser
+            .main_frame()
+            .filter(|f| f.is_valid() != 0)
+            .and_then(|f| frame_client(&CefString::from(&f.identifier()).to_string()));
+        let mut clients: Vec<_> = main.into_iter().collect();
+        if self.browser.frame_count() > 1 {
+            let mut list = CefStringList::new();
+            self.browser.frame_identifiers(Some(&mut list));
+            let raw: *mut sys::_cef_string_list_t = (&mut list).into();
+            // cef-rs 158's list iterator doesn't clear the copied UTF-16 values.
+            // The list lives through this loop and owns the source strings.
+            if !raw.is_null() {
+                unsafe {
+                    for i in 0..sys::cef_string_list_size(raw) {
+                        let mut id = std::mem::zeroed();
+                        if sys::cef_string_list_value(raw, i, &mut id) != 0 {
+                            let text = CefString::from(std::ptr::from_ref(&id)).to_string();
+                            sys::cef_string_utf16_clear(&mut id);
+                            clients.extend(frame_client(&text));
+                        }
+                    }
+                }
+            }
+            clients.sort_unstable();
+            clients.dedup();
+        }
+        (main, clients)
+    }
+
     pub fn task_memory(&self, env: &CefEnvironment) -> Option<u64> {
         let manager = env.tasks.as_ref()?;
         let id = manager.task_id_for_browser_id(self.browser.identifier());
@@ -2189,6 +2314,16 @@ fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cef_frame_client_is_hex_and_is_not_an_os_pid() {
+        let token = "0123456789ABCDEF0123456789ABCDEF";
+        assert_eq!(frame_client(&format!("1A-{token}")), Some(26));
+        assert_eq!(frame_client(&format!("10-{token}")), Some(16));
+        assert_eq!(frame_client(&format!("0-{token}")), None);
+        assert_eq!(frame_client("12-XYZ"), None);
+        assert_eq!(frame_client(""), None);
+    }
 
     #[test]
     fn a_burst_posts_once_and_keeps_the_earliest_deadline() {

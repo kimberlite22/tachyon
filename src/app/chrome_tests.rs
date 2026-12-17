@@ -1316,6 +1316,84 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
 }
 
 #[test]
+#[cfg(windows)]
+fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        Paths {
+            root: dir.path().into(),
+        },
+        None,
+        Ok(Config::default()),
+        Horizon::default(),
+        restart::Handoff::default(),
+    );
+    let sleeper = |app: &mut App| {
+        let i = app.insert_agent_tab("https://example.test/".into(), "test", None);
+        let tab = &mut app.tabs[i];
+        tab.work.owner = Some(mcp::agent::Identity::new("test", "Agent", ""));
+        tab.suspended = true;
+        tab.muted = true;
+        (i, tab.id)
+    };
+    let taken = |app: &App, i: usize| {
+        assert!(app.tabs[i].work.important);
+        assert!(!app.tabs[i].suspended);
+    };
+    let (i, id) = sleeper(&mut app);
+    app.handle_ui(UiEvent::SwitchToTab(id));
+    assert_eq!(app.active, i);
+    taken(&app, i);
+    let (i, id) = sleeper(&mut app);
+    app.tab_menu_picked(id, TabAction::Mute);
+    assert!(!app.tabs[i].muted);
+    taken(&app, i);
+    let (i, id) = sleeper(&mut app);
+    app.tab_menu_picked(id, TabAction::Reload);
+    taken(&app, i);
+    let (i, _) = sleeper(&mut app);
+    app.handle_ui(UiEvent::SelectTab(i));
+    taken(&app, i);
+    let (i, _) = sleeper(&mut app);
+    app.run_shortcut(Shortcut::NextTab);
+    taken(&app, i);
+    let (i, _) = sleeper(&mut app);
+    app.activate_for(i, ResumeCause::Agent);
+    assert!(!app.tabs[i].work.important);
+    let (_, id) = sleeper(&mut app);
+    app.run_shortcut(Shortcut::CloseTab);
+    assert_eq!(app.tabs[app.active].id, id);
+    taken(&app, app.active);
+    // Alt+Enter and View Source open Tim's own tab and leave the agent's tab untouched.
+    let enter = |text: &str, ctrl, alt| UiEvent::NavigateWith {
+        text: text.into(),
+        ctrl,
+        shift: false,
+        alt,
+    };
+    let beside = |app: &mut App, open: &dyn Fn(&mut App)| {
+        let (i, id) = sleeper(app);
+        app.activate_for(i, ResumeCause::Agent);
+        open(app);
+        assert_ne!(app.tabs[app.active].id, id);
+        assert!(app.tabs[app.active].work.important);
+        let i = app.index_of(id).unwrap();
+        assert!(!app.tabs[i].work.important);
+        i
+    };
+    beside(&mut app, &|app| app.run_shortcut(Shortcut::ViewSource));
+    let i = beside(&mut app, &|app| {
+        app.handle_ui(enter("https://example.test/next", false, true))
+    });
+    // Ctrl+Enter stays in the tab.
+    app.activate_for(i, ResumeCause::Agent);
+    app.handle_ui(enter("example", true, false));
+    taken(&app, i);
+}
+
+#[test]
 fn address_completes_only_the_selected_suffix() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();

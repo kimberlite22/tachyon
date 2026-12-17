@@ -52,13 +52,7 @@ fn catalog_matches_dispatch_and_validates_every_step_before_input() {
             assert!(tool["inputSchema"]["properties"][key.as_str().unwrap()].is_object());
         }
     }
-    let dispatch: Dispatcher = Arc::new(|c| match c {
-        Call::Agent(Command {
-            op: Op::Begin(_) | Op::End,
-            ..
-        }) => Ok(json!({"generation":0})),
-        _ => panic!("invalid batch touched the page"),
-    });
+    let dispatch: Dispatcher = Arc::new(|_| panic!("invalid batch touched the page"));
     let args = json!({"session":"a","tab":9,"actions":[{"action":"click","selector":"button"},{"action":"go"}]});
     let r = call("perform", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(r["isError"], true);
@@ -470,8 +464,60 @@ fn batch_uses_one_tab_stops_on_failure_and_reports_human_activity() {
     let seen = seen.lock().unwrap();
     assert!(matches!(
         seen.as_slice(),
-        [Op::Begin(_), Op::Mute(true), Op::Cdp(..), Op::End]
+        [Op::BeginBatch(first), Op::Mute(true), Op::Cdp(..), Op::End] if first == "mute"
     ));
+}
+
+#[test]
+fn a_batch_whose_later_step_would_be_refused_sends_nothing() {
+    let sent = Arc::new(Mutex::new(0));
+    let count = sent.clone();
+    let dispatch: Dispatcher = Arc::new(move |_| {
+        *count.lock().unwrap() += 1;
+        Ok(json!({"generation":0}))
+    });
+    for step in [
+        json!({"action":"press","key":"Invalid+Enter"}),
+        json!({"action":"press","key":"F13"}),
+        json!({"action":"press","key":"Ctrl+"}),
+        json!({"action":"click"}),
+        json!({"action":"hover","x":5}),
+        json!({"action":"fill","text":"a"}),
+        json!({"action":"select","value":"a"}),
+        json!({"action":"capture","region":{"x":0,"width":10,"height":10}}),
+        json!({"action":"capture","region":{"x":0,"y":0,"width":0,"height":10}}),
+        json!({"action":"capture","region":{"x":0,"y":0,"width":5000,"height":5000}}),
+        json!({"action":"media","seek":3,"rate":32}),
+    ] {
+        let args = json!({"session":"a","tab":3,
+            "actions":[{"action":"mute","muted":false}, step]});
+        let r = call("perform", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(r["isError"], true);
+        assert!(r.to_string().contains("Step 2"), "{r}");
+    }
+    let alone = json!({"session":"a","tab":3,"key":"Invalid+Enter"});
+    assert!(call("press", &alone, &Value::Null, &dispatch).is_err());
+    assert_eq!(*sent.lock().unwrap(), 0);
+    for (name, args) in [
+        ("press", json!({"key":"Ctrl+A"})),
+        ("press", json!({"key":"Shift+Space"})),
+        ("click", json!({"x":5,"y":6})),
+        ("hover", json!({"element":"e1"})),
+        ("fill", json!({"selector":"#q","text":""})),
+        ("select", json!({"element":"e2","value":"de"})),
+        (
+            "capture",
+            json!({"region":{"x":-5,"y":0,"width":4000,"height":4000}}),
+        ),
+        ("media", json!({"rate":0})),
+        ("media", json!({"rate":0.0625})),
+    ] {
+        assert!(catalog::validate_step(name, &args).is_ok(), "{name} {args}");
+    }
+    let key =
+        |chord: &'static str| parse_chord(chord).map(|c| (c.key, c.modifiers, c.code, c.text));
+    assert_eq!(key("Ctrl+Shift+a"), Ok(("a", 10, 65, "a")));
+    assert_eq!(key("Space"), Ok((" ", 0, 32, " ")));
 }
 
 #[test]
@@ -515,6 +561,60 @@ fn content_conditions_work_during_load_and_reject_invalid_batches() {
         &json!({"url":"about:blank","wait":false,"ready":ready})
     )
     .is_err());
+}
+
+#[test]
+fn tabs_cpu_sampling_is_explicit_and_bounded() {
+    for bad in [
+        json!(-1),
+        json!(0),
+        json!(1),
+        json!(11),
+        json!(2.5),
+        json!("5"),
+    ] {
+        assert!(catalog::validate("tabs", &json!({"cpu_seconds":bad})).is_err());
+    }
+    for seconds in [2, 10] {
+        assert!(catalog::validate("tabs", &json!({"cpu_seconds":seconds})).is_ok());
+    }
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(Command {
+            op: Op::Tabs { details, .. },
+            ..
+        }) = c
+        else {
+            panic!("must not touch discarded tabs")
+        };
+        assert!(details);
+        Ok(json!({"tabs":[
+            {"tab":12, "loaded":false, "renderer_client":null, "last_resume":null},
+            {"tab":13, "owner":"Tim", "loaded":true, "private":true},
+            {"tab":14, "owner":"Tim", "loaded":false}
+        ]}))
+    });
+    let r = call(
+        "tabs",
+        &json!({"details":true}),
+        &json!({"tachyon/session":"one"}),
+        &dispatch,
+    )
+    .unwrap();
+    let result: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    let row = &result["tabs"][0];
+    assert!(row.get("renderer_client").is_none());
+    assert_eq!(row.get("renderer_pid"), Some(&Value::Null));
+    assert_eq!(row["renderer_note"], "No loaded page");
+    assert!(row.get("renderer_cpu_percent").is_none());
+    assert!(result.get("cpu_sample_ms").is_none());
+    assert_eq!(
+        result["tabs"][1],
+        json!({"tab":13, "owner":"Tim", "loaded":true, "private":true})
+    );
+    assert_eq!(
+        result["tabs"][2],
+        json!({"tab":14, "owner":"Tim", "loaded":false})
+    );
 }
 
 #[test]

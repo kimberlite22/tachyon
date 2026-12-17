@@ -31,7 +31,9 @@ use crate::storage::{
     self, Bookmarks, FolderEntry, History, Session, SessionTab, SessionWindow, SuggestionKind,
     WindowState, ZoomLevels, OTHER_FOLDER,
 };
-use crate::tabs::{self, Action, AgentState, MemoryState, Policy, Residency, TabId, TabSnapshot};
+use crate::tabs::{
+    self, Action, AgentState, MemoryState, Policy, Residency, ResumeCause, TabId, TabSnapshot,
+};
 use crate::theme::{self, ThemeConfig};
 use crate::url_input;
 use crate::webview::{
@@ -863,6 +865,7 @@ struct Tab {
     creating: bool,
     suspending: bool,
     suspended: bool,
+    last_resume: Option<tabs::Resume>,
     /// The tab whose page opened this one (window.open / target=_blank).
     opener: Option<TabId>,
     /// Last URL written to history, so a reload or repeated event is not counted twice.
@@ -912,6 +915,7 @@ impl Tab {
             creating: false,
             suspended: false,
             suspending: false,
+            last_resume: None,
             opener: None,
             recorded_url: String::new(),
             favicon: Image::default(),
@@ -992,10 +996,11 @@ impl Tab {
         }
     }
 
-    fn resume(&mut self) {
+    fn resume(&mut self, cause: ResumeCause) {
         if self.suspended || self.suspending {
             if let Some(view) = &self.view {
-                view.resume();
+                // Cancelling a pending freeze isn't a confirmed wake.
+                view.resume(self.id, self.suspended.then_some(cause));
             }
             self.suspending = false;
             self.suspended = false;
@@ -1839,7 +1844,7 @@ impl App {
         let idx = self.adopt_tab(0, tab);
         self.tear_grab = grab;
         self.focused = id;
-        self.activate(idx);
+        self.activate_for(idx, ResumeCause::UserInput);
     }
 
     /// Takes a tab out of this window, page and all, for another window to take in.
@@ -1850,13 +1855,21 @@ impl App {
         }
         self.session_dirty = true;
         if !self.tabs.is_empty() {
+            let selected = idx == self.active;
             if idx < self.active {
                 self.active -= 1;
             } else if idx == self.active {
                 self.active = idx.min(self.tabs.len() - 1);
             }
             let active = self.active;
-            self.activate(active);
+            self.activate_for(
+                active,
+                if selected {
+                    ResumeCause::UserInput
+                } else {
+                    ResumeCause::Activation
+                },
+            );
         }
         tab
     }
@@ -2263,10 +2276,8 @@ impl App {
     fn handle_ui(&mut self, event: UiEvent) {
         self.log_ui_event(&event);
         match &event {
-            UiEvent::SelectTab(i)
-            | UiEvent::ToggleMute(i)
-            | UiEvent::MoveTab(i, _)
-            | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
+            // Selecting and muting a tab count where they happen, in activate_for and toggle_mute.
+            UiEvent::MoveTab(i, _) | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
             UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
             UiEvent::AddressEdited(_) | UiEvent::Stop | UiEvent::Command(_) => {
                 self.user_touch(self.active)
@@ -2276,14 +2287,14 @@ impl App {
         match event {
             UiEvent::Command(s) => self.run_shortcut(s),
             UiEvent::Roblox(action) => self.roblox_action(action),
-            UiEvent::SelectTab(i) => self.activate(i),
+            UiEvent::SelectTab(i) => self.activate_for(i, ResumeCause::UserInput),
             UiEvent::MoveTab(from, to) => {
                 self.move_tab(from, to);
                 // The strip kept the dragged look until the rows were in their new order.
                 self.ui.invoke_end_tab_drag();
             }
             UiEvent::TearOffTab(idx, x, y) => self.tear_off_tab(idx, x, y),
-            UiEvent::CloseTab(i) => self.close_tab(i),
+            UiEvent::CloseTab(i) => self.close_tab_for(i, ResumeCause::UserInput),
             UiEvent::TabContextMenu(i) => self.tab_context_menu(i),
             UiEvent::ToggleMute(i) => self.toggle_mute(i),
             UiEvent::ToggleGroup(i) => self.toggle_group(i),
@@ -2331,7 +2342,7 @@ impl App {
                     }
                 }
                 if let Some(idx) = self.index_of(id) {
-                    self.activate(idx);
+                    self.activate_for(idx, ResumeCause::UserInput);
                 }
             }
             UiEvent::NavigationMenu(forward) => {
@@ -2538,14 +2549,11 @@ impl App {
     fn run_shortcut(&mut self, shortcut: Shortcut) {
         let count = self.tabs.len();
         match shortcut {
+            // Switching tabs counts in activate_for, and Home in open_url.
             Shortcut::Back | Shortcut::Forward | Shortcut::Reload | Shortcut::HardReload => {
                 self.user_navigation(self.active)
             }
             Shortcut::Stop | Shortcut::Escape => self.user_touch(self.active),
-            Shortcut::NextTab => self.user_touch((self.active + 1) % count),
-            Shortcut::PrevTab => self.user_touch((self.active + count - 1) % count),
-            Shortcut::SelectTab(i) => self.user_touch(i),
-            Shortcut::LastTab => self.user_touch(count - 1),
             _ => {}
         }
         match shortcut {
@@ -2559,7 +2567,7 @@ impl App {
                 self.activate(idx);
                 self.set_status("Private tab: cookies, history, and cache are not saved");
             }
-            Shortcut::CloseTab => self.close_tab(self.active),
+            Shortcut::CloseTab => self.close_tab_for(self.active, ResumeCause::UserInput),
             Shortcut::ReopenClosedTab => {
                 if let Some(t) = self.closed.pop() {
                     let idx = self.insert_tab(self.active + 1, t.url, t.title, None);
@@ -2568,14 +2576,18 @@ impl App {
                     self.activate(idx);
                 }
             }
-            Shortcut::NextTab => self.activate((self.active + 1) % count),
-            Shortcut::PrevTab => self.activate((self.active + count - 1) % count),
+            Shortcut::NextTab => {
+                self.activate_for((self.active + 1) % count, ResumeCause::UserInput)
+            }
+            Shortcut::PrevTab => {
+                self.activate_for((self.active + count - 1) % count, ResumeCause::UserInput)
+            }
             Shortcut::SelectTab(i) => {
                 if i < count {
-                    self.activate(i);
+                    self.activate_for(i, ResumeCause::UserInput);
                 }
             }
-            Shortcut::LastTab => self.activate(count - 1),
+            Shortcut::LastTab => self.activate_for(count - 1, ResumeCause::UserInput),
             Shortcut::FocusAddress => self.focus_address(),
             Shortcut::ToggleBookmark => {
                 let tab = &self.tabs[self.active];
@@ -2669,6 +2681,8 @@ impl App {
                 if self.page() == Page::Web && storage::is_recordable(url) {
                     let url = format!("view-source:{url}");
                     let idx = self.insert_tab(self.active + 1, url, String::new(), Some(id));
+                    // Like Alt+Enter: Tim's own tab, even beside an agent's.
+                    self.user_touch(idx);
                     self.activate(idx);
                 }
             }
@@ -2731,6 +2745,8 @@ impl App {
         } else {
             let opener = self.tabs[self.active].id;
             let idx = self.insert_tab(self.active + 1, url, String::new(), Some(opener));
+            // Beside an agent's tab the new one joins its group, but Tim opened it.
+            self.user_touch(idx);
             self.activate(idx);
         }
     }
@@ -2848,7 +2864,7 @@ impl App {
     }
 
     fn reload_tab(&mut self, idx: usize, bypass_cache: bool) {
-        self.wake_agent_page(idx);
+        self.wake_agent_page(idx, ResumeCause::Navigation);
         let tab = &self.tabs[idx];
         let Some(view) = &tab.view else {
             self.ensure_view(idx);
@@ -2982,8 +2998,15 @@ impl App {
     }
 
     fn activate(&mut self, idx: usize) {
+        self.activate_for(idx, ResumeCause::Activation);
+    }
+
+    fn activate_for(&mut self, idx: usize, cause: ResumeCause) {
         if idx >= self.tabs.len() {
             return;
+        }
+        if matches!(cause, ResumeCause::UserInput) {
+            self.user_touch(idx);
         }
         self.ui.set_accounts_open(false);
         let now = self.now_ms();
@@ -3015,7 +3038,7 @@ impl App {
         self.address_edited = false;
         let tab = &mut self.tabs[idx];
         tab.last_active_ms = now;
-        tab.resume();
+        tab.resume(cause);
         // An internal page loads its data as it comes on screen, when its fields start out empty.
         let desk_slot = desk::slot(&tab.url);
         if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
@@ -3094,6 +3117,10 @@ impl App {
     }
 
     fn close_tab(&mut self, idx: usize) {
+        self.close_tab_for(idx, ResumeCause::Activation);
+    }
+
+    fn close_tab_for(&mut self, idx: usize, cause: ResumeCause) {
         if idx >= self.tabs.len() {
             return;
         }
@@ -3117,6 +3144,7 @@ impl App {
         drop(tab); // closes its WebView
         self.session_dirty = true;
 
+        let selected = idx == self.active;
         if idx < self.active {
             self.active -= 1;
         } else if idx == self.active {
@@ -3126,7 +3154,14 @@ impl App {
                 .unwrap_or(idx.min(self.tabs.len() - 1));
         }
         let active = self.active;
-        self.activate(active);
+        self.activate_for(
+            active,
+            if selected {
+                cause
+            } else {
+                ResumeCause::Activation
+            },
+        );
     }
 
     /// Keeps a closed tab for Ctrl+Shift+T.
@@ -3159,7 +3194,7 @@ impl App {
 
     /// Points a tab at `url`. A web page loads in the tab's WebView; an internal page lets go of it.
     fn load(&mut self, idx: usize, url: String) {
-        self.wake_agent_page(idx);
+        self.wake_agent_page(idx, ResumeCause::Navigation);
         let page = page_of(&url);
         let tab = &mut self.tabs[idx];
         if tab.work.canvas {
@@ -3892,6 +3927,7 @@ impl App {
                 debug!("tab {id}: shortcut {s:?}");
                 self.run_shortcut(s)
             }
+            EngineEvent::Resumed(resume) => self.tabs[idx].last_resume = Some(resume),
             EngineEvent::SuspendFinished(ok) => {
                 let tab = &mut self.tabs[idx];
                 if !tab.suspending || is_active {
@@ -4183,7 +4219,7 @@ impl App {
                 idx
             }
         };
-        self.activate(idx);
+        self.activate_for(idx, ResumeCause::UserInput);
     }
 
     fn settings_data(&self) -> SettingsData {
@@ -4971,7 +5007,7 @@ impl App {
             TabAction::MoveRight => self.move_tab(idx, idx + 1),
             TabAction::MoveToNewWindow if self.tabs.len() > 1 => self.move_to_new_window(idx, None),
             TabAction::MoveToNewWindow => {}
-            TabAction::Close => self.close_tab(idx),
+            TabAction::Close => self.close_tab_for(idx, ResumeCause::UserInput),
             TabAction::CloseOthers => self.close_other_tabs(idx),
             TabAction::CloseToRight => self.close_tabs_to_right(idx),
             TabAction::ReopenClosed => self.run_shortcut(Shortcut::ReopenClosedTab),
@@ -4985,10 +5021,15 @@ impl App {
     /// Closes the agent tabs of every window, or only the tabs of one agent's group; a window left
     /// with nothing closes too.
     fn close_agent_tabs(&mut self, group: Option<&str>) -> usize {
-        self.close_agent_tabs_matching(group, true)
+        self.close_agent_tabs_matching(group, true, ResumeCause::UserInput)
     }
 
-    fn close_agent_tabs_matching(&mut self, group: Option<&str>, include_canvases: bool) -> usize {
+    fn close_agent_tabs_matching(
+        &mut self,
+        group: Option<&str>,
+        include_canvases: bool,
+        cause: ResumeCause,
+    ) -> usize {
         let home = self.win;
         let mut closed = 0;
         for win in self.window_ids() {
@@ -5015,7 +5056,7 @@ impl App {
             }
             for id in ids {
                 if let Some(i) = self.index_of(id) {
-                    self.close_tab(i);
+                    self.close_tab_for(i, cause);
                     closed += 1;
                 }
             }
@@ -5029,6 +5070,7 @@ impl App {
     }
 
     fn toggle_mute(&mut self, idx: usize) {
+        self.user_touch(idx);
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
@@ -5041,7 +5083,7 @@ impl App {
 
     fn set_tab_muted(&mut self, idx: usize, muted: bool) -> Result<(), String> {
         if !muted {
-            self.wake_agent_page(idx);
+            self.wake_agent_page(idx, ResumeCause::Media);
         }
         let tab = &mut self.tabs[idx];
         if let Some(view) = &tab.view {
@@ -5386,7 +5428,7 @@ impl App {
             .collect();
         for id in ids {
             if let Some(i) = self.index_of(id) {
-                self.close_tab(i);
+                self.close_tab_for(i, ResumeCause::UserInput);
             }
         }
     }
@@ -5401,7 +5443,7 @@ impl App {
             .collect();
         for id in ids {
             if let Some(i) = self.index_of(id) {
-                self.close_tab(i);
+                self.close_tab_for(i, ResumeCause::UserInput);
             }
         }
     }
@@ -5666,16 +5708,20 @@ impl App {
     }
 
     /// History, reload and legacy script calls don't go through native Begin/End.
-    fn wake_agent_page(&mut self, idx: usize) {
+    fn wake_agent_page(&mut self, idx: usize, cause: ResumeCause) {
         if self.tabs[idx].agent && !self.tabs[idx].work.busy() {
             self.tabs[idx].last_active_ms = self.now_ms();
-            self.tabs[idx].resume();
+            self.tabs[idx].resume(cause);
         }
     }
 
     /// Returns the tab's WebView, creating it first if the tab was discarded.
     fn mcp_live_view(&mut self, idx: usize) -> Result<&WebView, String> {
-        self.wake_agent_page(idx);
+        self.mcp_live_view_for(idx, ResumeCause::Agent)
+    }
+
+    fn mcp_live_view_for(&mut self, idx: usize, cause: ResumeCause) -> Result<&WebView, String> {
+        self.wake_agent_page(idx, cause);
         if self.tabs[idx].view.is_none() {
             if page_of(&self.tabs[idx].url) != Page::Web {
                 return Err("This tab does not contain a web page".into());
@@ -5779,7 +5825,11 @@ impl App {
                 Err(e) => reply(&answer, Err(e)),
             },
             Call::CloseAgentTabs { group } => {
-                let closed = self.close_agent_tabs_matching(group.as_deref(), false);
+                let closed = self.close_agent_tabs_matching(
+                    group.as_deref(),
+                    false,
+                    ResumeCause::Activation,
+                );
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));
             }
             Call::CdpInfo => {
@@ -5801,7 +5851,7 @@ impl App {
             }
             Call::ActivateTab { tab } => match self.mcp_tab_index(Some(tab)) {
                 Ok(idx) => {
-                    self.activate(idx);
+                    self.activate_for(idx, ResumeCause::Agent);
                     reply(&answer, Ok(serde_json::json!({ "active": tab })));
                 }
                 Err(e) => reply(&answer, Err(e)),
@@ -5833,7 +5883,7 @@ impl App {
                 let is_back = matches!(call, Call::Back { .. });
                 let is_forward = matches!(call, Call::Forward { .. });
                 let result = self.mcp_tab_index(tab).and_then(|idx| {
-                    let view = self.mcp_live_view(idx)?;
+                    let view = self.mcp_live_view_for(idx, ResumeCause::Navigation)?;
                     if is_back {
                         view.go_back();
                     } else if is_forward {

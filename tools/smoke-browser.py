@@ -807,12 +807,19 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 document.querySelector('input').value = 'still here';
             """)
             wait_for("idle agent suspension", lambda: suspended(tab), 12)
-            assert next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)["suspended"]
+            plain = next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)
+            assert plain["suspended"] and "renderer_pid" not in plain and "last_resume" not in plain
+            def detail():
+                return next(t for t in first("first", "tabs", details=True)["tabs"] if t["tab"] == tab)
+            frozen = detail()
+            assert frozen["suspended"] and (frozen.get("renderer_pid") or frozen.get("shared_with_hidden")), frozen
             assert "Tachyon page 0" in request("first", "read", tab=tab)[1]["text"]
             assert suspended(tab)
             view = json.loads(request("first", "snapshot", tab=tab)[1]["text"])["view"]
             assert "Tachyon page 0" in view and "text" in view, view
             assert suspended(tab)
+            assert detail()["last_resume"] == frozen["last_resume"]
+            start_ms = int(time.time() * 1000)
             wake = request("first", "evaluate", tab=tab, script="""
                 new Promise(resolve => requestAnimationFrame(() => resolve([
                     window.pauses, window.resumes, window.shows, document.querySelector('input').value
@@ -820,6 +827,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             """)
             assert json.loads(wake[1]["text"]) == [1, 1, 1, "still here"], wake
             assert not suspended(tab)
+            last = detail()["last_resume"]
+            assert last["cause"] == "agent" and start_ms <= last["unix_ms"] <= time.time() * 1000, last
             assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
             print("Read and snapshot stayed frozen, evaluate resumed once with state intact", flush=True)
 
@@ -1157,6 +1166,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert prior == (tag if restored else "empty"), (index, tag, prior)
                 call("execute_js", script=f"localStorage.setItem('scope', '{tag}')")
             print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
+            if sys.platform == "win32" and not restored:
+                check_renderer_cpu(call, pages, ids, wait_for, activate, process.pid)
             if sys.platform == "win32":
                 def board(**args):
                     return json.loads(call("canvas", session="keep", **args)["text"])
@@ -1382,6 +1393,212 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             for line in [line for line in lines if "mcp ListTabs" not in line][-70:]:
                 if not any(key in line.lower() for key in ["token", "cookie", "mcp/", "password", "config {"]):
                     print(line)
+
+
+def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Separate private contexts need different renderers despite identical
+    # URLs. Two ordinary tabs share one across sessions.
+    def agent(session, name, **args):
+        result = json.loads(call(name, session=session, **args)["text"])
+        assert "renderer_participants" not in result
+        assert all("renderer_client" not in row for row in result.get("tabs", []))
+        return result
+
+    def details(**args):
+        return {r["tab"]: r for r in agent("cpu", "tabs", details=True, **args)["tabs"]}
+
+    def hidden(row):
+        assert row.get("shared_with_hidden") is True, row
+        assert not any(k.startswith(("renderer_", "cpu_")) for k in row), row
+
+    def protected(row):
+        assert "last_resume" not in row and "shared_with_hidden" not in row, row
+        assert not any(k.startswith(("renderer_", "cpu_")) for k in row), row
+
+    idle, first, second, media, batch_media, batch_go = [
+        agent(session, "open", url=pages[2], private=private, snapshot=False)["tab"]
+        for session, private in [("cpu", True), ("cpu", False), ("other", False), ("other", True),
+                                 ("other", True), ("other", True)]
+    ]
+
+    def sleeping():
+        rows = {r["tab"]: r for r in agent("cpu", "tabs")["tabs"]}
+        return all(rows[t]["suspended"] for t in (idle, first, second, media, batch_media, batch_go))
+
+    wait_for("sleeping CPU fixtures", sleeping, 15)
+    own = details(mine=True)
+    assert set(own) == {idle, first} and own[idle]["renderer_pid"], own
+    hidden(own[first])
+    # Bounded work on an agent page. Leave gaps for normal event handling.
+    busy = agent("cpu", "open", url=pages[2], private=True, activate=True, snapshot=False)["tab"]
+    burn = """
+        const until = performance.now() + 5000;
+        window.burn = setInterval(() => {
+            if (performance.now() > until) return clearInterval(window.burn);
+            const end = performance.now() + 35;
+            while (performance.now() < end) {}
+        }, 50);
+    """
+    call("execute_js", tab_id=busy, script=burn)
+    try:
+        sample = agent("cpu", "tabs", cpu_seconds=2)
+    finally:
+        call("execute_js", tab_id=busy, script="clearInterval(window.burn)")
+    assert 2000 <= sample["cpu_sample_ms"] < 8000, sample
+    rows = {r["tab"]: r for r in sample["tabs"]}
+    def check_personal(rows):
+        for tab in personal:
+            protected(rows[tab])
+
+    check_personal(rows)
+    fields = ("renderer_pid", "renderer_shared", "renderer_shared_with_tabs", "renderer_cpu_percent", "renderer_note", "cpu_note")
+    print("Renderer sample (ms)", sample["cpu_sample_ms"],
+          [{k: rows[t].get(k) for k in fields} for t in (busy, idle, first, second)], flush=True)
+    pids = {rows[t]["renderer_pid"] for t in (busy, idle, first)}
+    assert None not in pids and len(pids) == 3, pids
+    assert rows[busy]["renderer_shared_with_tabs"] == rows[idle]["renderer_shared_with_tabs"] == 0
+    assert rows[busy]["renderer_cpu_percent"] > rows[idle]["renderer_cpu_percent"] >= 0
+    assert rows[first]["renderer_pid"] == rows[second]["renderer_pid"]
+    assert rows[first]["renderer_cpu_percent"] == rows[second]["renderer_cpu_percent"] >= 0
+    assert rows[first]["renderer_shared_with_tabs"] == rows[second]["renderer_shared_with_tabs"] == 1
+    assert all(rows[t]["suspended"] for t in (idle, first, second, media))
+    assert rows[idle]["last_resume"] == own[idle]["last_resume"]
+
+    # An unassigned page joins and leaves the process between snapshots.
+    # The participant IDs at both ends are identical.
+    with ThreadPoolExecutor(1) as pool:
+        sampling = pool.submit(details, cpu_seconds=3)
+        time.sleep(.5)
+        temporary = json.loads(call("new_tab", url=pages[2], activate=False)["text"])["tab_id"]
+        wait_for("transient renderer sharing", lambda: details()[first].get("shared_with_hidden"), 2)
+        protected(details()[temporary])
+        call("close_tab", tab_id=temporary)
+        assert not sampling.done()
+        changed = sampling.result()
+    assert changed[first]["renderer_shared_with_tabs"] == 1, changed[first]
+    assert "renderer_cpu_percent" not in changed[first] and "renderer_pid" not in changed[first], changed[first]
+    assert changed[idle]["renderer_cpu_percent"] >= 0, changed[idle]
+    print("Transient sharing invalidated only the affected renderer", flush=True)
+
+    agent("other", "mute", tab=media, muted=False)
+    agent("other", "perform", tab=batch_media, actions=[{"action":"mute", "muted":False}], snapshot=False)
+    agent("other", "perform", tab=batch_go, actions=[{"action":"go", "url":pages[1]}], snapshot=False)
+    for tab, command in [(idle, "go_back"), (first, "go_forward"), (second, "reload")]:
+        call(command, tab_id=tab)
+    def resumed():
+        rows = details()
+        return all((rows[t]["last_resume"] or {}).get("cause") ==
+                   ("media" if t in (media, batch_media) else "navigation")
+                   for t in (idle, first, second, media, batch_media, batch_go))
+    wait_for("confirmed media and navigation resumes", resumed, 5)
+    print("Standalone, batch and legacy wake causes verified", flush=True)
+
+    # Use the packaged window's real menu and address suggestions while the
+    # original two pages share a renderer with the sleeping target tabs.
+    suggest, menu = [agent("ui", "open", url=pages[2] + "?" + query, snapshot=False)["tab"]
+                     for query in ("switchfixture", "menufixture")]
+    call("activate_tab", tab_id=personal[0])
+    wait_for("sleeping takeover tabs", lambda: all(details()[t]["suspended"] for t in (suggest, menu)), 15)
+    group = details()
+    assert group[first]["renderer_pid"] == group[menu]["renderer_pid"] == group[suggest]["renderer_pid"]
+    window, key, unmute = takeover_controls(pid, wait_for)
+    with ThreadPoolExecutor(1) as pool:
+        sampling = pool.submit(details, cpu_seconds=3)
+        time.sleep(.5)
+        unmute(group[menu]["position"] - 1, len(group))
+        wait_for("unmute from the tab menu", lambda: not details()[menu]["muted"], 5)
+        assert not sampling.done()
+        taken = sampling.result()
+    assert taken[menu]["important"] and not taken[menu]["suspended"], taken[menu]
+    protected(taken[menu])
+    hidden(taken[first])
+    hidden(taken[second])
+    print("Menu unmute during sampling withheld the process and wake details", flush=True)
+    # The blank tab focuses its empty address bar. Search is first, the open
+    # tab with the unique query is second.
+    call("activate_tab", tab_id=personal[0])
+    time.sleep(.2)
+    for char in "SWITCHFIXTURE":
+        key(window, ord(char))
+    time.sleep(.2)
+    for vk in (0x28, 0x28, 0x0D):
+        key(window, vk)
+    wait_for("address suggestion selection", lambda: details()[suggest]["active"], 5)
+    taken = details()
+    assert taken[suggest]["important"] and not taken[suggest]["suspended"], taken[suggest]
+    protected(taken[suggest])
+    assert set(agent("ui", "cleanup")["kept_important_or_busy"]) == {suggest, menu}
+    print("Address suggestion hid the wake and cleanup kept both tabs", flush=True)
+    call("activate_tab", tab_id=personal[0])
+    for tab in (suggest, menu):
+        call("close_tab", tab_id=tab)
+    assert details()[first]["renderer_shared_with_tabs"] == 1
+
+    # A busy personal page joins the idle agent pair. Even a full inventory
+    # must withhold PID, CPU and count.
+    activate(0)
+    call("execute_js", tab_id=personal[1], script=burn)
+    try:
+        shared = details(cpu_seconds=2)
+    finally:
+        call("execute_js", tab_id=personal[1], script="clearInterval(window.burn)")
+    check_personal(shared)
+    for tab in (first, second):
+        assert shared[tab]["suspended"]
+        hidden(shared[tab])
+    print("Busy personal page withheld PID, CPU and count from both sleeping tabs", flush=True)
+    for session in ("cpu", "other"):
+        agent(session, "cleanup")
+
+
+def takeover_controls(pid, wait_for):
+    """Send messages only to the isolated Windows runner's own browser and tab menu."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    window = int(subprocess.check_output([
+        "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
+    ]))
+    assert window
+    user.GetWindow.restype = wintypes.HWND
+    user.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    bounds = wintypes.RECT()
+    assert user.GetClientRect(window, ctypes.byref(bounds))
+
+    def key(hwnd, vk):
+        scan = user.MapVirtualKeyW(vk, 0)
+        assert user.PostMessageW(hwnd, 0x0100, vk, 1 | scan << 16)
+        assert user.PostMessageW(hwnd, 0x0101, vk, 1 | scan << 16 | 3 << 30)
+        time.sleep(.05)
+
+    def popup():
+        found = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def record(hwnd, _):
+            if user.GetWindow(hwnd, 4) == window and user.IsWindowVisible(hwnd):
+                found.append(hwnd)
+            return True
+
+        assert user.EnumWindows(record, 0)
+        return next(iter(found), None)
+
+    def unmute(index, count):
+        x = tab_center(bounds.right, index, count)
+        assert not popup()
+        for msg, buttons in [(512, 0), (516, 2), (517, 0)]:
+            assert user.PostMessageW(window, msg, buttons, x | (18 << 16))
+            time.sleep(.08)
+        menu = wait_for("tab menu", popup, 3)
+        key(menu, ord("U"))
+        key(menu, 0x0D)
+
+    return window, key, unmute
 
 
 def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
