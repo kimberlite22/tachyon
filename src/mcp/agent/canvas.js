@@ -21,8 +21,9 @@ function mount(url, toolbar, colors, content, token) {
     // untrusted text into the host page, even in the downloaded HTML.
     const replay = JSON.stringify(JSON.stringify(doc.patch)).replaceAll('<', '\\u003c');
     const saved = JSON.stringify(doc.controls || null).replaceAll('<', '\\u003c');
+    const editors = JSON.stringify(doc.editors || null).replaceAll('<', '\\u003c');
     return '<!doctype html><meta charset="utf-8"><script>(' + content + ')(JSON.parse(' +
-      replay + '),' + live + ',' + saved + ')</script>' + doc.html;
+      replay + '),' + live + ',' + saved + ',' + editors + ')</script>' + doc.html;
   }
 
   function render() {
@@ -252,6 +253,7 @@ function mount(url, toolbar, colors, content, token) {
         port = next;
         port.onmessage = ({data})=>{
           if (port!==next) return;
+          if (data?.dirty===true) return changed();
           if (data?.issue) {
             problem = String(data.issue).slice(0,240);
             render();
@@ -341,7 +343,7 @@ function mount(url, toolbar, colors, content, token) {
     try {
       if (kept) await inspect();
       if (n!==version) return;
-      const snapshot=kept?{doc:{...shown,controls:health?.controls},ink:[...strokes.values()],
+      const snapshot=kept?{doc:{...shown,controls:health?.controls,editors:health?.editors},ink:[...strokes.values()],
         cursor,revision,selection}:null;
       window.__tachyonCanvasStore(token+JSON.stringify({n,snapshot}));
     } catch (e) { window.__tachyonSaved(n,'Could not save this Canvas. '+e.message); }
@@ -415,7 +417,7 @@ function mount(url, toolbar, colors, content, token) {
       if (shown!==current) throw Error('Canvas changed while saving. Try again.');
     } catch (e) {problem=e.message;render();return}
     const copy = frame.cloneNode(false);
-    copy.srcdoc = source({...current,controls:health?.controls}, false);
+    copy.srcdoc = source({...current,controls:health?.controls,editors:health?.editors}, false);
     const link = document.createElement('a');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     link.download = (shown.title.replace(/[^\p{L}\d _-]/gu, '').trim() || 'Tachyon Canvas') + ' ' + stamp + '.html';

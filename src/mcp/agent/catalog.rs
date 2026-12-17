@@ -187,7 +187,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"string","description":"Open a dedicated window on left, right, primary or a named display. Omit to open in the current window or restore saved placement. Opening only."})
             }
             "html" if tool.name == "canvas" => {
-                json!({"type":"string","description":"Self-contained HTML up to 2 MiB. On a plain image set data-compare to the ID of a loaded prior image. Holding shows that image until release. On a container style [data-comparing] while held. Comparison events have phase start or end and never submit a choice. Use separate data-send buttons for selections."})
+                json!({"type":"string","description":"Self-contained HTML up to 2 MiB. For short status use <span data-canvas-state='mode'>phone</span>. For a layout use <div data-canvas-id='cover' data-canvas-json='{}'></div>. Read health.editors by id for the full json string (16 editors, 32 KiB total). Update data-canvas-json and dispatch canvaschange on window after editing. Keep and exported copies restore the attribute before the window canvasrestore event. Only export intended state. Open shadow roots are supported. On a plain image set data-compare to the ID of a loaded prior image. Holding shows that image until release. On a container style [data-comparing] while held. Comparison events have phase start or end and never submit a choice. Use separate data-send buttons for selections."})
             }
             "activate" if tool.name == "canvas" => {
                 json!({"type":"boolean","description":"Show on creation only. False is also accepted on updates."})

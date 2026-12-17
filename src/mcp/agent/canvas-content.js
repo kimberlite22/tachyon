@@ -1,5 +1,5 @@
 // Stringified into the opaque-origin frame. Keep the parent and its credentials out.
-function content(replay, live, saved) {
+function content(replay, live, saved, editors) {
   function apply(patch) {
     const changes = Object.entries(patch).map(([id, html]) => {
       const node = document.getElementById(id);
@@ -20,7 +20,23 @@ function content(replay, live, saved) {
   const short = (s,n=120) => String(s ?? '').trim().slice(0,n);
   const choices = 'select,input[type=range],input[type=checkbox],input[type=radio]';
   const allowed = 'button,[role=button]:not(input,textarea),' + choices;
-  const nodes = () => [...document.querySelectorAll('[data-send]')]
+  // Discover open roots only when inspecting, restoring or painting. Keep the
+  // original document's controls first for already-kept Canvases.
+  function scopes() {
+    const roots = [document];
+    let elements = 0;
+    for (const root of roots) {
+      for (const node of root.querySelectorAll('*')) {
+        elements++;
+        if (node.shadowRoot) {
+          roots.push(node.shadowRoot);
+          if (live) node.shadowRoot.addEventListener('change',shadowChange,true);
+        }
+      }
+    }
+    return {elements,all:selector=>roots.flatMap(root=>[...root.querySelectorAll(selector)])};
+  }
+  const nodes = all => all('[data-send]')
     .filter(n => n.matches(allowed) && !n.isContentEditable && !n.closest('[data-compare]'));
   const value = n => n.type === 'checkbox' ? n.checked :
     short(n.value || (n.matches(choices) ? '' : n.textContent),512);
@@ -40,46 +56,79 @@ function content(replay, live, saved) {
     post({issue:error});
   }
   function inspect() {
-    const all = nodes();
-    const controls = all.slice(0,64).map(n => {
+    const {elements,all} = scopes();
+    const buttons = nodes(all);
+    const controls = buttons.slice(0,64).map(n => {
       const b = n.getBoundingClientRect();
       return {name:short(n.dataset.send,100),label:label(n),type:n.type || n.localName,
         value:value(n),selected:selected(n),disabled:n.disabled || undefined,
         rect:n.checkVisibility({opacityProperty:true,visibilityProperty:true}) && b.width && b.height ?
           [b.x,b.y,b.width,b.height].map(Math.round) : null};
     });
-    const images = [...document.images];
+    const images = all('img');
     const broken = images.filter(i=>i.complete && !i.naturalWidth);
     const pending = images.filter(i=>!i.complete).length;
     const visible=n=>n.getClientRects().length &&
       n.checkVisibility({opacityProperty:true,visibilityProperty:true});
     const rendered = images.filter(i=>i.naturalWidth && visible(i)).length;
-    const surfaces=[...document.querySelectorAll('canvas,svg')];
+    const surfaces=all('canvas,svg');
     const root = document.documentElement;
     const state = {};
-    for (const n of [...document.querySelectorAll('[data-canvas-state]')].slice(0,32)) {
+    for (const n of all('[data-canvas-state]').slice(0,32)) {
       if (!n.matches('input,textarea') && !n.isContentEditable) {
         const key = short(n.dataset.canvasState,64);
         if (key) Object.defineProperty(state,key,{value:short(n.getAttribute('data-value') ?? n.textContent,200),enumerable:true,configurable:true});
       }
     }
+    const layouts = readEditors(all);
     return {ready:!pending && !broken.length && !errors.length,errors,
-      layout:{width:root.scrollWidth,height:root.scrollHeight,elements:document.getElementsByTagName('*').length,
+      layout:{width:root.scrollWidth,height:root.scrollHeight,elements,
         surfaces:surfaces.length,renderedSurfaces:surfaces.filter(visible).length},
       images:{total:images.length,rendered,pending,failed:broken.length,
         failures:broken.slice(0,6).map(i=>label(i)||'Image '+(images.indexOf(i)+1))},
-      controls,controlCount:all.length,state};
+      controls,controlCount:buttons.length,state,editors:layouts.length ? layouts : undefined};
+  }
+  // Persist only explicitly exported layouts. Keep JSON as text to avoid
+  // rounding numeric IDs, changing property names or truncating a document.
+  function readEditors(all) {
+    const layouts = [], seen = new Set();
+    let bytes = 0;
+    for (const n of all('[data-canvas-json]')) {
+      if (n.matches('input,textarea,select') || n.isContentEditable) continue;
+      const {canvasId:id,canvasJson:json} = n.dataset;
+      if (!id?.trim() || id.length>128 || seen.has(id)) throw Error('Use unique editor IDs of 1 to 128 characters');
+      seen.add(id);
+      if (layouts.length>=16 || json.length>32768 || (bytes+=new TextEncoder().encode(json).length)>32768)
+        throw Error('Use at most 16 Canvas editors and 32 KiB of exported JSON in total');
+      try { JSON.parse(json); } catch { throw Error('Invalid data-canvas-json'); }
+      layouts.push({id,json});
+    }
+    return layouts;
   }
   function hit([x,y]) {
-    const n = document.elementFromPoint(x,y);
+    let n = document.elementFromPoint(x,y);
     if (!n) return null;
+    while (n.shadowRoot) {
+      const nested = n.shadowRoot.elementFromPoint(x,y);
+      if (!nested || nested===n) break;
+      n=nested;
+    }
     const item = n.closest('[data-canvas-id],[data-send],[aria-label],[id],img,canvas,svg') || n;
     return {tag:item.localName,id:short(item.dataset.canvasId || item.id),label:label(item),
       control:short(item.dataset.send) || undefined};
   }
   function restore() {
     if (!Array.isArray(saved)) return;
-    nodes().slice(0,64).forEach((n,i)=>{
+    const {all} = scopes();
+    if (editors?.length) {
+      const hosts=all('[data-canvas-json]').filter(n=>!n.matches('input,textarea,select') && !n.isContentEditable);
+      for (const {id,json} of editors) {
+        const targets=hosts.filter(n=>n.dataset.canvasId===id);
+        if (targets.length!==1) throw Error('Saved editor missing or ambiguous');
+        targets[0].dataset.canvasJson=json;
+      }
+    }
+    nodes(all).slice(0,64).forEach((n,i)=>{
       const s=saved[i];
       if (!s || s.name!==n.dataset.send || s.type!==n.type) return;
       if (n.matches('select,input[type=range]')) n.value=s.value;
@@ -93,7 +142,7 @@ function content(replay, live, saved) {
   // Hidden tabs need no frame clock. A visible document should be ready for
   // both a screenshot and a hit test. Never keep a message pending forever.
   async function painted() {
-    const loading = [...document.images].filter(img=>img.loading!=='lazy' || img.complete);
+    const loading = scopes().all('img').filter(img=>img.loading!=='lazy' || img.complete);
     const decoded=loading.map(i=>i.decode().catch(()=>{
       if (i.currentSrc && i.naturalWidth && errors.length<6) errors.push('Could not decode '+(label(i)||'image'));
     }));
@@ -161,19 +210,23 @@ function content(replay, live, saved) {
       e.stopImmediatePropagation();
     }
   },true);
+  function send(e) {
+    if (!e.isTrusted || comparison(e)) return;
+    const n = e.composedPath().find(item=>item.dataset?.send);
+    if (!n?.dataset.send || !n.matches(allowed) || n.isContentEditable ||
+        n.matches(choices) !== (e.type==='change')) return;
+    post({name:short(n.dataset.send,100),value:value(n)});
+  }
+  function shadowChange(e) {
+    if (!e.composed) send(e);
+  }
   if (live) {
     addEventListener('error',report);
     addEventListener('unhandledrejection',report);
     addEventListener('error',e=>{
       if (e.target instanceof HTMLImageElement) post({issue:'Image failed to load'});
     },true);
-    function send(e) {
-      if (!e.isTrusted || comparison(e)) return;
-      const n = e.composedPath().find(item=>item.dataset?.send);
-      if (!n?.dataset.send || !n.matches(allowed) || n.isContentEditable ||
-          n.matches(choices) !== (e.type==='change')) return;
-      post({name:short(n.dataset.send,100),value:value(n)});
-    }
+    addEventListener('canvaschange',()=>post({dirty:true}));
     addEventListener('click',send,true);
     addEventListener('change',send,true);
     channel.port1.onmessage = async ({data:{id,patch,at}}) => {

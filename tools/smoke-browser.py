@@ -253,10 +253,18 @@ def check_canvas(call, state, wait_for, pid):
 
     # A real click inside the sandbox returns the updated value. A script-driven
     # click is ignored, and changing another element preserves the local counter.
-    canvas(tab=tab, html="""<style>body{margin:0}button{width:200px;height:80px}</style>
-        <button data-send="pick" value="0">Pick</button><span id="item">old</span>
-        <script>const b=document.querySelector('button'); b.click();
+    nested = canvas(tab=tab, html="""<style>body{margin:0}</style>
+        <div id="host"></div><span id="item">old</span>
+        <script>const host=document.getElementById('host').attachShadow({mode:'open'});
+        host.innerHTML='<div></div>';
+        const editor=host.firstChild.attachShadow({mode:'open'});
+        editor.innerHTML='<button data-send="pick" style="display:block;width:200px;height:80px" value="0">Pick</button>'+
+          '<canvas></canvas><svg></svg><span data-canvas-state="mode">phone</span>';
+        const b=editor.querySelector('button'); b.click();
         b.onclick=()=>b.value=String(Number(b.value)+1)</script>""")
+    assert nested["health"]["layout"]["surfaces"] == 2, nested
+    assert nested["health"]["controls"][0]["name"] == "pick", nested
+    assert nested["health"]["state"]["mode"] == "phone", nested
     y = int(float(js("document.querySelector('iframe').getBoundingClientRect().top"))) + 25
     assert js(f"document.elementFromPoint(50,{y}) === document.querySelector('iframe')") == "true"
     for i in range(2):
@@ -430,6 +438,8 @@ def check_canvas(call, state, wait_for, pid):
     # The old frame must still be usable after a failed replacement.
     js("window.goodFrame=document.querySelector('iframe');true")
     for broken, reason in [("<script>throw Error('Missing cover')</script>", "Missing cover"),
+                           ("<div data-canvas-id='x' data-canvas-json='bad'></div>", "Invalid data-canvas-json"),
+                           ("<div data-canvas-id='x' data-canvas-json='{}'></div>" * 2, "unique editor IDs"),
                            ("<img src='data:image/png;base64,AA=='>", "image")]:
         try:
             canvas(tab=tab,html=broken)
@@ -906,18 +916,43 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 def board(**args):
                     return json.loads(call("canvas", session="keep", **args)["text"])
                 if not restored:
-                    kept = board(title="Restart review", display="primary",
-                                 html="<button data-send='choice' aria-pressed='true'>Draft</button>")
+                    kept = board(title="Restart review", display="primary", html="""
+                        <button id="move" style="display:block;width:180px;height:64px">Move</button>
+                        <button data-send='choice' aria-pressed='true'>Draft</button>
+                        <div id="layout" data-canvas-id="cover" data-canvas-json="{}"></div>
+                        <span data-canvas-state="restored" id="proof">no</span>
+                        <script>
+                        const layout=document.querySelector('#layout');
+                        document.querySelector('#move').onclick=()=>{
+                          layout.dataset.canvasJson=JSON.stringify({x:48,art:'A'.repeat(800)+'<'+ '/script>'});
+                          dispatchEvent(new Event('canvaschange'));
+                        };
+                        addEventListener('canvasrestore',()=>{
+                          const old=JSON.parse(layout.dataset.canvasJson);
+                          document.querySelector('#proof').textContent=String(old.x);
+                        });
+                        </script>""")
                     ident = kept["tab"]
                     assert kept["window"]["separate"] and kept["window"]["display"], kept
+                    assert kept["health"]["state"]["restored"] == "no", kept
+                    assert kept["health"]["editors"][0]["id"] == "cover", kept
                     call("click",session="keep",tab=ident,selector="#keep",snapshot=False)
-                    wait_for("persist across restart",lambda: board(recent=True)["recent"],5)
+                    initial, = wait_for("persist across restart",lambda: board(recent=True)["recent"],5)
+                    # This button has no data-send. Only an explicit dirty event saves the new layout.
+                    top = float(call("execute_js",tab_id=ident,
+                                     script="document.querySelector('iframe').getBoundingClientRect().top")["text"])
+                    call("click",session="keep",tab=ident,x=55,y=top+26,snapshot=False)
+                    wait_for("editor layout update",lambda: board(recent=True)["recent"][0]["saved"]>initial["saved"],5)
+                    changed = board(tab=ident)
+                    assert json.loads(changed["health"]["editors"][0]["json"])["x"] == 48, changed
                 else:
                     saved, = board(recent=True)["recent"]
                     kept = board(restore=saved["id"])
                     assert kept["tab"] != saved["previous_tab"], kept
                     assert kept["window"]["display"] == saved["window"]["display"], kept
                     assert kept["health"]["controls"][0]["selected"], kept
+                    assert kept["health"]["state"]["restored"] == "48", kept
+                    assert json.loads(kept["health"]["editors"][0]["json"]) == {"x":48,"art":"A"*800+"</script>"}
                     print("Kept Canvas restored on its display after real restart", flush=True)
                 call("close_tab",tab_id=kept["tab"])
                 if not restored:
