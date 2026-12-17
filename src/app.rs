@@ -5755,21 +5755,35 @@ impl App {
             .ok_or_else(|| "Tab does not have a live web view".to_string())
     }
 
-    fn run_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
+    // Called on the UI thread before every pacing decision, including retries.
+    // No other UI event runs between this check and dispatch.
+    fn authorize_mcp_target(
+        &mut self,
+        call: &mcp::Call,
+        who: Option<&mcp::agent::Identity>,
+    ) -> Result<(), String> {
+        use mcp::agent::Op;
         use mcp::Call;
-        // Even trace logs must not contain agent URLs, scripts or session tokens.
-        debug!("mcp {}", describe(&call, false));
-        let reply = |answer: &McpAnswer, value: Result<serde_json::Value, String>| {
-            let _ = answer.send(value);
-        };
-        // Check the exact target in the same UI turn as the action, including
-        // legacy tools which default to the active tab when no ID is supplied.
-        let (who, call) = match call {
-            Call::As(who, call) => (Some(who), *call),
-            call => (None, call),
-        };
-        let target = match &call {
-            Call::CloseTab { tab } | Call::ActivateTab { tab } => Some(Some(*tab)),
+        let (tab, owner) = match call {
+            Call::Agent(cmd) => match cmd.op {
+                // Session operations filter their own results. Downloads may
+                // refer to closed tabs and cleanup can race with manual close.
+                Op::Tabs { .. }
+                | Op::Downloads
+                | Op::Cleanup
+                | Op::Close
+                | Op::Review(_)
+                | Op::Label
+                | Op::CanvasLibrary(_)
+                | Op::BrowserStatus { .. }
+                | Op::ClearSiteBlock(_)
+                | Op::Open { .. } => return Ok(()),
+                _ => (
+                    Some(cmd.tab.ok_or("Provide tab from tabs or open")?),
+                    Some(&cmd.who),
+                ),
+            },
+            Call::CloseTab { tab } | Call::ActivateTab { tab } => (Some(*tab), who),
             Call::Navigate { tab, .. }
             | Call::Back { tab }
             | Call::Forward { tab }
@@ -5777,22 +5791,27 @@ impl App {
             | Call::PageText { tab }
             | Call::PageHtml { tab }
             | Call::ExecuteJs { tab, .. }
-            | Call::Screenshot { tab } => Some(*tab),
-            Call::As(..)
-            | Call::Agent(_)
-            | Call::ListTabs
-            | Call::NewTab(_)
-            | Call::CloseAgentTabs { .. }
-            | Call::CdpInfo => None,
-        };
-        if let Some(tab) = target {
-            if let Err(e) = self
-                .mcp_tab_index(tab)
-                .and_then(|i| self.tabs[i].check_session(who.as_ref()))
-            {
-                return reply(&answer, Err(e));
+            | Call::Screenshot { tab } => (*tab, who),
+            Call::As(..) => unreachable!(),
+            Call::ListTabs | Call::NewTab(_) | Call::CloseAgentTabs { .. } | Call::CdpInfo => {
+                return Ok(())
             }
-        }
+        };
+        let i = self.mcp_tab_index(tab)?;
+        self.tabs[i].check_session(owner)
+    }
+
+    fn run_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
+        use mcp::Call;
+        // Even trace logs must not contain agent URLs, scripts or session tokens.
+        debug!("mcp {}", describe(&call, false));
+        let reply = |answer: &McpAnswer, value: Result<serde_json::Value, String>| {
+            let _ = answer.send(value);
+        };
+        let (who, call) = match call {
+            Call::As(who, call) => (Some(who), *call),
+            call => (None, call),
+        };
         match call {
             Call::As(..) => unreachable!(),
             Call::Agent(cmd) => self.agent_command(cmd, answer),

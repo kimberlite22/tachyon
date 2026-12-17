@@ -46,6 +46,7 @@ fn snapshot_cache_is_separate_per_owner_and_tab_without_exposing_the_session() {
     let dispatch: Dispatcher = Arc::new(|_| panic!("only building a script"));
     let script = |session, tab, action| {
         Job {
+            agent_page: false,
             dispatch: &dispatch,
             who: Identity::new(session, "Agent", ""),
             tab: Some(tab),
