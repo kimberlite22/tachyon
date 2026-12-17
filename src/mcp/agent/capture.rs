@@ -1,7 +1,53 @@
-use super::{json, Duration, Instant, Job, ResultValue, Value};
+use super::{json, text, Duration, Instant, Job, ResultValue, Value};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 impl Job<'_> {
+    /// Checks the page first, so an element capture never silently returns an
+    /// error page or the dialog over the target. Popups made transparent on
+    /// request come back right after the image, also when the capture fails.
+    pub(super) fn checked_capture(&self, args: &Value) -> ResultValue {
+        let token = super::super::generate_token();
+        let mut prepare = args.clone();
+        prepare["token"] = json!(token);
+        // Hiding changes what Tim would see, so it runs as an owned evaluation.
+        let check = if args["hide_popups"] == true || args.get("hide").is_some() {
+            self.owned_page("capture_prepare", &prepare)?.ok_or(
+                "Popups and layers are hidden only in an untouched tab opened by this session. \
+                Capture without hide_popups and hide.",
+            )?
+        } else {
+            self.page("capture_prepare", &prepare)?
+        };
+        let shot = refusal(args, &check).map_or_else(|| self.capture(args), Err);
+        let restored = if check.get("hidden").is_some() {
+            self.page("capture_restore", &json!({ "token": token }))
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let image = match (shot, restored) {
+            (Ok(image), Ok(())) => image,
+            (Ok(_), Err(e)) => {
+                return Err(format!(
+                    "Could not restore hidden popups ({e}). They return within 70 seconds."
+                ))
+            }
+            (Err(e), _) => return Err(e),
+        };
+        let mut note = serde_json::Map::new();
+        for key in ["page", "covered", "partly_covered", "hidden"] {
+            if !check[key].is_null() {
+                note.insert(key.into(), check[key].clone());
+            }
+        }
+        let mut out = Vec::new();
+        if !note.is_empty() {
+            out.push(text(Value::Object(note)));
+        }
+        out.push(image);
+        Ok(Value::Array(out))
+    }
+
     // CDP's beyond-viewport capture can cause a responsive layout to reflow. For a
     // stable capture ask for the ordinary viewport, then crop on the request thread.
     pub(super) fn stable_capture(&self, args: &Value, delay: Duration) -> ResultValue {
@@ -33,6 +79,39 @@ impl Job<'_> {
             "_meta":{"viewport":viewport,"clip":clip}}),
         )
     }
+}
+
+/// Why an element capture would show something other than its target.
+fn refusal(args: &Value, check: &Value) -> Option<String> {
+    let page = &check["page"];
+    if check["missing"] == true {
+        let failed = if page.is_object() {
+            format!(" The page failed to load: {page}")
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "Element missing or stale. Request a fresh snapshot.{failed}"
+        ));
+    }
+    let targeted = args.get("selector").is_some() || args.get("element").is_some();
+    if !targeted || args["allow_blocked"] == true {
+        return None;
+    }
+    if page.is_object() {
+        return Some(format!(
+            "Nothing captured. The page failed to load: {page}. Set allow_blocked to capture it anyway."
+        ));
+    }
+    let layer = &check["covered"];
+    layer.is_object().then(|| {
+        format!(
+            "Nothing captured. A {} covers the target in the current view: {layer}. \
+            Inspect a picture by URL with image, make the layer transparent for this capture with hide \
+            in a tab this session opened, or set allow_blocked to capture it anyway.",
+            layer["role"].as_str().unwrap_or("layer")
+        )
+    })
 }
 
 fn bounds(

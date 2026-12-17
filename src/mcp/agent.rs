@@ -8,6 +8,7 @@ mod capture;
 mod catalog;
 mod chart;
 mod diagnostics;
+mod images;
 mod media;
 mod preview;
 #[cfg(test)]
@@ -72,8 +73,10 @@ pub enum Op {
     Audio(bool),
     Mute(bool),
     Events(Option<bool>, bool),
-    /// Recheck live tab ownership on the UI thread before evaluating the hover batch.
-    ChartHover(Value),
+    /// Runtime.evaluate params, sent only while this session owns the tab and Tim has
+    /// not used it. The UI thread checks both as it dispatches, so a takeover during
+    /// an earlier wait is never missed. Refused with [`TAKEN`].
+    OwnedEval(Value),
     CanvasLibrary(Option<String>),
     CanvasRead(String),
     /// The composited viewport of this session's own Canvas, checked when taken.
@@ -87,12 +90,20 @@ pub enum Op {
 
 type ResultValue = Result<Value, String>;
 
+/// Why an [`Op::OwnedEval`] was refused.
+pub const TAKEN: &str = "Stopped because the tab changed owners or Tim used it";
+
 struct Job<'a> {
     dispatch: &'a Dispatcher,
     who: Identity,
     tab: Option<u64>,
     generation: Option<u64>,
     deadline: Instant,
+}
+
+fn eval_params(expression: &str) -> Value {
+    json!({"expression":expression, "returnByValue":true, "awaitPromise":true,
+        "userGesture":true, "timeout":10000})
 }
 
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -109,6 +120,12 @@ fn text_block(v: &Value) -> Value {
 }
 fn result(v: Value) -> Value {
     json!({"content":[text(v)]})
+}
+fn blocks(v: Value) -> Vec<Value> {
+    match v {
+        Value::Array(blocks) => blocks,
+        block => vec![block],
+    }
 }
 
 /// Keep the leading JSON block and every content block in its original
@@ -183,6 +200,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         "cleanup" => return job.send(Op::Cleanup).map(result),
         "label" => return job.send(Op::Label).map(result),
         "downloads" => return job.downloads(args).map(result),
+        "image" => return job.image(args),
         "canvas" => {
             let mut state = job.canvas(args)?;
             let images = job.canvas_images(args, &mut state)?;
@@ -360,13 +378,21 @@ impl Job<'_> {
         self.eval(&expression)
     }
 
+    /// Runs a script that changes what Tim would see, only in an untouched tab of
+    /// this session as the UI thread finds it at dispatch. None when it was refused.
+    fn owned_eval(&self, expression: &str) -> Result<Option<Value>, String> {
+        match self.send(Op::OwnedEval(eval_params(expression))) {
+            Err(e) if e == TAKEN => Ok(None),
+            reply => Self::eval_result(reply?).map(Some),
+        }
+    }
+
     fn cdp(&self, method: &str, params: Value) -> ResultValue {
         self.send(Op::Cdp(method.into(), params))
     }
 
     fn eval(&self, expression: &str) -> ResultValue {
-        let response=self.cdp("Runtime.evaluate",json!({"expression":expression, "returnByValue":true,"awaitPromise":true,"userGesture":true,"timeout":10000}))?;
-        Self::eval_result(response)
+        Self::eval_result(self.cdp("Runtime.evaluate", eval_params(expression))?)
     }
 
     fn eval_result(response: Value) -> ResultValue {
@@ -383,6 +409,15 @@ impl Job<'_> {
     }
 
     fn page(&self, action: &str, args: &Value) -> ResultValue {
+        self.eval(&self.script(action, args))
+    }
+
+    /// A page step that changes what Tim would see. See [`Job::owned_eval`].
+    fn owned_page(&self, action: &str, args: &Value) -> Result<Option<Value>, String> {
+        self.owned_eval(&self.script(action, args))
+    }
+
+    fn script(&self, action: &str, args: &Value) -> String {
         let search = if action == "read" && args.get("find").is_some() {
             include_str!("agent/find.js")
         } else {
@@ -400,15 +435,22 @@ impl Job<'_> {
         } else {
             "null"
         };
-        let expr = format!(
-            "({})({},{},{},{})",
+        let extra = if action.starts_with("capture_") {
+            include_str!("agent/layers.js")
+        } else if action.starts_with("images_") {
+            include_str!("agent/images.js")
+        } else {
+            "null"
+        };
+        format!(
+            "({})({},{},{},{},{})",
             include_str!("agent/page.js"),
             json!({"op":action,"args":args,"session":self.who.session}),
             search,
             view,
-            report
-        );
-        self.eval(&expr)
+            report,
+            extra
+        )
     }
 
     fn until(
@@ -614,16 +656,18 @@ impl Job<'_> {
                 let v = self
                     .step(action, step)
                     .map_err(|e| format!("Step {} ({action}) failed: {e}", i + 1))?;
-                out.push(if action == "capture" {
-                    v
+                if action == "capture" {
+                    out.extend(blocks(v));
                 } else {
-                    text(json!({"step":i+1,"result":v}))
-                });
+                    out.push(text(json!({"step":i+1,"result":v})));
+                }
             }
         } else {
             let v = self.step(name, args)?;
-            if !v.is_null() {
-                out.push(if name == "capture" { v } else { text(v) });
+            if name == "capture" {
+                out.extend(blocks(v));
+            } else if !v.is_null() {
+                out.push(text(v));
             }
         }
         if matches!(
@@ -702,7 +746,8 @@ impl Job<'_> {
                 self.send(Op::Mute(muted))?;
                 Ok(json!({"muted":muted}))
             }
-            "capture" => self.capture(args),
+            "capture" => self.checked_capture(args),
+            "images" => self.images(args),
             "click" | "hover" => {
                 let point = self.page("point", args)?;
                 let (x, y) = (&point["x"], &point["y"]);

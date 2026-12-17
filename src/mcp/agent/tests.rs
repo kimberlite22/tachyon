@@ -593,3 +593,310 @@ fn open_and_tabs_name_the_devtools_target_of_own_loaded_tabs_only() {
     assert_eq!(info["tab"], 4);
     assert_eq!(info["cdp_target"], "BEEF");
 }
+
+fn page_op(params: &Value) -> String {
+    let expr = params["expression"].as_str().unwrap_or_default();
+    [
+        "capture_prepare",
+        "capture_restore",
+        "images_start",
+        "images_step",
+        "images_finish",
+    ]
+    .into_iter()
+    .find(|op| expr.contains(&format!("\"op\":\"{op}\"")))
+    .unwrap_or("other")
+    .to_owned()
+}
+
+/// Splits a page evaluation into whether it was owned, its method and params.
+fn evaluation(op: Op) -> Option<(bool, String, Value)> {
+    match op {
+        Op::OwnedEval(params) => Some((true, "Runtime.evaluate".into(), params)),
+        Op::Cdp(method, params) => Some((false, method, params)),
+        _ => None,
+    }
+}
+
+#[test]
+fn covered_element_capture_reports_the_layer_and_restores_hidden_popups() {
+    let shots = Arc::new(Mutex::new(0));
+    let restores = Arc::new(Mutex::new(0));
+    let used = Arc::new(Mutex::new(false));
+    let (s, r, tim) = (shots.clone(), restores.clone(), used.clone());
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        let Some((owned, method, params)) = evaluation(cmd.op) else {
+            return Ok(json!({"generation":0,"loaded":true,"mine":true}));
+        };
+        if method == "Page.captureScreenshot" {
+            *s.lock().unwrap() += 1;
+            return Ok(json!({"data":"aW1hZ2U="}));
+        }
+        // The UI thread refuses an owned evaluation once Tim used the tab.
+        if owned && *tim.lock().unwrap() {
+            return Err(TAKEN.into());
+        }
+        match page_op(&params).as_str() {
+            "capture_prepare" => {
+                assert!(owned, "popups were hidden without the ownership check");
+                Ok(json!({"result":{"value":{
+                    "covered":{"element":"a-1","role":"dialog","label":"Cookie choices"},
+                    "hidden":[{"element":"a-2","role":"listbox","label":"#tag"}]}}}))
+            }
+            "capture_restore" => {
+                *r.lock().unwrap() += 1;
+                Ok(json!({"result":{"value":{"restored":1}}}))
+            }
+            _ => Ok(json!({"result":{"value":{"x":0,"y":0,"width":4,"height":4,"scale":1}}})),
+        }
+    });
+    let mut args = json!({"tab":1,"session":"a","selector":"#photo","hide_popups":true});
+    let refused = call("capture", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(refused["isError"], true);
+    assert!(refused.to_string().contains("Cookie choices"));
+    assert_eq!((*shots.lock().unwrap(), *restores.lock().unwrap()), (0, 1));
+    args["allow_blocked"] = json!(true);
+    let taken = call("capture", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(taken["isError"], false);
+    let blocks = taken["content"].as_array().unwrap();
+    assert!(blocks[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Cookie choices"));
+    assert_eq!(blocks[2]["type"], "image");
+    assert_eq!((*shots.lock().unwrap(), *restores.lock().unwrap()), (1, 2));
+    // Begin still reported an untouched tab. The check at dispatch sees Tim.
+    *used.lock().unwrap() = true;
+    for hide in [json!({"hide_popups":true}), json!({"hide":"#consent"})] {
+        let mut args = json!({"tab":1,"session":"a","allow_blocked":true});
+        args.as_object_mut()
+            .unwrap()
+            .extend(hide.as_object().unwrap().clone());
+        let refused = call("capture", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(refused["isError"], true);
+        assert!(refused.to_string().contains("untouched tab"));
+    }
+    assert_eq!((*shots.lock().unwrap(), *restores.lock().unwrap()), (1, 2));
+}
+
+#[test]
+fn failed_pages_stop_element_captures_and_annotate_page_captures() {
+    let failing = Arc::new(Mutex::new(false));
+    let fail = failing.clone();
+    let restored = Arc::new(Mutex::new(false));
+    let back = restored.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        let Some((_, method, params)) = evaluation(cmd.op) else {
+            return Ok(json!({"generation":0,"loaded":true,"mine":true}));
+        };
+        if method != "Runtime.evaluate" {
+            return if *fail.lock().unwrap() {
+                Err("frame failed".into())
+            } else {
+                Ok(json!({"data":"aW1hZ2U="}))
+            };
+        }
+        match page_op(&params).as_str() {
+            "capture_prepare" => Ok(json!({"result":{"value":{
+                "page":{"failed":"http_status","http_status":404,"title":"Error Page"},
+                "hidden":[{"role":"menu"}]}}})),
+            "capture_restore" => {
+                *back.lock().unwrap() = true;
+                Ok(json!({"result":{"value":{"restored":1}}}))
+            }
+            other => panic!("unexpected page op {other}"),
+        }
+    });
+    let element = json!({"tab":1,"session":"a","selector":"img","hide_popups":true});
+    let stopped = call("capture", &element, &Value::Null, &dispatch).unwrap();
+    assert_eq!(stopped["isError"], true);
+    assert!(stopped.to_string().contains("404") && stopped.to_string().contains("Error Page"));
+    let page = json!({"tab":1,"session":"a","hide_popups":true});
+    let shot = call("capture", &page, &Value::Null, &dispatch).unwrap();
+    assert_eq!(shot["isError"], false);
+    assert!(shot["content"][1]["text"].as_str().unwrap().contains("404"));
+    assert_eq!(shot["content"][2]["type"], "image");
+    *restored.lock().unwrap() = false;
+    *failing.lock().unwrap() = true;
+    let failed = call("capture", &page, &Value::Null, &dispatch).unwrap();
+    assert_eq!(failed["isError"], true);
+    assert!(
+        *restored.lock().unwrap(),
+        "popups stayed hidden after a failed capture"
+    );
+}
+
+#[test]
+fn image_pass_scrolls_only_while_the_tab_stays_untouched_and_always_finishes() {
+    // Ownership at the start, Tim using the tab after the first step, a failing
+    // step, then the scroll flag of each step that ran and whether the view is put back.
+    for (mine, important, takeover, step_fails, scrolls, restore) in [
+        (true, false, false, false, vec![true, true], true),
+        (true, true, false, false, vec![false, false], false),
+        (false, false, false, false, vec![false, false], false),
+        (true, false, true, false, vec![true, false], false),
+        (true, false, false, true, vec![], true),
+    ] {
+        let finished = Arc::new(Mutex::new(None));
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let (done, seen) = (finished.clone(), steps.clone());
+        let dispatch: Dispatcher = Arc::new(move |c| {
+            let Call::Agent(cmd) = c else { panic!() };
+            let Some((owned, _, params)) = evaluation(cmd.op) else {
+                return Ok(json!({"generation":0,"loaded":true,"mine":mine,"important":important}));
+            };
+            let mut seen = seen.lock().unwrap();
+            let used = !mine || important || (takeover && !seen.is_empty());
+            if owned && used {
+                return Err(TAKEN.into());
+            }
+            let expr = params["expression"].as_str().unwrap();
+            let flag = |key: &str| expr.contains(&format!("\"{key}\":true"));
+            match page_op(&params).as_str() {
+                "images_start" => {
+                    assert_eq!(flag("scroll"), owned, "{expr:.200}");
+                    assert_eq!(flag("scroll"), mine && !important);
+                    Ok(json!({"result":{"value":{"images":2}}}))
+                }
+                "images_step" => {
+                    assert_eq!(flag("scroll"), owned);
+                    if step_fails {
+                        return Ok(
+                            json!({"exceptionDetails":{"text":"The page changed during the image pass"}}),
+                        );
+                    }
+                    seen.push(owned);
+                    Ok(json!({"result":{"value":{"done":seen.len() == 2}}}))
+                }
+                "images_finish" => {
+                    assert_eq!(flag("restore"), owned);
+                    *done.lock().unwrap() = Some(flag("restore"));
+                    Ok(json!({"result":{"value":{"images":2,
+                        "loaded":[{"i":0,"src":"https://example.test/a.jpg"}],
+                        "missing":[{"i":1,"reason":"no source"}]}}}))
+                }
+                other => panic!("unexpected page op {other}"),
+            }
+        });
+        let args = json!({"tab":3,"session":"a","selector":".card","timeout":20000});
+        let r = call("images", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(*finished.lock().unwrap(), Some(restore));
+        assert_eq!(*steps.lock().unwrap(), scrolls);
+        assert_eq!(r["isError"], step_fails);
+        if !step_fails {
+            assert!(r["content"][1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no source"));
+        }
+    }
+    for bad in [
+        json!({"tab":1}),
+        json!({"tab":1,"selector":"img","elements":["a"]}),
+        json!({"tab":1,"elements":[]}),
+        json!({"tab":1,"selector":" "}),
+        json!({"tab":1,"selector":"img","limit":201}),
+        json!({"tab":1,"selector":"img","scroll":"yes"}),
+    ] {
+        assert!(catalog::validate("images", &bad).is_err(), "{bad}");
+    }
+    assert!(catalog::validate("images", &json!({"tab":1,"elements":["a-1"],"limit":5})).is_ok());
+    assert!(!catalog::batchable("images") && !catalog::batchable("image"));
+    assert!(catalog::validate_step("capture", &json!({"hide":""})).is_err());
+    assert!(
+        catalog::validate_step("capture", &json!({"hide":"#banner","hide_popups":true})).is_ok()
+    );
+}
+
+#[test]
+fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_it() {
+    for (html, used) in [(false, false), (true, false), (false, true)] {
+        let closes = Arc::new(Mutex::new(0));
+        let count = closes.clone();
+        let dispatch: Dispatcher = Arc::new(move |c| match c {
+            Call::Agent(Command { op, tab, .. }) => match op {
+                Op::Open {
+                    private,
+                    muted,
+                    activate,
+                    ..
+                } => {
+                    assert!(private && muted && !activate);
+                    Ok(json!({"tab":5}))
+                }
+                Op::Close => {
+                    assert_eq!(tab, Some(5));
+                    *count.lock().unwrap() += 1;
+                    Ok(json!({"closed":!used}))
+                }
+                Op::Status => {
+                    Ok(json!({"loaded":true,"loading":false,"url":"https://x.test/a.png"}))
+                }
+                Op::OwnedEval(_) if used => Err(TAKEN.into()),
+                Op::OwnedEval(params) => {
+                    assert_eq!(tab, Some(5));
+                    assert!(params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("encodedBodySize"));
+                    Ok(json!({"result":{"value":if html {
+                        json!({"type":"text/html","http_status":200,"title":"Listing"})
+                    } else {
+                        json!({"type":"image/png","http_status":200,"width":40,"height":30,
+                            "clip":{"x":0,"y":0,"width":40,"height":30,"scale":1}})
+                    }}}))
+                }
+                Op::Cdp(method, params) => {
+                    assert_eq!(tab, Some(5));
+                    if method == "Page.captureScreenshot" {
+                        assert_eq!(params["format"], "png");
+                        assert_eq!(params["clip"]["width"], 40);
+                        return Ok(json!({"data":"cG5n"}));
+                    }
+                    assert!(!params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("encodedBodySize"));
+                    Ok(
+                        json!({"result":{"value":{"state":"complete","url":"https://x.test/a.png"}}}),
+                    )
+                }
+                _ => Ok(json!({"generation":0,"loaded":true,"loading":false})),
+            },
+            _ => panic!("closed a tab without checking Tim's use"),
+        });
+        let args = json!({"session":"a","url":"https://x.test/a.png"});
+        let r = call("image", &args, &Value::Null, &dispatch);
+        assert_eq!(*closes.lock().unwrap(), 1);
+        if used {
+            let e = r.unwrap_err();
+            assert!(e.contains("Tim switched") && e.contains("Tab 5 was left open"));
+        } else if html {
+            let e = r.unwrap_err();
+            assert!(e.contains("Not an image") && !e.contains("left open"));
+        } else {
+            let r = r.unwrap();
+            let info = r["content"][0]["text"].as_str().unwrap();
+            assert!(info.contains("\"width\":40") && !info.contains("clip"));
+            assert!(!info.contains("tab_left_open"));
+            assert_eq!(r["content"][1]["mimeType"], "image/png");
+        }
+    }
+    let refuse: Dispatcher = Arc::new(|_| panic!("a rejected URL opened a tab"));
+    for url in [
+        "file:///C:/a.png",
+        "javascript:alert(1)",
+        "https://x.test/a b.png",
+    ] {
+        assert!(call(
+            "image",
+            &json!({"session":"a","url":url}),
+            &Value::Null,
+            &refuse
+        )
+        .is_err());
+    }
+    assert!(catalog::validate("image", &json!({"url":"https://x.test/a","max_size":32})).is_err());
+}
