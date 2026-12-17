@@ -17,7 +17,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_tab explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
-    Tool{name:"read",desc:"Read text, optionally in an element. Use find for up to 20 excerpts. Reuse next as offset with the same view. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask?"},
+    Tool{name:"read",desc:"Read text, optionally in an element. Use ready to wait for the selected tab and changed panel text. Use find for up to 20 excerpts. Reuse next as offset with the same view. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask? report? ready? timeout?"},
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible markers without returning page text, names or URLs. Use ready to wait for stable content before counting sections. Login links in dialogs do not establish account status. Blocker selectors describe visible evidence only.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
     Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout?"},
@@ -73,7 +73,7 @@ fn kind(field: &str) -> &'static str {
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
         | "details" | "keep" | "collapsed" | "mask" | "summary" => "boolean",
-        "params" | "region" | "patch" | "ready" => "object",
+        "params" | "region" | "patch" | "ready" | "report" => "object",
         "marks" | "actions" | "times" => "array",
         _ => "string",
     }
@@ -121,6 +121,16 @@ fn describe(tool: &Tool) -> Value {
             }
             "collapsed" => {
                 json!({"type":"boolean","description":"Include hidden rows and their labels only in the tables view. Does not expand controls."})
+            }
+            "report" => {
+                json!({"type":"object","additionalProperties":false,
+                "description":"Include visible currency markers and preceding headings on table rows. Supply CSS selectors inside the read scope for current filter chips, date, currency and region labels. Missing labels stay empty. No location inferred.",
+                "properties":{
+                    "filters":{"type":"string","description":"Match active filters only"},
+                    "date_range":{"type":"string"},
+                    "currency":{"type":"string"},
+                    "region":{"type":"string"}
+                }})
             }
             "mask" => {
                 json!({"type":"boolean","description":"Replace email addresses and URL queries in page text. A masked snapshot also omits page title and URL. Use account_rows to hide unselected account labels."})
@@ -418,6 +428,27 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         }
     }
     if name == "read" {
+        if args["ready"]["scroll"] == true
+            || (args.get("timeout").is_some() && args.get("ready").is_none())
+        {
+            return Err("Use ready without scrolling for timed reads".into());
+        }
+        if let Some(fields) = args.get("report").and_then(Value::as_object) {
+            for (key, selector) in fields {
+                if !matches!(
+                    key.as_str(),
+                    "filters" | "date_range" | "currency" | "region"
+                ) || selector
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
+                {
+                    return Err(
+                        "Supply report selectors for filters, date_range, currency or region"
+                            .into(),
+                    );
+                }
+            }
+        }
         if let Some(view) = args.get("view") {
             if !matches!(
                 view.as_str(),

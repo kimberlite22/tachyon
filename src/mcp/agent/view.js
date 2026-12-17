@@ -18,7 +18,14 @@
     const rowSelector = 'tr,[role=row]';
     const tableSelector = 'table,[role=table],[role=grid],[role=treegrid]';
     const cellSelector = 'th,td,[role=cell],[role=gridcell],[role=rowheader],[role=columnheader]';
-    for (const row of root.querySelectorAll(rowSelector)) {
+    const headings = options.report && new Map();
+    const headingSelector = 'h1,h2,h3,h4,h5,h6,[role=heading]';
+    const scope = el => el.closest('section,article,[role=tabpanel],[role=region]') ?? root;
+    for (const row of root.querySelectorAll(headings ? rowSelector + ',' + headingSelector : rowSelector)) {
+      if (headings && row.matches(headingSelector)) {
+        if (visible(row)) headings.set(scope(row), clean(row.innerText).slice(0,160));
+        continue;
+      }
       const hidden = !visible(row);
       if (hidden && !options.collapsed) continue;
       const table = row.closest(tableSelector);
@@ -34,7 +41,8 @@
         if (!visible(cell) && !options.collapsed) cells.push(null);
         else cells.push(clean(cell.innerText || cell.textContent));
       }
-      if (cells.length) lines.push(JSON.stringify({table:name,id:row.id || row.getAttribute('aria-rowindex'),hidden,cells}));
+      const heading = headings ? headings.get(scope(row)) || null : undefined;
+      if (cells.length) lines.push(JSON.stringify({table:name,id:row.id || row.getAttribute('aria-rowindex'),heading,hidden,cells}));
     }
     return lines.join('\n');
   }
