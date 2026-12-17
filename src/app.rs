@@ -54,6 +54,7 @@ mod desk;
 #[cfg(test)]
 mod horizon_tests;
 mod menu;
+mod pacing;
 mod restart;
 mod roblox;
 pub(crate) mod tab_drag;
@@ -760,9 +761,25 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
 // The MCP server runs on its own thread, but CEF may only be touched on the UI thread, so
 // every call hops across with `invoke_from_event_loop` and waits for the answer on a channel.
 
-type McpAnswer = std::sync::mpsc::Sender<Result<serde_json::Value, String>>;
+use pacing::{McpAnswer, Reply};
 
-fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
+fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
+    loop {
+        match dispatch_once(call)? {
+            Reply::Done(result) => return result,
+            Reply::Stop(status) => {
+                mcp::pacing::record(Duration::ZERO, Some(status));
+                return Err("Agent page request stopped".into());
+            }
+            Reply::Wait(pending, wait) => {
+                wait.run()?;
+                call = *pending;
+            }
+        }
+    }
+}
+
+fn dispatch_once(call: mcp::Call) -> Result<Reply, String> {
     let timeout = match &call {
         mcp::Call::Agent(mcp::agent::Command {
             op: mcp::agent::Op::CanvasRead(_),
@@ -771,6 +788,7 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    let tx = McpAnswer(tx);
     slint::invoke_from_event_loop(move || {
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
             Ok(mut app) => match app.as_mut() {
@@ -778,7 +796,7 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
                     // Calls that name no tab act on the window the user is in.
                     let focused = app.focused;
                     app.enter(focused);
-                    app.run_mcp_call(call, tx.clone());
+                    app.paced_call(call, tx.clone());
                     true
                 }
                 None => false,
@@ -792,7 +810,7 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     .map_err(|e| format!("Could not dispatch to browser UI thread: {e}"))?;
     // Long enough for a page to load and a script to run, short enough not to hang the model.
     rx.recv_timeout(Duration::from_secs(timeout))
-        .map_err(|_| "Browser did not respond in time".to_string())?
+        .map_err(|_| "Browser did not respond in time".to_string())
 }
 
 /// An event as the log shows it: in full, or only its name when its fields are typed text or
@@ -893,6 +911,7 @@ impl Tab {
 
     /// Lets go of the WebView and of everything that only lived in its page.
     fn drop_view(&mut self) {
+        self.work.flight = None;
         self.view = None;
         self.suspended = false;
         self.suspending = false;
@@ -1100,6 +1119,7 @@ struct App {
     /// Per window.
     active: usize,
     next_id: TabId,
+    sites: pacing::Sites,
     closed: Vec<SessionTab>,
     roblox: roblox::Accounts,
     bookmarks: Bookmarks,
@@ -1282,6 +1302,7 @@ impl App {
             tabs: Vec::new(),
             active: 0,
             next_id: handoff.first_id(),
+            sites: Default::default(),
             closed: Vec::new(),
             suggestions_open: false,
             address_focused: false,
@@ -3246,6 +3267,7 @@ impl App {
             }
             Err(e) => {
                 log!("tab {id}: cannot create WebView: {e}");
+                self.tabs[idx].work.flight = None;
                 self.tabs[idx].work.load_error = Some(e.clone());
                 self.tabs[idx].loading = false;
                 self.show_view_error(idx, &e);
@@ -3679,7 +3701,13 @@ impl App {
                     self.refresh_toolbar();
                 }
             }
+            EngineEvent::AgentChecked(started, reason) => {
+                self.finish_agent_load(idx, started, reason)
+            }
             EngineEvent::NavigationCompleted(error) => {
+                if self.tabs[idx].work.flight.is_some() {
+                    self.check_agent_load(idx, error.is_none());
+                }
                 if error.is_some() {
                     self.tabs[idx].work.load_error = error.clone();
                 }

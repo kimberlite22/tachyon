@@ -60,6 +60,9 @@ pub enum Op {
     Review(bool),
     Downloads,
     Cleanup,
+    ClearSiteBlock(String),
+    CheckScroll,
+    BatchRead,
     /// Sets the session's group label to `who.label`; empty clears it.
     Label,
     Open {
@@ -202,6 +205,14 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         deadline: Instant::now() + Duration::from_secs(90),
     };
     match name {
+        "clear_site_block" => {
+            if string(args, "reason")?.trim().is_empty() {
+                return Err("Explain why the site pause can be cleared".into());
+            }
+            return job
+                .send(Op::ClearSiteBlock(string(args, "host")?.into()))
+                .map(result);
+        }
         "tabs" => {
             let mut listing = job.send(Op::Tabs {
                 mine: args["mine"] == true,
@@ -561,6 +572,9 @@ impl Job<'_> {
 
     fn wait_for_view(&self, args: &Value, previous: Option<&str>) -> ResultValue {
         let ready = &args["ready"];
+        if ready["scroll"] == true {
+            self.send(Op::CheckScroll)?;
+        }
         let stable = Duration::from_millis(ready["stable_ms"].as_u64().unwrap_or(0));
         let expr = format!("({})({ready})", include_str!("agent/ready.js"));
         let mut last = Value::Null;
@@ -682,6 +696,9 @@ impl Job<'_> {
             }
             for (i, step) in steps.iter().enumerate() {
                 let action = string(step, "action")?;
+                if matches!(action, "read" | "snapshot" | "evaluate" | "capture") {
+                    self.send(Op::BatchRead)?;
+                }
                 let v = self
                     .step(action, step)
                     .map_err(|e| format!("Step {} ({action}) failed: {e}", i + 1))?;
@@ -734,6 +751,9 @@ impl Job<'_> {
     }
 
     fn step(&self, name: &str, args: &Value) -> ResultValue {
+        if name == "scroll" {
+            self.send(Op::CheckScroll)?;
+        }
         match name {
             "open" | "wait" if args.get("ready").is_some() => self.wait_for_view(args, None),
             "open" => {

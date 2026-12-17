@@ -103,6 +103,7 @@ pub enum EngineEvent {
     },
     /// Why the page did not load; None when it did, or when the navigation was superseded.
     NavigationCompleted(Option<String>),
+    AgentChecked(Instant, Option<&'static str>),
     /// A renderer or helper process for this tab terminated abnormally.
     ProcessFailed {
         detail: String,
@@ -1566,7 +1567,43 @@ fn restore_speaker_mute(host: &BrowserHost) {
     }
 }
 
+// CEF visits in history order on the UI thread. Keep only the adjacent URL.
+wrap_navigation_entry_visitor! {
+    struct AdjacentEntry {
+        forward: bool,
+        seen: Rc<Cell<bool>>,
+        url: Rc<RefCell<Option<String>>>,
+    }
+    impl NavigationEntryVisitor {
+        fn visit(&self, entry: Option<&mut NavigationEntry>, current: i32, _index: i32, _total: i32) -> i32 {
+            if current != 0 {
+                self.seen.set(true);
+                return i32::from(self.forward);
+            }
+            if self.seen.get() == self.forward {
+                *self.url.borrow_mut() = entry.map(|e| CefString::from(&e.url()).to_string());
+            }
+            i32::from(!self.seen.get())
+        }
+    }
+}
+
 impl WebView {
+    pub fn history_destination(&self, forward: bool) -> Option<String> {
+        let url = Rc::new(RefCell::new(None));
+        let mut visitor = AdjacentEntry::new(forward, Default::default(), url.clone());
+        self.host()?.navigation_entries(Some(&mut visitor), 0);
+        url.take()
+    }
+
+    pub fn http_status(&self) -> Option<i32> {
+        Some(self.host()?.visible_navigation_entry()?.http_status_code())
+    }
+
+    pub fn loading(&self) -> bool {
+        self.browser.is_loading() != 0
+    }
+
     pub fn host(&self) -> Option<BrowserHost> {
         self.browser.host()
     }

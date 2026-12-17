@@ -2,6 +2,16 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn clearing_site_block_requires_an_explicit_reason_and_cannot_be_batched() {
+    let dispatch: Dispatcher = Arc::new(|_| panic!("missing reason reached browser"));
+    for reason in ["", "  "] {
+        let args = json!({"session":"a","host":"site.test","reason":reason});
+        assert!(call("clear_site_block", &args, &Value::Null, &dispatch).is_err());
+    }
+    assert!(!catalog::batchable("clear_site_block"));
+}
+
+#[test]
 fn catalog_matches_dispatch_and_validates_every_step_before_input() {
     let tools = tools();
     let mut names = std::collections::HashSet::new();

@@ -646,6 +646,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     if not defaults:
         settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
     if not benchmark and not profile_case:
+        settings += "agent_interval_ms = 350\nagent_max_wait_ms = 1800\n"
         # Exercise sound in the first script, before any agent can interact.
         settings += 'extra_browser_args = "--autoplay-policy=no-user-gesture-required"\n'
     settings += 'log_level = "trace"\n' if benchmark else 'log_level = "info"\n'
@@ -1299,6 +1300,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 assert [t["tab_id"] for t in state()["tabs"]] == ids
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
+                from smoke_pacing import check_pacing
+                check_pacing(endpoint, call, wait_for, ids[2], pages[1])
                 check_canvas(call, state, wait_for, process.pid)
                 activate(1)  # Two protected canvases can evict an idle page at the two-view limit.
                 # A script setting input.value is not a trusted edit. Send real input

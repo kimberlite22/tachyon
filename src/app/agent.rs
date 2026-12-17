@@ -23,6 +23,7 @@ enum PageWork {
 
 #[derive(Default)]
 pub(super) struct Activity {
+    pub flight: Option<Rc<pacing::Flight>>,
     pub owner: Option<Identity>,
     pub canvas: bool,
     pub board: Option<Box<canvas::Board>>,
@@ -303,6 +304,7 @@ impl App {
             op,
         } = cmd;
         match op {
+            Op::ClearSiteBlock(host) => return self.sites.clear(&host).map(Some),
             Op::Tabs { mine, details } => {
                 let mut tabs = Vec::new();
                 for (id, list, selected, ui) in
@@ -513,6 +515,7 @@ impl App {
             op => op,
         };
         match op {
+            Op::CheckScroll | Op::BatchRead => return Ok(Some(Value::Null)),
             Op::Begin(action) => {
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
@@ -553,7 +556,7 @@ impl App {
             // Avoid walking every window or serializing the full tab each tick.
             Op::Status => {
                 return Ok(Some(json!({
-                    "loaded":t.view.is_some(), "loading":t.loading || t.creating,
+                    "loaded":t.view.is_some(), "loading":t.loading || t.creating || t.work.flight.is_some(),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url,
                 })))
