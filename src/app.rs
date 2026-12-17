@@ -127,6 +127,12 @@ pub enum Event {
     WindowNative(WinId),
     /// Windows made this window the active one.
     WindowActivated(NativeWindow),
+    /// Windows deactivated this window.
+    WindowDeactivated(NativeWindow),
+    /// Another top-level window started moving or resizing: reveal occluded views immediately.
+    DesktopReveal,
+    /// Desktop z-order or minimize state changed: recheck whether windows are fully covered.
+    DesktopOcclusionCheck,
     /// A one-tab window was released over another window's tab strip.
     DropTab(NativeWindow, TabId, NativeWindow, usize),
     EnvironmentReady(Result<CefEnvironment, String>),
@@ -303,7 +309,19 @@ thread_local! {
 }
 
 pub fn post(event: Event) {
-    QUEUE.with(|q| q.borrow_mut().push_back(event));
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        let dup = matches!(
+            (&event, q.back()),
+            (
+                Event::DesktopOcclusionCheck,
+                Some(Event::DesktopOcclusionCheck)
+            ) | (Event::DesktopReveal, Some(Event::DesktopReveal))
+        );
+        if !dup {
+            q.push_back(event);
+        }
+    });
     schedule(Duration::ZERO);
 }
 
@@ -1072,10 +1090,12 @@ struct WindowSlot {
     address_focused: bool,
     address_edited: bool,
     minimized: bool,
+    occluded: bool,
+    hidden_since_ms: Option<u64>,
     page_fullscreen: bool,
     user_fullscreen: bool,
     window_state: Option<WindowState>,
-    logged_window_state: String,
+    logged_window_state: Option<win::WindowStateSnapshot>,
     init_attempts: u32,
     devtools_view: Option<WebView>,
     devtools_creating: bool,
@@ -1103,10 +1123,12 @@ impl WindowSlot {
             address_focused: false,
             address_edited: false,
             minimized: false,
+            occluded: false,
+            hidden_since_ms: None,
             page_fullscreen: false,
             user_fullscreen: false,
             window_state: None,
-            logged_window_state: String::new(),
+            logged_window_state: None,
             init_attempts: 0,
             devtools_view: None,
             devtools_creating: false,
@@ -1188,6 +1210,7 @@ struct App {
     last_find: String,
     history_query: String,
     usage: memory::Usage,
+    memory_sampler: memory::Sampler,
     /// Keep per-page measurements warm briefly for agents polling list_tabs.
     sample_tasks_until_ms: u64,
     started: Instant,
@@ -1195,6 +1218,10 @@ struct App {
     session_dirty: bool,
     /// Per window.
     minimized: bool,
+    /// Per window: completely covered by opaque windows above it or on another virtual desktop.
+    occluded: bool,
+    /// Per window: when the window became minimized or completely occluded.
+    hidden_since_ms: Option<u64>,
     /// Per window: the active page asked for full screen (a video player).
     page_fullscreen: bool,
     /// Per window: the user pressed F11.
@@ -1252,7 +1279,7 @@ struct App {
     mcp_url: String,
     last_tick_ms: u64,
     /// Per window: its native state as last logged; a new line goes out only when it changes.
-    logged_window_state: String,
+    logged_window_state: Option<win::WindowStateSnapshot>,
     /// Start again once the event loop ends, so a downloaded update gets installed.
     restart: bool,
     /// An update check (and download) is running in the background.
@@ -1363,11 +1390,14 @@ impl App {
             last_find: String::new(),
             history_query: String::new(),
             usage: memory::Usage::default(),
+            memory_sampler: memory::Sampler::default(),
             sample_tasks_until_ms: 0,
             started: Instant::now(),
             last_save_ms: 0,
             session_dirty: false,
             minimized: false,
+            occluded: false,
+            hidden_since_ms: None,
             page_fullscreen: false,
             user_fullscreen: false,
             forget_session: false,
@@ -1401,7 +1431,7 @@ impl App {
             launch_url,
             mcp_url: String::new(),
             last_tick_ms: 0,
-            logged_window_state: String::new(),
+            logged_window_state: None,
             restart: false,
             update_checking: false,
             restart_when_checked: false,
@@ -1538,6 +1568,7 @@ impl App {
             Event::RepaintAll(hwnd)
             | Event::HomePaused(hwnd, _)
             | Event::WindowActivated(hwnd)
+            | Event::WindowDeactivated(hwnd)
             | Event::WindowShortcut(hwnd, _)
             | Event::DropTab(hwnd, ..) => Some(self.window_of_hwnd(*hwnd).unwrap_or(ANY_WINDOW)),
             _ => None,
@@ -1554,8 +1585,39 @@ impl App {
             Event::InitNative | Event::WindowNative(_) => self.on_window_native(),
             Event::WindowActivated(_) => {
                 self.focused = self.win;
+                if self.minimized && !self.ui.window().is_minimized() {
+                    self.set_minimized(false);
+                }
+                self.set_occluded(false);
                 #[cfg(windows)]
                 self.ui.set_home_paused(false);
+                self.update_power_throttling();
+            }
+            Event::WindowDeactivated(_) => {
+                #[cfg(windows)]
+                if self.page() == Page::NewTab {
+                    let landed = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|t| self.now_ms().saturating_sub(t.last_active_ms) >= 2_000);
+                    if landed {
+                        self.ui.set_home_paused(true);
+                    }
+                }
+                self.refresh_occlusion();
+                self.update_power_throttling();
+            }
+            Event::DesktopReveal => {
+                self.for_each_window(|app| {
+                    if !app.minimized {
+                        app.set_occluded(false);
+                    }
+                });
+                self.update_power_throttling();
+            }
+            Event::DesktopOcclusionCheck => {
+                self.for_each_window(Self::refresh_occlusion);
+                self.update_power_throttling();
             }
             Event::DropTab(_, tab, target, at) => self.drop_tab(tab, target, at),
             Event::EnvironmentReady(result) => self.on_environment(result),
@@ -1652,6 +1714,8 @@ impl App {
         swap(&mut self.address_focused, &mut slot.address_focused);
         swap(&mut self.address_edited, &mut slot.address_edited);
         swap(&mut self.minimized, &mut slot.minimized);
+        swap(&mut self.occluded, &mut slot.occluded);
+        swap(&mut self.hidden_since_ms, &mut slot.hidden_since_ms);
         swap(&mut self.page_fullscreen, &mut slot.page_fullscreen);
         swap(&mut self.user_fullscreen, &mut slot.user_fullscreen);
         swap(&mut self.window_state, &mut slot.window_state);
@@ -2023,6 +2087,7 @@ impl App {
         win::watch_window(self.ui.window(), hwnd);
         if self.win == FIRST_WINDOW {
             win::own_later_windows(hwnd);
+            win::install_occlusion_hooks();
             self.restore_canvases();
         }
         // The pages that came along with a torn-off tab go on in this window, as they were.
@@ -2082,6 +2147,7 @@ impl App {
                 );
                 let port = env.cdp_port;
                 self.env = Some(env);
+                self.memory_sampler.invalidate();
                 let _ =
                     crate::paths::write_atomic(&self.paths.cdp_port(), port.to_string().as_bytes());
                 log!("CDP listening on loopback port {port}");
@@ -2129,6 +2195,9 @@ impl App {
         });
         // Release the process-wide CEF task observer before cef_shutdown.
         self.env = None;
+        self.memory_sampler.clear();
+        win::remove_occlusion_hooks();
+        win::set_power_throttling(false);
     }
 
     fn save_all(&mut self) {
@@ -3173,8 +3242,12 @@ impl App {
             self.drop_window();
             return;
         }
+        let had_view = tab.view.is_some();
         let opener = tab.opener;
         drop(tab); // closes its WebView
+        if had_view {
+            self.memory_sampler.invalidate();
+        }
         self.session_dirty = true;
 
         let selected = idx == self.active;
@@ -3393,6 +3466,7 @@ impl App {
                     tab.navigate_view();
                 }
                 tab.suspended = false;
+                self.memory_sampler.invalidate();
                 self.apply_zoom(idx);
                 self.layout_views();
                 // Focus the page unless the user has started typing a new address meanwhile.
@@ -3416,7 +3490,20 @@ impl App {
             && !self.suggestions_open
             && !self.ui.get_accounts_open()
             && !self.minimized
+            && !self.occluded
             && self.hwnd.is_some()
+    }
+
+    fn active_occluded_visibility(&self) -> PageVisibility {
+        let needs_frames = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.work.needs_frames() || (t.agent && t.work.direct_cdp));
+        if needs_frames {
+            PageVisibility::Covered
+        } else {
+            PageVisibility::Background
+        }
     }
 
     /// Shows the active tab's WebView over the page area (or hides it when a Slint page or the
@@ -3427,6 +3514,8 @@ impl App {
             PageVisibility::Shown
         } else if self.minimized {
             PageVisibility::Background
+        } else if self.occluded {
+            self.active_occluded_visibility()
         } else {
             PageVisibility::Covered
         };
@@ -3479,8 +3568,10 @@ impl App {
         // The chrome is gone, so `web-slot` has grown. Slint reports that through
         // `content-geometry-changed`, but move the native views now so there is no blank frame.
         self.layout_views();
-        if let Some(hwnd) = self.hwnd {
-            win::repaint_all(hwnd);
+        if win::is_software_renderer() {
+            if let Some(hwnd) = self.hwnd {
+                win::repaint_all(hwnd);
+            }
         }
     }
 
@@ -3538,13 +3629,15 @@ impl App {
             self.system_memory_free >> 20
         );
         tab.drop_view();
+        self.memory_sampler.invalidate();
     }
 
     fn suspend(&mut self, id: TabId) {
         let Some(idx) = self.index_of(id) else { return };
         let now = self.now_ms();
+        let hidden = self.minimized || self.occluded;
         let tab = &mut self.tabs[idx];
-        if idx == self.active || tab.suspended || tab.suspending {
+        if (idx == self.active && !hidden) || tab.suspended || tab.suspending {
             return;
         }
         if let Some(view) = &tab.view {
@@ -3619,8 +3712,21 @@ impl App {
         }
     }
 
+    fn any_window_visible(&self) -> bool {
+        (!self.minimized && !self.occluded)
+            || self
+                .parked
+                .iter()
+                .any(|slot| !slot.minimized && !slot.occluded)
+    }
+
+    pub(super) fn update_power_throttling(&self) {
+        let any_agent_busy = self.all_tabs().any(|t| t.work.busy());
+        win::set_power_throttling(!self.any_window_visible() && !any_agent_busy);
+    }
+
     fn sample_usage(&mut self) {
-        let usage = memory::browser_usage();
+        let usage = self.memory_sampler.sample();
         self.cpu_percent = memory::cpu_percent(&self.usage, &usage, memory::cpu_count());
         self.usage = usage;
         let sys = platform::system_memory();
@@ -3636,7 +3742,8 @@ impl App {
     ) -> Option<MemoryState> {
         let budget = tabs::needs_budget(snapshots, now, policy, TICK_MS);
         let reporting = now < self.sample_tasks_until_ms;
-        if budget || reporting || self.cfg.show_status_bar || logging::enabled(Level::Trace) {
+        let status_visible = self.cfg.show_status_bar && self.any_window_visible();
+        if budget || reporting || status_visible || logging::enabled(Level::Trace) {
             self.sample_usage();
             trace!(
                 "memory: browser {} MB in {} processes, CPU {:.2} ms/s, free {} MB; tabs {}",
@@ -3650,9 +3757,10 @@ impl App {
                     .join(" ")
             );
         } else {
-            // Invalidate the previous interval. A one-off report or discard
-            // can still get a fresh measurement on demand.
+            // Invalidate the previous interval and release cached process handles.
+            // A one-off report or discard can still get a fresh measurement on demand.
             self.usage = memory::Usage::default();
+            self.memory_sampler.clear();
         }
 
         let env = self.env.as_mut()?;
@@ -3688,10 +3796,13 @@ impl App {
         let now = self.now_ms();
         let policy = Policy::from_config(&self.cfg);
         // One budget for every window; each window's tab on screen counts as active.
-        let windows = std::iter::once((&self.tabs, self.active))
-            .chain(self.parked.iter().map(|s| (&s.tabs, s.active)));
+        let windows = std::iter::once((&self.tabs, self.active, self.hidden_since_ms)).chain(
+            self.parked
+                .iter()
+                .map(|s| (&s.tabs, s.active, s.hidden_since_ms)),
+        );
         let mut snapshots: Vec<TabSnapshot> = windows
-            .flat_map(|(list, active)| {
+            .flat_map(|(list, active, hidden_since)| {
                 list.iter()
                     .enumerate()
                     .filter(|(_, t)| t.view.is_some() || t.creating)
@@ -3706,6 +3817,7 @@ impl App {
                         audible: t.audible && !t.muted,
                         sound_stopped_ms: t.sound_stopped_ms.filter(|_| !t.muted),
                         last_active_ms: t.last_active_ms,
+                        window_hidden_since_ms: (i == active).then_some(hidden_since).flatten(),
                         bytes: t.bytes,
                     })
             })
@@ -3715,7 +3827,10 @@ impl App {
         } else {
             None
         };
-        if snapshots.iter().all(|t| t.active) {
+        if snapshots
+            .iter()
+            .all(|t| t.active && t.window_hidden_since_ms.is_none())
+        {
             return;
         }
         let actions = tabs::plan(&snapshots, now, memory, &policy);
@@ -3950,6 +4065,7 @@ impl App {
                     if is_active { "reloading" } else { "discarded" }
                 );
                 self.tabs[idx].drop_view();
+                self.memory_sampler.invalidate();
                 if is_active {
                     self.set_status("Page process crashed and was reloaded");
                     self.ensure_view(idx);
@@ -3962,8 +4078,9 @@ impl App {
             }
             EngineEvent::Resumed(resume) => self.tabs[idx].last_resume = Some(resume),
             EngineEvent::SuspendFinished(ok) => {
+                let hidden = self.minimized || self.occluded;
                 let tab = &mut self.tabs[idx];
-                if !tab.suspending || is_active {
+                if !tab.suspending || (is_active && !hidden) {
                     return;
                 }
                 tab.suspending = false;
@@ -4602,9 +4719,9 @@ impl App {
     fn tick_window(&mut self) {
         if let Some(hwnd) = self.hwnd {
             let state = win::window_state(hwnd);
-            if state != self.logged_window_state {
+            if self.logged_window_state != Some(state) {
                 log!("window {}: {state}", self.win);
-                self.logged_window_state = state;
+                self.logged_window_state = Some(state);
                 // Reuse the existing window change check. A move between
                 // equal-DPI displays doesn't fire a resize in the renderer.
                 if self.canvas_archive.is_some() && !self.ui.window().is_minimized() {
@@ -4618,20 +4735,24 @@ impl App {
         }
 
         let minimized = self.ui.window().is_minimized();
+        let foreground = self
+            .hwnd
+            .is_some_and(|hwnd| hwnd == win::foreground_window());
+        let occluded = !minimized && !foreground && self.hwnd.is_some_and(win::is_window_occluded);
         // Let the opening finish on a second monitor, then stop drawing
         // the continuous orbit until Windows activates this window again.
         #[cfg(windows)]
         if self.page() == Page::NewTab {
-            let inactive = self
-                .hwnd
-                .is_some_and(|hwnd| hwnd != win::foreground_window());
             let landed = self
                 .tabs
                 .get(self.active)
                 .is_some_and(|t| self.now_ms().saturating_sub(t.last_active_ms) >= 2_000);
-            self.ui.set_home_paused(minimized || (inactive && landed));
+            self.ui
+                .set_home_paused(minimized || occluded || (!foreground && landed));
         }
         self.set_minimized(minimized);
+        self.set_occluded(occluded);
+        self.update_power_throttling();
 
         let maximized = self.ui.window().is_maximized();
         if maximized != self.ui.get_window_maximized() {
@@ -4639,9 +4760,57 @@ impl App {
         }
     }
 
+    fn refresh_occlusion(&mut self) {
+        let occluded = !self.minimized
+            && self.hwnd.is_some_and(|hwnd| {
+                hwnd != win::foreground_window() && win::is_window_occluded(hwnd)
+            });
+        self.set_occluded(occluded);
+    }
+
+    fn sync_window_hidden(&mut self) {
+        let hidden = self.minimized || self.occluded;
+        self.ui.set_window_hidden(hidden);
+        if hidden {
+            if self.hidden_since_ms.is_none() {
+                self.hidden_since_ms = Some(self.now_ms());
+            }
+        } else {
+            self.hidden_since_ms = None;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if tab.suspended || tab.suspending {
+                    tab.resume(ResumeCause::Activation);
+                    self.refresh_tabs();
+                }
+            }
+        }
+    }
+
+    fn set_occluded(&mut self, occluded: bool) {
+        if occluded != self.occluded {
+            self.occluded = occluded;
+            self.sync_window_hidden();
+            #[cfg(windows)]
+            if self.page() == Page::NewTab && occluded {
+                self.ui.set_home_paused(true);
+            }
+            self.layout_views();
+            if !occluded && !self.minimized {
+                if self.cfg.show_status_bar {
+                    self.ensure_usage();
+                }
+                self.refresh_status();
+            }
+        }
+    }
+
     fn set_minimized(&mut self, minimized: bool) {
         if minimized != self.minimized {
             self.minimized = minimized;
+            if minimized {
+                self.occluded = false;
+            }
+            self.sync_window_hidden();
             if self.ui.get_page() == Page::Desk {
                 if minimized {
                     desk::hide(&self.ui);
@@ -4663,10 +4832,17 @@ impl App {
                 // area goes blank), so force a full repaint.
                 self.ui.window().request_redraw();
                 if let Some(hwnd) = self.hwnd {
-                    win::repaint_all(hwnd);
+                    if win::is_software_renderer() {
+                        win::repaint_all(hwnd);
+                    }
                     win::restore_page_focus(hwnd);
                 }
+                if self.cfg.show_status_bar {
+                    self.ensure_usage();
+                }
+                self.refresh_status();
             }
+            self.update_power_throttling();
         }
     }
 
@@ -4724,6 +4900,7 @@ impl App {
                 page: page_of(&t.url),
             })
             .collect();
+        let any_loading = data.iter().any(|t| t.loading);
         // Rows are updated in place: resetting the model rebuilds every tab item, and a tab being
         // dragged would be dropped mid-drag by any title or loading change.
         if self.models.tabs.row_count() == data.len() {
@@ -4736,6 +4913,7 @@ impl App {
             self.models.tabs.set_vec(data);
             self.ui.invoke_end_tab_drag();
         }
+        self.ui.set_any_loading(any_loading);
         self.ui.set_active_tab(self.active as i32);
         self.ui
             .set_pinned_count(self.tabs.iter().filter(|t| t.pinned).count() as i32);
@@ -4780,7 +4958,7 @@ impl App {
     }
 
     fn refresh_status(&self) {
-        if !self.cfg.show_status_bar {
+        if !self.cfg.show_status_bar || self.minimized || self.occluded {
             return;
         }
         let resident = self
@@ -6141,6 +6319,7 @@ impl App {
                     view.navigate(&url);
                 }
                 self.devtools_view = Some(view);
+                self.memory_sampler.invalidate();
                 self.layout_views();
             }
             Err(e) => {

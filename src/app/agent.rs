@@ -374,7 +374,12 @@ impl App {
             if let Some(view) = &tab.view {
                 view.set_visibility(tab.background_visibility());
             }
+        } else if idx == self.active && self.occluded && !self.minimized {
+            if let Some(view) = &tab.view {
+                view.set_visibility(self.active_occluded_visibility());
+            }
         }
+        self.update_power_throttling();
         self.refresh_tabs();
     }
 

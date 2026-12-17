@@ -3,7 +3,7 @@
 //! Deliberately simple: a set of domains, matched against the request host and its parent
 //! domains. The CEF request handler shares this list across tabs.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Ad networks and trackers that none of the sites we care about need to work.
@@ -68,7 +68,7 @@ const BUILTIN: &[&str] = &[
 
 #[derive(Clone, Debug, Default)]
 pub struct Blocklist {
-    domains: BTreeSet<String>,
+    domains: HashSet<String>,
 }
 
 impl Blocklist {
@@ -126,7 +126,14 @@ impl Blocklist {
     }
 
     pub fn is_blocked_url(&self, url: &str) -> bool {
-        crate::url_input::host_of(url).is_some_and(|h| self.is_blocked_host(&h))
+        let Some(host) = crate::url_input::host_slice(url) else {
+            return false;
+        };
+        if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.is_blocked_host(&host.to_ascii_lowercase())
+        } else {
+            self.is_blocked_host(host)
+        }
     }
 }
 

@@ -107,6 +107,79 @@ impl PartialEq for NativeWindow {
     }
 }
 
+/// Subtract `cover` from `rect`, appending the up to 4 non-overlapping uncovered strips.
+#[cfg(any(windows, test))]
+fn subtract_bounds(rect: Bounds, cover: Bounds, out: &mut Vec<Bounds>) {
+    let ix0 = rect.left.max(cover.left);
+    let iy0 = rect.top.max(cover.top);
+    let ix1 = rect.right.min(cover.right);
+    let iy1 = rect.bottom.min(cover.bottom);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        out.push(rect);
+        return;
+    }
+    if rect.top < iy0 {
+        out.push(Bounds {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: iy0,
+        });
+    }
+    if iy1 < rect.bottom {
+        out.push(Bounds {
+            left: rect.left,
+            top: iy1,
+            right: rect.right,
+            bottom: rect.bottom,
+        });
+    }
+    if rect.left < ix0 {
+        out.push(Bounds {
+            left: rect.left,
+            top: iy0,
+            right: ix0,
+            bottom: iy1,
+        });
+    }
+    if ix1 < rect.right {
+        out.push(Bounds {
+            left: ix1,
+            top: iy0,
+            right: rect.right,
+            bottom: iy1,
+        });
+    }
+}
+
+/// Whether `target` is completely covered by the union of `covers`.
+#[cfg(any(windows, test))]
+fn is_rect_covered(target: Bounds, covers: &[Bounds]) -> bool {
+    if target.width() <= 0 || target.height() <= 0 {
+        return false;
+    }
+    let mut uncovered = vec![target];
+    let mut next = Vec::new();
+    for &cover in covers {
+        if cover.width() <= 0 || cover.height() <= 0 {
+            continue;
+        }
+        next.clear();
+        for piece in &uncovered {
+            subtract_bounds(*piece, cover, &mut next);
+        }
+        if next.is_empty() {
+            return true;
+        }
+        if next.len() > 32 {
+            // Avoid pathological fragmentation from many tiny overlapping windows.
+            return false;
+        }
+        std::mem::swap(&mut uncovered, &mut next);
+    }
+    false
+}
+
 thread_local! {
     static ACTIVE_HOSTS: RefCell<Vec<(NativeWindow, BrowserHost)>> = const { RefCell::new(Vec::new()) };
     /// Whether the last mouse press in a web page asks for a background tab (middle, or left with
@@ -166,6 +239,17 @@ mod imp {
         /// Only modal dialogs inherit the current browser window as owner.
         static MAKING_UNOWNED: Cell<bool> = const { Cell::new(false) };
         static MAKING_MENU: Cell<Option<MenuMaking>> = const { Cell::new(None) };
+        /// True when Slint fell back to its software renderer (which needs explicit full repaints).
+        static SOFTWARE_RENDERER: Cell<bool> = const { Cell::new(false) };
+        /// Last power throttling state applied to this process, to avoid redundant syscalls.
+        static POWER_THROTTLED: Cell<Option<bool>> = const { Cell::new(None) };
+        /// WinEvent hook handles installed for event-driven occlusion detection.
+        static OCCLUSION_HOOKS: RefCell<Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn is_software_renderer() -> bool {
+        SOFTWARE_RENDERER.get()
     }
 
     /// A menu window being made: the color of its border, and whether it takes the focus.
@@ -227,6 +311,7 @@ mod imp {
                 .inspect_err(|e| log!("Direct3D 12 unavailable, using software rendering: {e}"))
                 .ok()
         };
+        SOFTWARE_RENDERER.set(graphics.is_none());
         let selector = match &graphics {
             Some(config) => selector
                 .renderer_name("femtovg-wgpu".into())
@@ -616,23 +701,23 @@ mod imp {
             // another window's tab strip.
             WM_EXITSIZEMOVE => crate::app::tab_drag::ended(NativeWindow::from_hwnd(hwnd)),
             // Windows wants a part of the window painted that something covered, usually a WebView
-            // that just moved away. Slint only redraws what it changed itself, so whatever it drew
-            // under that WebView never reached the screen: have it draw everything again. winit's
-            // own redraw requests carry no update region, so this doesn't feed on itself.
+            // that just moved away. The software renderer only redraws what it changed itself, so
+            // whatever it drew under that WebView never reached the screen. Direct3D 12 always
+            // presents the full surface, so flipping `repaint` there only causes a redundant render.
             WM_PAINT => unsafe {
-                if GetUpdateRect(hwnd, None, false).as_bool() {
+                if SOFTWARE_RENDERER.get() && GetUpdateRect(hwnd, None, false).as_bool() {
                     crate::app::post(crate::app::Event::RepaintAll(NativeWindow::from_hwnd(hwnd)));
                 }
             },
             // Restoring or resizing can leave the software-rendered chrome stale next to the native
-            // child window, so repaint everything.
+            // child window, so repaint everything in software mode.
             WM_SIZE => {
                 const SIZE_MINIMIZED: usize = 1;
                 crate::app::post(crate::app::Event::HomePaused(
                     NativeWindow::from_hwnd(hwnd),
                     wparam.0 == SIZE_MINIMIZED,
                 ));
-                if wparam.0 != SIZE_MINIMIZED {
+                if wparam.0 != SIZE_MINIMIZED && SOFTWARE_RENDERER.get() {
                     repaint_all(NativeWindow::from_hwnd(hwnd));
                 }
             }
@@ -679,6 +764,9 @@ mod imp {
                             HWND::default()
                         },
                     );
+                    crate::app::post(crate::app::Event::WindowDeactivated(
+                        NativeWindow::from_hwnd(hwnd),
+                    ));
                 } else {
                     // Which window the user is in: where new tabs, links from other apps and agent
                     // tabs open.
@@ -738,10 +826,45 @@ mod imp {
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
 
+    /// Snapshot of native window attributes compared across ticks with zero heap allocation.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct WindowStateSnapshot {
+        visible: bool,
+        minimized: bool,
+        maximized: bool,
+        cloaked: u32,
+        on_monitor: bool,
+        owner: usize,
+        style: isize,
+        exstyle: isize,
+        rect: [i32; 4],
+    }
+
+    impl std::fmt::Display for WindowStateSnapshot {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "visible={} minimized={} maximized={} cloaked={} on_monitor={} owner={:#x} style={:#x} exstyle={:#x} rect=({},{})-({},{})",
+                u8::from(self.visible),
+                u8::from(self.minimized),
+                u8::from(self.maximized),
+                self.cloaked,
+                u8::from(self.on_monitor),
+                self.owner,
+                self.style,
+                self.exstyle,
+                self.rect[0],
+                self.rect[1],
+                self.rect[2],
+                self.rect[3],
+            )
+        }
+    }
+
     /// What decides whether Windows lists the window (taskbar, Alt+Tab, Task Manager's Apps): shown,
     /// minimized, cloaked, owned, tool window, on a monitor. Logged when it changes, so a window that
     /// "disappears" leaves a trace.
-    pub fn window_state(win: NativeWindow) -> String {
+    pub fn window_state(win: NativeWindow) -> WindowStateSnapshot {
         use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
         use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -754,20 +877,255 @@ mod imp {
                 DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
             let mut rect = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rect);
-            let owner = GetWindow(hwnd, GW_OWNER).map_or(std::ptr::null_mut(), |h| h.0);
-            format!(
-                "visible={} minimized={} maximized={} cloaked={cloaked} on_monitor={} owner={owner:?} style={:#x} exstyle={:#x} rect=({},{})-({},{})",
-                IsWindowVisible(hwnd).as_bool() as u8,
-                IsIconic(hwnd).as_bool() as u8,
-                IsZoomed(hwnd).as_bool() as u8,
-                !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid() as u8,
-                GetWindowLongPtrW(hwnd, GWL_STYLE),
-                GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
-                rect.left,
-                rect.top,
-                rect.right,
-                rect.bottom,
-            )
+            let owner = GetWindow(hwnd, GW_OWNER).map_or(0, |h| h.0 as usize);
+            WindowStateSnapshot {
+                visible: IsWindowVisible(hwnd).as_bool(),
+                minimized: IsIconic(hwnd).as_bool(),
+                maximized: IsZoomed(hwnd).as_bool(),
+                cloaked,
+                on_monitor: !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid(),
+                owner,
+                style: GetWindowLongPtrW(hwnd, GWL_STYLE),
+                exstyle: GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+                rect: [rect.left, rect.top, rect.right, rect.bottom],
+            }
+        }
+    }
+
+    /// Whether `win` is invisible, minimized, cloaked on another virtual desktop, or completely
+    /// covered by opaque top-level windows above it on screen. Offscreen windows return `false`.
+    pub fn is_window_occluded(win: NativeWindow) -> bool {
+        use windows::Win32::Graphics::Dwm::{
+            DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+        };
+        use windows::Win32::Graphics::Gdi::{
+            ClientToScreen, MonitorFromWindow, MONITOR_DEFAULTTONULL,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow, GetWindowRect,
+            GetWindowThreadProcessId, IsIconic, GWL_EXSTYLE, GW_HWNDPREV,
+            LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_LAYERED,
+            WS_EX_TRANSPARENT,
+        };
+        let hwnd = win.as_hwnd();
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return true;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
+                .is_ok()
+                && cloaked != 0
+            {
+                return true;
+            }
+            // Offscreen windows (used by headless/offscreen tests) are not treated as occluded.
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+            if monitor.is_invalid() {
+                return false;
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client).is_err()
+                || client.right <= client.left
+                || client.bottom <= client.top
+            {
+                return false;
+            }
+            let mut origin = POINT::default();
+            if !ClientToScreen(hwnd, &mut origin).as_bool() {
+                return false;
+            }
+            let mut target = Bounds {
+                left: origin.x + client.left,
+                top: origin.y + client.top,
+                right: origin.x + client.right,
+                bottom: origin.y + client.bottom,
+            };
+            // Clamp to the full virtual desktop so a window straddling two monitors is only
+            // considered occluded when its visible portion on every monitor is covered.
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw > 0 && vh > 0 {
+                target = Bounds {
+                    left: target.left.max(vx),
+                    top: target.top.max(vy),
+                    right: target.right.min(vx + vw),
+                    bottom: target.bottom.min(vy + vh),
+                };
+            }
+            if target.width() <= 0 || target.height() <= 0 {
+                return false;
+            }
+            let self_pid = std::process::id();
+            let mut covers = Vec::with_capacity(8);
+            let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+            while let Ok(other) = cur {
+                if other.is_invalid() {
+                    break;
+                }
+                cur = GetWindow(other, GW_HWNDPREV);
+                if !IsWindowVisible(other).as_bool() || IsIconic(other).as_bool() {
+                    continue;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(other, Some(&mut pid));
+                if pid == self_pid {
+                    continue;
+                }
+                let exstyle = GetWindowLongPtrW(other, GWL_EXSTYLE) as u32;
+                if exstyle & WS_EX_TRANSPARENT.0 != 0 {
+                    continue;
+                }
+                if exstyle & WS_EX_LAYERED.0 != 0 {
+                    let mut alpha = 0u8;
+                    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                    let ok =
+                        GetLayeredWindowAttributes(other, None, Some(&mut alpha), Some(&mut flags))
+                            .is_ok();
+                    // Skip translucent, color-keyed, or per-pixel-alpha layered overlays.
+                    if !ok
+                        || (flags.0 & LWA_COLORKEY.0) != 0
+                        || (flags.0 & LWA_ALPHA.0) == 0
+                        || alpha < 255
+                    {
+                        continue;
+                    }
+                }
+                let mut other_cloaked = 0u32;
+                if DwmGetWindowAttribute(
+                    other,
+                    DWMWA_CLOAKED,
+                    (&mut other_cloaked as *mut u32).cast(),
+                    4,
+                )
+                .is_ok()
+                    && other_cloaked != 0
+                {
+                    continue;
+                }
+                let mut rect = RECT::default();
+                let got_rect = DwmGetWindowAttribute(
+                    other,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut rect as *mut RECT).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok()
+                    || GetWindowRect(other, &mut rect).is_ok();
+                if !got_rect || rect.right <= rect.left || rect.bottom <= rect.top {
+                    continue;
+                }
+                covers.push(Bounds {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                });
+                if super::is_rect_covered(target, &covers) {
+                    return true;
+                }
+                if covers.len() >= 16 {
+                    break;
+                }
+            }
+            false
+        }
+    }
+
+    unsafe extern "system" fn win_event_proc(
+        _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+        event: u32,
+        _hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        use windows::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_MOVESIZESTART;
+        if event == EVENT_SYSTEM_MOVESIZESTART {
+            crate::app::post(crate::app::Event::DesktopReveal);
+        } else {
+            crate::app::post(crate::app::Event::DesktopOcclusionCheck);
+        }
+    }
+
+    /// Watches desktop foreground, minimize, and window drag boundaries without polling.
+    pub fn install_occlusion_hooks() {
+        use windows::Win32::UI::Accessibility::SetWinEventHook;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, WINEVENT_OUTOFCONTEXT,
+            WINEVENT_SKIPOWNPROCESS,
+        };
+        OCCLUSION_HOOKS.with(|hooks| {
+            let mut hooks = hooks.borrow_mut();
+            if !hooks.is_empty() {
+                return;
+            }
+            let ranges = [
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            ];
+            for (lo, hi) in ranges {
+                let hook = unsafe {
+                    SetWinEventHook(
+                        lo,
+                        hi,
+                        None,
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                if !hook.is_invalid() {
+                    hooks.push(hook);
+                }
+            }
+        });
+    }
+
+    pub fn remove_occlusion_hooks() {
+        use windows::Win32::UI::Accessibility::UnhookWinEvent;
+        OCCLUSION_HOOKS.with(|hooks| {
+            for hook in hooks.borrow_mut().drain(..) {
+                unsafe {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
+        });
+    }
+
+    /// Opts the browser main process into Windows 11 Efficiency Mode (EcoQoS) and timer
+    /// coalescing while all windows are hidden, restoring full speed as soon as one is shown.
+    pub fn set_power_throttling(throttle: bool) {
+        if POWER_THROTTLED.get() == Some(throttle) {
+            return;
+        }
+        POWER_THROTTLED.set(Some(throttle));
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        };
+        let mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: if throttle { mask } else { 0 },
+        };
+        unsafe {
+            let _ = SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                std::ptr::from_ref(&state).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
         }
     }
 
@@ -1250,11 +1608,34 @@ mod imp {
         }
     }
 
+    pub fn is_software_renderer() -> bool {
+        true
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct WindowStateSnapshot;
+
+    impl std::fmt::Display for WindowStateSnapshot {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("native")
+        }
+    }
+
     pub fn repaint_all(_win: NativeWindow) {}
 
-    pub fn window_state(_win: NativeWindow) -> String {
-        "native".into()
+    pub fn window_state(_win: NativeWindow) -> WindowStateSnapshot {
+        WindowStateSnapshot
     }
+
+    pub fn is_window_occluded(_win: NativeWindow) -> bool {
+        false
+    }
+
+    pub fn install_occlusion_hooks() {}
+
+    pub fn remove_occlusion_hooks() {}
+
+    pub fn set_power_throttling(_throttle: bool) {}
 
     pub fn bring_to_front(win: NativeWindow) -> bool {
         #[cfg(target_os = "macos")]
@@ -1316,8 +1697,40 @@ pub use imp::{our_window_at, watch_window};
 
 pub use imp::{
     bring_to_front, client_origin_and_width, cursor_pos, dialog_owner, draws_menu_frame,
-    focus_main_window, foreground_window, forget_window, make_menu, make_unowned,
-    own_later_windows, position_child_window, prepare_main_window, primary_button_down,
-    repaint_all, reparent_child, restore_page_focus, select_backend, set_enabled, shell_open,
-    window_of, window_state, work_area_at,
+    focus_main_window, foreground_window, forget_window, install_occlusion_hooks,
+    is_software_renderer, is_window_occluded, make_menu, make_unowned, own_later_windows,
+    position_child_window, prepare_main_window, primary_button_down, remove_occlusion_hooks,
+    repaint_all, reparent_child, restore_page_focus, select_backend, set_enabled,
+    set_power_throttling, shell_open, window_of, window_state, work_area_at, WindowStateSnapshot,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
+        Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn rect_coverage_detects_single_and_tiled_occluders_only_when_complete() {
+        let target = b(0, 0, 1920, 1080);
+        assert!(!is_rect_covered(target, &[]));
+        assert!(is_rect_covered(target, &[b(-8, -8, 1928, 1088)]));
+        assert!(!is_rect_covered(target, &[b(0, 0, 960, 1080)]));
+        assert!(is_rect_covered(
+            target,
+            &[b(0, 0, 960, 1080), b(960, 0, 1920, 1080)]
+        ));
+        assert!(!is_rect_covered(
+            target,
+            &[b(0, 0, 959, 1080), b(960, 0, 1920, 1080)]
+        ));
+        assert!(!is_rect_covered(b(0, 0, 0, 0), &[target]));
+    }
+}
