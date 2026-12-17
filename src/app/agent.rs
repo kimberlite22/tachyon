@@ -268,6 +268,11 @@ impl App {
                     std::iter::once((self.win, &self.tabs, self.active, &self.ui))
                         .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active, &s.ui)))
                 {
+                    let visibility = details.then(|| {
+                        let window = ui.window();
+                        let minimized = window.is_minimized();
+                        (minimized, window.is_visible() && !minimized)
+                    });
                     for (i, t) in list.iter().enumerate() {
                         if mine && !t.work.mine(&who) {
                             continue;
@@ -283,7 +288,9 @@ impl App {
                         if t.work.canvas {
                             v["canvas"] = json!(true);
                         }
-                        if details {
+                        if let Some((minimized, shown)) = visibility {
+                            v["minimized"] = json!(minimized);
+                            v["visible"] = json!(shown && i == selected);
                             v["position"] = json!(i + 1);
                             v["unsaved_input"] = json!(t.unsaved);
                             v["review_label"] = json!(t.work.review);
@@ -420,7 +427,9 @@ impl App {
             && self.tabs[idx].work.mine(&who)
             && matches!(&op, Op::CanvasRead(_) | Op::Begin(_) | Op::End)
         {
-            Some(self.canvas_window())
+            let mut geometry = self.canvas_window();
+            geometry["active"] = json!(self.active == idx);
+            Some(geometry)
         } else {
             None
         };
