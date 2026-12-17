@@ -1513,6 +1513,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 if sys.platform == "win32":
                     check_windows_page_input(process.pid, pages, activate, call, wait_for, state,
                                              root / "tachyon.log")
+                    check_takeover_download(process.pid, pages, call, wait_for, root)
         if sys.platform == "win32":
             subprocess.run(["pwsh", "-NoProfile", "-Command",
                             f"if (-not (Get-Process -Id {process.pid}).CloseMainWindow()) {{ exit 1 }}"],
@@ -1888,11 +1889,10 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
         raise
     print("F3 opened find in page, typing found the match, Esc gave the page its keys back",
           flush=True)
-    check_takeover_download(pid, pages, call, wait_for, key)
 
 
-def check_takeover_download(pid, pages, call, wait_for, key):
-    """Keep an agent transfer running across real keyboard input and a personal download."""
+def check_takeover_download(pid, pages, call, wait_for, root):
+    """Keep an agent transfer running across a trusted click and a personal download."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
     finish = threading.Event()
@@ -1911,7 +1911,8 @@ def check_takeover_download(pid, pages, call, wait_for, key):
     def owner(name, **args):
         return json.loads(call(name, session="transfer", **args)["text"])
 
-    tab = owner("open", url=pages[0], activate=True)["tab"]
+    opened = owner("open", url=pages[0], activate=True)
+    tab = opened["tab"]
     def current():
         return next(t for t in owner("tabs", mine=True)["tabs"] if t["tab"] == tab)
     assert current()["active"] and not current()["important"]
@@ -1925,13 +1926,24 @@ def check_takeover_download(pid, pages, call, wait_for, key):
                 return next((d for d in owner("downloads") if d["received"] > 0), None)
             transfer = wait_for("first download in progress", started, 15)
             assert transfer["state"] == "InProgress" and not current()["important"]
-            def focused():
-                confirm_save(pid)
-                return call("execute_js", session="transfer", tab_id=tab,
-                            script="document.hasFocus()")["text"] == "true"
-            wait_for("focus after Save As", focused, 8)
-            key(ord("T"), 0x14)
-            wait_for("takeover by keyboard", lambda: current()["important"], 6)
+            # Windows can leave keyboard focus on the shell after Save As.
+            # Click the exact renderer directly, outside MCP's agent input guard.
+            subprocess.run(["node", "--input-type=module", "-e", """
+                import { once } from 'node:events';
+                const [port, target] = process.argv.slice(1);
+                const pages = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+                const ws = new WebSocket(pages.find(t => t.id === target).webSocketDebuggerUrl);
+                await once(ws, 'open');
+                for (const type of ['mousePressed', 'mouseReleased']) {
+                    const reply = once(ws, 'message');
+                    ws.send(JSON.stringify({id: 1, method: 'Input.dispatchMouseEvent',
+                        params: {type, x: 30, y: 30, button: 'left', clickCount: 1}}));
+                    const [event] = await reply;
+                    if (JSON.parse(event.data).error) throw Error('Click failed');
+                }
+                ws.close();
+            """, (root / "cdp-port.txt").read_text().strip(), opened["cdp_target"]], check=True, timeout=10)
+            wait_for("takeover by click", lambda: current()["important"], 6)
             assert owner("close_agent_tabs")["closed"] == 0
         finally:
             finish.set()
