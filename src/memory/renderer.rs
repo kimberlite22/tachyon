@@ -125,14 +125,17 @@ fn windows_client(handle: windows::Win32::Foundation::HANDLE) -> Option<u32> {
         }
         let mut buf = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>()) + 1];
         let base = buf.as_mut_ptr();
-        NtQueryInformationProcess(
+        if NtQueryInformationProcess(
             handle,
             ProcessCommandLineInformation,
             base.cast(),
             bytes,
             std::ptr::null_mut(),
         )
-        .ok()?;
+        .is_err()
+        {
+            return None;
+        }
         let line = &*base.cast::<UNICODE_STRING>();
         let text = line.Buffer.0;
         if text != base.cast::<UNICODE_STRING>().add(1).cast()
