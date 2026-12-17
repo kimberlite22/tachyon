@@ -11,6 +11,7 @@ mod diagnostics;
 mod images;
 mod media;
 mod preview;
+mod renderers;
 #[cfg(test)]
 mod tests;
 mod video;
@@ -203,10 +204,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     };
     match name {
         "tabs" => {
-            let mut listing = job.send(Op::Tabs {
-                mine: args["mine"] == true,
-                details: args["details"] == true,
-            })?;
+            let mut listing = job.tabs(args)?;
             job.targets(&mut listing);
             return Ok(result(listing));
         }

@@ -23,6 +23,23 @@
 
 pub type TabId = u64;
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeCause {
+    Agent,
+    UserInput,
+    Navigation,
+    Media,
+    /// E.g. becoming the active tab when a neighbouring tab closes.
+    Activation,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct Resume {
+    pub unix_ms: u64,
+    pub cause: ResumeCause,
+}
+
 /// How many background tabs the grace period protects. Three tabs in rotation stay loaded; on a
 /// VM, ten sites visited in a row kept 800 MB resident for the whole grace period when it
 /// protected every tab.

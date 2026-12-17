@@ -31,7 +31,9 @@ use crate::storage::{
     self, Bookmarks, FolderEntry, History, Session, SessionTab, SessionWindow, SuggestionKind,
     WindowState, ZoomLevels, OTHER_FOLDER,
 };
-use crate::tabs::{self, Action, AgentState, MemoryState, Policy, Residency, TabId, TabSnapshot};
+use crate::tabs::{
+    self, Action, AgentState, MemoryState, Policy, Residency, ResumeCause, TabId, TabSnapshot,
+};
 use crate::theme::{self, ThemeConfig};
 use crate::url_input;
 use crate::webview::{
@@ -823,6 +825,7 @@ struct Tab {
     creating: bool,
     suspending: bool,
     suspended: bool,
+    last_resume: Option<tabs::Resume>,
     /// The tab whose page opened this one (window.open / target=_blank).
     opener: Option<TabId>,
     /// Last URL written to history, so a reload or repeated event is not counted twice.
@@ -872,6 +875,7 @@ impl Tab {
             creating: false,
             suspended: false,
             suspending: false,
+            last_resume: None,
             opener: None,
             recorded_url: String::new(),
             favicon: Image::default(),
@@ -937,10 +941,11 @@ impl Tab {
         }
     }
 
-    fn resume(&mut self) {
+    fn resume(&mut self, cause: ResumeCause) {
         if self.suspended || self.suspending {
             if let Some(view) = &self.view {
-                view.resume();
+                // Cancelling a pending freeze isn't a confirmed wake.
+                view.resume(self.id, self.suspended.then_some(cause));
             }
             self.suspending = false;
             self.suspended = false;
@@ -2211,7 +2216,7 @@ impl App {
         match event {
             UiEvent::Command(s) => self.run_shortcut(s),
             UiEvent::Roblox(action) => self.roblox_action(action),
-            UiEvent::SelectTab(i) => self.activate(i),
+            UiEvent::SelectTab(i) => self.activate_for(i, ResumeCause::UserInput),
             UiEvent::MoveTab(from, to) => {
                 self.move_tab(from, to);
                 // The strip kept the dragged look until the rows were in their new order.
@@ -2499,14 +2504,18 @@ impl App {
                     self.activate(idx);
                 }
             }
-            Shortcut::NextTab => self.activate((self.active + 1) % count),
-            Shortcut::PrevTab => self.activate((self.active + count - 1) % count),
+            Shortcut::NextTab => {
+                self.activate_for((self.active + 1) % count, ResumeCause::UserInput)
+            }
+            Shortcut::PrevTab => {
+                self.activate_for((self.active + count - 1) % count, ResumeCause::UserInput)
+            }
             Shortcut::SelectTab(i) => {
                 if i < count {
-                    self.activate(i);
+                    self.activate_for(i, ResumeCause::UserInput);
                 }
             }
-            Shortcut::LastTab => self.activate(count - 1),
+            Shortcut::LastTab => self.activate_for(count - 1, ResumeCause::UserInput),
             Shortcut::FocusAddress => self.focus_address(),
             Shortcut::ToggleBookmark => {
                 let tab = &self.tabs[self.active];
@@ -2779,7 +2788,7 @@ impl App {
     }
 
     fn reload_tab(&mut self, idx: usize, bypass_cache: bool) {
-        self.wake_agent_page(idx);
+        self.wake_agent_page(idx, ResumeCause::Navigation);
         let tab = &self.tabs[idx];
         let Some(view) = &tab.view else {
             self.ensure_view(idx);
@@ -2913,6 +2922,10 @@ impl App {
     }
 
     fn activate(&mut self, idx: usize) {
+        self.activate_for(idx, ResumeCause::Activation);
+    }
+
+    fn activate_for(&mut self, idx: usize, cause: ResumeCause) {
         if idx >= self.tabs.len() {
             return;
         }
@@ -2946,7 +2959,7 @@ impl App {
         self.address_edited = false;
         let tab = &mut self.tabs[idx];
         tab.last_active_ms = now;
-        tab.resume();
+        tab.resume(cause);
         // An internal page loads its data as it comes on screen, when its fields start out empty.
         let desk_slot = desk::slot(&tab.url);
         if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
@@ -3089,7 +3102,7 @@ impl App {
 
     /// Points a tab at `url`. A web page loads in the tab's WebView; an internal page lets go of it.
     fn load(&mut self, idx: usize, url: String) {
-        self.wake_agent_page(idx);
+        self.wake_agent_page(idx, ResumeCause::Navigation);
         let page = page_of(&url);
         let tab = &mut self.tabs[idx];
         if tab.work.canvas {
@@ -3800,6 +3813,7 @@ impl App {
                 debug!("tab {id}: shortcut {s:?}");
                 self.run_shortcut(s)
             }
+            EngineEvent::Resumed(resume) => self.tabs[idx].last_resume = Some(resume),
             EngineEvent::SuspendFinished(ok) => {
                 let tab = &mut self.tabs[idx];
                 if !tab.suspending || is_active {
@@ -4941,7 +4955,7 @@ impl App {
 
     fn set_tab_muted(&mut self, idx: usize, muted: bool) -> Result<(), String> {
         if !muted {
-            self.wake_agent_page(idx);
+            self.wake_agent_page(idx, ResumeCause::Media);
         }
         let tab = &mut self.tabs[idx];
         if let Some(view) = &tab.view {
@@ -5566,16 +5580,16 @@ impl App {
     }
 
     /// History, reload and legacy script calls don't go through native Begin/End.
-    fn wake_agent_page(&mut self, idx: usize) {
+    fn wake_agent_page(&mut self, idx: usize, cause: ResumeCause) {
         if self.tabs[idx].agent && !self.tabs[idx].work.busy() {
             self.tabs[idx].last_active_ms = self.now_ms();
-            self.tabs[idx].resume();
+            self.tabs[idx].resume(cause);
         }
     }
 
     /// Returns the tab's WebView, creating it first if the tab was discarded.
     fn mcp_live_view(&mut self, idx: usize) -> Result<&WebView, String> {
-        self.wake_agent_page(idx);
+        self.wake_agent_page(idx, ResumeCause::Agent);
         if self.tabs[idx].view.is_none() {
             if page_of(&self.tabs[idx].url) != Page::Web {
                 return Err("This tab does not contain a web page".into());
@@ -5699,7 +5713,7 @@ impl App {
             }
             Call::ActivateTab { tab } => match self.mcp_tab_index(Some(tab)) {
                 Ok(idx) => {
-                    self.activate(idx);
+                    self.activate_for(idx, ResumeCause::Agent);
                     reply(&answer, Ok(serde_json::json!({ "active": tab })));
                 }
                 Err(e) => reply(&answer, Err(e)),

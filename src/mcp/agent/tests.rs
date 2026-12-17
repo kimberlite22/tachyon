@@ -478,6 +478,47 @@ fn content_conditions_work_during_load_and_reject_invalid_batches() {
 }
 
 #[test]
+fn tabs_cpu_sampling_is_explicit_and_bounded() {
+    for bad in [
+        json!(-1),
+        json!(0),
+        json!(1),
+        json!(11),
+        json!(2.5),
+        json!("5"),
+    ] {
+        assert!(catalog::validate("tabs", &json!({"cpu_seconds":bad})).is_err());
+    }
+    for seconds in [2, 10] {
+        assert!(catalog::validate("tabs", &json!({"cpu_seconds":seconds})).is_ok());
+    }
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(Command {
+            op: Op::Tabs { details, .. },
+            ..
+        }) = c
+        else {
+            panic!("must not touch discarded tabs")
+        };
+        assert!(details);
+        Ok(json!({"tabs":[{"tab":12, "loaded":false}]}))
+    });
+    let r = call(
+        "tabs",
+        &json!({"details":true}),
+        &json!({"tachyon/session":"one"}),
+        &dispatch,
+    )
+    .unwrap();
+    let result: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    let row = &result["tabs"][0];
+    assert_eq!(row.get("renderer_pid"), Some(&Value::Null));
+    assert_eq!(row["renderer_note"], "No loaded page");
+    assert!(row.get("renderer_cpu_percent").is_none());
+    assert!(result.get("cpu_sample_ms").is_none());
+}
+
+#[test]
 fn review_and_tab_inventory_do_not_wake_the_page() {
     let dispatch: Dispatcher = Arc::new(|c| {
         let Call::Agent(cmd) = c else { panic!() };
