@@ -14,6 +14,14 @@ fn main() {
         version = format!("{version}.{build}");
     }
     println!("cargo:rustc-env=TACHYON_VERSION={version}");
+    // GitHub's builds also name their commit, so an agent can tell whether a merged fix runs.
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    if let Some(commit) = std::env::var("GITHUB_SHA")
+        .ok()
+        .filter(|s| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        println!("cargo:rustc-env=TACHYON_COMMIT={commit}");
+    }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/cocoa.m");

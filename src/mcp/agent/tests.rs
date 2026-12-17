@@ -27,6 +27,36 @@ fn catalog_matches_dispatch_and_validates_every_step_before_input() {
 }
 
 #[test]
+fn browser_status_names_no_tab_and_asks_for_the_notice_only_when_told() {
+    for (args, expected) in [
+        (json!({"session":"a"}), false),
+        (json!({"session":"a","request_restart":true}), true),
+    ] {
+        let dispatch: Dispatcher = Arc::new(move |c| match c {
+            Call::Agent(Command {
+                tab: None,
+                op: Op::BrowserStatus {
+                    request_restart, ..
+                },
+                ..
+            }) => {
+                assert_eq!(request_restart, expected);
+                Ok(json!({"version":"0.1.0.90"}))
+            }
+            _ => panic!("browser status touched a page"),
+        });
+        let r = call("browser_status", &args, &Value::Null, &dispatch).unwrap();
+        assert!(r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("0.1.0.90"));
+    }
+    assert!(catalog::validate("browser_status", &json!({"request_restart":"yes"})).is_err());
+    assert!(catalog::validate("browser_status", &json!({"tab":1})).is_err());
+    assert!(!catalog::batchable("browser_status"));
+}
+
+#[test]
 fn video_sampling_requires_ownership_and_bounds_the_combined_wait() {
     let args =
         json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":4000});

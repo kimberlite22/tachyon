@@ -15,6 +15,16 @@ pub const RELEASES_API: &str = "https://api.github.com/repos/kimberlite22/tachyo
 /// This build's version: the crate's, plus the GitHub run number on GitHub's builds ("0.1.0.57").
 pub const VERSION: &str = env!("TACHYON_VERSION");
 
+/// The commit GitHub built this from; `None` for builds made anywhere else.
+pub const COMMIT: Option<&str> = option_env!("TACHYON_COMMIT");
+
+/// What one check found: the newest published tag, and its bundle when that is newer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checked {
+    pub latest: Option<String>,
+    pub update: Option<Available>,
+}
+
 /// A release newer than what is running.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Available {
@@ -57,9 +67,19 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     false
 }
 
+fn parse_checked(json: &str, current: &str) -> Checked {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    Checked {
+        latest: value["tag_name"]
+            .as_str()
+            .filter(|tag| !tag.is_empty() && value["draft"] != true)
+            .map(str::to_owned),
+        update: parse_release(&value, current),
+    }
+}
+
 /// Never offer an old single-executable release to a bundled installation.
-fn parse_release(json: &str, current: &str) -> Option<Available> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+fn parse_release(value: &serde_json::Value, current: &str) -> Option<Available> {
     let version = value["tag_name"].as_str()?;
     if value["draft"].as_bool().unwrap_or(false) || !is_newer(version, current) {
         return None;
@@ -84,9 +104,9 @@ fn parse_release(json: &str, current: &str) -> Option<Available> {
     })
 }
 
-pub fn check(current: &str) -> Result<Option<Available>, String> {
+pub fn check(current: &str) -> Result<Checked, String> {
     let body = crate::net::get(RELEASES_API, "application/vnd.github+json", 4 * 1024 * 1024)?;
-    Ok(parse_release(&String::from_utf8_lossy(&body), current))
+    Ok(parse_checked(&String::from_utf8_lossy(&body), current))
 }
 
 #[cfg(not(windows))]
@@ -348,21 +368,42 @@ mod tests {
     #[test]
     fn chooses_only_a_newer_matching_bundle() {
         let mut r = release();
-        let found = parse_release(&r.to_string(), "0.1.0").unwrap();
+        let found = parse_release(&r, "0.1.0").unwrap();
         assert_eq!(found.version, "v0.3.0");
         assert_eq!(found.sha256, "a".repeat(64));
-        assert!(parse_release(&r.to_string(), "0.3.0").is_none());
+        assert!(parse_release(&r, "0.3.0").is_none());
         r["assets"][0]["name"] = "tachyon.exe".into();
-        assert!(parse_release(&r.to_string(), "0.1.0").is_none());
+        assert!(parse_release(&r, "0.1.0").is_none());
     }
 
     #[test]
     fn rejects_drafts_and_missing_checksums() {
         let mut r = release();
         r["draft"] = true.into();
-        assert!(parse_release(&r.to_string(), "0.1.0").is_none());
+        assert!(parse_release(&r, "0.1.0").is_none());
         r["draft"] = false.into();
         r["assets"][0]["digest"] = serde_json::Value::Null;
-        assert!(parse_release(&r.to_string(), "0.1.0").is_none());
+        assert!(parse_release(&r, "0.1.0").is_none());
+    }
+
+    #[test]
+    fn a_check_keeps_the_newest_tag_even_when_it_is_not_newer() {
+        let r = release().to_string();
+        let newer = parse_checked(&r, "0.1.0");
+        assert_eq!(newer.latest.as_deref(), Some("v0.3.0"));
+        assert_eq!(newer.update.unwrap().version, "v0.3.0");
+        let same = parse_checked(&r, "0.3.0");
+        assert_eq!(same.latest.as_deref(), Some("v0.3.0"));
+        assert!(same.update.is_none());
+        let mut draft = release();
+        draft["draft"] = true.into();
+        assert_eq!(parse_checked(&draft.to_string(), "0.1.0").latest, None);
+        assert_eq!(
+            parse_checked("not json", "0.1.0"),
+            Checked {
+                latest: None,
+                update: None
+            }
+        );
     }
 }

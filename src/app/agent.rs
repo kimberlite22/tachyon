@@ -85,6 +85,10 @@ impl Activity {
         self.running > 0
     }
 
+    pub(super) fn held_for_review(&self) -> bool {
+        self.review.is_some()
+    }
+
     pub fn needs_frames(&self) -> bool {
         self.page_work == PageWork::Draw
     }
@@ -397,6 +401,16 @@ impl App {
             Op::Label => {
                 let label = self.label_group(&who.session, &who.label);
                 return Ok(Some(json!({"label":label,"chip":!label.is_empty()})));
+            }
+            Op::BrowserStatus {
+                request_restart,
+                game_running,
+            } => {
+                return Ok(Some(self.browser_status(
+                    &who,
+                    request_restart,
+                    game_running,
+                )))
             }
             Op::Open {
                 url,
@@ -731,10 +745,12 @@ mod tests {
         assert!(!w.cleanup(&b));
         w.set_review(&a, true).unwrap();
         assert_eq!(w.review.as_deref(), Some("Research"));
+        assert!(w.held_for_review());
         assert!(!w.cleanup(&a));
         assert!(w.set_review(&b, false).is_err());
         assert!(!w.cleanup(&a));
         w.set_review(&a, false).unwrap();
+        assert!(!w.held_for_review());
         assert!(w.cleanup(&a));
         assert!(!w.important);
         w.canvas = true;

@@ -14,6 +14,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"review_tab",desc:"Keep an owned agent tab out of session cleanup with an optional label. Set keep=false to release the hold. This does not save edits or protect against manual close or restart.",fields:"tab keep label?"},
     Tool{name:"open",desc:"Open in the background, silent by default. Returns a reusable tab ID, its cdp_target once loaded, page status and compact snapshot. A label sets your tab group's label; omit it to keep the current one.",fields:"url label? activate? private? muted? wait? timeout? snapshot? ready?"},
     Tool{name:"label",desc:"Change your tab group's label at any time, e.g. to say what Tim should do in your tabs. An empty label removes it.",fields:"label"},
+    Tool{name:"browser_status",desc:"Read the running Tachyon version, commit and uptime, the newest release the updater already found (no new check), whether an update waits for a restart, and what a restart would interrupt now. request_restart shows Tachyon's own update notice with Restart now for Tim to click, only when an update is downloaded and nothing blocks. Never restarts, focuses or moves windows.",fields:"request_restart?"},
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_tab explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
@@ -57,6 +58,7 @@ pub fn batchable(name: &str) -> bool {
             name,
             "open"
                 | "check"
+                | "browser_status"
                 | "cleanup"
                 | "label"
                 | "tabs"
@@ -83,7 +85,7 @@ fn kind(field: &str) -> &'static str {
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
         | "details" | "keep" | "collapsed" | "mask" | "summary" | "hide_popups"
-        | "allow_blocked" | "scroll" => "boolean",
+        | "allow_blocked" | "scroll" | "request_restart" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "marks" | "actions" | "times" | "positions" | "x_values" | "elements" => "array",
         _ => "string",
