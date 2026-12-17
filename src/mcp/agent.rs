@@ -63,7 +63,7 @@ pub enum Op {
     ClearSiteBlock(String),
     CheckScroll,
     BatchRead,
-    BlockPage(&'static str),
+    BlockPage(&'static str, String),
     /// Sets the session's group label to `who.label`; empty clears it.
     Label,
     Open {
@@ -131,9 +131,15 @@ pub fn page_read(action: &str) -> bool {
 
 pub const BLOCK_CHECK: &str = include_str!("agent/block.js");
 pub fn block_reason(code: &str) -> Option<&'static str> {
-    ["unusual_traffic", "verification", "consent"]
-        .into_iter()
-        .find(|r| *r == code)
+    [
+        "unusual_traffic",
+        "verification",
+        "consent",
+        "http_429",
+        "http_403",
+    ]
+    .into_iter()
+    .find(|r| *r == code)
 }
 
 struct Job<'a> {
@@ -482,9 +488,12 @@ impl Job<'_> {
         if !self.agent_page {
             return self.eval(expression);
         }
-        let value = self.eval(&format!("(() => {{ const reason = /^https?:$/.test(location.protocol) && ({BLOCK_CHECK}); return reason ? {{tachyonBlock:reason}} : ({expression}); }})()"))?;
+        let value = self.eval(&format!("(() => {{ const reason = /^https?:$/.test(location.protocol) && ({BLOCK_CHECK}); return reason ? {{tachyonBlock:reason,origin:location.origin}} : ({expression}); }})()"))?;
         if let Some(reason) = value["tachyonBlock"].as_str().and_then(block_reason) {
-            self.send(Op::BlockPage(reason))?;
+            self.send(Op::BlockPage(
+                reason,
+                value["origin"].as_str().unwrap_or_default().into(),
+            ))?;
             return Err("The page requires review".into());
         }
         Ok(value)

@@ -1,5 +1,9 @@
 // Return only a fixed reason code. Never send page text or the challenge URL.
 (() => {
+  // A ready selector can match before CEF reports load completion.
+  const status = performance.getEntriesByType('navigation')[0]?.responseStatus;
+  if (status === 429) return 'http_429';
+  if (status === 403) return 'http_403';
   const host = location.hostname.toLowerCase().replace(/\.$/, '');
   const title = document.title.trim();
   if (/^(www\.|sorry\.)?google\.com$/.test(host) && location.pathname.startsWith('/sorry/'))

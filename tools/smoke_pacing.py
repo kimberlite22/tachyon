@@ -32,7 +32,7 @@ def synthetic_proxy():
 
 
 def check_pacing(endpoint, call, wait_for, personal, restore, log):
-    entered, release = Event(), Event()
+    entered, release, take_over = Event(), Event(), Event()
     hits = []
 
     class Pages(BaseHTTPRequestHandler):
@@ -42,6 +42,8 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             if path.startswith("/slow"):
                 entered.set()
                 release.wait(10)
+            if path == "/signal":
+                take_over.wait(5)
             if path.startswith("/redirect/"):
                 self.send_response(302)
                 self.send_header("Location", origin + path.removeprefix("/redirect") + "?q=private-token#private-fragment")
@@ -58,12 +60,16 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 "/security": b"<title>Security Check Settings</title><p>Security Check Settings</p>",
                 "/bot": b"<h1>Sign in to confirm you're not a bot</h1>",
                 "/challenge": b"<form id=captcha-form><p>Challenge</p></form>",
+                "/subframe": b'<title>Article</title><iframe src="/denied"></iframe>',
+                "/provider": b'<script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
                 "/takeover": b"""<img src="/slow-image"><script>
                     const timer = setInterval(() => {
                       if (!window.__tachyonInteraction) return;
                       clearInterval(timer);
-                      window.__tachyonInteraction('1');
-                      setTimeout(() => location.href = '/manual', 150);
+                      fetch('/signal').then(() => {
+                        window.__tachyonInteraction('1');
+                        setTimeout(() => location.href = 'http://localhost:' + location.port + '/manual', 150);
+                      });
                     }, 25);
                     </script>""",
                 "/manual": b"<title>Personal document</title><h1>Sign in to confirm you're not a bot</h1>",
@@ -141,13 +147,15 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             call("navigate", tab_id=personal, url=restore)
             wait_for("personal tab restored", lambda: "Tachyon page 1" in call("get_page_text", tab_id=personal)["text"])
             for path, reason in [("limit", "http_429"), ("denied", "http_403"), ("traffic", "unusual_traffic"),
-                                 ("bot", "verification"), ("challenge", "verification"), ("consent", "consent")]:
+                                 ("bot", "verification"), ("challenge", "verification"), ("provider", "verification"),
+                                 ("consent", "consent")]:
                 request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic fixture")
                 info = request("a", "open", url=f"{origin}/{path}?key=private-token")
                 assert info["status"] == "blocked" and info["reason"] == reason, info
             request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic consent")
-            for path in ["captcha-article", "security"]:
-                assert "tab" in request("a", "open", url=f"{origin}/{path}")
+            for path in ["captcha-article", "security", "subframe"]:
+                article = request("a", "open", url=f"{origin}/{path}")
+                assert "tab" in article and "status" not in article and "tool_errors" not in article, article
             late = request("a", "open", url=origin + "/late?key=private-token#private-fragment")["tab"]
             request("a", "wait", tab=late, verbose=True)
             call("evaluate", session="a", tab=late, script="document.body.innerText = \"Sign in to confirm you're not a bot\"")
@@ -181,11 +189,21 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             release.clear()
             manual = request("a", "open", url=origin + "/takeover", wait=False, activate=True)["tab"]
             assert entered.wait(5), hits
+            waiting = pool.submit(call, "navigate", tab_id=manual, url=origin + "/forbidden")
+            time.sleep(.25)
+            take_over.set()
+            try:
+                waiting.result(timeout=5)
+                raise AssertionError("A waiting navigation followed the user into a personal page")
+            except RuntimeError as err:
+                assert "Tab changed while waiting" in str(err), err
             wait_for("replacement after human input", lambda: "/manual" in hits, 5)
             wait_for("personal document", lambda: any(t["tab_id"] == manual and t["title"] == "Personal document"
                      and t["important"] for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
             release.set()
             assert "tab" in request("b", "open", url=origin + "/after-takeover")
+            assert "tab" in request("b", "open", url=other + "/personal-host")
+            assert "/forbidden" not in hits
             call("close_tab", tab_id=manual)
             call("activate_tab", tab_id=personal)
 
@@ -197,6 +215,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert "private-token" not in trace and "private-fragment" not in trace
             print("Agent pacing, destination checks, timeout, takeover, regional search and redaction passed", flush=True)
         finally:
+            take_over.set()
             release.set()
             call("cleanup", session="a")
             call("cleanup", session="b")

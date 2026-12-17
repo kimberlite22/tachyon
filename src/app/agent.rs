@@ -522,7 +522,7 @@ impl App {
             op => op,
         };
         match op {
-            Op::CheckScroll | Op::BatchRead | Op::BlockPage(_) => return Ok(Some(Value::Null)),
+            Op::CheckScroll | Op::BatchRead | Op::BlockPage(..) => return Ok(Some(Value::Null)),
             Op::Begin(action) => {
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
@@ -566,7 +566,7 @@ impl App {
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating || t.work.navigation.as_ref().is_some_and(|n| n.loading()),
                     "prevent_scroll":pacing::prevent_scroll(t),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
-                    "error":t.work.load_error,"url":t.url,
+                    "error":t.work.load_error,"url":t.url.split(['?', '#']).next(),
                 })))
             }
             Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),

@@ -764,8 +764,9 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
 use pacing::{McpAnswer, Reply};
 
 fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
+    let mut resume = None;
     loop {
-        match dispatch_once(call)? {
+        match dispatch_once(call, resume)? {
             Reply::Reserved(..) => unreachable!("consumed by dispatch_once"),
             Reply::Done(result) => return result,
             Reply::Stop(status) => {
@@ -773,6 +774,7 @@ fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
                 return Err("Agent page request stopped".into());
             }
             Reply::Wait(pending, wait) => {
+                resume = wait.resume;
                 wait.run()?;
                 call = *pending;
             }
@@ -780,7 +782,7 @@ fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
     }
 }
 
-fn dispatch_once(call: mcp::Call) -> Result<Reply, String> {
+fn dispatch_once(call: mcp::Call, resume: Option<(TabId, u64)>) -> Result<Reply, String> {
     let legacy = pacing::legacy_navigation(&call);
     let timeout = match &call {
         mcp::Call::Agent(mcp::agent::Command {
@@ -801,7 +803,16 @@ fn dispatch_once(call: mcp::Call) -> Result<Reply, String> {
                     // Calls that name no tab act on the window the user is in.
                     let focused = app.focused;
                     app.enter(focused);
-                    app.paced_call(call, tx.clone());
+                    if resume.is_some_and(|(id, generation)| {
+                        !app.all_tabs()
+                            .any(|t| t.id == id && t.work.generation == generation)
+                    }) {
+                        let _ = tx.send(Err(
+                            "Tab changed while waiting. Observe it again before continuing.".into(),
+                        ));
+                    } else {
+                        app.paced_call(call, tx.clone());
+                    }
                     true
                 }
                 None => false,
@@ -2229,7 +2240,10 @@ impl App {
                 | UiEvent::SaveBookmark { .. }
                 | UiEvent::OpenUrlFromOtherInstance(_)
         );
-        let private = self.tabs.get(self.active).is_some_and(|t| t.private);
+        let private = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.private || t.agent);
         let text = describe(
             event,
             !personal || (logging::enabled(Level::Trace) && !private),
@@ -3323,7 +3337,6 @@ impl App {
             }
             Err(e) => {
                 log!("tab {id}: cannot create WebView: {e}");
-                self.tabs[idx].work.navigation = None;
                 self.tabs[idx].work.load_error = Some(e.clone());
                 self.tabs[idx].loading = false;
                 self.show_view_error(idx, &e);
