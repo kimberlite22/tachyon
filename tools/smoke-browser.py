@@ -1549,15 +1549,15 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
     from concurrent.futures import ThreadPoolExecutor
 
     # Separate private contexts need different renderers despite identical
-    # URLs. Two ordinary tabs share one across sessions.
+    # URLs. Two ordinary tabs in one session can report their shared process.
     def agent(session, name, **args):
         result = json.loads(call(name, session=session, **args)["text"])
         assert "renderer_participants" not in result
         assert all("renderer_client" not in row for row in result.get("tabs", []))
         return result
 
-    def details(**args):
-        return {r["tab"]: r for r in agent("cpu", "tabs", details=True, **args)["tabs"]}
+    def details(session="cpu", **args):
+        return {r["tab"]: r for r in agent(session, "tabs", details=True, **args)["tabs"]}
 
     def hidden(row):
         assert row.get("shared_with_hidden") is True, row
@@ -1569,7 +1569,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
 
     idle, first, second, media, batch_media, batch_go = [
         agent(session, "open", url=pages[2], private=private, snapshot=False)["tab"]
-        for session, private in [("cpu", True), ("cpu", False), ("other", False), ("other", True),
+        for session, private in [("cpu", True), ("cpu", False), ("cpu", False), ("other", True),
                                  ("other", True), ("other", True)]
     ]
 
@@ -1579,8 +1579,8 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
 
     wait_for("sleeping CPU fixtures", sleeping, 15)
     own = details(mine=True)
-    assert set(own) == {idle, first} and own[idle]["renderer_pid"], own
-    hidden(own[first])
+    assert set(own) == {idle, first, second} and own[idle]["renderer_pid"], own
+    assert own[first]["renderer_shared_with_tabs"] == 1, own[first]
     # Bounded work on an agent page. Leave gaps for normal event handling.
     busy = agent("cpu", "open", url=pages[2], private=True, activate=True, snapshot=False)["tab"]
     burn = """
@@ -1591,11 +1591,11 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
             while (performance.now() < end) {}
         }, 50);
     """
-    call("execute_js", tab_id=busy, script=burn)
+    call("execute_js", session="cpu", tab_id=busy, script=burn)
     try:
         sample = agent("cpu", "tabs", cpu_seconds=2)
     finally:
-        call("execute_js", tab_id=busy, script="clearInterval(window.burn)")
+        call("execute_js", session="cpu", tab_id=busy, script="clearInterval(window.burn)")
     assert 2000 <= sample["cpu_sample_ms"] < 8000, sample
     rows = {r["tab"]: r for r in sample["tabs"]}
     def check_personal(rows):
@@ -1603,6 +1603,8 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
             protected(rows[tab])
 
     check_personal(rows)
+    for tab in (media, batch_media, batch_go):
+        assert set(rows[tab]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}, rows[tab]
     fields = ("renderer_pid", "renderer_shared", "renderer_shared_with_tabs", "renderer_cpu_percent", "renderer_note", "cpu_note")
     print("Renderer sample (ms)", sample["cpu_sample_ms"],
           [{k: rows[t].get(k) for k in fields} for t in (busy, idle, first, second)], flush=True)
@@ -1616,15 +1618,18 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
     assert all(rows[t]["suspended"] for t in (idle, first, second, media))
     assert rows[idle]["last_resume"] == own[idle]["last_resume"]
 
-    # An unassigned page joins and leaves the process between snapshots.
+    # Another session's page joins and leaves the process between snapshots.
     # The participant IDs at both ends are identical.
     with ThreadPoolExecutor(1) as pool:
         sampling = pool.submit(details, cpu_seconds=3)
         time.sleep(.5)
-        temporary = json.loads(call("new_tab", url=pages[2], activate=False)["text"])["tab_id"]
+        temporary = json.loads(call("new_tab", session="other", url=pages[2], activate=False)["text"])["tab_id"]
         wait_for("transient renderer sharing", lambda: details()[first].get("shared_with_hidden"), 2)
-        protected(details()[temporary])
-        call("close_tab", tab_id=temporary)
+        mixed = details()
+        hidden(mixed[first])
+        hidden(details(mine=True)[second])
+        protected(mixed[temporary])
+        call("close_tab", session="other", tab_id=temporary)
         assert not sampling.done()
         changed = sampling.result()
     assert changed[first]["renderer_shared_with_tabs"] == 1, changed[first]
@@ -1636,9 +1641,9 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
     agent("other", "perform", tab=batch_media, actions=[{"action":"mute", "muted":False}], snapshot=False)
     agent("other", "perform", tab=batch_go, actions=[{"action":"go", "url":pages[1]}], snapshot=False)
     for tab, command in [(idle, "go_back"), (first, "go_forward"), (second, "reload")]:
-        call(command, tab_id=tab)
+        call(command, session="cpu", tab_id=tab)
     def resumed():
-        rows = details()
+        rows = {**details(mine=True), **details("other", mine=True)}
         return all((rows[t]["last_resume"] or {}).get("cause") ==
                    ("media" if t in (media, batch_media) else "navigation")
                    for t in (idle, first, second, media, batch_media, batch_go))
@@ -1647,9 +1652,9 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
 
     # Use the packaged window's real menu and address suggestions while the
     # original two pages share a renderer with the sleeping target tabs.
-    suggest, menu = [agent("ui", "open", url=pages[2] + "?" + query, snapshot=False)["tab"]
+    suggest, menu = [agent("cpu", "open", url=pages[2] + "?" + query, snapshot=False)["tab"]
                      for query in ("switchfixture", "menufixture")]
-    call("activate_tab", tab_id=personal[0])
+    call("activate_tab", session="cpu", tab_id=personal[0])
     wait_for("sleeping takeover tabs", lambda: all(details()[t]["suspended"] for t in (suggest, menu)), 15)
     group = details()
     assert group[first]["renderer_pid"] == group[menu]["renderer_pid"] == group[suggest]["renderer_pid"]
@@ -1668,7 +1673,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
     print("Menu unmute during sampling withheld the process and wake details", flush=True)
     # The blank tab focuses its empty address bar. Search is first, the open
     # tab with the unique query is second.
-    call("activate_tab", tab_id=personal[0])
+    call("activate_tab", session="cpu", tab_id=personal[0])
     time.sleep(.2)
     for char in "SWITCHFIXTURE":
         key(window, ord(char))
@@ -1679,21 +1684,29 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
     taken = details()
     assert taken[suggest]["important"] and not taken[suggest]["suspended"], taken[suggest]
     protected(taken[suggest])
-    assert set(agent("ui", "cleanup")["kept_important_or_busy"]) == {suggest, menu}
+    # Keep the sleeping pair for the personal-page check below. Only the
+    # two tabs Tim took over should survive cleanup without a review hold.
+    for tab in (first, second):
+        agent("cpu", "review_tab", tab=tab, keep=True)
+    kept = agent("cpu", "cleanup")
+    assert set(kept["kept_important_or_busy"]) == {first, second, suggest, menu}, kept
+    assert {r["tab"] for r in kept["kept_for_review"]} == {first, second}, kept
+    for tab in (first, second):
+        agent("cpu", "review_tab", tab=tab, keep=False)
     print("Address suggestion hid the wake and cleanup kept both tabs", flush=True)
-    call("activate_tab", tab_id=personal[0])
+    call("activate_tab", session="cpu", tab_id=personal[0])
     for tab in (suggest, menu):
-        call("close_tab", tab_id=tab)
+        call("close_tab", session="cpu", tab_id=tab)
     assert details()[first]["renderer_shared_with_tabs"] == 1
 
     # A busy personal page joins the idle agent pair. Even a full inventory
     # must withhold PID, CPU and count.
     activate(0)
-    call("execute_js", tab_id=personal[1], script=burn)
+    call("execute_js", session="cpu", tab_id=personal[1], script=burn)
     try:
         shared = details(cpu_seconds=2)
     finally:
-        call("execute_js", tab_id=personal[1], script="clearInterval(window.burn)")
+        call("execute_js", session="cpu", tab_id=personal[1], script="clearInterval(window.burn)")
     check_personal(shared)
     for tab in (first, second):
         assert shared[tab]["suspended"]

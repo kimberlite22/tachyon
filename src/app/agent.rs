@@ -304,7 +304,7 @@ struct RendererSharing {
 impl RendererTabs {
     fn eligible(tab: &Tab, who: &Identity) -> bool {
         // A tab Tim has taken over still remembers its original agent.
-        tab.agent && tab.work.mine(who) && !tab.work.important
+        tab.agent && tab.work.untouched_and_owned_by(who)
     }
 
     fn record(&mut self, tab: &Tab, who: &Identity, (main, clients): (Option<u32>, Vec<u32>)) {

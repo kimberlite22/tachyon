@@ -43,8 +43,8 @@ impl Job<'_> {
         let now = RendererSample::take();
         let mut listing = list()?;
         let current = take_participants(&mut listing);
-        listing["renderer_scope"] = json!("Main frame process of untouched agent tabs only. Sharing includes frames across all windows. A hidden participant withholds PID, CPU and counts. Separate iframe renderers, workers and GPU are excluded.");
-        listing["resume_scope"] = json!("Last confirmed Tachyon resume from suspension for agent tabs. Internal Chromium activity such as timers or media cannot be attributed.");
+        listing["renderer_scope"] = json!("Main frame process of your untouched agent tabs only. Sharing includes frames across all windows. A hidden participant withholds PID, CPU and counts. Separate iframe renderers, workers and GPU are excluded.");
+        listing["resume_scope"] = json!("Last confirmed Tachyon resume from suspension for your untouched agent tabs. Internal Chromium activity such as timers or media cannot be attributed.");
         let cpus = before.as_ref().map(|(sample, _)| {
             listing["cpu_sample_ms"] = json!(now.taken.duration_since(sample.taken).as_millis());
             listing["cpu_scope"] = json!("Percent of total machine CPU per renderer. Count each PID once. A shared process cannot be split by tab. Changes in frames or ownership invalidate the sample.");
