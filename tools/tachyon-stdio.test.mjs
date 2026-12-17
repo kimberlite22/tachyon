@@ -45,7 +45,7 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const output = message=>messages.push(message);
   const link = connection(dir,()=>endpoint,endpoint,output);
-  const handle = nativeHandler(link,path.join(dir,'cache'),output,'Fixture',()=>running);
+  const handle = nativeHandler(link,path.join(dir,'cache'),output,undefined,()=>running);
   t.after(()=>{
     link.close();
     server.closeAllConnections();
@@ -238,6 +238,7 @@ for (const mode of ['native', 'offline', 'legacy']) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-refresh-'));
     const file = name => path.join(dir,name);
     const sessions = [];
+    let legacyOwner;
     let lists = 0;
     let version = mode;
     const endpoint = createServer(async (req,res) => {
@@ -245,9 +246,16 @@ for (const mode of ['native', 'offline', 'legacy']) {
       if (req.url === '/health') return res.end(JSON.stringify({
         browser:'tachyon',agent_mcp:version === 'legacy' ? 0 : 1
       }));
+      if (req.url === '/api/legacy/cdp') return res.end(JSON.stringify({cdp_port:endpoint.address().port}));
+      if (req.url === '/json/version') return res.end('{}');
+      if (req.url === '/json/list') return res.end('[{"type":"page","url":"about:blank"}]');
       let body = '';
       for await (const chunk of req) body += chunk;
       const msg = JSON.parse(body);
+      if (req.url === '/api/legacy/open') {
+        legacyOwner = msg._meta;
+        return res.end('{"tab_id":12}');
+      }
       if (req.url !== '/mcp/' + version) return res.writeHead(404).end();
       if (msg.params?.name === 'interrupted') {
         sessions.push(msg.params._meta);
@@ -311,6 +319,16 @@ for (const mode of ['native', 'offline', 'legacy']) {
     assert.equal(init.capabilities.tools.listChanged,true);
     assert.deepEqual(init.capabilities.logging,{});
     assert.equal((await request('tools/list')).tools[0].name,mode);
+    if (mode === 'legacy') {
+      const spoof = {'tachyon/session':'other','tachyon/sessionProof':'fake'};
+      const opened = await request('tools/call',{name:'new_page',arguments:{url:'about:blank'},_meta:spoof});
+      assert.match(opened.content[0].text,/tab_id=12/);
+      assert.equal(legacyOwner['tachyon/agent'],'Sample');
+      assert.match(legacyOwner['tachyon/sessionProof'],/^[A-Za-z0-9+/]{43}=$/);
+      const closed = await request('tools/call',{name:'close_all_pages',arguments:{},_meta:spoof});
+      assert.match(closed.content[0].text,/Closed 1 Tachyon tab/);
+      assert.deepEqual(sessions.pop(),legacyOwner);
+    }
     if (mode === 'offline') {
       const missing = await request('tools/call',{name:'tabs',arguments:{}});
       assert.equal(missing.isError,true);
@@ -332,6 +350,10 @@ for (const mode of ['native', 'offline', 'legacy']) {
       if (name==='version3') assert.deepEqual(JSON.parse(normal.content[0].text).tool_changes.added,[name]);
     }
     assert.equal(sessions.length,2);
+    if (mode === 'legacy') {
+      assert.equal(sessions[0]['tachyon/session'],legacyOwner['tachyon/session']);
+      assert.notEqual(sessions[0]['tachyon/sessionProof'],legacyOwner['tachyon/sessionProof']);
+    }
     assert.equal(sessions[0]['tachyon/agent'],'Sample');
     assert.equal(sessions[0]['tachyon/session'],sessions[1]['tachyon/session']);
     assert.ok(sessions[0]['tachyon/sessionProof']);

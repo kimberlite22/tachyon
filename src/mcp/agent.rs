@@ -2,6 +2,8 @@
 //! cross the UI queue, so waits and captures in one tab never stall another.
 use super::{Call, Dispatcher};
 use serde_json::{json, Value};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 pub(crate) mod canvas;
 mod capture;
@@ -564,6 +566,14 @@ impl Job<'_> {
     }
 
     fn script(&self, action: &str, args: &Value) -> String {
+        // Keep change baselines independent on shared personal tabs. A page
+        // sees only its tab-local cache key, randomized on each browser run.
+        static CACHE_KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        let mut input = json!({"op":action,"args":args});
+        if action == "snapshot" {
+            let key = CACHE_KEYS.hash_one((&self.who.session, self.tab));
+            input["cacheKey"] = json!(format!("{key:016x}"));
+        }
         let search = if action == "read" && args.get("find").is_some() {
             include_str!("agent/find.js")
         } else {
@@ -591,7 +601,7 @@ impl Job<'_> {
         format!(
             "({})({},{},{},{},{})",
             include_str!("agent/page.js"),
-            json!({"op":action,"args":args,"session":self.who.session}),
+            input,
             search,
             view,
             report,

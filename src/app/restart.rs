@@ -132,6 +132,8 @@ struct PendingTab {
     url: String,
     title: String,
     owner: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_cdp_group: Option<String>,
     muted: bool,
     profile: u64,
 }
@@ -181,6 +183,7 @@ impl PendingTab {
             url: tab.url.clone(),
             title: tab.title.clone(),
             owner,
+            direct_cdp_group: tab.work.direct_cdp.then(|| tab.group.clone()),
             muted: tab.muted,
             profile: tab.roblox_profile,
         })
@@ -308,7 +311,10 @@ impl App {
             ids.insert(saved.id, tab.id);
             tab.agent = true;
             tab.work.previous_tab = Some(saved.id);
-            tab.group.clone_from(&saved.owner.session);
+            tab.work.direct_cdp = saved.direct_cdp_group.is_some();
+            tab.group = saved
+                .direct_cdp_group
+                .unwrap_or_else(|| saved.owner.session.clone());
             self.agent_groups
                 .entry(tab.group.clone())
                 .or_default()
@@ -473,6 +479,11 @@ mod tests {
         assert_eq!(saved.owner, Identity::new("one", "Agent", "Research"));
         assert!(saved.muted);
         assert_eq!(saved.profile, 7);
+        assert!(saved.direct_cdp_group.is_none());
+        tab.work.direct_cdp = true;
+        tab.group = "legacy:one:group".into();
+        let direct = PendingTab::capture(&tab, None).unwrap();
+        assert_eq!(direct.direct_cdp_group.as_deref(), Some(tab.group.as_str()));
         for url in [
             "blob:https://example.org/1",
             "javascript:void(0)",

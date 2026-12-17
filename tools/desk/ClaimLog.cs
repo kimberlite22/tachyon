@@ -5,9 +5,9 @@ using System.Threading;
 
 namespace TachyonDesk;
 
-// Keep the same one-way session ID as Tachyon tabs. Never store labels, input,
-// command lines, access tokens, raw thread strings or desktop error messages.
-sealed class ClaimLog(string session, string? directory = null)
+// Correlate claims only within this Desk connection. The audit ID is independent
+// of both the browser's thread identity and the desktop control lease.
+sealed class ClaimLog(Guid session, string? directory = null)
 {
     readonly Guid claim = Guid.NewGuid();
     internal bool Failed { get; private set; }

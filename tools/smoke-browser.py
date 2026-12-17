@@ -404,21 +404,34 @@ def check_canvas(call, state, wait_for, pid):
         click("#save")
         observed = set()
 
+        def private_download(download):
+            assert "owner" not in download and "session" not in download
+            for args in [{}, {"tab": tab}]:
+                other = json.loads(call("downloads", session="other", **args)["text"])
+                assert not any(d["id"] == download["id"] for d in other), "Leaked a download"
+            try:
+                call("downloads", session="other", wait_for=download["id"], timeout=1000)
+                raise AssertionError("Another session waited for the download")
+            except RuntimeError as err:
+                assert "Download ID not in recent history" in str(err), err
+
         def saved():
             downloads = json.loads(call("downloads", session="display", tab=tab)["text"])
             if downloads:
                 latest = downloads[0]
                 if latest["state"] not in observed:
                     observed.add(latest["state"])
+                    private_download(latest)
                     print("Canvas HTML download", latest["state"], flush=True)
                 if latest["state"] == "Completed":
-                    return latest["path"]
+                    return latest
                 assert latest["state"] == "InProgress", latest
             confirm_canvas_save(pid)
             return None
 
         wait_for("Canvas HTML export", saved, 12)
-        exported = Path(saved()).read_text(encoding="utf-8")
+        download = saved()
+        exported = Path(download["path"]).read_text(encoding="utf-8")
         assert 'sandbox="allow-scripts"' in exported and "allow-same-origin" not in exported
         assert "still here" in exported and "Content-Security-Policy" in exported
         print("Canvas HTML saved with latest patch and sandbox", flush=True)
@@ -428,6 +441,10 @@ def check_canvas(call, state, wait_for, pid):
     assert not next(t for t in listing["tabs"] if t["tab"] == tab).get("canvas")
     call("activate_tab", tab_id=original)
     call("close_tab", tab_id=tab)
+    if sys.platform == "win32":
+        private_download(download)
+        assert json.loads(call("downloads", tab=tab, wait_for=download["id"])["text"]) == download
+        print("Download history stayed private after closing the source tab", flush=True)
     # A title alone starts a sketch. A pending read must not block drawing,
     # take over the tab or ignore input from a concurrent request.
     marks = [{"points": [[22, 38]], "label": "Sketch"},
@@ -748,6 +765,59 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         window.frame = requestAnimationFrame(draw);
     """
 
+    def check_legacy_agent():
+        def api(action, **args):
+            url = endpoint.rstrip("/").replace("/mcp/", "/api/") + "/" + action
+            with urlopen(Request(url, data=json.dumps(args).encode(),
+                                 headers={"Content-Type": "application/json"}), timeout=12) as response:
+                return json.load(response)
+
+        def refused(message, name, **args):
+            try:
+                call(name, **args)
+                raise AssertionError(f"Unexpected access via {name}")
+            except RuntimeError as err:
+                assert message in str(err), err
+
+        # A caller cannot create a shared agent tab or claim a group by name.
+        original = next(t["tab_id"] for t in state()["tabs"] if t["active"])
+        for name in ["new_tab", "close_agent_tabs"]:
+            refused("sessionKey", name)
+        for action in ["open", "close-agent"]:
+            assert "sessionKey" in api(action, group="same")["error"]
+            assert "Invalid session proof" in api(action, group="same",
+                _meta={"tachyon/session": credentials("legacy")["tachyon/session"]})["error"]
+        owner = {"tachyon/sessionKey": base64.b64encode(os.urandom(32)).decode()}
+        signed = credentials("legacy")
+        opened = json.loads(call("new_tab", meta=owner, url=pages[0], activate=False)["text"])
+        tab = opened["tab_id"]
+        wait_for("background agent page", lambda: any(
+            t["agent"] and t["loaded"] and t["tab_id"] == tab and t["title"] == "Page 0"
+            for t in state()["tabs"]))
+        assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == original
+        denial = "Use a tab opened by this session"
+        for meta in [None, signed]:
+            refused(denial, "execute_js", meta=meta, tab_id=tab, script="1")
+            refused(denial, "close_tab", meta=meta, tab_id=tab)
+        refused(denial, "read", meta=signed, tab=tab)
+        assert call("execute_js", meta=owner, tab_id=tab, script="document.title")["text"] == "Page 0"
+        assert json.loads(call("close_agent_tabs", meta=signed)["text"])["closed"] == 0
+        assert json.loads(call("close_agent_tabs", meta=owner)["text"])["closed"] == 1
+
+        tab = api("open", _meta=signed, group="same", label="First", url=pages[0], activate=True)["tab_id"]
+        other = api("open", _meta=owner, group="same", label="Second", url=pages[1])["tab_id"]
+        assert next(t for t in state()["tabs"] if t["tab_id"] == tab)["group"] == "First"
+        for meta in [None, owner]:
+            refused(denial, "execute_js", meta=meta, script="1")  # defaults to active
+            refused(denial, "close_tab", meta=meta, tab_id=tab)
+        refused(denial, "read", meta=owner, tab=tab)
+        assert api("close-agent", _meta=owner, group="same")["closed"] == 1
+        assert [t["tab_id"] for t in state()["tabs"]] == [*ids, tab] and other != tab
+        call("activate_tab", tab_id=original)
+        assert api("close-agent", _meta=signed, group="same")["closed"] == 1
+        assert [t["tab_id"] for t in state()["tabs"]] == ids
+        print("Legacy MCP and HTTP tabs require an owner and isolate same-name groups", flush=True)
+
     def check_native_agent():
         # Use the same stdio launcher as the desktop agents, including reconnects.
         bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
@@ -785,6 +855,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         info = json.loads(a[0]["text"])
         assert info["muted"] and info["mine"] and "Tachyon page 0" in a[1]["text"], a
         tab = info["tab"]
+        keys = call("execute_js", session="first", tab_id=tab,
+                    script="JSON.stringify([...window[Symbol.for('tachyon.page.v1')].snapshots.keys()])")["text"]
+        assert json.loads(keys) and info["session"] not in keys
         if sys.platform == "win32":
             # Install a recurring animation while idle, then make a real command
             # wait on frames. Its completion must stop drawing again.
@@ -920,7 +993,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 raise AssertionError("Legacy MCP bypassed ownership")
             except RuntimeError as err:
                 assert "opened by this session" in str(err), err
-        assert json.loads(call("close_agent_tabs")["text"])["closed"] == 0
+        assert json.loads(call("close_agent_tabs", session="third")["text"])["closed"] == 0
         assert first("first", "tabs", mine=True)["tabs"][0]["tab"] == tab
         check_targets_and_rechecks(request, first, info, tab, second)
         brief = request("first", "read", tab=tab)
@@ -1285,7 +1358,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     if native:
                         tab = json.loads(call("open", session="bench", url=pages[0])["text"])["tab"]
                     else:
-                        tab = json.loads(call("new_tab", url=pages[0], activate=False)["text"])["tab_id"]
+                        tab = json.loads(call("new_tab", session="bench", url=pages[0], activate=False)["text"])["tab_id"]
                     wait_for("background animation page", lambda: any(
                         t["tab_id"] == tab and t["loaded"] and t["title"] == "Page 0"
                         for t in state()["tabs"]))
@@ -1329,13 +1402,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert len(state()["tabs"]) == 4
             print("Discarded page restored successfully", flush=True)
             if not benchmark:
-                opened = json.loads(call("new_tab", url=pages[0], activate=False)["text"])
-                wait_for("background agent page", lambda: any(
-                    t["agent"] and t["loaded"] and t["tab_id"] == opened["tab_id"]
-                    and t["title"] == "Page 0" for t in state()["tabs"]))
-                assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
-                assert json.loads(call("close_agent_tabs")["text"])["closed"] == 1
-                assert [t["tab_id"] for t in state()["tabs"]] == ids
+                check_legacy_agent()
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
                 from smoke_pacing import check_pacing
@@ -1790,11 +1857,6 @@ def check_fill_and_visitor(root):
         assert not reply.get("isError"), str(reply)[:1500]
         return reply["content"]
 
-    def failure(name, **args):
-        reply = call(name, **args)
-        assert reply.get("isError"), str(reply)[:1500]
-        return json.loads(reply["content"][0]["text"])["tool_errors"][0]
-
     def values(tab):
         return json.loads(ok("evaluate", tab=tab, script="[...document.querySelectorAll('#q')].map(f => f.value)")[1]["text"])
 
@@ -1876,9 +1938,9 @@ def check_fill_and_visitor(root):
             assert answer["retargeted"]["from"]["state"] == "hidden", answer
             assert answer["ready"]["count"] == 2, answer
             assert values(tab) == ["", "alpha"], values(tab)
-            # In another session's tab the visible field is named but not filled.
-            refusal = failure("fill", session="other", tab=tab, selector="#q", text="beta", snapshot=False)
-            assert "not tried" in refusal and '"state":"hidden"' in refusal and '"same_id":true' in refusal, refusal
+            # Refuse before inspecting or describing another session's field.
+            refusal = call("fill", session="other", tab=tab, selector="#q", text="beta", snapshot=False)
+            assert refusal.get("isError") and refusal["content"][0]["text"] == "Use a tab opened by this session", refusal
             assert values(tab) == ["", "alpha"], values(tab)
             ok("close_tab", tab=tab)
             print("Fill used the visible field behind a hidden copy and counted the settled results", flush=True)

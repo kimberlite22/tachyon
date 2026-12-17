@@ -20,8 +20,7 @@ mod session;
 /// What an LLM asked the browser to do. Executed on the UI thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
-    /// The authenticated owner for a legacy tool. Without this wrapper a
-    /// legacy operation cannot touch a tab owned by any session.
+    /// Authenticated caller for operations that can also target personal tabs.
     As(agent::Identity, Box<Call>),
     ListTabs,
     NewTab(NewTab),
@@ -29,6 +28,7 @@ pub enum Call {
         tab: u64,
     },
     CloseAgentTabs {
+        owner: agent::Identity,
         group: Option<String>,
     },
     ActivateTab {
@@ -64,14 +64,32 @@ pub enum Call {
     Agent(agent::Command),
 }
 
-/// An agent tab to open. It joins the tab group of its agent session (`group`, or else its
-/// `label`), which `label` names on the strip.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Legacy agent tabs carry an owner even when the caller provides no group or label.
+#[derive(Clone, Debug, PartialEq)]
 pub struct NewTab {
+    pub owner: agent::Identity,
     pub url: Option<String>,
     pub activate: bool,
     pub group: Option<String>,
-    pub label: Option<String>,
+}
+
+fn legacy_tabs(owner: agent::Identity, args: &Value, open: bool) -> Call {
+    // A group is only a subdivision of the verified owner's tabs. Its name
+    // cannot select or rename the native group or another client's group.
+    let group = args["group"]
+        .as_str()
+        .filter(|g| !g.is_empty())
+        .map(|g| format!("legacy:{}:{g}", owner.session));
+    if open {
+        Call::NewTab(NewTab {
+            owner,
+            url: args["url"].as_str().map(str::to_string),
+            activate: args["activate"].as_bool().unwrap_or(false),
+            group,
+        })
+    } else {
+        Call::CloseAgentTabs { owner, group }
+    }
 }
 
 /// Runs a [`Call`] and returns its result, or a message explaining why it could not run.
@@ -142,18 +160,15 @@ fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &
         let _ = write_response(&mut out, 200, "application/json", &body);
         return;
     }
-    if clean_path == format!("/api/{token}/open") && request.method == "POST" {
-        let v = serde_json::from_str::<Value>(&request.body).unwrap_or_else(|_| json!({}));
-        let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
-        let call = Call::NewTab(NewTab {
-            url: text("url"),
-            activate: v.get("activate").and_then(Value::as_bool).unwrap_or(false),
-            group: text("group").filter(|g| !g.is_empty()),
-            label: text("label"),
-        });
-        let response = dispatch(call);
+    let open = clean_path == format!("/api/{token}/open");
+    if request.method == "POST" && (open || clean_path == format!("/api/{token}/close-agent")) {
+        let args = serde_json::from_str::<Value>(&request.body).unwrap_or_default();
+        let result = session::identity(&args["_meta"], &args, key)
+            .and_then(|owner| owner.ok_or(session::REQUIRED))
+            .map_err(str::to_string)
+            .and_then(|owner| dispatch(legacy_tabs(owner, &args, open)));
         let report = pacing::take();
-        let body = match response {
+        let body = match result {
             Ok(mut res) => {
                 report.annotate(&mut res);
                 serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
@@ -164,21 +179,6 @@ fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &
                 status["error"] = json!(status.to_string());
                 status.to_string().into_bytes()
             }
-            Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
-                .unwrap_or_else(|_| b"{}".to_vec()),
-        };
-        let _ = write_response(&mut out, 200, "application/json", &body);
-        return;
-    }
-    if clean_path == format!("/api/{token}/close-agent") && request.method == "POST" {
-        let v = serde_json::from_str::<Value>(&request.body).unwrap_or_else(|_| json!({}));
-        let group = v
-            .get("group")
-            .and_then(Value::as_str)
-            .filter(|g| !g.is_empty())
-            .map(str::to_string);
-        let body = match dispatch(Call::CloseAgentTabs { group }) {
-            Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
             Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
                 .unwrap_or_else(|_| b"{}".to_vec()),
         };
@@ -339,22 +339,19 @@ fn call_tool(
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    let session = match session::verify(&params["_meta"], &args, key) {
-        Ok(id) => id,
+    let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
+    let mut who = match session::identity(&params["_meta"], &args, key) {
+        Ok(who) => who,
         Err(e) => return Ok(tool_error(e)),
     };
-    let who = session.map(|id| {
-        agent::Identity::new(
-            &id,
-            params["_meta"]["tachyon/agent"].as_str().unwrap_or("Agent"),
-            args["label"].as_str().unwrap_or(""),
-        )
-    });
     if agent::known(name) {
         let Some(who) = who else {
             return Ok(tool_error(session::RECONNECT));
         };
+        // Old HTTP clients may echo their verified ID. Never pass it to the page.
+        if let Some(fields) = args.as_object_mut() {
+            fields.remove("session");
+        }
         return Ok(agent::call_as(name, &args, who, dispatch).unwrap_or_else(|e| tool_error(&e)));
     }
     let tab = args.get("tab_id").and_then(Value::as_u64);
@@ -362,20 +359,16 @@ fn call_tool(
 
     let call = match name {
         "list_tabs" => Call::ListTabs,
-        "new_tab" => Call::NewTab(NewTab {
-            url: text_arg("url"),
-            activate: args
-                .get("activate")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            group: None,
-            label: text_arg("label"),
-        }),
+        "new_tab" | "close_agent_tabs" => {
+            let Some(owner) = who.take() else {
+                return Ok(tool_error(session::REQUIRED));
+            };
+            legacy_tabs(owner, &args, name == "new_tab")
+        }
         "close_tab" => match tab {
             Some(tab) => Call::CloseTab { tab },
             None => return Ok(tool_error("close_tab needs tab_id")),
         },
-        "close_agent_tabs" => Call::CloseAgentTabs { group: None },
         "activate_tab" => match tab {
             Some(tab) => Call::ActivateTab { tab },
             None => return Ok(tool_error("activate_tab needs tab_id")),
@@ -543,6 +536,13 @@ mod tests {
                 "params": { "name": name, "arguments": arguments } })
     }
 
+    fn http_call(name: &str, arguments: Value) -> Value {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut msg = call(name, arguments);
+        msg["params"]["_meta"] = json!({"tachyon/sessionKey":STANDARD.encode([1;32])});
+        msg
+    }
+
     #[test]
     fn only_a_proven_session_reaches_dispatch_including_legacy_calls() {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -556,6 +556,7 @@ mod tests {
             ("tabs", json!({})),
             ("cleanup", json!({})),
             ("read", json!({"tab":1})),
+            ("new_tab", json!({})),
             ("close_tab", json!({"tab_id":1})),
             ("close_agent_tabs", json!({})),
         ] {
@@ -642,7 +643,7 @@ mod tests {
                 "execute_js" => json!({ "script": "1+1" }),
                 _ => json!({}),
             };
-            let reply = handle_message(&call(name, args), &dispatch).unwrap();
+            let reply = handle_message(&http_call(name, args), &dispatch).unwrap();
             assert!(
                 reply.get("error").is_none(),
                 "{name} returned a JSON-RPC error: {reply}"
@@ -664,7 +665,7 @@ mod tests {
             &dispatch,
         );
         handle_message(
-            &call(
+            &http_call(
                 "new_tab",
                 json!({ "url": "https://b.com", "activate": false }),
             ),
@@ -678,13 +679,12 @@ mod tests {
                 url: "https://a.com".into()
             }
         );
-        assert_eq!(
-            seen[1],
-            Call::NewTab(NewTab {
-                url: Some("https://b.com".into()),
-                ..NewTab::default()
-            })
-        );
+        let Call::NewTab(tab) = &seen[1] else {
+            panic!()
+        };
+        assert_eq!(tab.url.as_deref(), Some("https://b.com"));
+        assert!(!tab.activate && tab.group.is_none());
+        assert!(tab.owner.session.starts_with("http-"));
     }
 
     #[test]

@@ -208,7 +208,7 @@ pub struct NewWindowRequest {
     pub new_window: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum DownloadState {
     InProgress,
     Completed,

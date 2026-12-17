@@ -14,6 +14,7 @@ sealed class DeskBusy() : InvalidOperationException("The desktop is busy or paus
 sealed class Pool
 {
     Pair? held;
+    Guid? claimSession;
     internal bool Owns => held != null;
     internal static string Url(int slot) => slot == 1 ? "tachyon://desk" : $"tachyon://desk/{slot}";
 
@@ -126,7 +127,7 @@ sealed class Pool
         string op = message["tool"]!.ToString();
         int? number = message["args"]?["desktop"]?.GetValue<int>();
         if (op != "claim") return Dispatch(request, message, op, number, null);
-        string session = Mcp.BrowserSession(Mcp.ThreadKey(message["client"]!.ToString()));
+        var session = claimSession ??= Guid.NewGuid();
         var claim = new ClaimLog(session);
         claim.Write("requested", number ?? held?.slot);
         try

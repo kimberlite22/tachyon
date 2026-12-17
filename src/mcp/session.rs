@@ -7,12 +7,30 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
+use super::agent::Identity;
+
 pub(super) const RECONNECT: &str =
     "Invalid session proof. Reconnect with the current Tachyon bridge in the original thread.";
+pub(super) const REQUIRED: &str =
+    "Use the current Tachyon bridge or send a private 32-byte base64 key in _meta.tachyon/sessionKey.";
 
-/// No identity at all is allowed for legacy calls on unowned pages. A caller
+pub(super) fn identity(
+    meta: &Value,
+    args: &Value,
+    key: &[u8; 32],
+) -> Result<Option<Identity>, &'static str> {
+    Ok(verify(meta, args, key)?.map(|id| {
+        Identity::new(
+            &id,
+            meta["tachyon/agent"].as_str().unwrap_or("Agent"),
+            args["label"].as_str().unwrap_or(""),
+        )
+    }))
+}
+
+/// No identity at all is allowed for legacy calls on personal pages. A caller
 /// presenting any identity must prove it, even for an old tool or alias.
-pub(super) fn verify<'a>(
+fn verify<'a>(
     meta: &'a Value,
     args: &Value,
     key: &[u8; 32],

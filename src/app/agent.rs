@@ -25,6 +25,8 @@ enum PageWork {
 pub(super) struct Activity {
     pub navigation: Option<Rc<pacing::Navigation>>,
     pub owner: Option<Identity>,
+    /// Direct DevTools clients do not bracket work with native Begin/End.
+    pub direct_cdp: bool,
     pub canvas: bool,
     pub board: Option<Box<canvas::Board>>,
     pub important: bool,
@@ -43,10 +45,20 @@ pub(super) struct Activity {
     page_work: PageWork,
 }
 
+impl Tab {
+    pub(super) fn check_session(&self, who: Option<&Identity>) -> Result<(), String> {
+        if self.agent && !who.is_some_and(|who| self.work.mine(who)) {
+            return Err("Use a tab opened by this session".into());
+        }
+        Ok(())
+    }
+}
+
 impl Activity {
     pub fn popup(&self) -> Self {
         Self {
             owner: self.owner.clone(),
+            direct_cdp: self.direct_cdp,
             important: self.important,
             started: Some(Instant::now()),
             ..Default::default()
@@ -59,17 +71,10 @@ impl Activity {
             .map_or(if agent { "unassigned" } else { "Tim" }, |o| &o.name)
     }
 
-    fn mine(&self, who: &Identity) -> bool {
+    pub(super) fn mine(&self, who: &Identity) -> bool {
         self.owner
             .as_ref()
             .is_some_and(|o| o.session == who.session)
-    }
-
-    pub(super) fn check_session(&self, who: Option<&Identity>) -> Result<(), String> {
-        if self.owner.is_some() && !who.is_some_and(|who| self.mine(who)) {
-            return Err("Use a tab opened by this session".into());
-        }
-        Ok(())
     }
 
     fn cleanup(&self, who: &Identity) -> bool {
@@ -269,6 +274,19 @@ impl Tab {
     }
 }
 
+/// CEF can continue reporting progress after the source tab has gone away.
+#[derive(serde::Serialize)]
+pub(super) struct Download {
+    #[serde(skip)]
+    owner: String,
+    id: u64,
+    tab: TabId,
+    state: DownloadState,
+    path: String,
+    received: i64,
+    total: i64,
+}
+
 impl App {
     pub(super) fn refresh_agent_activity(&self, idx: usize) {
         let tab = &self.tabs[idx];
@@ -324,17 +342,34 @@ impl App {
         let previous = self
             .download_history
             .iter()
-            .position(|v| v["id"] == id)
+            .position(|d| d.id == id)
             .and_then(|i| self.download_history.remove(i));
-        let path = if path.is_empty() {
-            previous
-                .as_ref()
-                .and_then(|v| v["path"].as_str())
-                .unwrap_or_default()
-        } else {
-            path
+        let (owner, mut saved_path) = match previous {
+            Some(d) => (d.owner, d.path),
+            None => {
+                let Some(owner) = self
+                    .all_tabs()
+                    .find(|t| t.id == tab)
+                    .and_then(|t| t.work.owner.as_ref())
+                else {
+                    // Personal and unattributable downloads stay out of MCP.
+                    return;
+                };
+                (owner.session.clone(), String::new())
+            }
         };
-        self.download_history.push_front(json!({"id":id,"tab":tab,"state":format!("{state:?}"),"path":path,"received":received,"total":total}));
+        if !path.is_empty() && saved_path != path {
+            path.clone_into(&mut saved_path);
+        }
+        self.download_history.push_front(Download {
+            owner,
+            id,
+            tab,
+            state,
+            path: saved_path,
+            received,
+            total,
+        });
         self.download_history.truncate(100);
     }
 
@@ -424,7 +459,7 @@ impl App {
                 return Ok(Some(json!(self
                     .download_history
                     .iter()
-                    .filter(|v| tab.is_none_or(|t| v["tab"] == t))
+                    .filter(|d| d.owner == who.session && tab.is_none_or(|t| d.tab == t))
                     .collect::<Vec<_>>())))
             }
             Op::Cleanup => {
@@ -521,11 +556,10 @@ impl App {
                 } else {
                     false
                 };
-                let idx = self.insert_agent_tab(url, &who.session, Some(&who.label));
+                let idx = self.insert_agent_tab(url, who, None);
                 let t = &mut self.tabs[idx];
                 t.private = private;
                 t.muted = muted;
-                t.work.owner = Some(who);
                 t.work.canvas = canvas.is_some();
                 t.work.board = board.map(Box::new);
                 t.work.previous_tab = canvas.as_ref().and_then(|v| v["previous_tab"].as_u64());
@@ -542,7 +576,7 @@ impl App {
             _ => {}
         }
         let idx = self.mcp_tab_index(Some(tab.ok_or("Provide tab from tabs or open")?))?;
-        self.tabs[idx].work.check_session(Some(&who))?;
+        self.tabs[idx].check_session(Some(&who))?;
         let geometry = if self.tabs[idx].work.canvas
             && self.tabs[idx].work.mine(&who)
             && matches!(
@@ -764,6 +798,22 @@ mod tests {
     }
 
     #[test]
+    fn personal_tabs_remain_accessible_but_agent_tabs_require_a_matching_owner() {
+        let mut tab = Tab::new(1, String::new(), String::new());
+        let who = Identity::new("one", "Codex", "Research");
+        let other = Identity::new("two", "Codex", "Research");
+        assert!(tab.check_session(None).is_ok());
+        assert!(tab.check_session(Some(&who)).is_ok());
+        tab.agent = true;
+        assert!(tab.check_session(None).is_err());
+        assert!(tab.check_session(Some(&who)).is_err());
+        tab.work.owner = Some(who.clone());
+        assert!(tab.check_session(Some(&who)).is_ok());
+        assert!(tab.check_session(None).is_err());
+        assert!(tab.check_session(Some(&other)).is_err());
+    }
+
+    #[test]
     fn chart_hover_checks_the_current_owner_and_takeover_at_dispatch() {
         let who = Identity::new("one", "Codex", "Research");
         let mut work = Activity {
@@ -846,8 +896,10 @@ mod tests {
         tab.work.end();
         tab.agent = true;
         tab.muted = true;
-        assert_eq!(tab.agent_state(), AgentState::Running);
         tab.work.owner = Some(who.clone());
+        tab.work.direct_cdp = true;
+        assert_eq!(tab.agent_state(), AgentState::Running);
+        tab.work.direct_cdp = false;
         tab.work.important = true;
         assert_eq!(tab.agent_state(), AgentState::Idle);
         tab.loading = true;
@@ -880,10 +932,13 @@ mod tests {
         let mut tab = Tab::new(1, String::new(), String::new());
         assert!(tab.background_visibility() == PageVisibility::Background);
         tab.agent = true;
-        // Direct CDP pages have no native command lifetime.
-        assert!(tab.background_visibility() == PageVisibility::Covered);
         let who = Identity::new("one", "Codex", "Research");
         tab.work.owner = Some(who.clone());
+        // Direct CDP pages have no native command lifetime.
+        tab.work.direct_cdp = true;
+        assert!(tab.background_visibility() == PageVisibility::Covered);
+        assert!(tab.work.popup().direct_cdp);
+        tab.work.direct_cdp = false;
         assert!(tab.background_visibility() == PageVisibility::Background);
         tab.work.begin(who.clone(), "watch".into());
         tab.work.begin(who.clone(), "read".into());
