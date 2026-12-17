@@ -291,8 +291,8 @@ fn first_batch_action(args: &Value) -> Result<&str, String> {
     string(&steps[0], "action")
 }
 
+#[cfg(test)]
 pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> ResultValue {
-    catalog::validate(name, args)?;
     let session = meta["tachyon/session"]
         .as_str()
         .or_else(|| args["session"].as_str())
@@ -305,6 +305,18 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         meta["tachyon/agent"].as_str().unwrap_or("Agent"),
         args["label"].as_str().unwrap_or(""),
     );
+    call_as(name, args, who, dispatch)
+}
+
+// The HTTP boundary verifies credentials before creating the identity. Startup
+// can also restore a saved Canvas without a live client.
+pub(crate) fn call_as(
+    name: &str,
+    args: &Value,
+    who: Identity,
+    dispatch: &Dispatcher,
+) -> ResultValue {
+    catalog::validate(name, args)?;
     let mut job = Job {
         agent_page: false,
         dispatch,
@@ -1015,10 +1027,13 @@ impl Job<'_> {
                 Ok(diagnostics::report(events, args))
             }
             "dialog" => self.cdp("Page.handleJavaScriptDialog",json!({"accept":args["accept"],"promptText":args["text"].as_str().unwrap_or_default()})),
-            "devtools" => self.cdp(
-                string(args, "method")?,
-                args.get("params").cloned().unwrap_or(json!({})),
-            ),
+            "devtools" => {
+                let method = string(args, "method")?;
+                if method.starts_with("Target.") || method.starts_with("Browser.") {
+                    return Err("Use a DevTools method scoped to this tab".into());
+                }
+                self.cdp(method, args.get("params").cloned().unwrap_or(json!({})))
+            }
             _ => Err(format!("Unsupported action: {name}")),
         }
     }

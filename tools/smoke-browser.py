@@ -1,6 +1,9 @@
 """Exercise only the packaged browser on an isolated GitHub Actions runner."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -359,7 +362,7 @@ def check_canvas(call, state, wait_for, pid):
     update = json.loads(call("canvas", session="other", tab=other, patch={"count": "1"})["text"])
     assert update["revision"] == 2 and canvas(tab=tab)["revision"] == 1
     assert next(t["tab_id"] for t in state()["tabs"] if t["active"]) == tab
-    call("close_tab", tab_id=other)
+    call("close_tab", session="other", tab_id=other)
     assert canvas(tab=tab, patch={"count": "48"})["revision"] == 2
     click("#pause")
     queued = canvas(tab=tab, patch={"count": "49"}, title="Windows checks")
@@ -684,7 +687,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         with process.stdin:
             process.stdin.write(json.dumps({"next_id": 45, "tabs": [
                 {"id": 44, "opener": None, "url": pages[0], "title": "Example",
-                 "owner": {"session": "first", "name": "Smoke", "label": "Research"},
+                 "owner": {"session": hashlib.sha256(b"first").hexdigest()[:24], "name": "Smoke", "label": "Research"},
                  "muted": True, "profile": 0}
             ]}).encode())
 
@@ -706,9 +709,17 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 print("CDP did not respond")
         raise RuntimeError(f"Timeout waiting for {description}")
 
-    def call(name, *, all_blocks=False, **args):
+    def credentials(thread):
+        session = hashlib.sha256(thread.encode()).hexdigest()[:24]
+        key = (root / "mcp-session.key").read_bytes()
+        proof = hmac.digest(key, session.encode(), "sha256")
+        return {"tachyon/session": session, "tachyon/sessionProof": base64.b64encode(proof).decode()}
+
+    def call(name, *, session=None, meta=None, all_blocks=False, **args):
+        if session is not None:
+            meta = credentials(session)
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                           "params": {"name": name, "arguments": args}}).encode()
+                           "params": {"name": name, "arguments": args, "_meta": meta}}).encode()
         try:
             with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}),
                          timeout=12) as response:
@@ -721,9 +732,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
         return result["content"] if all_blocks else result["content"][0]
 
-    def background_frames(tab):
+    def background_frames(tab, session):
         # A native evaluate also requests frames. Sample through the legacy API instead.
-        return int(call("execute_js", tab_id=tab, script="window.draws")["text"])
+        return int(call("execute_js", session=session, tab_id=tab, script="window.draws")["text"])
 
     def suspended(tab):
         return next(t for t in state()["tabs"] if t["tab_id"] == tab)["suspended"]
@@ -740,7 +751,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     def check_native_agent():
         # Use the same stdio launcher as the desktop agents, including reconnects.
         bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
-        def request(session, name, **args):
+        def request(thread, name, *, refuse=False, **args):
             messages = [
                 {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
                 {"id": 2, "method": "tools/list"},
@@ -749,10 +760,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             run = subprocess.run(["node", str(bridge)], text=True, capture_output=True,
                                  input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
                                  timeout=35, check=True, env={**os.environ, "TACHYON_DATA": str(root),
-                                 "TACHYON_SESSION": session, "TACHYON_MCP": "native"})
+                                 "TACHYON_SESSION": thread, "TACHYON_MCP": "native"})
             replies = {r["id"]: r["result"] for r in map(json.loads, run.stdout.splitlines())}
             assert {"open", "tabs", "perform", "close_all_pages"} <= {t["name"] for t in replies[2]["tools"]}
-            assert not replies[3].get("isError"), str(replies[3])[:1000]
+            assert bool(replies[3].get("isError")) == refuse, str(replies[3])[:1000]
             return replies[3]["content"]
 
         def first(session, name, **args):
@@ -777,27 +788,27 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         if sys.platform == "win32":
             # Install a recurring animation while idle, then make a real command
             # wait on frames. Its completion must stop drawing again.
-            call("execute_js", tab_id=tab, script=animation)
+            call("execute_js", session="first", tab_id=tab, script=animation)
             for attempt in range(2):
-                print("Agent before wake", attempt + 1, call("execute_js", tab_id=tab,
+                print("Agent before wake", attempt + 1, call("execute_js", session="first", tab_id=tab,
                       script="({state: document.visibilityState, frames: window.draws})")["text"], flush=True)
                 wait_for("idle agent hidden", lambda: call(
-                    "execute_js", tab_id=tab, script="document.hidden")["text"] == "true", 6)
-                paused = background_frames(tab)
+                    "execute_js", session="first", tab_id=tab, script="document.hidden")["text"] == "true", 6)
+                paused = background_frames(tab, "first")
                 time.sleep(.5)
-                assert background_frames(tab) == paused, "Idle agent kept drawing"
+                assert background_frames(tab, "first") == paused, "Idle agent kept drawing"
                 result = request("first", "evaluate", tab=tab, script="""
                     new Promise(resolve => requestAnimationFrame(() =>
                         requestAnimationFrame(() => resolve(window.draws))))
                 """)
                 assert int(result[1]["text"]) > paused, result
                 assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
-            call("execute_js", tab_id=tab, script="cancelAnimationFrame(window.frame)")
+            call("execute_js", session="first", tab_id=tab, script="cancelAnimationFrame(window.frame)")
             print("Idle agent drew zero frames and resumed twice without tab activation", flush=True)
 
             # Check Chromium's real lifecycle, not only Tachyon's suspended flag.
             # Reads must leave the page asleep until a frame-dependent command.
-            call("execute_js", tab_id=tab, script="""
+            call("execute_js", session="first", tab_id=tab, script="""
                 window.pauses = window.resumes = window.shows = 0;
                 document.addEventListener('freeze', () => ++window.pauses);
                 document.addEventListener('resume', () => ++window.resumes);
@@ -897,6 +908,29 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             by_id = {row["tab"]: row for row in listing["tabs"]}
             assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
             assert by_id[mine]["session"] == listing["session"], listing
+            assert by_id[other].get("session") is None and by_id[other]["owner"] == "Smoke"
+            assert listing["session"] == credentials(session)["tachyon/session"]
+            assert "sessionProof" not in json.dumps(listing)
+        # Every request starts a new bridge. Even knowing the other client's
+        # exact ID does not let a caller reclaim its tab through either transport.
+        stolen = info["session"]
+        for name, args in [("read", {"tab": tab}), ("close_tab", {"tab": tab}), ("close_all_pages", {})]:
+            error = request("second", name, refuse=True, session=stolen, **args)
+            assert "Cannot change session" in error[0]["text"], error
+        for meta in [{"tachyon/session": stolen}, {**credentials("second"), "tachyon/session": stolen}]:
+            try:
+                call("cleanup", meta=meta)
+                raise AssertionError("Native MCP accepted an unproven session")
+            except RuntimeError as err:
+                assert "Invalid session proof" in str(err), err
+        for name, args in [("close_tab", {"tab_id": tab}), ("execute_js", {"tab_id": tab, "script": "1"})]:
+            try:
+                call(name, **args)
+                raise AssertionError("Legacy MCP bypassed ownership")
+            except RuntimeError as err:
+                assert "opened by this session" in str(err), err
+        assert json.loads(call("close_agent_tabs")["text"])["closed"] == 0
+        assert first("first", "tabs", mine=True)["tabs"][0]["tab"] == tab
         check_targets_and_rechecks(request, first, info, tab, second)
         brief = request("first", "read", tab=tab)
         full = request("first", "read", tab=tab, verbose=True)
@@ -913,8 +947,12 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                  {"action": "evaluate", "script": "document.querySelector('input').value"}]
         r = request("first", "perform", tab=tab, actions=steps, snapshot=False)
         assert json.loads(r[-1]["text"])["result"] == "first only", r
-        assert request("second", "evaluate", tab=tab, script="document.querySelector('input').value")[1]["text"] == "first only"
-        assert request("first", "evaluate", tab=second, script="document.querySelector('input').value")[1]["text"] == ""
+        for name, args in [("evaluate", {"script":"document.querySelector('input').value"}),
+                           ("fill", {"selector":"input", "text":"changed"}), ("capture", {}), ("close_tab", {})]:
+            error = request("second", name, tab=tab, refuse=True, **args)
+            assert "opened by this session" in error[0]["text"], error
+        assert request("first", "evaluate", tab=tab, script="document.querySelector('input').value")[1]["text"] == "first only"
+        assert request("second", "evaluate", tab=second, script="document.querySelector('input').value")[1]["text"] == ""
         # Exercise media calls on the isolated Windows runner without playing to a speaker.
         if sys.platform == "win32" or os.getenv("PULSE_SINK") == "tachyon_trial":
             # Sample real output from before playback, including its first quantum.
@@ -963,7 +1001,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         assert first("second", "cleanup")["closed"] == [second]
         check_charts(root, request)
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
-        print("Native MCP: duplicate URLs, stable IDs, cross-session input, reconnect and cleanup passed", flush=True)
+        print("Native MCP: duplicate URLs, session isolation, reconnect and cleanup passed", flush=True)
         check_page_captures(root)
         check_fill_and_visitor(root)
         if sys.platform == "win32":
@@ -1079,7 +1117,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         # Same hidden page and process tree before and after suspension. No sound
         # or animation. Unmuting opts out of suspension for the control interval.
         tab = json.loads(call("open", session="bench", url=pages[0], muted=False)["text"])["tab"]
-        call("execute_js", tab_id=tab, script="""
+        call("execute_js", session="bench", tab_id=tab, script="""
             window.batches = 0;
             const source = new Blob([`
                 const scores = new Float64Array(50000);
@@ -1092,7 +1130,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             worker.onmessage = () => { ++window.batches; worker.postMessage(null); };
             worker.postMessage(null);
         """)
-        wait_for("hidden worker", lambda: call("execute_js", tab_id=tab,
+        wait_for("hidden worker", lambda: call("execute_js", session="bench", tab_id=tab,
                  script="document.hidden && window.batches > 1")["text"] == "true", 10)
         live = sample("Reading a hidden page with a continuous sorting worker", tab)["cpu_ms_per_s"]
         assert not suspended(tab)
@@ -1106,9 +1144,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         resumed = call("evaluate", session="bench", tab=tab, all_blocks=True, script="window.batches")
         batches = int(resumed[1]["text"])
         print(f"First command after suspension: {(time.monotonic()-start)*1000:.1f} ms", flush=True)
-        wait_for("worker to resume", lambda: int(call("execute_js", tab_id=tab,
+        wait_for("worker to resume", lambda: int(call("execute_js", session="bench", tab_id=tab,
                  script="window.batches")["text"]) > batches, 6)
-        call("close_tab", tab_id=tab)
+        call("close_tab", session="bench", tab_id=tab)
 
     try:
         path = root / "mcp-url.txt"
@@ -1127,7 +1165,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             saved_tab = wait_for("automatic Canvas recovery", reopened)
             resumed = json.loads(call("canvas",session="automatic", tab=saved_tab["tab"])["text"])
             assert resumed["health"]["ready"] and resumed["kept"], resumed
-            call("close_tab", tab_id=saved_tab["tab"])
+            call("close_tab", session="automatic", tab_id=saved_tab["tab"])
             print("Kept open review automatically restored at startup",flush=True)
         elif not benchmark:
             assert info["processes"] == 1 and not any(t["loaded"] for t in info["tabs"])
@@ -1195,7 +1233,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     call("click",session="keep",tab=ident,selector="#keep",snapshot=False)
                     initial, = wait_for("persist across restart",lambda: board(recent=True)["recent"],5)
                     # This button has no data-send. Only an explicit dirty event saves the new layout.
-                    top = float(call("execute_js",tab_id=ident,
+                    top = float(call("execute_js",session="keep",tab_id=ident,
                                      script="document.querySelector('iframe').getBoundingClientRect().top")["text"])
                     call("click",session="keep",tab=ident,x=55,y=top+26,snapshot=False)
                     wait_for("editor layout update",lambda: board(recent=True)["recent"][0]["saved"]>initial["saved"],5)
@@ -1210,12 +1248,12 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     assert kept["health"]["state"]["restored"] == "48", kept
                     assert json.loads(kept["health"]["editors"][0]["json"]) == {"x":48,"art":"A"*800+"</script>"}
                     print("Kept Canvas restored on its display after real restart", flush=True)
-                call("close_tab",tab_id=kept["tab"])
+                call("close_tab",session="keep",tab_id=kept["tab"])
                 if not restored:
                     sticky=json.loads(call("canvas", session="automatic",title="Sticky draft",
                                            activate=True)["text"])["tab"]
                     call("click",session="automatic",tab=sticky,selector="#keep",snapshot=False)
-                    wait_for("sticky review saved",lambda: call("execute_js",tab_id=sticky,
+                    wait_for("sticky review saved",lambda: call("execute_js",session="automatic",tab_id=sticky,
                              script="document.querySelector('#keep span').textContent")["text"]=="Saved",5)
         elif agent_only:
             benchmark_agent()
@@ -1262,11 +1300,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     wait_for("background animation page", lambda: any(
                         t["tab_id"] == tab and t["loaded"] and t["title"] == "Page 0"
                         for t in state()["tabs"]))
-                    call("execute_js", tab_id=tab, script=animation)
-                    initial = background_frames(tab)
+                    call("execute_js", session="bench", tab_id=tab, script=animation)
+                    initial = background_frames(tab, "bench")
                     sample("Idle native agent" if native else "Always-drawing CDP agent")
-                    print("Background frames during sample", background_frames(tab) - initial, flush=True)
-                    call("close_tab", tab_id=tab)
+                    print("Background frames during sample", background_frames(tab, "bench") - initial, flush=True)
+                    call("close_tab", session="bench", tab_id=tab)
                 benchmark_agent()
             activate(5)
             assert call("execute_js", script="typeof window.payload")["text"] == "undefined"
@@ -1312,8 +1350,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
                 from smoke_pacing import check_pacing
-                check_pacing(endpoint, call, wait_for, ids[2], pages[1], root / "tachyon.log")
-                check_canvas(call, state, wait_for, process.pid)
+                check_pacing(endpoint, call, credentials, wait_for, ids[2], pages[1], root / "tachyon.log")
+                check_canvas(partial(call, session="display"), state, wait_for, process.pid)
                 activate(1)  # Two protected canvases can evict an idle page at the two-view limit.
                 # A script setting input.value is not a trusted edit. Send real input
                 # through the renderer and make this tab the oldest of three.
@@ -1894,7 +1932,7 @@ def check_page_captures(root):
             after = js(tab, state)
             assert after == before, (before, after)
             # Another session's capture may not hide anything in this tab.
-            assert "untouched tab" in refused("capture", session="other", tab=tab, hide_popups=True)
+            assert "opened by this session" in refused("capture", session="other", tab=tab, hide_popups=True)
             print("Captures named the cookie layer and hid popups for one frame without changing focus or text",
                   flush=True)
 
@@ -1902,7 +1940,8 @@ def check_page_captures(root):
             # which only the session that opened the tab gets, and the view comes back.
             shorts = json.loads(ok("open", url=f"{origin}/shorts.html")[0]["text"])["tab"]
             ok("evaluate", tab=shorts, script="scrollTo(0, 120); true")
-            other = json.loads(ok("images", session="other", tab=shorts, selector=".card")[1]["text"])
+            assert "opened by this session" in refused("images", session="other", tab=shorts, selector=".card")
+            other = json.loads(ok("images", tab=shorts, selector=".card", scroll=False)[1]["text"])
             assert [r["i"] for r in other["loaded"]] == [0, 1, 2], other
             assert [(r["i"], r["reason"]) for r in other["missing"]] == [
                 (3, "no source"), (4, "no source"), (5, "failed"), (6, "no image")], other

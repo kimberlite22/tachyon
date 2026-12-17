@@ -519,9 +519,17 @@ fn start_mcp_server() {
     // Config::sanitized only lets IP addresses through.
     let host: std::net::IpAddr = host.parse().unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
     let token = mcp::generate_token();
+    let mut key = [0; 32];
+    if getrandom::getrandom(&mut key).is_err()
+        || crate::paths::write_atomic(&paths.root.join("mcp-session.key"), &key).is_err()
+    {
+        log!("Cannot start MCP without a private session key");
+        return;
+    }
     match mcp::serve(
         (host, port).into(),
         token.clone(),
+        key,
         std::sync::Arc::new(mcp_dispatch),
     ) {
         Ok(mut bound) => {
@@ -2108,6 +2116,7 @@ impl App {
         self.save_all();
         let _ = std::fs::remove_file(self.paths.cdp_port());
         let _ = std::fs::remove_file(self.paths.mcp_url());
+        let _ = std::fs::remove_file(self.paths.root.join("mcp-session.key"));
         // Dropping the WebViews closes their CEF browsers.
         self.for_each_window(|app| {
             app.devtools_view = None;
@@ -5021,14 +5030,14 @@ impl App {
     /// Closes the agent tabs of every window, or only the tabs of one agent's group; a window left
     /// with nothing closes too.
     fn close_agent_tabs(&mut self, group: Option<&str>) -> usize {
-        self.close_agent_tabs_matching(group, true, ResumeCause::UserInput)
+        self.close_agent_tabs_matching(group, true, None)
     }
 
     fn close_agent_tabs_matching(
         &mut self,
         group: Option<&str>,
-        include_canvases: bool,
-        cause: ResumeCause,
+        manual: bool,
+        who: Option<&mcp::agent::Identity>,
     ) -> usize {
         let home = self.win;
         let mut closed = 0;
@@ -5041,7 +5050,10 @@ impl App {
                 .iter()
                 .filter(|t| {
                     t.agent
-                        && (include_canvases || !t.work.canvas)
+                        && (manual
+                            || (!t.work.canvas
+                                && t.work.owner.as_ref().map(|o| &o.session)
+                                    == who.map(|o| &o.session)))
                         && group.is_none_or(|key| t.lane() == Lane::Group(key))
                 })
                 .map(|t| t.id)
@@ -5056,7 +5068,7 @@ impl App {
             }
             for id in ids {
                 if let Some(i) = self.index_of(id) {
-                    self.close_tab_for(i, cause);
+                    self.close_tab_for(i, if manual { ResumeCause::UserInput } else { ResumeCause::Activation });
                     closed += 1;
                 }
             }
@@ -5742,7 +5754,39 @@ impl App {
         let reply = |answer: &McpAnswer, value: Result<serde_json::Value, String>| {
             let _ = answer.send(value);
         };
+        // Check the exact target in the same UI turn as the action, including
+        // legacy tools which default to the active tab when no ID is supplied.
+        let (who, call) = match call {
+            Call::As(who, call) => (Some(who), *call),
+            call => (None, call),
+        };
+        let target = match &call {
+            Call::CloseTab { tab } | Call::ActivateTab { tab } => Some(Some(*tab)),
+            Call::Navigate { tab, .. }
+            | Call::Back { tab }
+            | Call::Forward { tab }
+            | Call::Reload { tab }
+            | Call::PageText { tab }
+            | Call::PageHtml { tab }
+            | Call::ExecuteJs { tab, .. }
+            | Call::Screenshot { tab } => Some(*tab),
+            Call::As(..)
+            | Call::Agent(_)
+            | Call::ListTabs
+            | Call::NewTab(_)
+            | Call::CloseAgentTabs { .. }
+            | Call::CdpInfo => None,
+        };
+        if let Some(tab) = target {
+            if let Err(e) = self
+                .mcp_tab_index(tab)
+                .and_then(|i| self.tabs[i].work.check_session(who.as_ref()))
+            {
+                return reply(&answer, Err(e));
+            }
+        }
         match call {
+            Call::As(..) => unreachable!(),
             Call::Agent(cmd) => self.agent_command(cmd, answer),
             Call::ListTabs => {
                 self.ensure_usage();
@@ -5797,11 +5841,17 @@ impl App {
                         url_input::to_url_with_bangs(&u, &self.cfg.search_url, &self.cfg.bangs)
                     })
                     .unwrap_or_else(|| "about:blank".to_string());
-                // The agent session's own key, or else its label: one group per agent.
-                let key = group
-                    .or_else(|| label.as_deref().map(agent_groups::clean_label))
-                    .unwrap_or_default();
+                // Caller-chosen legacy groups must never rename a native group.
+                let key = if let Some(who) = &who {
+                    who.session.clone()
+                } else {
+                    let group = group
+                        .or_else(|| label.as_deref().map(agent_groups::clean_label))
+                        .unwrap_or_default();
+                    format!("legacy:{group}")
+                };
                 let idx = self.insert_agent_tab(url, &key, label.as_deref());
+                self.tabs[idx].work.owner = who;
                 self.tabs[idx].muted = true;
                 let id = self.tabs[idx].id;
                 if activate {
@@ -5825,11 +5875,8 @@ impl App {
                 Err(e) => reply(&answer, Err(e)),
             },
             Call::CloseAgentTabs { group } => {
-                let closed = self.close_agent_tabs_matching(
-                    group.as_deref(),
-                    false,
-                    ResumeCause::Activation,
-                );
+                let group = group.map(|key| format!("legacy:{key}"));
+                let closed = self.close_agent_tabs_matching(group.as_deref(), false, who.as_ref());
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));
             }
             Call::CdpInfo => {
