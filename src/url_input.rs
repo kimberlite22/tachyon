@@ -230,15 +230,20 @@ pub fn encode_query(text: &str) -> String {
     out
 }
 
-/// Host name of a URL, lowercased, without port or credentials.
-pub fn host_of(url: &str) -> Option<String> {
+/// Borrowed host slice of a URL, preserving original case, without port or credentials.
+pub fn host_slice(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = strip_port(authority)
         .trim_start_matches('[')
         .trim_end_matches(']');
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    (!host.is_empty()).then_some(host)
+}
+
+/// Host name of a URL, lowercased, without port or credentials.
+pub fn host_of(url: &str) -> Option<String> {
+    host_slice(url).map(str::to_ascii_lowercase)
 }
 
 /// The search box's placeholder, naming the engine `search_url` points at.

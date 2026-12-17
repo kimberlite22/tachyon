@@ -537,11 +537,11 @@ component WindowButton inherits Rectangle {
     }
 }
 
-// Chrome's loading throbber: a 270° arc turning once every 0.9s. Only exists while a tab loads,
-// so the per-frame redraw it causes stops with the load.
+// Chrome's loading throbber: a 270° arc turning once every 0.9s. Driven by the window's shared
+// 20 Hz timer so high-refresh displays do not redraw the whole chrome at 144-240 Hz while a tab loads.
 component Throbber inherits Path {
     in property <color> color: Theme.accent;
-    property <angle> turn: (animation-tick() / 1ms) * 0.4deg;
+    in property <angle> turn;
     width: 16px;
     height: 16px;
     viewbox-width: 16;
@@ -568,6 +568,7 @@ component Throbber inherits Path {
 // one grows concave feet past both bottom corners so it flows into the toolbar.
 component TabItem inherits Rectangle {
     in property <TabData> tab;
+    in property <angle> throbber-turn;
     in property <bool> active;
     // Pinned tabs, and background tabs squeezed too narrow for a title, show just the favicon.
     in property <bool> compact;
@@ -685,8 +686,9 @@ component TabItem inherits Rectangle {
 
             Rectangle {
                 width: 16px;
-                if root.tab.loading: Throbber {
+                if root.tab.loading && root.visible: Throbber {
                     y: (parent.height - self.height) / 2;
+                    turn: root.throbber-turn;
                 }
                 if root.sound-in-icon: Path {
                     y: (parent.height - self.height) / 2;
@@ -2165,6 +2167,20 @@ export component AppWindow inherits Window {
     in property <bool> download-done;
     // Flipped to repaint the whole window; see the Rectangle at the end.
     in property <bool> repaint;
+    // True when at least one tab in this window is loading.
+    in property <bool> any-loading;
+    // True when this window is minimized or completely covered by another window.
+    in property <bool> window-hidden;
+    // Shared rotation angle for all visible tab loading throbbers (20 Hz -> 0.9s/rev).
+    property <angle> throbber-turn;
+
+    Timer {
+        interval: 50ms;
+        running: root.any-loading && !root.window-hidden && !root.reduced-motion;
+        triggered => {
+            root.throbber-turn = Math.mod(root.throbber-turn / 1deg + 20, 360) * 1deg;
+        }
+    }
 
     // ---- geometry of the web content area in logical pixels, read by Rust ----
     // The page WebView fills `web-slot` (the whole content area, or what is left of it when DevTools
@@ -2666,6 +2682,7 @@ export component AppWindow inherits Window {
                     visible: i == tab-strip.drag-index || tab-strip.slot-x(i) + tab-strip.tab-w(i) <= tab-strip.row-end + 0.5px;
                     reach-up: root.window-maximized ? self.y : 0px;
                     tab: t;
+                    throbber-turn: root.throbber-turn;
                     active: i == root.active-tab;
                     compact: t.pinned || t.folded || tab-strip.tab-w(i) < 56px;
                     closable: tab-strip.tab-w(i) >= (i == root.active-tab ? tab-strip.active-min : 96px);
@@ -2723,6 +2740,7 @@ export component AppWindow inherits Window {
                     width: tab-strip.incoming-w - 6px;
                     height: parent.height - 4px;
                     tab: root.incoming-tab;
+                    throbber-turn: root.throbber-turn;
                     active: true;
                     compact: root.incoming-tab.pinned;
                 }

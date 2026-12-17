@@ -171,12 +171,13 @@ impl Config {
         self
     }
 
-    /// Stripped, low-RAM Chromium/CEF command-line switches.
+    /// Stripped, low-CPU and low-RAM Chromium/CEF command-line switches.
     pub fn browser_args(&self) -> String {
         let renderer_cap = self.max_live_tabs.clamp(2, 8);
         // Avoid retaining whole prior pages or starting unused Chromium services.
         let mut args = vec![
-            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess".to_string(),
+            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess,LiveCaption,LensOverlay,BackgroundTracing,MediaEngagementBypassAutoplayPolicies".to_string(),
+            "--enable-features=IntensiveWakeUpThrottling:grace_period_seconds/10,QuickIntensiveTimerThrottlingAfterLoading,UseEcoQoSForBackgroundProcess,BatterySaverModeAlignWakeUps,ThrottleUnimportantFrameTimers".into(),
             "--disable-background-networking".into(),
             "--disable-domain-reliability".into(),
             "--disable-sync".into(),
@@ -190,10 +191,9 @@ impl Config {
             "--metrics-recording-only".into(),
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
-            // Aggressive RAM savings: share renderers per site, limit process count and caches, and favor smaller V8 heaps.
+            // Share renderers per site and cap process and cache footprints without throttling V8 JIT.
             "--process-per-site".into(),
             format!("--renderer-process-limit={renderer_cap}"),
-            "--js-flags=--optimize-for-size".into(),
             "--disk-cache-size=104857600".into(),
             "--media-cache-size=33554432".into(),
         ];
@@ -202,6 +202,8 @@ impl Config {
         } else {
             args.push("--enable-gpu-rasterization".into());
             args.push("--enable-zero-copy".into());
+            args.push("--enable-accelerated-video-decode".into());
+            args.push("--num-raster-threads=1".into());
         }
         let extra = self.extra_browser_args.trim();
         if !extra.is_empty() {
@@ -216,14 +218,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_args_include_low_ram_and_stripped_flags() {
+    fn browser_args_include_low_cpu_and_stripped_flags() {
         let cfg = Config::default();
         let args = cfg.browser_args();
         assert!(args.contains("--process-per-site"));
         assert!(args.contains("--renderer-process-limit=3"));
         assert!(args.contains("--disable-background-networking"));
         assert!(args.contains("BackForwardCache"));
-        assert!(args.contains("--js-flags=--optimize-for-size"));
+        assert!(args.contains("IntensiveWakeUpThrottling:grace_period_seconds/10"));
+        assert!(args.contains("QuickIntensiveTimerThrottlingAfterLoading"));
+        assert!(args.contains("UseEcoQoSForBackgroundProcess"));
+        assert!(args.contains("--num-raster-threads=1"));
+        assert!(args.contains("--enable-accelerated-video-decode"));
+        assert!(!args.contains("--optimize-for-size"));
         assert!(!args.contains("--no-sandbox"));
         assert!(!args.contains("remote-allow-origins=*"));
         assert!(!args.contains("disable-client-side-phishing-detection"));
@@ -238,5 +245,6 @@ mod tests {
         assert!(config.browser_args().contains("--renderer-process-limit=6"));
         assert!(config.browser_args().contains("--disable-gpu"));
         assert!(!config.browser_args().contains("--enable-gpu-rasterization"));
+        assert!(!config.browser_args().contains("--num-raster-threads=1"));
     }
 }

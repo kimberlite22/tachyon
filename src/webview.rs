@@ -183,13 +183,22 @@ const RESIDENCY_SCRIPT: &str = r#"(() => {
     }
   }, true);
   let dirty = false;
-  function report() {
+  function hasText(el) {
+    return /\S/.test('value' in el ? el.value : el.textContent);
+  }
+  function report(e) {
+    // Fast path on keystrokes: if already marked dirty and the edited field still
+    // holds text, avoid scanning every tracked editor in the document.
+    if (dirty && e && e.type === 'input') {
+      const el = e.composedPath()[0];
+      if (el instanceof HTMLElement && watched.has(el) && hasText(el)) return;
+    }
     let unsaved = false;
     for (const ref of typed) {
       const el = ref.deref();
       if (!el?.isConnected) typed.delete(ref);
       // Reading innerText forces synchronous style and layout in rich editors.
-      else if (!unsaved && /\S/.test('value' in el ? el.value : el.textContent)) unsaved = true;
+      else if (!unsaved && hasText(el)) unsaved = true;
     }
     if (unsaved !== dirty && typeof window.__tachyonUnsaved === "function") {
       dirty = unsaved;
@@ -198,7 +207,7 @@ const RESIDENCY_SCRIPT: &str = r#"(() => {
   }
   addEventListener('input', report, true);
   addEventListener('submit', () => { typed.clear(); report(); }, true);
-  document.addEventListener('visibilitychange', report);
+  document.addEventListener('visibilitychange', () => report());
 })();"#;
 
 /// `window.open()` / target=_blank / a middle, Ctrl or Shift click on a link in a page.
@@ -244,39 +253,79 @@ pub fn early_init(args: cef::args::Args, sandbox: *mut u8) -> Option<i32> {
 }
 
 // Some native/IPC work doesn't schedule a wake. Keep the 30 Hz safety
-// timer while busy. On Windows, back off after successive quiet pumps.
+// timer while busy. On Windows, back off up to 2 s when views are quiet and
+// stop the fallback timer completely when no web views are open.
 // GLib and Cocoa still need frequent servicing on the other platforms.
 const BUSY_PUMP_DELAY: Duration = Duration::from_millis(1000 / 30);
 const MAX_PUMP_DELAY: Duration = if cfg!(windows) {
-    Duration::from_millis(250)
+    Duration::from_millis(2_000)
 } else {
     BUSY_PUMP_DELAY
 };
-static POSTED_PUMP: Mutex<Option<Instant>> = Mutex::new(None);
+const MAX_PUMP_BATCH: usize = 16;
+const MAX_PUMP_BUDGET: Duration = Duration::from_millis(4);
+static POSTED_PUMP: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
-fn queue_wake(pending: &mut Option<Instant>, deadline: Instant) -> bool {
+fn queue_wake(pending: &mut Option<(Instant, bool)>, deadline: Instant, immediate: bool) -> bool {
     let first = pending.is_none();
-    *pending = Some(pending.map_or(deadline, |prev| prev.min(deadline)));
+    *pending = Some(match *pending {
+        Some((prev, prev_imm)) => (prev.min(deadline), prev_imm || immediate),
+        None => (deadline, immediate),
+    });
     first
 }
 
-fn schedule_pump(delay_ms: i64) {
-    let delay = Duration::from_millis(delay_ms.max(0) as u64);
-    if delay >= MAX_PUMP_DELAY {
-        return; // The safety timer will run first.
+fn next_pump_deadline(
+    requested: Option<Instant>,
+    now: Instant,
+    keep_alive: bool,
+    fallback_interval: Duration,
+) -> Option<Instant> {
+    if cfg!(windows) && !keep_alive {
+        return requested;
     }
+    let fallback = now + fallback_interval;
+    Some(requested.map_or(fallback, |deadline| deadline.min(fallback)))
+}
+
+fn has_active_pump_work() -> bool {
+    if BROWSERS.with_borrow(|views| !views.is_empty())
+        || RETIRED_WINDOWS.with_borrow(|windows| !windows.is_empty())
+    {
+        return true;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if CLOSING_VIEWS.with_borrow(|views| !views.is_empty()) {
+        return true;
+    }
+    false
+}
+
+fn schedule_pump(delay_ms: i64) {
+    let immediate = delay_ms <= 0;
+    let delay = Duration::from_millis(delay_ms.max(0) as u64);
     let deadline = Instant::now() + delay;
     // This thread-local flag is only set on the UI thread. Avoid a trip
     // through winit for requests made while draining Chromium itself.
     if ENGINE_INITIALIZED.get() {
-        arm_pump(deadline);
+        if immediate {
+            arm_pump(deadline);
+        } else {
+            arm_timer(deadline);
+        }
         return;
     }
-    if queue_wake(&mut POSTED_PUMP.lock().unwrap(), deadline) {
+    if queue_wake(&mut POSTED_PUMP.lock().unwrap(), deadline, immediate) {
         let _ = slint::invoke_from_event_loop(|| {
-            let deadline = POSTED_PUMP.lock().unwrap().take();
-            if let Some(deadline) = deadline {
-                arm_pump(deadline);
+            if let Some((deadline, immediate)) = POSTED_PUMP.lock().unwrap().take() {
+                if immediate {
+                    PUMP_INTERVAL.set(BUSY_PUMP_DELAY);
+                }
+                if deadline <= Instant::now() && !PUMP_RUNNING.get() {
+                    pump_once();
+                } else {
+                    arm_timer(deadline);
+                }
             }
         });
     }
@@ -310,16 +359,45 @@ fn arm_timer(deadline: Instant) {
 
 fn pump_once() {
     PUMP_DEADLINE.set(None);
+    if !ENGINE_INITIALIZED.get() || PUMP_RUNNING.get() {
+        return;
+    }
+    PUMP_TIMER.with(|slot| {
+        if let Some(timer) = slot.borrow().as_ref() {
+            timer.stop();
+        }
+    });
+    PUMP_RUNNING.set(true);
+    let started = Instant::now();
+    let mut drained = 0usize;
+    loop {
+        PUMP_DEADLINE.set(None);
+        drain_cef();
+        drained += 1;
+        let again = PUMP_DEADLINE.get().is_some_and(|d| d <= Instant::now());
+        if !again
+            || !ENGINE_INITIALIZED.get()
+            || drained >= MAX_PUMP_BATCH
+            || started.elapsed() >= MAX_PUMP_BUDGET
+        {
+            break;
+        }
+    }
+    PUMP_RUNNING.set(false);
     if !ENGINE_INITIALIZED.get() {
         return;
     }
-    PUMP_RUNNING.set(true);
-    let interval = PUMP_INTERVAL.get();
+    let requested = PUMP_DEADLINE.take();
+    let now = Instant::now();
+    let interval = if drained > 1 || requested.is_some_and(|d| d <= now) {
+        BUSY_PUMP_DELAY
+    } else {
+        PUMP_INTERVAL.get()
+    };
     PUMP_INTERVAL.set((interval * 2).min(MAX_PUMP_DELAY));
-    drain_cef();
-    PUMP_RUNNING.set(false);
-    let fallback = Instant::now() + interval;
-    arm_timer(PUMP_DEADLINE.take().unwrap_or(fallback).min(fallback));
+    if let Some(next) = next_pump_deadline(requested, now, has_active_pump_work(), interval) {
+        arm_timer(next);
+    }
 }
 
 fn drain_cef() {
@@ -1140,11 +1218,13 @@ wrap_resource_request_handler! {
             let url = CefString::from(&req.url()).to_string();
             if self.blocklist.is_blocked_url(&url) {
                 BLOCKED_REQUESTS.fetch_add(1, Ordering::Relaxed);
-                debug!(
-                    "tab {}: blocked a request to {}",
-                    self.tab,
-                    crate::url_input::host_of(&url).unwrap_or_default()
-                );
+                if crate::logging::enabled(crate::logging::Level::Debug) {
+                    debug!(
+                        "tab {}: blocked a request to {}",
+                        self.tab,
+                        crate::url_input::host_slice(&url).unwrap_or_default()
+                    );
+                }
                 return ReturnValue::CANCEL;
             }
             ReturnValue::CONTINUE
@@ -1674,6 +1754,7 @@ impl Drop for WebView {
         drop(state);
         if let Some(host) = self.browser.host() {
             host.close_browser(1);
+            arm_pump(Instant::now());
         }
     }
 }
@@ -1863,19 +1944,23 @@ impl WebView {
 
     pub fn go_back(&self) {
         self.browser.go_back();
+        arm_pump(Instant::now());
     }
 
     pub fn go_forward(&self) {
         self.browser.go_forward();
+        arm_pump(Instant::now());
     }
 
     pub fn reload(&self) {
         self.browser.reload();
+        arm_pump(Instant::now());
     }
 
     /// Reloads the page and everything on it from the network, past the cache.
     pub fn reload_ignore_cache(&self) {
         self.browser.reload_ignore_cache();
+        arm_pump(Instant::now());
     }
 
     /// Finds `text` in the page and selects a match: the first one for a new search, else the
@@ -1883,6 +1968,7 @@ impl WebView {
     pub fn find(&self, text: &str, forward: bool, next: bool) {
         if let Some(host) = self.browser.host() {
             host.find(Some(&CefString::from(text)), forward.into(), 0, next.into());
+            arm_pump(Instant::now());
         }
     }
 
@@ -1890,6 +1976,7 @@ impl WebView {
     pub fn stop_finding(&self, clear: bool) {
         if let Some(host) = self.browser.host() {
             host.stop_finding(clear.into());
+            arm_pump(Instant::now());
         }
     }
 
@@ -1897,6 +1984,7 @@ impl WebView {
     pub fn print(&self) {
         if let Some(host) = self.browser.host() {
             host.print();
+            arm_pump(Instant::now());
         }
     }
 
@@ -1904,11 +1992,13 @@ impl WebView {
     pub fn download(&self, url: &str) {
         if let Some(host) = self.browser.host() {
             host.start_download(Some(&CefString::from(url)));
+            arm_pump(Instant::now());
         }
     }
 
     pub fn stop(&self) {
         self.browser.stop_load();
+        arm_pump(Instant::now());
     }
 
     pub fn set_bounds(&self, bounds: Bounds) {
@@ -1917,6 +2007,7 @@ impl WebView {
         {
             if let Some(host) = self.browser.host() {
                 win::position_child_window(host.window_handle(), bounds, PageVisibility::Shown);
+                arm_pump(Instant::now());
             }
         }
     }
@@ -1925,6 +2016,7 @@ impl WebView {
         if self.visibility.replace(Some(visibility)) != Some(visibility) {
             if let Some(host) = self.browser.host() {
                 win::position_child_window(host.window_handle(), self.bounds.get(), visibility);
+                arm_pump(Instant::now());
             }
         }
     }
@@ -1938,6 +2030,7 @@ impl WebView {
         win::reparent_child(host.window_handle(), window)?;
         self.cdp.borrow_mut().parent = window;
         host.notify_move_or_resize_started();
+        arm_pump(Instant::now());
         Ok(())
     }
 
@@ -2012,6 +2105,7 @@ impl WebView {
     pub fn set_zoom(&self, factor: f64) {
         if let Some(host) = self.browser.host() {
             host.set_zoom_level(factor_to_zoom_level(factor));
+            arm_pump(Instant::now());
         }
     }
 
@@ -2154,6 +2248,7 @@ impl WebView {
             .map_err(|_| "Audio capture unavailable")?
             .set_muted(muted && agent);
         state.speaker_muted = muted;
+        arm_pump(Instant::now());
         Ok(())
     }
 
@@ -2254,6 +2349,7 @@ impl WebView {
             let window_info = window_info.set_as_popup(Default::default(), "Tachyon DevTools");
             let settings = BrowserSettings::default();
             host.show_dev_tools(Some(&window_info), None, Some(&settings), None);
+            arm_pump(Instant::now());
         }
     }
 
@@ -2509,11 +2605,32 @@ mod tests {
     fn a_burst_posts_once_and_keeps_the_earliest_deadline() {
         let now = Instant::now();
         let mut pending = None;
-        assert!(queue_wake(&mut pending, now + BUSY_PUMP_DELAY));
-        assert!(!queue_wake(&mut pending, now));
-        assert!(!queue_wake(&mut pending, now + MAX_PUMP_DELAY));
-        assert_eq!(pending.take(), Some(now));
-        assert!(queue_wake(&mut pending, now));
+        assert!(queue_wake(&mut pending, now + BUSY_PUMP_DELAY, false));
+        assert!(!queue_wake(&mut pending, now, true));
+        assert!(!queue_wake(&mut pending, now + MAX_PUMP_DELAY, false));
+        assert_eq!(pending.take(), Some((now, true)));
+        assert!(queue_wake(&mut pending, now, false));
+    }
+
+    #[test]
+    fn idle_pump_stops_without_live_views_on_windows_and_honors_requests() {
+        let now = Instant::now();
+        let requested = now + Duration::from_millis(500);
+        if cfg!(windows) {
+            assert_eq!(next_pump_deadline(None, now, false, MAX_PUMP_DELAY), None);
+            assert_eq!(
+                next_pump_deadline(Some(requested), now, false, MAX_PUMP_DELAY),
+                Some(requested)
+            );
+        }
+        assert_eq!(
+            next_pump_deadline(None, now, true, BUSY_PUMP_DELAY),
+            Some(now + BUSY_PUMP_DELAY)
+        );
+        assert_eq!(
+            next_pump_deadline(Some(requested), now, true, Duration::from_secs(2)),
+            Some(requested)
+        );
     }
 
     #[test]

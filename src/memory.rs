@@ -24,18 +24,28 @@ pub struct CpuTime {
 }
 
 #[cfg(windows)]
-pub use imp::browser_usage;
+pub use imp::Sampler;
 
 #[cfg(unix)]
-pub fn browser_usage() -> Usage {
-    let at = imp::sample_time();
-    let pids = imp::process_tree(std::process::id());
-    Usage {
-        bytes: pids.iter().map(|&pid| imp::private_memory(pid)).sum(),
-        processes: pids.len(),
-        at,
-        cpu: pids.iter().filter_map(|&pid| imp::cpu_time(pid)).collect(),
+#[derive(Default)]
+pub struct Sampler;
+
+#[cfg(unix)]
+impl Sampler {
+    pub fn sample(&mut self) -> Usage {
+        let at = imp::sample_time();
+        let pids = imp::process_tree(std::process::id());
+        Usage {
+            bytes: pids.iter().map(|&pid| imp::private_memory(pid)).sum(),
+            processes: pids.len(),
+            at,
+            cpu: pids.iter().filter_map(|&pid| imp::cpu_time(pid)).collect(),
+        }
     }
+
+    pub fn invalidate(&mut self) {}
+
+    pub fn clear(&mut self) {}
 }
 
 /// Logical processors in all processor groups.
@@ -129,7 +139,7 @@ fn stat_cpu_time(pid: u32, stat: &str) -> Option<CpuTime> {
 fn descendants(
     root: u32,
     pairs: &[(u32, u32)],
-    sample: impl Fn(u32) -> Option<(CpuTime, u64)>,
+    mut sample: impl FnMut(u32) -> Option<(CpuTime, u64)>,
 ) -> Usage {
     let mut usage = Usage::default();
     let Some((cpu, bytes)) = sample(root) else {
@@ -157,11 +167,29 @@ fn descendants(
     usage
 }
 
+/// Whether the cached process-tree handles should be refreshed with a full OS snapshot.
+#[cfg(any(windows, test))]
+fn should_rescan(
+    dirty: bool,
+    empty: bool,
+    last_scan: Option<std::time::Instant>,
+    now: std::time::Instant,
+    interval: std::time::Duration,
+) -> bool {
+    dirty || empty || last_scan.is_none_or(|t| now.saturating_duration_since(t) >= interval)
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{descendants, CpuTime, Usage};
+    use super::{descendants, should_rescan, CpuTime, Usage};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
     use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
+
+    /// Refresh the process tree with a full OS snapshot at most this often unless views change.
+    const RESCAN_INTERVAL: Duration = Duration::from_secs(30);
+
     pub fn cpu_count() -> u32 {
         unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1)
     }
@@ -169,7 +197,7 @@ mod imp {
         filetime_ticks(unsafe { GetSystemTimeAsFileTime() })
     }
 
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -181,6 +209,133 @@ mod imp {
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
     };
+
+    struct Tracked {
+        pid: u32,
+        started: u64,
+        handle: HANDLE,
+    }
+
+    /// Reuses open process handles across periodic ticks so Windows only pays for
+    /// `CreateToolhelp32Snapshot` when views change or every `RESCAN_INTERVAL`.
+    #[derive(Default)]
+    pub struct Sampler {
+        cached: Vec<Tracked>,
+        last_scan: Option<Instant>,
+        dirty: bool,
+    }
+
+    impl Drop for Sampler {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    impl Sampler {
+        pub fn invalidate(&mut self) {
+            self.dirty = true;
+        }
+
+        pub fn clear(&mut self) {
+            for entry in self.cached.drain(..) {
+                unsafe {
+                    let _ = CloseHandle(entry.handle);
+                }
+            }
+            self.last_scan = None;
+            self.dirty = false;
+        }
+
+        pub fn sample(&mut self) -> Usage {
+            let now = Instant::now();
+            if should_rescan(
+                self.dirty,
+                self.cached.is_empty(),
+                self.last_scan,
+                now,
+                RESCAN_INTERVAL,
+            ) {
+                return self.rescan(now);
+            }
+            let at = sample_time();
+            let mut usage = Usage {
+                at,
+                ..Default::default()
+            };
+            let mut i = 0;
+            while i < self.cached.len() {
+                let entry = &self.cached[i];
+                match sample_handle(entry.handle, entry.pid, Some(entry.started)) {
+                    Some((cpu, bytes)) => {
+                        usage.cpu.push(cpu);
+                        usage.bytes += bytes;
+                        i += 1;
+                    }
+                    None => {
+                        let gone = self.cached.swap_remove(i);
+                        unsafe {
+                            let _ = CloseHandle(gone.handle);
+                        }
+                    }
+                }
+            }
+            if usage.cpu.is_empty() {
+                return self.rescan(now);
+            }
+            usage.processes = usage.cpu.len();
+            usage
+        }
+
+        fn rescan(&mut self, now: Instant) -> Usage {
+            let at = sample_time();
+            let pairs = process_pairs();
+            let mut reusable: HashMap<u32, Tracked> = self
+                .cached
+                .drain(..)
+                .map(|entry| (entry.pid, entry))
+                .collect();
+            let mut next = Vec::with_capacity(reusable.len().max(8));
+            let usage = descendants(std::process::id(), &pairs, |pid| {
+                if let Some(entry) = reusable.remove(&pid) {
+                    if let Some((cpu, bytes)) =
+                        sample_handle(entry.handle, pid, Some(entry.started))
+                    {
+                        next.push(entry);
+                        return Some((cpu, bytes));
+                    }
+                    unsafe {
+                        let _ = CloseHandle(entry.handle);
+                    }
+                }
+                let handle = open_process(pid)?;
+                match sample_handle(handle, pid, None) {
+                    Some((cpu, bytes)) => {
+                        next.push(Tracked {
+                            pid,
+                            started: cpu.started,
+                            handle,
+                        });
+                        Some((cpu, bytes))
+                    }
+                    None => {
+                        unsafe {
+                            let _ = CloseHandle(handle);
+                        }
+                        None
+                    }
+                }
+            });
+            for (_, leftover) in reusable {
+                unsafe {
+                    let _ = CloseHandle(leftover.handle);
+                }
+            }
+            self.cached = next;
+            self.last_scan = Some(now);
+            self.dirty = false;
+            Usage { at, ..usage }
+        }
+    }
 
     pub(super) fn process_pairs() -> Vec<(u32, u32)> {
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
@@ -204,13 +359,6 @@ mod imp {
         pairs
     }
 
-    pub fn browser_usage() -> Usage {
-        Usage {
-            at: sample_time(),
-            ..descendants(std::process::id(), &process_pairs(), sample)
-        }
-    }
-
     fn filetime_ticks(t: FILETIME) -> u64 {
         (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
     }
@@ -229,18 +377,36 @@ mod imp {
         })
     }
 
-    // One handle per process for ancestry, CPU and memory. Reopening the
-    // PID for each counter also risked charging a different process on reuse.
-    fn sample(pid: u32) -> Option<(CpuTime, u64)> {
+    fn open_process(pid: u32) -> Option<HANDLE> {
         unsafe {
-            let handle = OpenProcess(
+            OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
                 false,
                 pid,
             )
             .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
-            .ok()?;
-            let cpu = cpu_time(pid, handle);
+            .ok()
+        }
+    }
+
+    fn sample_handle(
+        handle: HANDLE,
+        pid: u32,
+        expected_started: Option<u64>,
+    ) -> Option<(CpuTime, u64)> {
+        unsafe {
+            let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+            if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_err() {
+                return None;
+            }
+            // A non-zero exit time means the process has already terminated.
+            if filetime_ticks(exited) != 0 {
+                return None;
+            }
+            let started = filetime_ticks(created);
+            if expected_started.is_some_and(|want| want != started) {
+                return None;
+            }
             let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2::default();
             let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
             let bytes = if GetProcessMemoryInfo(
@@ -267,8 +433,14 @@ mod imp {
                     0
                 }
             };
-            let _ = CloseHandle(handle);
-            cpu.map(|cpu| (cpu, bytes as u64))
+            Some((
+                CpuTime {
+                    pid,
+                    started,
+                    used: filetime_ticks(kernel) + filetime_ticks(user),
+                },
+                bytes as u64,
+            ))
         }
     }
 }
@@ -520,5 +692,27 @@ mod tests {
         });
         assert_eq!(usage.processes, 1);
         assert_eq!(usage.bytes, 42);
+    }
+
+    #[test]
+    fn rescan_only_runs_on_cold_dirty_or_expired_cache() {
+        let start = std::time::Instant::now();
+        let interval = std::time::Duration::from_secs(30);
+        assert!(should_rescan(false, true, None, start, interval));
+        assert!(should_rescan(true, false, Some(start), start, interval));
+        assert!(!should_rescan(
+            false,
+            false,
+            Some(start),
+            start + std::time::Duration::from_secs(29),
+            interval
+        ));
+        assert!(should_rescan(
+            false,
+            false,
+            Some(start),
+            start + interval,
+            interval
+        ));
     }
 }
