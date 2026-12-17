@@ -53,3 +53,68 @@ foreach ($text in 'desktop (macos-latest) cancelled', 'Job not acquired', 'Capac
     if (-not $result.Contains($text)) { throw "Missing $text in $result" }
 }
 if ($result -match 'success|skipped|Unexpected request') { throw $result }
+
+$failedCases = @'
+test bookmarks::sort ... FAILED
+test bookmarks::keep ... FAILED
+test bookmarks::old ... FAILED
+test other::sort ... ok
+test other::sort ... FAILED
+'@
+$passedCases = @'
+test bookmarks::sort ... ok
+test bookmarks::keep ... ok
+test bookmarks::keep ... ok
+test bookmarks::OLD ... ok
+test other::sort ... ok
+'@
+if ((@(Get-RecheckedTestNames $failedCases $passedCases) -join ',') -cne 'bookmarks::sort') {
+    throw 'Only one exact, unambiguous test passed'
+}
+
+function Invoke-Native($Exe, $Arguments) {
+    $script:LASTEXITCODE = 0
+    switch ($Arguments[1]) {
+        'list' {
+            if (($Arguments -join ' ') -notlike '*--event push --branch main --status success*') { throw 'Wrong scope' }
+            return @(
+                @{databaseId=91;number=11;headSha=('f' * 40)},
+                @{databaseId=89;number=9;headSha=('d' * 40)},
+                @{databaseId=88;number=8;headSha=('c' * 40)}
+            ) | ConvertTo-Json
+        }
+        'view' {
+            $id = $Arguments[2]
+            $jobs = foreach ($name in 'lint','test','desktop (ubuntu-latest)','desktop (macos-latest)','summary') {
+                $status = if ($id -eq '89' -and $name -eq 'test') { 'skipped' } else { 'success' }
+                @{name=$name; conclusion=$status}
+            }
+            $sha = switch ($id) { '91' {'f'*40} '89' {'d'*40} '88' {'c'*40} }
+            return @{status='completed';conclusion='success';jobs=$jobs;headSha=$sha;url="https://example/run/$id"} | ConvertTo-Json -Depth 4
+        }
+        'download' {
+            $folder = $Arguments[-1]
+            $null = New-Item -ItemType Directory -Path $folder
+            $sha = switch ($Arguments[2]) { '91' {'f'*40} '89' {'d'*40} '88' {'c'*40} }
+            @{commit=$sha;tree=('b'*40)} | ConvertTo-Json | Set-Content (Join-Path $folder 'source.json')
+            $passedCases | Set-Content (Join-Path $folder 'test.log')
+        }
+        default { throw "Unexpected request $Arguments" }
+    }
+}
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-results-' + [guid]::NewGuid().ToString('N'))
+try {
+    $null = New-Item -ItemType Directory -Path $fixture
+    $failedCases | Set-Content (Join-Path $fixture 'test.log')
+    $info = (Show-MainTestBaseline org/repo 10 $fixture 6>&1 3>&1) -join ' '
+    foreach ($item in 'Previous passing main run', 'tree bbbbb', 'https://example/run/88',
+        'https://example/run/91', 'Failed here, passed on later main: bookmarks::sort') {
+        if (!$info.Contains($item)) { throw "Missing $item in $info" }
+    }
+    if ($info -match 'run/89|bookmarks::keep|other::sort') { throw "Unverified comparison: $info" }
+} finally {
+    if ((Split-Path -Parent $fixture) -eq [IO.Path]::GetTempPath().TrimEnd('\','/') -and
+        (Split-Path -Leaf $fixture) -match '^tachyon-results-[0-9a-f]{32}$') {
+        Remove-Item -LiteralPath $fixture -Recurse -Force
+    }
+}
