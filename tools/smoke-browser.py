@@ -955,6 +955,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
         print("Native MCP: duplicate URLs, stable IDs, cross-session input, reconnect and cleanup passed", flush=True)
         check_page_captures(root)
+        check_fill_and_visitor(root)
 
     def check_targets_and_rechecks(request, first, opened, tab, second):
         # Target IDs go only to the owning session and name the exact Chromium
@@ -1715,6 +1716,147 @@ def check_page_captures(root):
                   flush=True)
             for opened in (tab, shorts):
                 ok("close_tab", tab=opened)
+        finally:
+            server.shutdown()
+            runner.join()
+
+
+def check_fill_and_visitor(root):
+    # Synthetic pages only: a hidden copy of a search field ahead of the visible one,
+    # a debounced result list, and a start page that reaches a consent page through
+    # a page redirect and two HTTP redirects, which the default profile skips.
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
+
+    def call(name, session="visitor", **args):
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
+            {"id": 2, "method": "tools/list"},
+            {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
+        ]
+        run = subprocess.run(["node", str(bridge)], text=True, capture_output=True, timeout=90, check=True,
+                             input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
+                             env={**os.environ, "TACHYON_DATA": str(root), "TACHYON_SESSION": session,
+                                  "TACHYON_MCP": "native"})
+        return next(r for r in map(json.loads, run.stdout.splitlines()) if r.get("id") == 3)["result"]
+
+    def ok(name, **args):
+        reply = call(name, **args)
+        assert not reply.get("isError"), str(reply)[:1500]
+        return reply["content"]
+
+    def failure(name, **args):
+        reply = call(name, **args)
+        assert reply.get("isError"), str(reply)[:1500]
+        return json.loads(reply["content"][0]["text"])["tool_errors"][0]
+
+    def values(tab):
+        return json.loads(ok("evaluate", tab=tab, script="[...document.querySelectorAll('#q')].map(f => f.value)")[1]["text"])
+
+    search = """<!doctype html><title>Search</title>
+        <div hidden><input id="q" aria-label="Search playlists"></div>
+        <input id="q" aria-label="Search playlists"><ul id="results"></ul>
+        <script>
+        const names = ['Alpha one', 'Alpha two', 'Beta'];
+        let timer;
+        document.querySelectorAll('#q')[1].addEventListener('input', event => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            const query = event.target.value.toLowerCase();
+            document.querySelector('#results').innerHTML = names.filter(n => n.toLowerCase().includes(query))
+              .map(n => '<li class="result">' + n + '</li>').join('');
+          }, 300);
+        });
+        </script>"""
+    consent = """<!doctype html><title>Before you continue</title>
+        <div id="consent" role="dialog" aria-label="Before you continue">Cookies <button>Accept all</button></div>
+        <a id="signin" href="/login">Sign in</a><main></main>
+        <script>
+        fetch('/shelves').then(r => r.json()).then(names => {
+          document.querySelector('main').innerHTML = names.map(n => '<section class="shelf">' + n + '</section>').join('');
+        });
+        </script>"""
+    home = "<!doctype html><title>Home</title><img id='avatar' alt='Account'><section class='shelf'>Only</section>"
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            accepted = "SOCS=1" in (self.headers.get("Cookie") or "")
+            if path == "/accept":
+                self.reply(200, "<title>Accepted</title>", [("Set-Cookie", "SOCS=1; Path=/")])
+            elif path == "/start":
+                self.reply(200, "<title>Start</title><script>location.replace('/home?from=start&token=secret')</script>")
+            elif path == "/home" and accepted:
+                self.reply(200, home)
+            elif path == "/home":
+                self.reply(302, "", [("Location", "/intl/de/home?gl=DE&token=secret")])
+            elif path == "/intl/de/home":
+                self.reply(303, "", [("Location", "/consent?continue=%2Fhome%3Ftoken%3Dsecret")])
+            elif path == "/consent":
+                self.reply(200, consent)
+            elif path == "/shelves":
+                time.sleep(.4)
+                self.reply(200, json.dumps(["Popular", "Recent", "Playlists"]), [], "application/json")
+            elif path == "/search":
+                self.reply(200, search)
+            else:
+                self.reply(404, "<title>Missing</title>")
+
+        def reply(self, status, body, headers=(), kind="text/html; charset=utf-8"):
+            data = body.encode()
+            self.send_response(status)
+            for key, value in [("Content-Type", kind), ("Content-Length", str(len(data))),
+                               ("Cache-Control", "no-store"), *headers]:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            # The selector finds the hidden copy first. The visible field takes the text
+            # and the debounced list is counted once it holds still.
+            tab = json.loads(ok("open", url=f"{origin}/search")[0]["text"])["tab"]
+            filled = ok("fill", tab=tab, selector="#q", text="alpha", snapshot=False,
+                        ready={"count": ".result", "stable_ms": 1500}, timeout=15000)
+            answer = json.loads(filled[1]["text"])
+            assert answer["retargeted"]["from"]["state"] == "hidden", answer
+            assert answer["ready"]["count"] == 2, answer
+            assert values(tab) == ["", "alpha"], values(tab)
+            # In another session's tab the visible field is named but not filled.
+            refusal = failure("fill", session="other", tab=tab, selector="#q", text="beta", snapshot=False)
+            assert "not tried" in refusal and '"state":"hidden"' in refusal and '"same_id":true' in refusal, refusal
+            assert values(tab) == ["", "alpha"], values(tab)
+            ok("close_tab", tab=tab)
+            print("Fill used the visible field behind a hidden copy and counted the settled results", flush=True)
+
+            # The default profile has accepted cookies. A visitor still reaches consent.
+            ok("check", url=f"{origin}/accept")
+            assert json.loads(ok("check", url=f"{origin}/home")[1]["text"])["title"] == "Home"
+            before = [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]]
+            visit = ok("check", url=f"{origin}/start?ref=secret", visitor=True, sections=".shelf",
+                       consent="#consent", signed_in="#avatar", signed_out="#signin", timeout=20000)
+            meta, page = json.loads(visit[0]["text"]), json.loads(visit[1]["text"])
+            assert "secret" not in json.dumps(visit), visit
+            assert meta["closed"] is True and meta["private"] is True, meta
+            visitor = page["visitor"]
+            hops = visitor["redirects"]
+            assert [hop["url"] for hop in hops] == [
+                f"{origin}/start", f"{origin}/home", f"{origin}/intl/de/home", f"{origin}/consent"], hops
+            assert [(hop.get("status"), hop.get("via"), hop.get("reason")) for hop in hops] == [
+                (None, None, None), (None, "page", None), (302, None, "region"), (303, None, "consent")], hops
+            assert visitor["signed_out"] is True and visitor["account"] == "signed_out_marker", visitor
+            assert visitor["sections"] == 3 and visitor["consent"] is True and visitor["settled"] is True, visitor
+            assert page["url"] == f"{origin}/consent" and page["title"] == "Before you continue", page
+            assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
+            print("Visitor check reported a clean signed-out visit, its redirect reasons and settled sections",
+                  flush=True)
         finally:
             server.shutdown()
             runner.join()

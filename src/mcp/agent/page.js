@@ -193,16 +193,46 @@ async ({op, args: a, session}, search, view, report, extra) => {
     return target.value;
   }
   target.focus();
-  if (document.activeElement !== target) {
-    const duplicates = target.id ? Array.from(document.querySelectorAll('#' + CSS.escape(target.id))) : [];
-    const hidden = duplicates.filter(el => el !== target && !visible(el)).length;
-    const shown = duplicates.filter(el => el !== target && visible(el)).length;
-    throw Error('Cannot focus element (visible=' + !!visible(target) + ', disabled=' + !!target.disabled +
-      ', readOnly=' + !!target.readOnly + ', same ID elsewhere: hidden=' + hidden + ', visible=' + shown + ')');
+  let field = document.activeElement;
+  while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+  // A host that delegates focus hands it to the field inside its shadow root.
+  const within = node => { for (; node; node = node.parentNode ?? node.host) if (node === target) return true; return false; };
+  if (field !== target && !(target.shadowRoot?.delegatesFocus && within(field))) {
+    // Report where the target and every field with its ID or label are, never their values.
+    const name = el => compact(el.getAttribute('aria-label') ||
+      el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => document.getElementById(key)?.textContent).join(' ') ||
+      el.labels?.[0]?.innerText || el.placeholder || el.getAttribute('aria-placeholder') || el.title);
+    const where = el => {
+      const r = el.getBoundingClientRect();
+      if (!visible(el) || r.width <= 0 || r.height <= 0) return {state:'hidden'};
+      if (r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth) return {state:'offscreen'};
+      const x = (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2, y = (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
+      const scope = el.getRootNode(), hit = (scope.elementFromPoint ? scope : document).elementFromPoint(x,y);
+      if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return {state:'visible'};
+      const blocker = hit.closest('dialog,[role=dialog],[role=alertdialog],button,a[href],[role]') ?? hit;
+      return {state:'covered', covered_by:(blocker.getAttribute('role') || blocker.localName) + ' ' + JSON.stringify(labelOf(blocker))};
+    };
+    const describe = el => ({element:id(el), ...where(el),
+      disabled:!!el.disabled || el.getAttribute('aria-disabled') === 'true', read_only:!!el.readOnly});
+    const label = name(target);
+    const others = new Set(target.id ? document.querySelectorAll('#' + CSS.escape(target.id)) : []);
+    if (label) for (const el of document.querySelectorAll('input:not([type=hidden]),textarea,' +
+        '[contenteditable]:not([contenteditable=false]),[role=textbox],[role=searchbox],[role=combobox]'))
+      if (name(el) === label) others.add(el);
+    others.delete(target);
+    const matches = Array.from(others).slice(0, 50).map(el => ({...describe(el),
+      same_id:!!target.id && el.id === target.id, same_label:!!label && name(el) === label}))
+      .sort((x, y) => (x.state === 'hidden') - (y.state === 'hidden'));
+    const report = {target:{...describe(target), label}, matches:matches.slice(0, 8), match_count:others.size};
+    // Only a hidden target is replaced, and only by a field that can take the text.
+    const next = a.retry !== false && report.target.state === 'hidden' &&
+      matches.find(m => (m.state === 'visible' || m.state === 'offscreen') && !m.disabled && !m.read_only);
+    if (next) return {focused:false, retry:next.element, ...report};
+    throw Error('Cannot focus element ' + JSON.stringify(report));
   }
   if (op === 'fill') {
-    if (target.isContentEditable) getSelection().selectAllChildren(target);
-    else if (target.select && !target.readOnly) target.select();
+    if (field.isContentEditable) getSelection().selectAllChildren(field);
+    else if (field.select && !field.readOnly) field.select();
     else throw Error('Not an editable field');
   }
   return true;

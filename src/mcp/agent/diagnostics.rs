@@ -20,6 +20,57 @@ pub(super) fn url(value: &Value) -> Option<String> {
     ))
 }
 
+/// Why a page load went to this URL, where its host, path or query names it.
+/// Read before the query is removed. Only parameter names are inspected.
+pub(super) fn navigation_reason(url: &str) -> Option<&'static str> {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower.split_once("://")?.1.split('#').next()?;
+    let (location, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (host, path) = location.split_at(location.find('/').unwrap_or(location.len()));
+    let label = host.rsplit('@').next()?.split('.').next()?;
+    let segments: Vec<_> = path
+        .split('/')
+        .filter_map(|s| s.split('.').next().filter(|s| !s.is_empty()))
+        .collect();
+    if label.starts_with("consent")
+        || path.contains("consent")
+        || path.contains("gdpr")
+        || segments.iter().any(|s| s.starts_with("cookie"))
+    {
+        return Some("consent");
+    }
+    const SIGN_IN: [&str; 12] = [
+        "login",
+        "log-in",
+        "logon",
+        "signin",
+        "sign-in",
+        "sign_in",
+        "servicelogin",
+        "auth",
+        "oauth",
+        "oauth2",
+        "authorize",
+        "sso",
+    ];
+    if matches!(label, "accounts" | "login" | "signin" | "auth" | "sso")
+        || segments.iter().any(|s| SIGN_IN.contains(s))
+    {
+        return Some("sign-in");
+    }
+    let locale = |s: &str| {
+        let b = s.as_bytes();
+        b.len() == 5
+            && matches!(b[2], b'-' | b'_')
+            && b[..2].iter().chain(&b[3..]).all(u8::is_ascii_alphabetic)
+    };
+    let region_key = query
+        .split('&')
+        .filter_map(|pair| pair.split('=').next())
+        .any(|key| matches!(key, "gl" | "region" | "country" | "locale" | "cc"));
+    (region_key || segments.first().is_some_and(|s| *s == "intl" || locale(s))).then_some("region")
+}
+
 pub(super) fn response(r: &Value, document: bool) -> Value {
     let mut detail = json!({"status":r["status"],"url":url(&r["url"])});
     if document {
@@ -109,7 +160,7 @@ pub(super) fn report(mut result: Value, args: &Value) -> Value {
         if filter.is_none_or(|f| host.eq_ignore_ascii_case(f)) {
             if !summary {
                 rows.push(event.clone());
-            } else if detail["document"] == true {
+            } else if detail["document"] == true && event["event"] == "Network.responseReceived" {
                 documents.push(json!({"host":host,"status":detail["status"],"protocol":detail["protocol"],"stage":detail["stage"]}));
             }
         }

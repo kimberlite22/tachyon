@@ -689,7 +689,11 @@ wrap_dev_tools_message_observer! {
             }
             if let Some(events) = self.state.borrow_mut().events.as_mut() {
                 if let Some(event) = crate::mcp::agent::diagnostic(&method,params.unwrap_or_default()) {
-                    if events.len() >= 150 { events.pop_front(); }
+                    if events.len() >= 150 {
+                        // A busy page must not push its own page loads out of a redirect chain.
+                        let oldest = events.iter().position(|e| !e["detail"]["frame"].is_string()).unwrap_or(0);
+                        events.remove(oldest);
+                    }
                     events.push_back(event);
                 }
             }

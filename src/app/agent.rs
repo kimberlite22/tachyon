@@ -67,10 +67,14 @@ impl Activity {
     }
 
     fn owned_eval(&self, who: &Identity, params: Value) -> Result<Op, String> {
+        self.owned(who, "Runtime.evaluate", params)
+    }
+
+    fn owned(&self, who: &Identity, method: &str, params: Value) -> Result<Op, String> {
         if !self.mine(who) || self.important {
             return Err(TAKEN.into());
         }
-        Ok(Op::Cdp("Runtime.evaluate".into(), params))
+        Ok(Op::Cdp(method.into(), params))
     }
 
     fn set_review(&mut self, who: &Identity, keep: bool) -> Result<(), String> {
@@ -479,6 +483,7 @@ impl App {
         // A separate status request would leave a takeover window before dispatch.
         let op = match op {
             Op::OwnedEval(params) => t.work.owned_eval(&who, params)?,
+            Op::OwnedNavigate(url) => t.work.owned(&who, "Page.navigate", json!({"url":url}))?,
             op => op,
         };
         match op {
