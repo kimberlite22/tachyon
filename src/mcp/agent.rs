@@ -71,10 +71,10 @@ pub enum Op {
     Audio(bool),
     Mute(bool),
     Events(Option<bool>, bool),
-    CanvasLibrary(Option<String>),
-    CanvasRead(String),
     /// Recheck live tab ownership on the UI thread before evaluating the hover batch.
     ChartHover(Value),
+    CanvasLibrary(Option<String>),
+    CanvasRead(String),
     Cdp(String, Value),
 }
 
@@ -208,11 +208,11 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         name,
         "wait" | "page_status" | "read" | "chart" | "chart_hover"
     ) && args.get("ready").is_some();
-    let output = if name == "video_frames" && (start["mine"] != true || start["important"] == true)
-    {
-        Err("Only sample video on an untouched tab opened by this session".into())
-    } else if name == "chart_hover" && (start["mine"] != true || start["important"] == true) {
+    let protected = start["mine"] != true || start["important"] == true;
+    let output = if name == "chart_hover" && protected {
         Err("Only hover charts on an untouched tab opened by this session".into())
+    } else if name == "video_frames" && protected {
+        Err("Only sample video on an untouched tab opened by this session".into())
     } else if !matches!(name, "open" | "mute")
         && !wait_for_content
         && start["loaded"] == false
