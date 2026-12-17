@@ -1794,6 +1794,9 @@ def check_fill_and_visitor(root):
             if path == "/accept":
                 self.reply(200, "<title>Accepted</title>", [("Set-Cookie", "SOCS=1; Path=/")])
             elif path == "/start":
+                # The script starts a second same-host navigation. Serve the
+                # first document after the smoke profile's 350 ms interval.
+                time.sleep(.5)
                 self.reply(200, "<title>Start</title><script>location.replace('/home?from=start&token=secret')</script>")
             elif path == "/home" and accepted:
                 self.reply(200, home)

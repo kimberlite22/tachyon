@@ -73,8 +73,12 @@ impl Activity {
         self.owned(who, "Runtime.evaluate", params)
     }
 
+    pub(super) fn untouched_and_owned_by(&self, who: &Identity) -> bool {
+        self.mine(who) && !self.important
+    }
+
     fn owned(&self, who: &Identity, method: &str, params: Value) -> Result<Op, String> {
-        if !self.mine(who) || self.important {
+        if !self.untouched_and_owned_by(who) {
             return Err(TAKEN.into());
         }
         Ok(Op::Cdp(method.into(), params))

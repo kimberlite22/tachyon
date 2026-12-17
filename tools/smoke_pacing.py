@@ -117,7 +117,10 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert entered.wait(5)
             # Even after the minimum interval expires, the second session cannot load.
             queued = pool.submit(request, "b", "open", url=origin + "/forbidden")
+            visitor = pool.submit(request, "b", "check", url=origin + "/forbidden", visitor=True)
             paced = queued.result(timeout=5)
+            assert paced["status"] == "paced" and paced["waited_ms"] >= 1700, paced
+            paced = visitor.result(timeout=5)
             assert paced["status"] == "paced" and paced["waited_ms"] >= 1700, paced
             assert "/forbidden" not in hits
             rejected = request("b", "open", url=other + "/redirect/forbidden")

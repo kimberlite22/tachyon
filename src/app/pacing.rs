@@ -495,7 +495,7 @@ impl App {
                 if matches!(
                     call,
                     Call::Agent(mcp::agent::Command {
-                        op: Op::Cdp(..),
+                        op: Op::Cdp(..) | Op::OwnedNavigate(_),
                         ..
                     })
                 ) {
@@ -591,6 +591,17 @@ impl App {
                     }
                     Op::CheckScroll => Request::Scroll,
                     Op::Status => Request::Check,
+                    Op::OwnedNavigate(url) => {
+                        // Visitor checks open about:blank first. Don't reserve
+                        // their real destination if dispatch will reject them.
+                        let Ok(idx) = self.mcp_tab_index(cmd.tab) else {
+                            return Decision::Allow;
+                        };
+                        if !self.tabs[idx].work.untouched_and_owned_by(&cmd.who) {
+                            return Decision::Allow;
+                        }
+                        Request::Load(url.clone())
+                    }
                     Op::Cdp(method, params) => match method.as_str() {
                         "Page.navigate" => {
                             Request::Load(params["url"].as_str().unwrap_or_default().into())
