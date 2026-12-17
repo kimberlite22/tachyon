@@ -219,7 +219,11 @@ sealed partial class Desktop(Pair pair)
                     var key = step["tool"]!.ToString();
                     if (key is "capture" or "snapshot" or "windows" or "files" or "focus" || clock.ElapsedMilliseconds > 15000)
                         throw new InvalidOperationException("Read state outside batches and keep batches under 15 seconds.");
-                    completed.Add(Step(client, revision, key, step));
+                    var done = Step(client, revision, key, step);
+                    completed.Add(done);
+                    // Later steps would act on whatever window happens to be in front.
+                    if (done is JsonObject opened && opened["ready"]?.GetValue<bool>() == false)
+                        return new { completed, failedStep = completed.Count, reason = opened["detail"]?.ToString() };
                 }
                 catch (Exception e) { return new { completed, failedStep = completed.Count + 1, reason = e.Message }; }
             }
@@ -251,9 +255,18 @@ sealed partial class Desktop(Pair pair)
     {
         string Text(string key) => a[key]?.GetValue<string>() ?? throw new ArgumentException("Missing " + key);
         int Number(string key) => a[key]?.GetValue<int>() ?? throw new ArgumentException("Missing " + key);
-        int ms = a["ms"]?.GetValue<int>() ?? (tool == "wait" ? 3000 : 0);
+        int ms = a["ms"]?.GetValue<int>() ?? tool switch { "wait" => 3000, "open" => 8000, _ => 0 };
         if (tool == "focus") return Focus(client, revision, new IntPtr(Number("window")));
-        if (tool == "open" && IsSystemCalculator(Text("app"))) return OpenCalculator(client, revision);
+        if (tool == "open")
+        {
+            string app = Text("app");
+            if (ms is < 1 or > 15000) throw new ArgumentException("Wait 1 to 15000 ms for the app's window.");
+            if (IsSystemCalculator(app)) return OpenCalculator(client, revision, ms);
+            if (!app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || app.StartsWith(@"\\") ||
+                (!Path.IsPathFullyQualified(app) && Path.GetFileName(app) != app))
+                throw new ArgumentException("Use an executable name or local absolute path.");
+            return OpenApp(client, revision, app, ms);
+        }
         if (tool == "wait")
         {
             string target = Text("text");
@@ -281,13 +294,6 @@ sealed partial class Desktop(Pair pair)
             {
                 case "files":
                     return Exchange.Run(a);
-                case "open":
-                    string app = Text("app");
-                    if (!app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || app.StartsWith(@"\\") ||
-                        (!Path.IsPathFullyQualified(app) && Path.GetFileName(app) != app))
-                        throw new ArgumentException("Use an executable name or local absolute path.");
-                    using (var process = StartLocal(app))
-                        return new { started = process.Id, verified = false };
                 case "windows":
                     return new
                     {

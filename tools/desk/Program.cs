@@ -92,7 +92,9 @@ static class Program
         for (int i = 1; i <= 4; i++) if (File.Exists(PairFile(i))) yield return Load(i);
     }
 
-    internal static JsonObject Call(Pair pair, object request, int connectMs = 2000)
+    internal static JsonObject Call(Pair pair, object request, int connectMs = 2000) => Call(pair, request, connectMs, out _);
+
+    internal static JsonObject Call(Pair pair, object request, int connectMs, out int workerPid)
     {
         if (WindowsIdentity.GetCurrent().User?.Value != pair.operatorSid)
             throw new UnauthorizedAccessException("This desktop belongs to another Windows user.");
@@ -102,6 +104,7 @@ static class Program
         if (pair.SameLogin) Desktop.ValidateServer(pipe, pair);
         if (pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value != pair.workerSid)
             throw new UnauthorizedAccessException("Unexpected desktop worker.");
+        workerPid = Desktop.ServerProcess(pipe);
         using var timeout = new CancellationTokenSource(35000);
         var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request) + "\n");
         if (body.Length > 256 * 1024) throw new InvalidDataException("Desktop request too large.");
