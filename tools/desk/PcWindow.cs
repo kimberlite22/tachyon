@@ -1,0 +1,175 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Windows.Automation;
+using Microsoft.Win32.SafeHandles;
+
+namespace TachyonDesk;
+
+sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, int length, out int used);
+    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out SafeAccessTokenHandle token);
+    [DllImport("advapi32.dll")] static extern bool GetTokenInformation(SafeAccessTokenHandle token, int info, out int elevated, int size, out int used);
+
+    internal static void Prepare()
+    {
+        if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero)
+            throw new InvalidOperationException("Physical screen coordinates unavailable.");
+        CheckDesktop();
+    }
+
+    static void CheckDesktop()
+    {
+        using var current = Process.GetCurrentProcess();
+        if (current.SessionId != SessionList.ConsoleId() || current.SessionId == 0)
+            throw new InvalidOperationException("The active local Windows session is required.");
+        var desktop = OpenInputDesktop(0, false, 1); // DESKTOP_READOBJECTS
+        try
+        {
+            var name = new StringBuilder(128);
+            if (desktop == IntPtr.Zero || !GetUserObjectInformation(desktop, 2, name, 256, out _) ||
+                !name.ToString().Equals("Default", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Windows is locked or showing a protected desktop.");
+        }
+        finally { if (desktop != IntPtr.Zero) CloseDesktop(desktop); }
+    }
+
+    internal static PcWindow Current()
+    {
+        var handle = GetForegroundWindow();
+        uint thread = GetWindowThreadProcessId(handle, out uint pid);
+        if (handle == IntPtr.Zero || thread == 0 || pid == 0 || pid == Environment.ProcessId)
+            throw new InvalidOperationException("Bring an app window to the front.");
+        var window = new PcWindow(handle, pid, thread);
+        using var target = Process.GetProcessById((int)pid);
+        if (target.SessionId != SessionList.ConsoleId() || !OpenProcessToken(target.Handle, 8, out var token))
+            throw new InvalidOperationException("Cannot verify this app.");
+        using (token)
+            if (!GetTokenInformation(token, 20, out int elevated, sizeof(int), out _) || elevated != 0)
+                throw new InvalidOperationException("Choose a non-administrator app.");
+        window.Check();
+        return window;
+    }
+
+    internal void Check()
+    {
+        CheckDesktop();
+        if (Handle != GetForegroundWindow() || ThreadId != GetWindowThreadProcessId(Handle, out uint pid) || ProcessId != pid)
+            throw new InvalidOperationException("The approved window lost focus. Permission ended.");
+    }
+
+    internal static Rectangle ScreenBounds() => new(GetSystemMetrics(76), GetSystemMetrics(77),
+        GetSystemMetrics(78), GetSystemMetrics(79));
+
+    internal Rectangle Bounds()
+    {
+        if (!GetWindowRect(Handle, out var rect)) throw new InvalidOperationException("Window unavailable.");
+        var bounds = Rectangle.Intersect(ScreenBounds(), Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
+        if (bounds.Width <= 0 || bounds.Height <= 0) throw new InvalidOperationException("Window not visible.");
+        return bounds;
+    }
+
+    internal void CheckPoint(Point point)
+    {
+        if (GetAncestor(WindowFromPoint(point), 2) != Handle)
+            throw new InvalidOperationException("Another window covers this point. Read the window again.");
+    }
+
+    internal void CheckFocus()
+    {
+        var focused = AutomationElement.FocusedElement;
+        if (focused == null || focused.Current.IsPassword ||
+            !Desktop.Inside(focused, Handle))
+            throw new InvalidOperationException("Cannot confirm a non-password control in this window.");
+    }
+}
+
+sealed class PcView(Rectangle bounds)
+{
+    internal string Id { get; } = Guid.NewGuid().ToString("N")[..12];
+    readonly Dictionary<string, Rectangle> areas = new();
+    readonly long taken = Environment.TickCount64;
+
+    internal void Verify(string id, Rectangle current)
+    {
+        if (id != Id || current != bounds || Environment.TickCount64 - taken > 30000)
+            throw new InvalidOperationException("Stale view. Read the window again.");
+    }
+
+    internal Rectangle Area(JsonObject args, bool highlight)
+    {
+        if (args["element"] is { } element)
+        {
+            if (areas.TryGetValue(element.GetValue<string>(), out var value)) return value;
+            throw new ArgumentException("Control unavailable. Read the window again.");
+        }
+        int Number(string key) => args[key]?.GetValue<int>() ?? throw new ArgumentException("Missing " + key);
+        int x = Number("x"), y = Number("y");
+        int width = highlight ? Number("width") : 1, height = highlight ? Number("height") : 1;
+        if (x < 0 || y < 0 || width < 1 || height < 1 || x > bounds.Width - width || y > bounds.Height - height)
+            throw new ArgumentException("Outside the shared window.");
+        return new Rectangle(bounds.Left + x, bounds.Top + y, width, height);
+    }
+
+    JsonObject Result() => new() { ["view"] = Id, ["width"] = bounds.Width, ["height"] = bounds.Height };
+
+    internal JsonObject Snapshot(PcWindow window, Action check)
+    {
+        var controls = new JsonArray();
+        foreach (var control in Desktop.Controls(AutomationElement.FromHandle(window.Handle)))
+        {
+            check();
+            var info = control.Current;
+            if (info.IsPassword || info.IsOffscreen) continue;
+            var r = info.BoundingRectangle;
+            if (r.IsEmpty) continue;
+            var area = Rectangle.Intersect(bounds, Rectangle.FromLTRB((int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom));
+            if (area.Width <= 0 || area.Height <= 0) continue;
+            var id = "e" + (controls.Count + 1);
+            areas.Add(id, area);
+            string label = info.Name;
+            controls.Add(new JsonObject
+            {
+                ["element"] = id, ["role"] = info.LocalizedControlType, ["label"] = label.Length > 240 ? label[..240] : label,
+                ["focused"] = info.HasKeyboardFocus, ["enabled"] = info.IsEnabled,
+                ["x"] = area.X - bounds.X, ["y"] = area.Y - bounds.Y, ["width"] = area.Width, ["height"] = area.Height
+            });
+        }
+        var result = Result();
+        result["controls"] = controls;
+        return result;
+    }
+
+    internal JsonObject Capture()
+    {
+        if ((long)bounds.Width * bounds.Height > 16000000)
+            throw new InvalidOperationException("Window too large. Use pc_snapshot or make the window smaller.");
+        using var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+        using (var graphics = Graphics.FromImage(bitmap))
+            graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+        using var buffer = new MemoryStream();
+        bitmap.Save(buffer, ImageFormat.Png);
+        var result = Result();
+        result["png"] = Convert.ToBase64String(buffer.GetBuffer(), 0, (int)buffer.Length);
+        return result;
+    }
+}

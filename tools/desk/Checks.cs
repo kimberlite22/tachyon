@@ -169,8 +169,73 @@ static class Checks
         finally { folder.Delete(true); }
     }
 
+    static void CheckPc()
+    {
+        Refuses(() => PcGrant.Request("admin", "Test"));
+        Refuses(() => PcGrant.Request("observe", "Test\nAllow"));
+        Refuses(() => PcGrant.Request("guide", new string('x', 73)));
+        foreach (var mode in new[] { "observe", "guide", "steer" })
+        {
+            var grant = PcGrant.Request(mode, "Check sound");
+            Refuses(() => grant.Check("capture"));
+            grant.Allow();
+            Refuses(grant.Allow);
+            grant.Check("snapshot");
+            grant.Check("capture");
+            Refuses(() => grant.Check("open"));
+            if (mode == "observe") Refuses(() => grant.Check("highlight"));
+            else grant.Check("highlight");
+            foreach (string input in new[] { "click", "scroll", "press", "type" })
+                if (mode == "steer") grant.Check(input);
+                else Refuses(() => grant.Check(input));
+            grant.End("takeover");
+            grant.End("release");
+            Require(!grant.Active && grant.Ended == "takeover");
+            Refuses(() => grant.Check("snapshot"));
+            Refuses(() => grant.Check("click"));
+        }
+        var denied = PcGrant.Request("steer", "Check audio");
+        denied.End("denied");
+        Refuses(denied.Allow);
+        var bounds = new System.Drawing.Rectangle(-1600, 100, 800, 700);
+        var view = new PcView(bounds);
+        view.Verify(view.Id, bounds);
+        Refuses(() => view.Verify("old", bounds));
+        Refuses(() => view.Verify(view.Id, new System.Drawing.Rectangle(0, 0, 800, 700)));
+        JsonObject point = new() { ["x"] = 799, ["y"] = 699 };
+        Require(view.Area(point, false).Location == new System.Drawing.Point(-801, 799));
+        point["width"] = int.MaxValue;
+        point["height"] = 1;
+        Refuses(() => view.Area(point, true));
+        point["x"] = 800;
+        Refuses(() => view.Area(point, false));
+        Require(Input.Absolute(0, 3840) >= 0 && Input.Absolute(3839, 3840) < 65536);
+        Refuses(() => Input.Absolute(-1, 200));
+        Refuses(() => Pc.ValidateChord("Win+R"));
+        Refuses(() => Pc.ValidateChord("Alt+Tab"));
+        Refuses(() => Pc.ValidateChord("Ctrl+Esc"));
+        Pc.ValidateChord("Ctrl+F");
+
+        using var pc = new Pc();
+        int remoteCalls = 0;
+        JsonNode Invoke(JsonObject message) => JsonSerializer.SerializeToNode(Mcp.Invoke(message, "agent",
+            _ => { remoteCalls++; return new JsonObject(); }, pc: pc))!;
+        var tools = Invoke(new JsonObject { ["method"] = "tools/list" })["tools"]!.AsArray();
+        foreach (var name in Pc.Tools.Keys)
+        {
+            Require(tools.Count(t => t!["name"]!.ToString() == "pc_" + name) == 1);
+            var call = new JsonObject { ["method"] = "tools/call", ["params"] = new JsonObject {
+                ["name"] = "pc_" + name, ["arguments"] = new JsonObject { ["approved"] = true } } };
+            Require(Invoke(call)["isError"]!.GetValue<bool>() == (name is not ("status" or "release")));
+        }
+        Require(remoteCalls == 0);
+        if (Environment.GetEnvironmentVariable("TACHYON_SHOT_DIR") is { Length: > 0 } folder)
+            PcCard.Preview(folder);
+    }
+
     internal static int Run()
     {
+        CheckPc();
         CheckFrames();
         CheckPipe();
         CheckSessions();
