@@ -899,12 +899,13 @@ mod imp {
             DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
         };
         use windows::Win32::Graphics::Gdi::{
-            ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+            ClientToScreen, MonitorFromWindow, MONITOR_DEFAULTTONULL,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetLayeredWindowAttributes, GetWindow, GetWindowRect,
+            GetClientRect, GetLayeredWindowAttributes, GetSystemMetrics, GetWindow, GetWindowRect,
             GetWindowThreadProcessId, IsIconic, GWL_EXSTYLE, GW_HWNDPREV,
-            LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, WS_EX_LAYERED,
+            LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_LAYERED,
             WS_EX_TRANSPARENT,
         };
         let hwnd = win.as_hwnd();
@@ -941,16 +942,18 @@ mod imp {
                 right: origin.x + client.right,
                 bottom: origin.y + client.bottom,
             };
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            // Clamp to the full virtual desktop so a window straddling two monitors is only
+            // considered occluded when its visible portion on every monitor is covered.
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw > 0 && vh > 0 {
                 target = Bounds {
-                    left: target.left.max(mi.rcMonitor.left),
-                    top: target.top.max(mi.rcMonitor.top),
-                    right: target.right.min(mi.rcMonitor.right),
-                    bottom: target.bottom.min(mi.rcMonitor.bottom),
+                    left: target.left.max(vx),
+                    top: target.top.max(vy),
+                    right: target.right.min(vx + vw),
+                    bottom: target.bottom.min(vy + vh),
                 };
             }
             if target.width() <= 0 || target.height() <= 0 {

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -268,6 +268,27 @@ static POSTED_PUMP: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 /// True while the fallback timer is active (views exist or CEF is still initializing), so
 /// background threads can drop distant timer wakes without touching the UI event loop.
 static PUMP_KEEP_ALIVE: AtomicBool = AtomicBool::new(false);
+/// Monotonic ms (1-based; 0 = unarmed) of the currently armed UI-thread `PUMP_TIMER`.
+/// Lets background Chromium threads drop delayed wakes that fall at or after an already-armed
+/// future timer without locking `POSTED_PUMP` or waking winit.
+static PUMP_ARMED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static PUMP_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn pump_clock_ms(at: Instant) -> u64 {
+    let epoch = *PUMP_EPOCH.get_or_init(Instant::now);
+    (at.saturating_duration_since(epoch).as_millis() as u64).saturating_add(1)
+}
+
+fn skip_distant_wake(delay: Duration, now_ms: u64, armed_ms: u64, keep_alive: bool) -> bool {
+    if delay.is_zero() {
+        return false;
+    }
+    if keep_alive && delay >= MAX_PUMP_DELAY {
+        return true;
+    }
+    let target_ms = now_ms.saturating_add(delay.as_millis() as u64);
+    armed_ms > now_ms && armed_ms <= target_ms
+}
 
 fn queue_wake(pending: &mut Option<(Instant, bool)>, deadline: Instant, immediate: bool) -> bool {
     let first = pending.is_none();
@@ -312,10 +333,18 @@ fn sync_pump_keep_alive() -> bool {
 fn schedule_pump(delay_ms: i64) {
     let immediate = delay_ms <= 0;
     let delay = Duration::from_millis(delay_ms.max(0) as u64);
-    if !immediate && delay >= MAX_PUMP_DELAY && PUMP_KEEP_ALIVE.load(Ordering::Relaxed) {
-        return; // The safety timer will fire before this distant Chromium timer.
+    let now = Instant::now();
+    if !immediate
+        && skip_distant_wake(
+            delay,
+            pump_clock_ms(now),
+            PUMP_ARMED_UNTIL_MS.load(Ordering::Acquire),
+            PUMP_KEEP_ALIVE.load(Ordering::Relaxed),
+        )
+    {
+        return; // An already-armed UI timer (or safety timer) will fire at or before this wake.
     }
-    let deadline = Instant::now() + delay;
+    let deadline = now + delay;
     // This thread-local flag is only set on the UI thread. Avoid a trip
     // through winit for requests made while draining Chromium itself.
     if ENGINE_INITIALIZED.get() {
@@ -367,10 +396,12 @@ fn arm_timer(deadline: Instant) {
             pump_once,
         );
     });
+    PUMP_ARMED_UNTIL_MS.store(pump_clock_ms(deadline), Ordering::Release);
 }
 
 fn pump_once() {
     PUMP_DEADLINE.set(None);
+    PUMP_ARMED_UNTIL_MS.store(0, Ordering::Release);
     if !ENGINE_INITIALIZED.get() || PUMP_RUNNING.get() {
         return;
     }
@@ -406,7 +437,7 @@ fn pump_once() {
     } else {
         PUMP_INTERVAL.get()
     };
-    PUMP_INTERVAL.set((interval * 2).min(MAX_PUMP_DELAY));
+    PUMP_INTERVAL.set((interval * 4).min(MAX_PUMP_DELAY));
     if let Some(next) = next_pump_deadline(requested, now, sync_pump_keep_alive(), interval) {
         arm_timer(next);
     }
@@ -671,6 +702,7 @@ pub fn create_environment(
 /// Cleanly shuts down CEF after all tabs have been closed.
 pub fn shutdown_engine(root: &Path) {
     PUMP_KEEP_ALIVE.store(false, Ordering::Relaxed);
+    PUMP_ARMED_UNTIL_MS.store(0, Ordering::Release);
     PUMP_TIMER.with(|cell| {
         if let Some(t) = cell.borrow_mut().take() {
             t.stop();
@@ -2646,6 +2678,32 @@ mod tests {
             next_pump_deadline(Some(requested), now, true, Duration::from_secs(2)),
             Some(requested)
         );
+    }
+
+    #[test]
+    fn distant_wakes_are_skipped_only_when_covered_by_future_or_safety_timer() {
+        assert!(!skip_distant_wake(Duration::ZERO, 100, 150, true));
+        assert!(skip_distant_wake(
+            Duration::from_millis(200),
+            100,
+            150,
+            false
+        ));
+        assert!(!skip_distant_wake(
+            Duration::from_millis(20),
+            100,
+            150,
+            false
+        ));
+        // An already-due armed timer must not suppress a future wake.
+        assert!(!skip_distant_wake(
+            Duration::from_millis(200),
+            150,
+            150,
+            false
+        ));
+        assert!(skip_distant_wake(MAX_PUMP_DELAY, 100, 0, true));
+        assert!(!skip_distant_wake(MAX_PUMP_DELAY, 100, 0, false));
     }
 
     #[test]

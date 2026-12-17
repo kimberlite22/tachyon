@@ -176,7 +176,7 @@ impl Config {
         let renderer_cap = self.max_live_tabs.clamp(2, 8);
         // Avoid retaining whole prior pages or starting unused Chromium services.
         let mut args = vec![
-            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess,LiveCaption,LensOverlay,BackgroundTracing,MediaEngagementBypassAutoplayPolicies".to_string(),
+            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess,LiveCaption,LensOverlay,BackgroundTracing,MediaEngagementBypassAutoplayPolicies,Prerender2".to_string(),
             "--enable-features=IntensiveWakeUpThrottling:grace_period_seconds/10,QuickIntensiveTimerThrottlingAfterLoading,UseEcoQoSForBackgroundProcess,BatterySaverModeAlignWakeUps,ThrottleUnimportantFrameTimers".into(),
             "--disable-background-networking".into(),
             "--disable-domain-reliability".into(),

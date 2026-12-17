@@ -309,7 +309,19 @@ thread_local! {
 }
 
 pub fn post(event: Event) {
-    QUEUE.with(|q| q.borrow_mut().push_back(event));
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        let dup = matches!(
+            (&event, q.back()),
+            (
+                Event::DesktopOcclusionCheck,
+                Some(Event::DesktopOcclusionCheck)
+            ) | (Event::DesktopReveal, Some(Event::DesktopReveal))
+        );
+        if !dup {
+            q.push_back(event);
+        }
+    });
     schedule(Duration::ZERO);
 }
 
@@ -1079,6 +1091,7 @@ struct WindowSlot {
     address_edited: bool,
     minimized: bool,
     occluded: bool,
+    hidden_since_ms: Option<u64>,
     page_fullscreen: bool,
     user_fullscreen: bool,
     window_state: Option<WindowState>,
@@ -1111,6 +1124,7 @@ impl WindowSlot {
             address_edited: false,
             minimized: false,
             occluded: false,
+            hidden_since_ms: None,
             page_fullscreen: false,
             user_fullscreen: false,
             window_state: None,
@@ -1206,6 +1220,8 @@ struct App {
     minimized: bool,
     /// Per window: completely covered by opaque windows above it or on another virtual desktop.
     occluded: bool,
+    /// Per window: when the window became minimized or completely occluded.
+    hidden_since_ms: Option<u64>,
     /// Per window: the active page asked for full screen (a video player).
     page_fullscreen: bool,
     /// Per window: the user pressed F11.
@@ -1381,6 +1397,7 @@ impl App {
             session_dirty: false,
             minimized: false,
             occluded: false,
+            hidden_since_ms: None,
             page_fullscreen: false,
             user_fullscreen: false,
             forget_session: false,
@@ -1568,6 +1585,9 @@ impl App {
             Event::InitNative | Event::WindowNative(_) => self.on_window_native(),
             Event::WindowActivated(_) => {
                 self.focused = self.win;
+                if self.minimized && !self.ui.window().is_minimized() {
+                    self.set_minimized(false);
+                }
                 self.set_occluded(false);
                 #[cfg(windows)]
                 self.ui.set_home_paused(false);
@@ -1695,6 +1715,7 @@ impl App {
         swap(&mut self.address_edited, &mut slot.address_edited);
         swap(&mut self.minimized, &mut slot.minimized);
         swap(&mut self.occluded, &mut slot.occluded);
+        swap(&mut self.hidden_since_ms, &mut slot.hidden_since_ms);
         swap(&mut self.page_fullscreen, &mut slot.page_fullscreen);
         swap(&mut self.user_fullscreen, &mut slot.user_fullscreen);
         swap(&mut self.window_state, &mut slot.window_state);
@@ -3477,7 +3498,7 @@ impl App {
         let needs_frames = self
             .tabs
             .get(self.active)
-            .is_some_and(|t| t.work.needs_frames() || (t.agent && t.work.owner.is_none()));
+            .is_some_and(|t| t.work.needs_frames() || (t.agent && t.work.direct_cdp));
         if needs_frames {
             PageVisibility::Covered
         } else {
@@ -3614,8 +3635,9 @@ impl App {
     fn suspend(&mut self, id: TabId) {
         let Some(idx) = self.index_of(id) else { return };
         let now = self.now_ms();
+        let hidden = self.minimized || self.occluded;
         let tab = &mut self.tabs[idx];
-        if idx == self.active || tab.suspended || tab.suspending {
+        if (idx == self.active && !hidden) || tab.suspended || tab.suspending {
             return;
         }
         if let Some(view) = &tab.view {
@@ -3774,10 +3796,13 @@ impl App {
         let now = self.now_ms();
         let policy = Policy::from_config(&self.cfg);
         // One budget for every window; each window's tab on screen counts as active.
-        let windows = std::iter::once((&self.tabs, self.active))
-            .chain(self.parked.iter().map(|s| (&s.tabs, s.active)));
+        let windows = std::iter::once((&self.tabs, self.active, self.hidden_since_ms)).chain(
+            self.parked
+                .iter()
+                .map(|s| (&s.tabs, s.active, s.hidden_since_ms)),
+        );
         let mut snapshots: Vec<TabSnapshot> = windows
-            .flat_map(|(list, active)| {
+            .flat_map(|(list, active, hidden_since)| {
                 list.iter()
                     .enumerate()
                     .filter(|(_, t)| t.view.is_some() || t.creating)
@@ -3792,6 +3817,7 @@ impl App {
                         audible: t.audible && !t.muted,
                         sound_stopped_ms: t.sound_stopped_ms.filter(|_| !t.muted),
                         last_active_ms: t.last_active_ms,
+                        window_hidden_since_ms: (i == active).then_some(hidden_since).flatten(),
                         bytes: t.bytes,
                     })
             })
@@ -3801,7 +3827,10 @@ impl App {
         } else {
             None
         };
-        if snapshots.iter().all(|t| t.active) {
+        if snapshots
+            .iter()
+            .all(|t| t.active && t.window_hidden_since_ms.is_none())
+        {
             return;
         }
         let actions = tabs::plan(&snapshots, now, memory, &policy);
@@ -4049,8 +4078,9 @@ impl App {
             }
             EngineEvent::Resumed(resume) => self.tabs[idx].last_resume = Some(resume),
             EngineEvent::SuspendFinished(ok) => {
+                let hidden = self.minimized || self.occluded;
                 let tab = &mut self.tabs[idx];
-                if !tab.suspending || is_active {
+                if !tab.suspending || (is_active && !hidden) {
                     return;
                 }
                 tab.suspending = false;
@@ -4738,10 +4768,28 @@ impl App {
         self.set_occluded(occluded);
     }
 
+    fn sync_window_hidden(&mut self) {
+        let hidden = self.minimized || self.occluded;
+        self.ui.set_window_hidden(hidden);
+        if hidden {
+            if self.hidden_since_ms.is_none() {
+                self.hidden_since_ms = Some(self.now_ms());
+            }
+        } else {
+            self.hidden_since_ms = None;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if tab.suspended || tab.suspending {
+                    tab.resume(ResumeCause::Activation);
+                    self.refresh_tabs();
+                }
+            }
+        }
+    }
+
     fn set_occluded(&mut self, occluded: bool) {
         if occluded != self.occluded {
             self.occluded = occluded;
-            self.ui.set_window_hidden(self.minimized || self.occluded);
+            self.sync_window_hidden();
             #[cfg(windows)]
             if self.page() == Page::NewTab && occluded {
                 self.ui.set_home_paused(true);
@@ -4762,7 +4810,7 @@ impl App {
             if minimized {
                 self.occluded = false;
             }
-            self.ui.set_window_hidden(self.minimized || self.occluded);
+            self.sync_window_hidden();
             if self.ui.get_page() == Page::Desk {
                 if minimized {
                     desk::hide(&self.ui);

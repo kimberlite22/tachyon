@@ -88,6 +88,9 @@ pub struct TabSnapshot {
     pub agent: AgentState,
     /// Last active time, including the end of work on an agent page.
     pub last_active_ms: u64,
+    /// When an active tab's window became minimized or completely occluded, if currently hidden.
+    /// Hidden active tabs can be frozen after `suspend_after_ms` but are never discarded.
+    pub window_hidden_since_ms: Option<u64>,
     /// Memory of the renderer processes running this tab; 0 when unknown.
     pub bytes: u64,
 }
@@ -226,6 +229,24 @@ pub fn plan(
             actions.push(Action::Suspend(t.id));
         }
     }
+    // Freeze active tabs in minimized or completely covered windows too, without ever discarding them.
+    for t in tabs {
+        let Some(hidden_since) = t.window_hidden_since_ms else {
+            continue;
+        };
+        let hidden_for = now_ms.saturating_sub(hidden_since);
+        if t.active
+            && t.residency == Residency::Live
+            && !t.playing(now_ms)
+            && match t.agent {
+                AgentState::None => hidden_for >= policy.suspend_after_ms,
+                AgentState::Idle => hidden_for >= AGENT_IDLE_MS,
+                AgentState::Running => false,
+            }
+        {
+            actions.push(Action::Suspend(t.id));
+        }
+    }
 
     // 2. Cap on tabs holding a WebView. Tabs still inside the grace period are frozen instead.
     let resident = tabs
@@ -298,6 +319,7 @@ mod tests {
             sound_stopped_ms: None,
             agent: AgentState::None,
             last_active_ms,
+            window_hidden_since_ms: None,
             bytes: 0,
         }
     }
@@ -312,6 +334,24 @@ mod tests {
     fn active_tab_is_never_touched() {
         let tabs = [tab(1, Live, true, 0)];
         assert!(plan(&tabs, 100 * MIN, browser(u64::MAX), &policy()).is_empty());
+    }
+
+    #[test]
+    fn hidden_window_active_tab_freezes_but_never_discards() {
+        let mut t = tab(1, Live, true, 0);
+        t.window_hidden_since_ms = Some(10 * SEC);
+        assert!(plan(&[t.clone()], 39 * SEC, browser(u64::MAX), &policy()).is_empty());
+        assert_eq!(
+            plan(&[t.clone()], 40 * SEC, browser(u64::MAX), &policy()),
+            vec![Action::Suspend(1)]
+        );
+        // Once frozen, stays resident even past unload_after_ms and over the memory budget.
+        t.residency = Suspended;
+        assert!(plan(&[t.clone()], 100 * MIN, browser(u64::MAX), &policy()).is_empty());
+        // Playing audio keeps even a hidden active tab live.
+        t.residency = Live;
+        t.audible = true;
+        assert!(plan(&[t], 100 * MIN, browser(u64::MAX), &policy()).is_empty());
     }
 
     #[test]
