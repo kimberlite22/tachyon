@@ -72,7 +72,7 @@ function Show-RunResult {
         [Parameter(Mandatory)][string]$RunId,
         [Parameter(Mandatory)][string]$Repo
     )
-    $metaJson = Invoke-Native gh @('run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,headSha,url')
+    $metaJson = Invoke-Native gh @('run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,headSha,url,number')
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Could not query run $RunId : $script:NativeStderr" -ForegroundColor Red
         exit 1
@@ -107,6 +107,7 @@ function Show-RunResult {
     if ($meta.conclusion -ne 'success') {
         Write-Host "Cloud run FAILED ($($meta.conclusion)) at $($meta.headSha): $($meta.url)" -ForegroundColor Red
         Show-FailedJobs -Repo $Repo -RunId $RunId
+        Show-MainTestBaseline -Repo $Repo -FailedNumber $meta.number -Report $tmpDir
         foreach ($logFile in (Get-ChildItem -LiteralPath $tmpDir -Filter '*.log' -ErrorAction SilentlyContinue)) {
             if (Test-PassingLog -Summary $summary -BaseName $logFile.BaseName) { continue }
             Write-Host "--- $($logFile.Name) (tail) ---" -ForegroundColor Yellow
