@@ -97,6 +97,22 @@ fn read_only(args: &Value) -> bool {
         .all(|k| args.get(k).is_none())
 }
 
+// Rendering can be healthy in a background tab or a minimized window.
+fn report_visibility(state: &mut Value) {
+    let window = &state["window"];
+    let (Some(minimized), Some(shown), Some(active)) = (
+        window["minimized"].as_bool(),
+        window["visible"].as_bool(),
+        window["active"].as_bool(),
+    ) else {
+        return;
+    };
+    if let Some(health) = state["health"].as_object_mut() {
+        health.insert("minimized".into(), json!(minimized));
+        health.insert("visible".into(), json!(active && shown && !minimized));
+    }
+}
+
 fn valid_mark(mark: &Value) -> bool {
     mark.as_object()
         .is_some_and(|obj| obj.keys().all(|k| matches!(k.as_str(), "label" | "points")))
@@ -124,7 +140,9 @@ impl Job<'_> {
             return self.send(Op::CanvasLibrary(None));
         }
         if self.tab.is_some() && read_only(args) {
-            return self.update_canvas(args, None, &Value::Null);
+            let mut state = self.update_canvas(args, None, &Value::Null)?;
+            report_visibility(&mut state);
+            return Ok(state);
         }
         let mut saved = if let Some(key) = args["restore"].as_str() {
             self.send(Op::CanvasLibrary(Some(key.to_owned())))?
@@ -156,6 +174,7 @@ impl Job<'_> {
         let end = self.send(Op::End)?;
         if let (Ok(state), Some(window)) = (&mut reply, end.get("window")) {
             state["window"] = window.clone();
+            report_visibility(state);
         }
         reply.map_err(|e| format!("Canvas tab {}: {e}", start["tab"]))
     }
@@ -194,6 +213,27 @@ mod tests {
     use crate::mcp::agent::{call, catalog, Command};
     use crate::mcp::{Call, Dispatcher};
     use std::sync::Arc;
+
+    #[test]
+    fn ready_canvases_can_be_hidden_without_a_connection_failure() {
+        for (minimized, shown, active, visible) in [
+            (true, true, true, false),
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, true),
+        ] {
+            let mut state = json!({"health":{"ready":true},
+                "window":{"minimized":minimized,"visible":shown,"active":active}});
+            report_visibility(&mut state);
+            assert_eq!(
+                state["health"],
+                json!({"ready":true,"minimized":minimized,"visible":visible})
+            );
+        }
+        let mut unknown = json!({"health":{"ready":false},"window":{}});
+        report_visibility(&mut unknown);
+        assert_eq!(unknown["health"], json!({"ready":false}));
+    }
 
     #[test]
     fn rejects_invalid_requests_before_opening_or_touching_any_tab() {

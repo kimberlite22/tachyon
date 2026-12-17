@@ -347,7 +347,12 @@ impl App {
                     })
                     .map(|s| s.name)
             });
-        json!({"display":display,"id":self.win,"x":pos.x,"y":pos.y,
+        let minimized = w.is_minimized();
+        // Windows reports parking coordinates while minimized. They are not a
+        // display position and must never be used to place the restored editor.
+        json!({"display":display,"id":self.win,
+            "x":(!minimized).then_some(pos.x),"y":(!minimized).then_some(pos.y),
+            "minimized":minimized,"visible":w.is_visible() && !minimized,
             "width":size.0,"height":size.1,"maximized":w.is_maximized(),"separate":self.tabs.len()==1})
     }
 
@@ -401,6 +406,7 @@ impl App {
             saved["y"].as_i64().unwrap_or_default() as i32,
         );
         let at = if restore
+            && saved["minimized"] != true
             && saved["maximized"] != true
             && (s.x..s.x + s.w as i32 - 80).contains(&pos.0)
             && (s.y..s.y + s.h as i32 - 50).contains(&pos.1)
