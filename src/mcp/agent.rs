@@ -85,6 +85,9 @@ pub enum Op {
     OwnedEval(Value),
     /// Page.navigate to this URL, checked at dispatch like [`Op::OwnedEval`].
     OwnedNavigate(String),
+    /// An explicit Page.navigate target outside the main frame. CEF only
+    /// delivers the main frame's load events to the site budget.
+    ChildNavigate(Value),
     CanvasLibrary(Option<String>),
     CanvasRead(String),
     /// The composited viewport of this session's own Canvas, checked when taken.
@@ -475,6 +478,28 @@ impl Job<'_> {
     }
 
     fn cdp(&self, method: &str, params: Value) -> ResultValue {
+        if method == "Page.navigate" {
+            if let Some(target) = params.get("frameId") {
+                let id = target
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Invalid frameId")?;
+                let tree = self.send(Op::Cdp("Page.getFrameTree".into(), json!({})))?;
+                let root = &tree["frameTree"];
+                if id != root["frame"]["id"].as_str().ok_or("Missing main frame")? {
+                    fn contains_frame(node: &Value, id: &str) -> bool {
+                        node["frame"]["id"] == id
+                            || node["childFrames"].as_array().is_some_and(|children| {
+                                children.iter().any(|child| contains_frame(child, id))
+                            })
+                    }
+                    if !contains_frame(root, id) {
+                        return Err("Unknown frameId".into());
+                    }
+                    return self.send(Op::ChildNavigate(params));
+                }
+            }
+        }
         self.send(Op::Cdp(method.into(), params))
     }
 

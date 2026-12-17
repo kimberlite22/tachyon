@@ -15,7 +15,8 @@ pub(super) struct McpAnswer {
 
 impl McpAnswer {
     pub fn send(&self, result: Result<Value, String>) -> Result<(), ()> {
-        // A rejected CDP navigation never delivers a load completion.
+        // A rejected dispatch never delivers a load completion. The start
+        // token keeps a late error from releasing a newer load on this tab.
         if let Some((id, started)) = self.navigation {
             if result.as_ref().ok().is_none_or(|v| {
                 v["errorText"].is_string()
@@ -40,7 +41,7 @@ pub(super) struct Wait {
     host: String,
     budget: Duration,
     delay: Duration,
-    loading: Option<Receiver<()>>,
+    loading: Option<(Instant, Receiver<()>)>,
 }
 
 impl Wait {
@@ -51,11 +52,14 @@ impl Wait {
         let start = Instant::now();
         let expired = if remaining.is_zero() || self.delay > remaining {
             true
-        } else if let Some(rx) = self.loading {
+        } else if let Some((deadline, rx)) = self.loading {
+            // Timing out at the load deadline retries admission. Only a
+            // shorter caller budget should report the host as still busy.
+            let lifetime = deadline.saturating_duration_since(start);
             matches!(
-                rx.recv_timeout(remaining),
+                rx.recv_timeout(remaining.min(lifetime)),
                 Err(mpsc::RecvTimeoutError::Timeout)
-            )
+            ) && remaining < lifetime
         } else {
             std::thread::sleep(self.delay);
             false
@@ -74,6 +78,7 @@ impl Wait {
 
 // Even a renderer that never responds cannot keep a host indefinitely.
 const MAX_LOAD: Duration = Duration::from_secs(30);
+const MAX_SITES: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Rates {
@@ -191,10 +196,7 @@ struct Slot {
 impl Slot {
     fn busy(&self, now: Instant) -> Option<(Duration, Option<Rc<Flight>>)> {
         let delay = self.next.unwrap_or(now).saturating_duration_since(now);
-        let flight = self
-            .flight
-            .upgrade()
-            .filter(|f| now.saturating_duration_since(f.started) < MAX_LOAD);
+        let flight = self.flight.upgrade().filter(|f| now < f.started + MAX_LOAD);
         (!delay.is_zero() || flight.is_some()).then_some((delay, flight))
     }
 
@@ -242,12 +244,29 @@ impl Sites {
         self.0.get(&site.host)?.blocked(now)
     }
 
-    fn block(&mut self, site: &Site, reason: &str, secs: u64) {
+    // Never evict a live interval, navigation or pause to admit a new host.
+    // A stalled tab may still hold its expired flight until its next event.
+    fn full_for(&mut self, host: &str, now: Instant) -> bool {
+        if self.0.len() < 64 || self.0.contains_key(host) {
+            return false;
+        }
+        self.0.retain(|_, slot| {
+            slot.busy(now).is_some() || slot.block.as_ref().is_some_and(|(until, _)| *until > now)
+        });
+        self.0.len() >= MAX_SITES
+    }
+
+    fn block(&mut self, site: &Site, reason: &str, secs: u64) -> bool {
+        let now = Instant::now();
+        if self.full_for(&site.host, now) {
+            return false;
+        }
         let status = json!({"status":"blocked","host":site.host,"url":site.origin,"reason":reason,
             "until_unix_seconds":storage::now_secs()+secs,
             "message":"Stop using this site until the pause expires or it has been reviewed. Use clear_site_block with a reason after review."});
         self.0.entry(site.host.clone()).or_default().block =
-            Some((Instant::now() + Duration::from_secs(secs), status));
+            Some((now + Duration::from_secs(secs), status));
+        true
     }
 
     pub fn clear(&mut self, host: &str) -> Result<Value, String> {
@@ -262,12 +281,8 @@ impl Sites {
         if let Some(status) = self.blocked(&site, now) {
             return Decision::Stop(status);
         }
-        if self.0.len() >= 64 {
-            self.0.retain(|_, s| {
-                s.flight.strong_count() > 0
-                    || s.next.is_some_and(|t| t > now)
-                    || s.block.as_ref().is_some_and(|(t, _)| *t > now)
-            });
+        if self.full_for(&site.host, now) {
+            return Decision::Stop(paced_redirect(&site.host, Duration::from_secs(1)));
         }
         let slot = self.0.entry(site.host.clone()).or_default();
         if let Some((delay, flight)) = slot.busy(now) {
@@ -280,8 +295,9 @@ impl Sites {
                     let (tx, rx) = mpsc::channel();
                     let mut listeners = f.listeners.borrow_mut();
                     listeners.retain(|(until, _)| *until > now);
-                    listeners.push((now + Duration::from_millis(rates.wait), tx));
-                    rx
+                    let deadline = f.started + MAX_LOAD;
+                    listeners.push((deadline.min(now + Duration::from_millis(rates.wait)), tx));
+                    (deadline, rx)
                 }),
             });
         }
@@ -371,7 +387,11 @@ impl Navigation {
         };
         // A cancelled redirect never commits. Consult the current destination
         // budget without reserving it or enrolling another waiter.
-        let status = self.sites.borrow().0.get(host).and_then(|slot| {
+        let mut sites = self.sites.borrow_mut();
+        if sites.full_for(host, now) {
+            return Some(paced_redirect(host, Duration::from_secs(1)));
+        }
+        let status = sites.0.get(host).and_then(|slot| {
             slot.blocked(now)
                 .or_else(|| slot.busy(now).map(|(delay, _)| paced_redirect(host, delay)))
         });
@@ -492,15 +512,7 @@ impl App {
                 let _ = answer.sender.send(Reply::Stop(status));
             }
             Decision::Load(id, flight) => {
-                if matches!(
-                    call,
-                    Call::Agent(mcp::agent::Command {
-                        op: Op::Cdp(..) | Op::OwnedNavigate(_),
-                        ..
-                    })
-                ) {
-                    answer.navigation = Some((id, flight.started));
-                } else if legacy_navigation(&call) {
+                if legacy_navigation(&call) {
                     flight.legacy.set(Some(answer.sender.clone()));
                 }
                 // A caller can time out while Chromium keeps loading. Only the
@@ -512,8 +524,12 @@ impl App {
                     .find(|t| t.id == id)
                     .and_then(|t| t.work.navigation.clone());
                 if let Some(nav) = existing {
+                    answer.navigation = Some((id, flight.started));
                     nav.reserve(flight);
                 } else {
+                    // Dropped below unless ensure_view starts a real load.
+                    // A legacy read can report "try again" while its restore
+                    // is underway. Creation failures drop the view's owner.
                     self.pending_load = Some((id, flight));
                 }
                 self.run_mcp_call(call, answer);
@@ -526,6 +542,7 @@ impl App {
         enum Request {
             Read,
             Load(String),
+            Reload,
             History(bool),
             Check,
             Scroll,
@@ -534,9 +551,9 @@ impl App {
         let now = Instant::now();
         let expand = |input: &str| {
             url_input::to_url_with_bangs(input, &self.cfg.search_url, &self.cfg.bangs)
-                .unwrap_or_default()
         };
-        let open = |sites: &mut Sites, url: &str| match Site::parse(&expand(url)) {
+        let open = |sites: &mut Sites, url: &str| match expand(url).as_deref().and_then(Site::parse)
+        {
             Some(site) => sites.admit(site, Some(self.next_id), (&self.cfg).into(), now),
             None => Decision::Allow,
         };
@@ -551,10 +568,17 @@ impl App {
                     new.url.as_deref().unwrap_or_default(),
                 )
             }
-            Call::Navigate { tab, url } => (tab, Request::Load(expand(url))),
+            Call::Navigate { tab, url } => {
+                // Let dispatch report invalid input without reserving the
+                // current document or replacing its in-flight navigation.
+                let Some(url) = expand(url) else {
+                    return Decision::Allow;
+                };
+                (tab, Request::Load(url))
+            }
             Call::Back { tab } => (tab, Request::History(false)),
             Call::Forward { tab } => (tab, Request::History(true)),
-            Call::Reload { tab } => (tab, Request::Load(String::new())),
+            Call::Reload { tab } => (tab, Request::Reload),
             Call::PageText { tab }
             | Call::PageHtml { tab }
             | Call::Screenshot { tab }
@@ -580,11 +604,16 @@ impl App {
                                 if *reason == "http_403" {
                                     return Decision::Stop(site.forbidden(t.id));
                                 }
-                                self.sites.borrow_mut().block(
+                                if !self.sites.borrow_mut().block(
                                     &site,
                                     reason,
                                     self.cfg.agent_cooldown_secs,
-                                );
+                                ) {
+                                    return Decision::Stop(paced_redirect(
+                                        &site.host,
+                                        Duration::from_secs(1),
+                                    ));
+                                }
                             }
                         }
                         Request::Check
@@ -606,7 +635,7 @@ impl App {
                         "Page.navigate" => {
                             Request::Load(params["url"].as_str().unwrap_or_default().into())
                         }
-                        "Page.reload" => Request::Load(String::new()),
+                        "Page.reload" => Request::Reload,
                         "Input.synthesizeScrollGesture" => Request::Scroll,
                         "Input.dispatchMouseEvent" if params["type"] == "mouseWheel" => {
                             Request::Scroll
@@ -628,7 +657,10 @@ impl App {
         if generation.is_some_and(|g| g != t.work.generation) {
             return Decision::Allow;
         }
-        let navigating = matches!(request, Request::Load(_) | Request::History(_));
+        let navigating = matches!(
+            request,
+            Request::Load(_) | Request::Reload | Request::History(_)
+        );
         if !t.agent || (!t.agent_page() && !navigating) {
             return Decision::Allow;
         }
@@ -641,7 +673,7 @@ impl App {
         *tab = Some(t.id);
         let restore = t.view.is_none() && !t.creating && !t.loading;
         let destination = match request {
-            Request::Load(ref url) if !url.is_empty() => Some(url.clone()),
+            Request::Load(ref url) => Some(url.clone()),
             Request::History(forward) if !restore => {
                 let Some(url) = t.view.as_ref().and_then(|v| v.history_destination(forward)) else {
                     return Decision::Allow;
@@ -666,7 +698,7 @@ impl App {
         {
             return Decision::Allow;
         }
-        let load = restore || matches!(request, Request::Load(_) | Request::History(_));
+        let load = restore || navigating;
         let mut decision =
             self.sites
                 .borrow_mut()
@@ -846,13 +878,76 @@ mod tests {
         ));
         drop(flight);
         assert!(matches!(
-            wait.loading.unwrap().try_recv(),
+            wait.loading.unwrap().1.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
         assert!(matches!(
             sites.admit(site(url), None, (&cfg).into(), later),
             Decision::Allow
         ));
+    }
+
+    #[test]
+    fn late_waiter_retries_at_the_reservation_deadline() {
+        let mut sites = Sites::default();
+        let rates = Rates::from(&Config::default());
+        let url = "https://late.example/";
+        let deadline = Instant::now();
+        let Decision::Load(_, _flight) =
+            sites.admit(site(url), Some(1), rates, deadline - MAX_LOAD)
+        else {
+            panic!()
+        };
+        let Decision::Wait(wait) = sites.admit(
+            site(url),
+            Some(2),
+            rates,
+            deadline - Duration::from_millis(1),
+        ) else {
+            panic!()
+        };
+        assert_eq!(wait.loading.as_ref().unwrap().0, deadline);
+        wait.run().unwrap();
+        assert!(mcp::pacing::take().stop.is_none());
+        assert!(matches!(
+            sites.admit(site(url), Some(2), rates, deadline),
+            Decision::Load(..)
+        ));
+    }
+
+    #[test]
+    fn host_limit_preserves_protections_and_prunes_stalled_tabs_on_expiry() {
+        let mut sites = Sites::default();
+        let rates = Rates::from(&Config::default());
+        let now = Instant::now();
+        let paused = site("https://paused.example/");
+        assert!(sites.block(&paused, "verification", 900));
+        let mut tabs = Vec::new();
+        for i in 1..MAX_SITES {
+            let url = format!("https://{i}.example/");
+            let Decision::Load(_, flight) = sites.admit(site(&url), Some(i as TabId), rates, now)
+            else {
+                panic!()
+            };
+            tabs.push(flight);
+        }
+        let new = "https://new.example/";
+        assert!(!sites.block(&site(new), "verification", 900));
+        assert!(
+            matches!(sites.admit(site(new), Some(7), rates, now), Decision::Stop(v) if v["status"] == "paced")
+        );
+        assert_eq!(sites.0.len(), MAX_SITES);
+        assert!(matches!(
+            sites.admit(site("https://1.example/"), None, rates, now),
+            Decision::Wait(_)
+        ));
+        assert!(matches!(
+            sites.admit(site(new), None, rates, now + MAX_LOAD),
+            Decision::Allow
+        ));
+        assert_eq!(sites.0.len(), 2);
+        assert!(sites.blocked(&paused, now + MAX_LOAD).is_some());
+        drop(tabs);
     }
 
     #[test]

@@ -235,6 +235,17 @@ impl Activity {
 }
 
 impl Tab {
+    pub(super) fn canvas_source_changed(&mut self, url: &str) {
+        if self.work.canvas && url != mcp::agent::canvas::URL {
+            // A link or script can leave a Canvas after review input without
+            // going through user_navigation. An agent load has its own token.
+            if !self.agent_page() {
+                self.work.interrupt();
+            }
+            self.work.canvas = false;
+        }
+    }
+
     fn user_input(&mut self, navigating: bool) -> bool {
         self.work.last_user = Some(Instant::now());
         if !self.agent {
@@ -544,6 +555,7 @@ impl App {
         let op = match op {
             Op::OwnedEval(params) => t.work.owned_eval(&who, params)?,
             Op::OwnedNavigate(url) => t.work.owned(&who, "Page.navigate", json!({"url":url}))?,
+            Op::ChildNavigate(params) => Op::Cdp("Page.navigate".into(), params),
             op => op,
         };
         match op {
@@ -722,8 +734,14 @@ mod tests {
                 assert!(tab.work.busy());
                 assert_eq!(tab.work.generation, generation);
             }
-            tab.user_input(true);
-            tab.work.canvas = false;
+            if canvas {
+                tab.canvas_source_changed(mcp::agent::canvas::URL);
+                assert!(tab.work.busy() && tab.work.canvas);
+                tab.canvas_source_changed("https://personal.example/");
+                assert!(!tab.work.canvas);
+            } else {
+                tab.user_input(true);
+            }
             assert!(tab.work.important && !tab.agent_page() && !tab.work.busy());
             assert_ne!(tab.work.generation, generation);
             assert!(nav.completed().is_none());

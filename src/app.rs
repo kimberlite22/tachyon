@@ -933,6 +933,20 @@ impl Tab {
         }
     }
 
+    fn navigate_view(&mut self) {
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|view| !view.navigate(&self.url))
+        {
+            self.loading = false;
+            self.work.load_error = Some("Cannot navigate: CEF has no main frame".into());
+            if let Some(nav) = &self.work.navigation {
+                nav.failed(&self.url);
+            }
+        }
+    }
+
     /// Lets go of the WebView and of everything that only lived in its page.
     fn drop_view(&mut self) {
         self.work.navigation = None;
@@ -3177,9 +3191,10 @@ impl App {
             return;
         }
         tab.loading = true;
-        match &tab.view {
-            Some(view) => view.navigate(&tab.url),
-            None => self.ensure_view(idx),
+        if tab.view.is_some() {
+            tab.navigate_view();
+        } else {
+            self.ensure_view(idx);
         }
     }
 
@@ -3307,10 +3322,10 @@ impl App {
                 let tab = &mut self.tabs[idx];
                 // Navigate muted tabs for the first time here. Other tabs only
                 // need this when the URL changed while creating the view.
-                if tab.url != requested {
-                    view.navigate(&tab.url);
-                }
                 tab.view = Some(view);
+                if tab.url != requested {
+                    tab.navigate_view();
+                }
                 tab.suspended = false;
                 self.apply_zoom(idx);
                 self.layout_views();
@@ -3697,9 +3712,7 @@ impl App {
                 }
                 let tab = &mut self.tabs[idx];
                 if tab.url != url {
-                    if url != mcp::agent::canvas::URL {
-                        tab.work.canvas = false;
-                    }
+                    tab.canvas_source_changed(&url);
                     tab.url = url;
                     debug!("tab {id}: now on {}", tab.site());
                     tab.favicon = Image::default();

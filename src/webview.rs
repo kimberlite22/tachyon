@@ -1682,12 +1682,14 @@ impl WebView {
         }
     }
 
-    pub fn navigate(&self, url: &str) {
+    pub fn navigate(&self, url: &str) -> bool {
         if let Some(frame) = self.browser.main_frame() {
             frame.load_url(Some(&CefString::from(url)));
             arm_pump(Instant::now());
+            true
         } else {
             log!("Cannot navigate: CEF has no main frame");
+            false
         }
     }
 

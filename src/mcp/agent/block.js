@@ -11,9 +11,11 @@
   const dialog = [...document.querySelectorAll('dialog[open],[role=dialog][aria-modal=true]')].find(visible);
   const text = (dialog || document.body)?.innerText?.slice(0, 2048).trim() || '';
   if (/unusual traffic from your computer network/i.test(text)) return 'unusual_traffic';
-  // A title (or an article heading) mentioning CAPTCHA is not a wall.
-  // Ignore invisible background widgets such as reCAPTCHA analytics.
-  const challenge = [...document.querySelectorAll('iframe[src]')].some(frame => {
+  // Neither an embedded widget on an ordinary form nor a slider instruction
+  // on its own means the site has stopped serving pages.
+  const prompt = /^(?:please )?(?:verify (?:that )?you(?:['\u2019]re| are) (?:a )?human|confirm you['\u2019]re not a bot|complete the (?:captcha|puzzle)|drag the slider to (?:verify|prove|complete the puzzle))\b/i;
+  const botLogin = /^sign in to confirm you['\u2019]re not a bot\b/i;
+  const widget = () => [...document.querySelectorAll('iframe[src]')].some(frame => {
     if (!visible(frame)) return false;
     try {
       const url = new URL(frame.src);
@@ -22,10 +24,14 @@
         /^(newassets\.hcaptcha\.com|geo\.captcha-delivery\.com)$/.test(url.hostname);
     } catch { return false; }
   });
-  if (challenge || document.querySelector('script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]') ||
-      /\bsign in to confirm you['\u2019]re not a bot\b/i.test(text) ||
-      /^(verify (that )?you('re| are) (a )?human|please verify (that )?you are (a )?human|confirm you.re not a bot|complete the (captcha|puzzle)|drag the slider to)/i.test(text) ||
-      visible(document.querySelector('#captcha-form,#captcha_container,#challenge-running,#verify-bar-box')))
+  const ordinaryForm = () => [...(dialog || document).querySelectorAll('form input:not([type=hidden]):not([type=submit]),form textarea')].some(visible);
+  const wall = () => dialog || status === 403 ||
+    /^(captcha|security verification|just a moment|verify you are human)\b/i.test(title) ||
+    visible(document.querySelector('#captcha-form,#captcha_container,#challenge-running,#verify-bar-box')) ||
+    document.querySelector('script[src*="/cdn-cgi/challenge-platform/"][src*="/orchestrate/"]') ||
+    (widget() && !ordinaryForm());
+  if ((botLogin.test(text) && (dialog || text.length < 512) && !ordinaryForm()) ||
+      (prompt.test(text) && wall()))
     return 'verification';
   // Login and permission failures apply to this document only. Check for
   // challenge providers and bot walls first, even on a 403 response.

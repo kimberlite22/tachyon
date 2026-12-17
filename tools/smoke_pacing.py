@@ -57,14 +57,20 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 "/slow-captcha": b"<title>Captcha</title><h1>Complete the puzzle</h1>private-token",
                 "/slow-timeout": b"<h1>Sign in to confirm you're not a bot</h1>",
                 "/denied": b"<title>Access denied</title><h1 id=login>Sign in to view this private page</h1>",
-                "/denied-challenge": b'<script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
+                "/denied-challenge": b'<h1>Verify you are human</h1><script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
                 "/consent": b"<title>Consent</title><dialog open>Accept all cookies</dialog>",
                 "/captcha-article": b"<title>CAPTCHA Explained</title><h1>CAPTCHA Explained</h1>",
+                "/compare": b"<h1>Drag the slider to compare the images</h1><input type=range>",
+                # srcdoc keeps the visible provider iframe entirely local.
+                "/form": b"""<form><label>Email<input type=email></label>
+                    <iframe src="https://www.google.com/recaptcha/api2/anchor" srcdoc="I'm not a robot"></iframe>
+                    <button>Subscribe</button></form>""",
+                "/frames": b'<iframe srcdoc="Ready"></iframe><img src="/slow-resource">',
                 "/security": b"<title>Security Check Settings</title><p>Security Check Settings</p>",
                 "/bot": b"<h1>Sign in to confirm you're not a bot</h1>",
-                "/challenge": b"<form id=captcha-form><p>Challenge</p></form>",
+                "/challenge": b"<form id=captcha-form><p>Complete the CAPTCHA</p></form>",
                 "/subframe": b'<title>Article</title><iframe src="/denied"></iframe>',
-                "/provider": b'<script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
+                "/provider": b'<h1>Verify you are human</h1><script type="application/json" src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
                 "/takeover": b"""<img src="/slow-image"><script>
                     const timer = setInterval(() => {
                       if (!window.__tachyonInteraction) return;
@@ -102,6 +108,13 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
         def popup(opener, path):
             call("evaluate", session="a", tab=opener, script=f"window.open('{origin}/{path}'); true")
 
+        def cancelled(future):
+            try:
+                future.result(timeout=5)
+                raise AssertionError("A waiting navigation followed the user into a personal page")
+            except RuntimeError as err:
+                assert "Tab changed while waiting" in str(err), err
+
         def personal_has(text):
             # With the two-view limit, opening and closing a popup can discard
             # the original view. The first legacy read starts its restoration.
@@ -127,7 +140,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert rejected["status"] == "paced" and "/forbidden" not in hits, (rejected, hits)
             release.set()
             request("a", "read", tab=tab)
-            read = request("b", "snapshot", tab=tab)
+            read = request("a", "snapshot", tab=tab)
             assert read["waited_ms"] > 0, read
             request("a", "reload", tab_id=tab)
             wait_for("paced reload", lambda: hits.count("/slow") == 2)
@@ -143,8 +156,8 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
                 assert blocked["status"] == "blocked" and blocked["reason"] == "verification", blocked
                 assert blocked["url"] == origin and blocked["until_unix_seconds"] > time.time(), blocked
             assert "/forbidden" not in hits
-            assert request("b", "reload", tab_id=tab)["status"] == "blocked"
-            assert request("b", "wait", tab=tab, verbose=True)["status"] == "blocked"
+            assert request("a", "reload", tab_id=tab)["status"] == "blocked"
+            assert request("a", "wait", tab=tab, verbose=True)["status"] == "blocked"
             rejected = request("b", "open", url=other + "/redirect/forbidden")
             assert rejected["status"] == "blocked", rejected
             opener = request("a", "open", url=other + "/opener")["tab"]
@@ -175,10 +188,15 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert request("a", "read", tab=login["tab"])["status"] == "forbidden"
             public = request("b", "open", url=origin + "/public")
             assert "tab" in public and "/public" in hits, (public, hits)
-            assert request("a", "navigate", tab_id=public["tab"], url=origin + "/denied")["status"] == "forbidden"
+            try:
+                call("navigate", session="b", tab_id=public["tab"], url="   ")
+                raise AssertionError("An empty navigation was accepted")
+            except RuntimeError as err:
+                assert "URL is empty" in str(err), err
+            assert request("b", "navigate", tab_id=public["tab"], url=origin + "/denied")["status"] == "forbidden"
             retry = request("a", "go", tab=login["tab"], url=origin + "/public")
             assert "tool_errors" not in retry and "status" not in retry and hits.count("/public") == 2, retry
-            for path in ["captcha-article", "security", "subframe"]:
+            for path in ["captcha-article", "security", "subframe", "compare", "form"]:
                 article = request("a", "open", url=f"{origin}/{path}")
                 assert "tab" in article and "status" not in article and "tool_errors" not in article, article
             late = request("a", "open", url=origin + "/late?key=private-token#private-fragment")["tab"]
@@ -186,7 +204,7 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             call("evaluate", session="a", tab=late, script="document.body.innerText = \"Sign in to confirm you're not a bot\"")
             assert request("a", "read", tab=late, structured=True)["status"] == "blocked"
             request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed late challenge")
-            legacy = request("b", "navigate", tab_id=late, url=origin + "/limit?key=private-token")
+            legacy = request("a", "navigate", tab_id=late, url=origin + "/limit?key=private-token")
             assert legacy["reason"] == "http_429", legacy
             assert "/forbidden" not in hits
             request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic limit")
@@ -214,20 +232,36 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert "/after-timeout" not in hits, hits
             request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed timed-out challenge")
             assert "tab" in request("b", "open", url=origin + "/after-timeout")
-            call("close_tab", tab_id=timeout["tab"])
+            call("close_tab", session="a", tab_id=timeout["tab"])
+
+            # A child frame neither inherits nor replaces the top-level load.
+            entered.clear()
+            release.clear()
+            frames = request("a", "open", url=origin + "/frames", wait=False)["tab"]
+            assert entered.wait(5), hits
+
+            def child_frame():
+                tree = call("devtools", session="a", tab=frames, method="Page.getFrameTree", all_blocks=True)
+                return json.loads(tree[1]["text"])["frameTree"].get("childFrames")
+
+            child_id = wait_for("child frame", child_frame, 5)[0]["frame"]["id"]
+            call("devtools", session="a", tab=frames, method="Page.navigate",
+                 params={"frameId": child_id, "url": other + "/child"})
+            wait_for("child navigation", lambda: "/child" in hits, 5)
+            assert request("b", "open", url=origin + "/forbidden")["status"] == "paced"
+            assert "/forbidden" not in hits
+            assert "tab" in request("b", "open", url=other + "/after-child")
+            release.set()
+            call("close_tab", session="a", tab_id=frames)
 
             entered.clear()
             release.clear()
             manual = request("a", "open", url=origin + "/takeover", wait=False, activate=True)["tab"]
             assert entered.wait(5), hits
-            waiting = pool.submit(call, "navigate", tab_id=manual, url=origin + "/forbidden")
+            waiting = pool.submit(call, "navigate", session="a", tab_id=manual, url=origin + "/forbidden")
             time.sleep(.25)
             take_over.set()
-            try:
-                waiting.result(timeout=5)
-                raise AssertionError("A waiting navigation followed the user into a personal page")
-            except RuntimeError as err:
-                assert "Tab changed while waiting" in str(err), err
+            cancelled(waiting)
             wait_for("replacement after human input", lambda: "/manual" in hits, 5)
             wait_for("personal document", lambda: any(t["tab_id"] == manual and t["title"] == "Personal document"
                      and t["important"] for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
@@ -235,20 +269,31 @@ def check_pacing(endpoint, call, wait_for, personal, restore, log):
             assert "tab" in request("b", "open", url=origin + "/after-takeover")
             assert "tab" in request("b", "open", url=other + "/personal-host")
             assert "/forbidden" not in hits
-            call("close_tab", tab_id=manual)
+            call("close_tab", session="a", tab_id=manual)
 
             # Canvas review input keeps the editor alive but any subsequent
             # personal page must bypass pacing, even if it looks like a bot wall.
+            entered.clear()
+            release.clear()
+            blocker = request("b", "open", url=other + "/slow-canvas", wait=False)["tab"]
+            assert entered.wait(5), hits
             board = request("a", "canvas", title="Review", html="<p>Local canvas</p>", activate=True)["tab"]
-            call("execute_js", tab_id=board, script="window.__tachyonInteraction('1'); true")
+            call("execute_js", session="a", tab_id=board, script="window.__tachyonInteraction('1'); true")
             wait_for("Canvas interaction", lambda: any(t["tab_id"] == board and t["important"]
                      for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
-            call("execute_js", tab_id=board, script=f"setTimeout(() => location.href = '{origin}/manual', 50); true")
+            waiting = pool.submit(call, "navigate", session="a", tab_id=board, url=other + "/forbidden")
+            time.sleep(.25)
+            assert not waiting.done(), "Navigation should be waiting behind the held page"
+            call("execute_js", session="a", tab_id=board, script=f"setTimeout(() => location.href = '{origin}/manual', 50); true")
             wait_for("personal page replacing Canvas", lambda: any(t["tab_id"] == board and
                      t["title"] == "Personal document" for t in json.loads(call("list_tabs")["text"])["tabs"]), 5)
+            release.set()
+            cancelled(waiting)
+            assert "/forbidden" not in hits
+            call("close_tab", session="b", tab_id=blocker)
             after_canvas = request("b", "open", url=origin + "/after-canvas")
             assert "status" not in after_canvas and "/after-canvas" in hits, (after_canvas, hits)
-            call("close_tab", tab_id=board)
+            call("close_tab", session="a", tab_id=board)
             call("activate_tab", tab_id=personal)
 
             search = request("a", "open", url="http://www.google.zz/search?q=private-token")
