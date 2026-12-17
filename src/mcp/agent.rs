@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod canvas;
 mod capture;
 mod catalog;
+mod chart;
 mod diagnostics;
 mod media;
 #[cfg(test)]
@@ -70,6 +71,8 @@ pub enum Op {
     Audio(bool),
     Mute(bool),
     Events(Option<bool>, bool),
+    /// Recheck live tab ownership on the UI thread before evaluating the hover batch.
+    ChartHover(Value),
     CanvasLibrary(Option<String>),
     CanvasRead(String),
     Cdp(String, Value),
@@ -213,10 +216,14 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     })?;
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
-    let wait_for_content =
-        matches!(name, "wait" | "page_status" | "read") && args.get("ready").is_some();
-    let output = if name == "video_frames" && (start["mine"] != true || start["important"] == true)
-    {
+    let wait_for_content = matches!(
+        name,
+        "wait" | "page_status" | "read" | "chart" | "chart_hover"
+    ) && args.get("ready").is_some();
+    let protected = start["mine"] != true || start["important"] == true;
+    let output = if name == "chart_hover" && protected {
+        Err("Only hover charts on an untouched tab opened by this session".into())
+    } else if name == "video_frames" && protected {
         Err("Only sample video on an untouched tab opened by this session".into())
     } else if !matches!(name, "open" | "check" | "mute")
         && !wait_for_content
@@ -564,6 +571,9 @@ impl Job<'_> {
     }
 
     fn run(&self, name: &str, args: &Value, out: &mut Vec<Value>) -> Result<Option<Value>, String> {
+        if matches!(name, "chart" | "chart_hover") {
+            return self.chart(name, args).map(Some);
+        }
         if name == "video_frames" {
             let mut sample = self.page(name, args)?;
             let image = sample

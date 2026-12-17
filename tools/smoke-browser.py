@@ -14,6 +14,125 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
 
 
+def check_charts(root, request):
+    page = root / "charts.html"
+    page.write_text("""<!doctype html><title>Chart fixtures</title>
+        <style>body{height:2000px}h2{margin:0}svg,canvas{display:block}
+        [role=tooltip]{position:fixed;top:10px;left:8px;pointer-events:none}</style>
+        <input id="keep"><section id="panel"><h2>Retention</h2>
+        <span class="filter">Shorts</span> <span id="dates">Last week</span>
+        <svg width="300" height="140" viewBox="0 0 300 140">
+          <g transform="translate(48 12)">
+            <g class="x axis" text-anchor="middle">
+              <g class="tick" transform="translate(0 100)"><text y="19">0:00</text></g>
+              <g class="tick" transform="translate(100 100)"><text y="19">0:10</text></g>
+              <g class="tick" transform="translate(200 100)"><text y="19">0:20</text></g>
+            </g>
+            <g data-axis="y" text-anchor="end">
+              <g class="tick" transform="translate(0 0)"><text x="-5" y="5">100%</text></g>
+              <g class="tick" transform="translate(0 50)"><text x="-5" y="5">50%</text></g>
+              <g class="tick" transform="translate(0 100)"><text x="-5">0%</text></g>
+            </g>
+            <g data-series="Views">
+              <path d="M0 10 l100 30 100 35" fill="none" stroke="blue"/>
+              <circle cx="100" cy="40" r="3" data-x="0:10" data-value="59.95%"/>
+              <circle cx="200" cy="75" r="3" aria-label="0:20, 25.1%"/>
+            </g>
+            <polyline points="0,90 100,20 200,50" fill="none" stroke="red"/>
+            <rect id="plot" width="200" height="100" fill="transparent"/>
+          </g>
+        </svg></section>
+        <canvas width="200" height="70"></canvas><div role="tooltip" hidden></div>
+        <script>
+        const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+        ctx.moveTo(0,5); ctx.lineTo(200,63); ctx.stroke();
+        const tip = document.querySelector('[role=tooltip]');
+        let moves = 0, leaves = 0, clicks = 0, mode = '', override = null;
+        document.addEventListener('click', () => clicks++);
+        for (const chart of [document.querySelector('#plot'),canvas]) {
+          chart.addEventListener('mousemove', e => {
+            moves++;
+            const i = Math.round((e.clientX - chart.getBoundingClientRect().left) / 100);
+            const show = () => {
+              tip.innerHTML = override ?? (chart === canvas ? '<b>Day ' + (i+1) + '</b> ' + (8-i) + ' views' :
+                ['0:00 90%', '0:10 59.95%', '0:20 25.1%'][i]);
+              tip.hidden = false;
+            };
+            // Frame four lands during the next sample if it follows a timeout.
+            if (mode === 'reuse' && i) tip.hidden = false;
+            else if (mode === 'delayed') {
+              if (!i) requestAnimationFrame(() => requestAnimationFrame(() =>
+                requestAnimationFrame(() => requestAnimationFrame(show))));
+            } else requestAnimationFrame(show);
+          });
+          chart.addEventListener('mouseleave', () => { leaves++; tip.hidden = true; });
+        }
+        document.querySelector('#keep').focus();
+        window.probe = () => [document.activeElement.id, scrollY, moves, leaves, clicks, tip.hidden,
+                              document.querySelector(':hover')?.localName ?? 'none'];
+        </script>""", encoding="utf-8")
+    tab = json.loads(request("charts", "open", url=page.as_uri())[0]["text"])["tab"]
+
+    def read(name, **args):
+        return json.loads(request("charts", name, tab=tab, **args)[1]["text"])
+
+    before = read("evaluate", script="probe()")
+    result = read("chart", selector="#panel", ready={"text": "Shorts"},
+                  report={"filters": ".filter", "date_range": "#dates"})
+    assert result["status"] == "ok" and result["heading"] == "Retention", result
+    assert result["report"]["filters"] == ["Shorts"] and result["report"]["date_range"] == ["Last week"]
+    assert [t["value"] for t in result["ticks"]["x"]] == ["0:00", "0:10", "0:20"]
+    series = result["series"][0]
+    assert series["name"]["value"] == "Views" and len(series["points"]) == 5, result
+    _, estimate, _, data, aria = series["points"]
+    assert estimate["x"] == {"value": 10, "source": "position", "unit": "s", "exact": False}, result
+    assert estimate["y"] == {"value": 60, "source": "position", "unit": "%", "exact": False}
+    assert data["pixel"] == estimate["pixel"]
+    assert data["y"] == {"value": "59.95%", "source": "data-value", "exact": True}
+    assert aria["y"] == {"value": "25.1%", "source": "aria-label", "exact": True}
+    line = result["series"][1]
+    assert line["name"] is None and [p["y"]["value"] for p in line["points"]] == [10, 80, 50], line
+    assert read("chart", selector="canvas")["status"] == "unsupported"
+    assert read("evaluate", script="probe()") == before
+    svg = read("chart_hover", selector="#panel", plot="#plot", x_values=[8, "0:20", 30])
+    a, b, outside = svg["samples"]
+    assert a["requested"] == 8 and a["actual_x"]["value"] == "0:10", svg
+    assert a["tooltip"] == {"value": "0:10 59.95%", "source": "tooltip", "exact": True}
+    assert b["actual_x"]["value"] == "0:20" and outside["status"] == "unsupported"
+    canvas = read("chart_hover", selector="canvas", count=3, tooltip_x="b")
+    assert [s["actual_x"]["value"] for s in canvas["samples"]] == ["Day 1", "Day 2", "Day 3"], canvas
+    missing = read("chart_hover", selector="canvas", positions=[0.6])
+    assert missing["status"] == "unsupported" and missing["samples"][0]["actual_x"] is None, missing
+    after = read("evaluate", script="probe()")
+    assert after == [*before[:2], 6, 6, 0, True, before[-1]], (before, after)
+    read("evaluate", script="tip.hidden = false; true")
+    stale = read("chart_hover", selector="canvas", count=1, tooltip_x="b")
+    assert stale["status"] == "unsupported" and "tooltip" not in stale["samples"][0], stale
+    assert read("evaluate", script="probe()")[2] == 6
+    read("evaluate", script="tip.hidden = true; true")
+    for label in ["Monday, average duration 2:30", "Monday, average duration 0:10",
+                  "2:30 25%", "0" * 161 + ":10 25%"]:
+        read("evaluate", script=f"override = {json.dumps(label)}; true")
+        ambiguous = read("chart_hover", selector="#plot", count=1)
+        row = ambiguous["samples"][0]
+        assert row["status"] == "unsupported" and row["actual_x"] is None, ambiguous
+        assert row["tooltip"]["value"] == label, ambiguous
+    read("evaluate", script="override = null; mode = 'reuse'; true")
+    reused = read("chart_hover", selector="canvas", count=2, tooltip_x="b")
+    first, second = reused["samples"]
+    assert first["actual_x"]["value"] == "Day 1", reused
+    assert second["status"] == "unsupported" and "tooltip" not in second, reused
+    read("evaluate", script="mode = 'delayed'; moves = leaves = 0; true")
+    delayed = read("chart_hover", selector="canvas", count=2, tooltip_x="b")
+    assert [s["requested"] for s in delayed["samples"]] == [0, 1], delayed
+    assert all(s["status"] == "unsupported" and "tooltip" not in s for s in delayed["samples"]), delayed
+    late = read("evaluate", script="new Promise(done => requestAnimationFrame(() => "
+                "done([moves, leaves, tip.innerText])))")
+    assert late == [1, 1, "Day 1 8 views"], late
+    request("charts", "close_tab", tab=tab)
+    print("SVG chart estimates, exact labels, snapped hovers, canvas and pointer state passed", flush=True)
+
+
 def tab_center(width, index, count):
     # The test profile has no pinned tabs. Match the strip's normal slot width.
     pitch = min(238, max(48, (width - 191) / count))
@@ -770,6 +889,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             print("Confirmed Chromium speaker mute, live WAV capture and timed background frames", flush=True)
         assert first("first", "close_all_pages")["closed"] == [tab]
         assert first("second", "cleanup")["closed"] == [second]
+        check_charts(root, request)
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
         print("Native MCP: duplicate URLs, stable IDs, cross-session input, reconnect and cleanup passed", flush=True)
 
