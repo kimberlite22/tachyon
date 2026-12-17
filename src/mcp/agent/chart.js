@@ -68,10 +68,10 @@ async (a, project, report) => {
       values.every((v,i) => v && v.unit === base.unit &&
         (!i || (ticks[i].pixel > ticks[i-1].pixel && (v.n - values[i-1].n) * slope > 0)) &&
         Math.abs(project(v.n) - ticks[i].pixel) <= 1);
+    const decimals = Math.max(0, Math.min(10, Math.ceil(-Math.log10(Math.abs(slope)))));
     function estimate(pixel) {
       if (!linear || pixel < first.pixel - 0.5 || pixel > last.pixel + 0.5) return null;
       const n = base.n + slope * (Math.min(last.pixel, Math.max(first.pixel,pixel)) - first.pixel);
-      const decimals = Math.max(0, Math.min(10, Math.ceil(-Math.log10(Math.abs(slope)))));
       return {value:Number(n.toFixed(decimals)), unit:base.unit, source:'position', exact:false};
     }
     function locate(value) {

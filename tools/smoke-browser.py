@@ -36,6 +36,7 @@ def check_charts(root, request):
               <circle cx="100" cy="40" r="3" data-x="0:10" data-value="59.95%"/>
               <circle cx="200" cy="75" r="3" aria-label="0:20, 25.1%"/>
             </g>
+            <polyline points="0,90 100,20 200,50" fill="none" stroke="red"/>
             <rect id="plot" width="200" height="100" fill="transparent"/>
           </g>
         </svg></section>
@@ -81,6 +82,8 @@ def check_charts(root, request):
     assert data["pixel"] == estimate["pixel"]
     assert data["y"] == {"value": "59.95%", "source": "data-value", "exact": True}
     assert aria["y"] == {"value": "25.1%", "source": "aria-label", "exact": True}
+    line = result["series"][1]
+    assert line["name"] is None and [p["y"]["value"] for p in line["points"]] == [10, 80, 50], line
     assert read("chart", selector="canvas")["status"] == "unsupported"
     assert read("evaluate", script="probe()") == before
     svg = read("chart_hover", selector="#panel", plot="#plot", x_values=[8, "0:20", 30])

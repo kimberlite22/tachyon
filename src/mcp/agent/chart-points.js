@@ -3,13 +3,17 @@
   const x = axis('x'), y = axis('y');
   const result = {ticks:{x:x.ticks, y:y.ticks}, series:[]};
   const groups = new Map();
+  const limit = 256;
   let count = 0, mapped = 0;
 
   // Never treat curve controls or the closing edge of an area as samples.
   // Read only straight M/L paths, including implicit and relative line pairs.
   function vertices(el) {
     if (el.localName === 'circle') return [{x:el.cx.animVal.value, y:el.cy.animVal.value}];
-    if (el.localName === 'polyline') return el.animatedPoints;
+    if (el.localName === 'polyline') {
+      const list = el.animatedPoints;
+      return Array.from({length:Math.min(list.numberOfItems,limit+1)}, (_,i) => list.getItem(i));
+    }
     const d = el.getAttribute('d')?.trim();
     if (!d || d.length > 100000 || !/^[Mm]/.test(d) || /[^MmLl0-9eE+.,\s-]/.test(d)) return [];
     const tokens = d.match(/[MmLl]|[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) || [];
@@ -20,7 +24,7 @@
       px = (relative ? px : 0) + Number(tokens[i++]);
       py = (relative ? py : 0) + Number(tokens[i++]);
       if (!Number.isFinite(px) || !Number.isFinite(py)) return [];
-      points.push({x:px,y:py});
+      if (points.length <= limit) points.push({x:px,y:py});
     }
     return points;
   }
@@ -76,10 +80,10 @@
         path.every(p => p.y === path[0].y))) continue;
     const key = name?.value ?? (dot ? group ?? plot : el);
     for (const {x:px,y:py} of path) {
+      if (count === limit) { result.truncated = true; break; }
       const point = new DOMPoint(px,py).matrixTransform(matrix);
       const dx = vx ?? x.estimate(point.x), dy = vy ?? y.estimate(point.y);
       if (!explicit && (!dx || !dy)) continue;
-      if (count === 256) { result.truncated = true; break; }
       if (!groups.has(key)) {
         const series = {name, points:[]};
         result.series.push(series);
@@ -92,6 +96,7 @@
       groups.get(key).points.push(row);
       count++;
     }
+    if (path.length > limit) result.truncated = true;
     if (result.truncated) break;
   }
   if (!mapped) return {...result, ...unsupported(count ? 'No fully mapped point. Check ticks or use chart_hover.' :
