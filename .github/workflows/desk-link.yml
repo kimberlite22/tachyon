@@ -2,11 +2,13 @@ name: Desk connection
 on:
   pull_request:
     paths:
+      - 'tools/desk/**'
       - 'tools/desk-link/**'
       - '.github/workflows/desk-link.yml'
   push:
     branches: [main]
     paths:
+      - 'tools/desk/**'
       - 'tools/desk-link/**'
       - '.github/workflows/desk-link.yml'
   workflow_dispatch:
@@ -42,4 +44,36 @@ jobs:
         with:
           name: desk-link
           path: tools/desk-link/target/release/tachyon-desk-link.exe
+          retention-days: 7
+      # Use the same checkout as the transport, independent of browser builds.
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Check both Desk executables and record their hashes
+        shell: pwsh
+        run: |
+          dotnet publish tools/desk/TachyonDesk.csproj --configuration Release --no-self-contained -o dist/companion
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path dist/desk | Out-Null
+          Copy-Item -LiteralPath dist/companion/TachyonDesk.exe -Destination dist/desk
+          Copy-Item -LiteralPath tools/desk-link/target/release/tachyon-desk-link.exe -Destination dist/desk
+          & ./dist/desk/TachyonDesk.exe check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $lines = foreach ($name in 'TachyonDesk.exe','tachyon-desk-link.exe') {
+            $file = Get-Item -LiteralPath (Join-Path dist/desk $name)
+            if (!$file.Length) { throw "Empty Desk executable $name" }
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines | Set-Content -LiteralPath dist/desk/SHA256SUMS.txt -Encoding utf8NoBOM
+          "Desk pair from $env:GITHUB_SHA" | Add-Content $env:GITHUB_STEP_SUMMARY
+          $lines | ForEach-Object { "    $_" } | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desk-windows-x64
+          path: |
+            dist/desk/TachyonDesk.exe
+            dist/desk/tachyon-desk-link.exe
+            dist/desk/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 7
