@@ -72,6 +72,8 @@ def check_pacing(endpoint, call, wait_for, personal, restore):
                 assert blocked["url"] == origin and blocked["until_unix_seconds"] > time.time(), blocked
             assert "/forbidden" not in hits
             assert request("b", "reload", tab_id=tab)["status"] == "blocked"
+            assert "private-token" not in call("tabs", session="a", mine=True)["text"]
+            assert "private-token" not in call("list_tabs")["text"]
             # A normal tab in the isolated runner profile remains fully usable.
             call("navigate", tab_id=personal, url=origin + "/personal")
             wait_for("personal tab unaffected", lambda: "Ordinary article" in call("get_page_text", tab_id=personal)["text"])
@@ -81,6 +83,13 @@ def check_pacing(endpoint, call, wait_for, personal, restore):
                 request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic fixture")
                 info = request("a", "open", url=f"{origin}/{path}?key=private-token")
                 assert info["status"] == "blocked" and info["reason"] == reason, info
+            request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed synthetic consent")
+            late = request("a", "open", url=origin + "/late?key=private-token")["tab"]
+            call("evaluate", session="a", tab=late, script="document.title = 'Captcha'")
+            assert request("a", "read", tab=late, structured=True)["status"] == "blocked"
+            request("b", "clear_site_block", host="127.0.0.1", reason="Reviewed late challenge")
+            legacy = request("b", "navigate", tab_id=late, url=origin + "/limit?key=private-token")
+            assert legacy["reason"] == "http_429", legacy
             assert "/forbidden" not in hits
             print("Agent pacing, load exclusion, queue cancellation, private blocks and personal tab passed", flush=True)
         finally:

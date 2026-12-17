@@ -38,7 +38,7 @@ pub(super) struct Activity {
     started: Option<Instant>,
     actor: Option<Identity>,
     action: String,
-    generation: u64,
+    pub generation: u64,
     running: usize,
     page_work: PageWork,
 }
@@ -321,6 +321,7 @@ impl App {
                             continue;
                         }
                         let mut v = t.work.status(t, &who, &self.task_of(t));
+                        self.sites.redact(t, &mut v);
                         v["active"] = json!(i == selected);
                         v["suspended"] = json!(t.suspended);
                         if let Some(old) = t.work.previous_tab {
@@ -515,7 +516,7 @@ impl App {
             op => op,
         };
         match op {
-            Op::CheckScroll | Op::BatchRead => return Ok(Some(Value::Null)),
+            Op::CheckScroll | Op::BatchRead | Op::BlockPage(_) => return Ok(Some(Value::Null)),
             Op::Begin(action) => {
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
@@ -557,6 +558,7 @@ impl App {
             Op::Status => {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating || t.work.flight.is_some(),
+                    "prevent_scroll":pacing::prevent_scroll(t),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url,
                 })))
@@ -641,6 +643,9 @@ impl App {
         }
         let t = &self.tabs[idx];
         let mut status = t.work.status(t, &who, &self.task_of(t));
+        if generation.is_none() && t.agent {
+            status["agent_page"] = json!(true);
+        }
         if let Some(geometry) = geometry {
             status["own_canvas"] = json!(true);
             status["window"] = geometry;

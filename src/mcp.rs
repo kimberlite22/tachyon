@@ -128,6 +128,7 @@ fn handle_connection(stream: TcpStream, token: &str, dispatch: &Dispatcher) {
             }
             Err(_) if report.stop.is_some() => {
                 let mut status = report.stop.unwrap();
+                status["waited_ms"] = json!(report.waited.as_millis());
                 status["error"] = json!(status.to_string());
                 status.to_string().into_bytes()
             }
@@ -272,7 +273,11 @@ pub fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
         "tools/call" => {
             let result = call_tool(&params, dispatch);
             let report = pacing::take();
-            result.map(|reply| report.finish(reply))
+            let raw = matches!(
+                params["name"].as_str(),
+                Some("get_page_text" | "get_page_html" | "execute_js" | "screenshot")
+            );
+            result.map(|reply| report.finish(reply, raw))
         }
         _ if is_notification => return None,
         _ => Err((-32601, format!("unknown method: {method}"))),

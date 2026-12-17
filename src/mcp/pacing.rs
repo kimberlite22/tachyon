@@ -7,7 +7,7 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct Report {
-    waited: Duration,
+    pub waited: Duration,
     pub stop: Option<Value>,
 }
 
@@ -44,7 +44,7 @@ impl Report {
         }
     }
 
-    pub(super) fn finish(mut self, mut reply: Value) -> Value {
+    pub(super) fn finish(mut self, mut reply: Value, raw: bool) -> Value {
         if let Some(mut status) = self.stop.take() {
             status["waited_ms"] = json!(self.waited.as_millis());
             return json!({"isError":true,"structuredContent":status,
@@ -62,6 +62,7 @@ impl Report {
             let info = &blocks[0]["text"];
             if let Some(mut obj) = info
                 .as_str()
+                .filter(|_| !raw)
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .filter(Value::is_object)
             {

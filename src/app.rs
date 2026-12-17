@@ -780,6 +780,7 @@ fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
 }
 
 fn dispatch_once(call: mcp::Call) -> Result<Reply, String> {
+    let legacy = pacing::legacy_navigation(&call);
     let timeout = match &call {
         mcp::Call::Agent(mcp::agent::Command {
             op: mcp::agent::Op::CanvasRead(_),
@@ -788,7 +789,10 @@ fn dispatch_once(call: mcp::Call) -> Result<Reply, String> {
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let tx = McpAnswer(tx);
+    let tx = McpAnswer {
+        sender: tx,
+        navigation: None,
+    };
     slint::invoke_from_event_loop(move || {
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
             Ok(mut app) => match app.as_mut() {
@@ -809,8 +813,17 @@ fn dispatch_once(call: mcp::Call) -> Result<Reply, String> {
     })
     .map_err(|e| format!("Could not dispatch to browser UI thread: {e}"))?;
     // Long enough for a page to load and a script to run, short enough not to hang the model.
-    rx.recv_timeout(Duration::from_secs(timeout))
-        .map_err(|_| "Browser did not respond in time".to_string())
+    let reply = rx
+        .recv_timeout(Duration::from_secs(timeout))
+        .map_err(|_| "Browser did not respond in time".to_string())?;
+    // Legacy calls acknowledge starting a load. An agent load retains one
+    // sender until its page check completes. Otherwise this channel is closed.
+    if legacy && matches!(reply, Reply::Done(Ok(_))) {
+        if let Ok(blocked) = rx.recv_timeout(Duration::from_secs(3)) {
+            return Ok(blocked);
+        }
+    }
+    Ok(reply)
 }
 
 /// An event as the log shows it: in full, or only its name when its fields are typed text or
@@ -5640,7 +5653,7 @@ impl App {
                     .into_iter()
                     .flat_map(|(win, tabs, active)| {
                         tabs.iter().enumerate().map(move |(i, t)| {
-                            serde_json::json!({
+                            let mut status = serde_json::json!({
                                 "tab_id": t.id,
                                 "title": t.title,
                                 "url": t.url,
@@ -5655,7 +5668,9 @@ impl App {
                                 "loaded": t.view.is_some(),
                                 "suspended": t.suspended,
                                 "task_bytes": t.bytes,
-                            })
+                            });
+                            this.sites.redact(t, &mut status);
+                            status
                         })
                     })
                     .collect();

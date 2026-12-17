@@ -8,11 +8,24 @@ use std::rc::Weak;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 #[derive(Clone)]
-pub(super) struct McpAnswer(pub Sender<Reply>);
+pub(super) struct McpAnswer {
+    pub sender: Sender<Reply>,
+    pub navigation: Option<(TabId, Instant)>,
+}
 
 impl McpAnswer {
     pub fn send(&self, result: Result<Value, String>) -> Result<(), ()> {
-        self.0.send(Reply::Done(result)).map_err(|_| ())
+        // A rejected CDP navigation never delivers a load completion.
+        if let Some((id, started)) = self.navigation {
+            if result.as_ref().ok().is_none_or(|v| {
+                v["errorText"].is_string()
+                    || v["isDownload"] == true
+                    || (v["frameId"].is_string() && !v["loaderId"].is_string())
+            }) {
+                post(Event::Engine(id, EngineEvent::AgentChecked(started, None)));
+            }
+        }
+        self.sender.send(Reply::Done(result)).map_err(|_| ())
     }
 }
 
@@ -58,15 +71,25 @@ impl Wait {
     }
 }
 
-#[derive(Clone)]
 struct Site {
     host: String,
     origin: String,
     sensitive: bool,
 }
 
+pub(super) fn prevent_scroll(t: &Tab) -> bool {
+    t.agent && Site::parse(&t.url).is_some_and(|s| s.sensitive)
+}
+
 impl Site {
     fn parse(url: &str) -> Option<Self> {
+        if !url
+            .trim_start()
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+        {
+            return None;
+        }
         let url = url::Url::parse(url).ok()?;
         if !matches!(url.scheme(), "https" | "http") {
             return None;
@@ -101,7 +124,8 @@ impl Site {
 pub(super) struct Flight {
     site: Site,
     started: Instant,
-    listeners: RefCell<Vec<Sender<()>>>,
+    legacy: Cell<Option<Sender<Reply>>>,
+    listeners: RefCell<Vec<(Instant, Sender<()>)>>,
 }
 
 #[derive(Default)]
@@ -122,6 +146,21 @@ enum Decision {
 }
 
 impl Sites {
+    pub fn redact(&self, t: &Tab, status: &mut Value) {
+        if t.agent && !self.0.is_empty() {
+            if let Some(block) = Site::parse(&t.url).and_then(|s| self.blocked(&s, Instant::now()))
+            {
+                status["url"] = block["url"].clone();
+                status["title"] = json!("Blocked");
+                status["blocked"] = block;
+                if let Some(fields) = status.as_object_mut() {
+                    fields.remove("dialog");
+                    fields.remove("error");
+                }
+            }
+        }
+    }
+
     fn blocked(&self, site: &Site, now: Instant) -> Option<Value> {
         let (until, status) = self.0.get(&site.host)?.block.as_ref()?;
         (*until > now).then(|| status.clone())
@@ -164,7 +203,9 @@ impl Sites {
                 delay,
                 loading: flight.map(|f| {
                     let (tx, rx) = mpsc::channel();
-                    f.listeners.borrow_mut().push(tx);
+                    let mut listeners = f.listeners.borrow_mut();
+                    listeners.retain(|(until, _)| *until > now);
+                    listeners.push((now + Duration::from_millis(cfg.agent_max_wait_ms), tx));
                     rx
                 }),
             });
@@ -181,6 +222,7 @@ impl Sites {
         let flight = Rc::new(Flight {
             site,
             started: now,
+            legacy: Default::default(),
             listeners: Default::default(),
         });
         slot.flight = Rc::downgrade(&flight);
@@ -189,16 +231,27 @@ impl Sites {
 }
 
 impl App {
-    pub(super) fn paced_call(&mut self, mut call: Call, answer: McpAnswer) {
+    pub(super) fn paced_call(&mut self, mut call: Call, mut answer: McpAnswer) {
         match self.agent_request(&mut call) {
             Decision::Allow => self.run_mcp_call(call, answer),
             Decision::Wait(wait) => {
-                let _ = answer.0.send(Reply::Wait(Box::new(call), wait));
+                let _ = answer.sender.send(Reply::Wait(Box::new(call), wait));
             }
             Decision::Stop(status) => {
-                let _ = answer.0.send(Reply::Stop(status));
+                let _ = answer.sender.send(Reply::Stop(status));
             }
             Decision::Load(id, flight) => {
+                if matches!(
+                    call,
+                    Call::Agent(mcp::agent::Command {
+                        op: Op::Cdp(..),
+                        ..
+                    })
+                ) {
+                    answer.navigation = Some((id, flight.started));
+                } else if legacy_navigation(&call) {
+                    flight.legacy.set(Some(answer.sender.clone()));
+                }
                 self.run_mcp_call(call, answer);
                 if let Some(tab) = self
                     .all_tabs_mut()
@@ -211,98 +264,74 @@ impl App {
     }
 
     fn agent_request(&mut self, call: &mut Call) -> Decision {
+        enum Request {
+            Read,
+            Load(String),
+            History(bool),
+            Check,
+            Scroll,
+            Resume,
+        }
         let now = Instant::now();
         let expand = |input: &str| {
             url_input::to_url_with_bangs(input, &self.cfg.search_url, &self.cfg.bangs)
+                .unwrap_or_default()
         };
-        let mut load = false;
-        let mut scroll = false;
-        let mut target = None;
-        let mut check_only = false;
-        let mut history = None;
-        let tab = match call {
+        let open = |sites: &mut Sites, url: &str| match Site::parse(&expand(url)) {
+            Some(site) => sites.admit(site, Some(self.next_id), &self.cfg, now),
+            None => Decision::Allow,
+        };
+        let (tab, request) = match call {
             Call::NewTab(new) => {
-                target = new.url.as_deref().and_then(expand);
-                None
+                return open(&mut self.sites, new.url.as_deref().unwrap_or_default())
             }
-            Call::Navigate { tab, url } => {
-                load = true;
-                target = expand(url);
-                Some(tab)
-            }
-            Call::Back { tab } => {
-                history = Some(false);
-                Some(tab)
-            }
-            Call::Forward { tab } => {
-                history = Some(true);
-                Some(tab)
-            }
-            Call::Reload { tab } => {
-                load = true;
-                Some(tab)
-            }
+            Call::Navigate { tab, url } => (tab, Request::Load(expand(url))),
+            Call::Back { tab } => (tab, Request::History(false)),
+            Call::Forward { tab } => (tab, Request::History(true)),
+            Call::Reload { tab } => (tab, Request::Load(String::new())),
             Call::PageText { tab }
             | Call::PageHtml { tab }
             | Call::Screenshot { tab }
-            | Call::ExecuteJs { tab, .. } => Some(tab),
-            Call::Agent(cmd) => match &cmd.op {
-                Op::Open {
-                    url, canvas: None, ..
-                } => {
-                    target = expand(url);
-                    None
-                }
-                Op::Begin(action) => {
-                    check_only = !matches!(
-                        action.as_str(),
-                        "read"
-                            | "snapshot"
-                            | "page_status"
-                            | "evaluate"
-                            | "capture"
-                            | "video_frames"
-                            | "media"
-                            | "watch"
-                            | "listen"
-                    );
-                    Some(&mut cmd.tab)
-                }
-                Op::BatchRead => Some(&mut cmd.tab),
-                Op::CheckScroll => {
-                    scroll = true;
-                    check_only = true;
-                    Some(&mut cmd.tab)
-                }
-                Op::Status => {
-                    check_only = true;
-                    Some(&mut cmd.tab)
-                }
-                Op::Cdp(method, params) => {
-                    match method.as_str() {
-                        "Page.navigate" => {
-                            load = true;
-                            target = params["url"].as_str().map(String::from);
+            | Call::ExecuteJs { tab, .. } => (tab, Request::Read),
+            Call::Agent(cmd) => {
+                let request = match &cmd.op {
+                    Op::Open {
+                        url, canvas: None, ..
+                    } => return open(&mut self.sites, url),
+                    Op::Begin(action) if mcp::agent::page_read(action) => Request::Read,
+                    Op::Begin(_) => Request::Resume,
+                    Op::BatchRead => Request::Read,
+                    Op::BlockPage(reason) => {
+                        let Ok(idx) = self.mcp_tab_index(cmd.tab) else {
+                            return Decision::Allow;
+                        };
+                        let t = &self.tabs[idx];
+                        if t.agent && cmd.generation == Some(t.work.generation) {
+                            if let Some(site) = Site::parse(&t.url) {
+                                self.sites
+                                    .block(&site, reason, self.cfg.agent_cooldown_secs);
+                            }
                         }
-                        "Page.reload" | "Page.reloadIgnoringCache" => load = true,
-                        "Input.synthesizeScrollGesture" => scroll = true,
+                        Request::Check
+                    }
+                    Op::CheckScroll => Request::Scroll,
+                    Op::Status => Request::Check,
+                    Op::Cdp(method, params) => match method.as_str() {
+                        "Page.navigate" => {
+                            Request::Load(params["url"].as_str().unwrap_or_default().into())
+                        }
+                        "Page.reload" => Request::Load(String::new()),
+                        "Input.synthesizeScrollGesture" => Request::Scroll,
                         "Input.dispatchMouseEvent" if params["type"] == "mouseWheel" => {
-                            scroll = true
+                            Request::Scroll
                         }
                         _ => return Decision::Allow,
-                    }
-                    check_only = scroll;
-                    Some(&mut cmd.tab)
-                }
-                _ => return Decision::Allow,
-            },
+                    },
+                    _ => return Decision::Allow,
+                };
+                (&mut cmd.tab, request)
+            }
             _ => return Decision::Allow,
-        };
-        let Some(tab) = tab else {
-            return match target.as_deref().and_then(Site::parse) {
-                Some(site) => self.sites.admit(site, Some(self.next_id), &self.cfg, now),
-                None => Decision::Allow,
-            };
         };
         let Ok(idx) = self.mcp_tab_index(*tab) else {
             return Decision::Allow;
@@ -313,38 +342,33 @@ impl App {
         }
         // An omitted legacy ID must not follow focus to a personal tab while waiting.
         *tab = Some(t.id);
-        if let Some(forward) = history {
-            target = t.view.as_ref().and_then(|v| v.history_destination(forward));
-            load = target.is_some();
-            if !load && t.view.is_some() {
-                return Decision::Allow;
+        let restore = t.view.is_none() && !t.creating && !t.loading;
+        let destination = match request {
+            Request::Resume if !restore => return Decision::Allow,
+            Request::Load(ref url) if !url.is_empty() => Some(url.clone()),
+            Request::History(forward) if !restore => {
+                let Some(url) = t.view.as_ref().and_then(|v| v.history_destination(forward)) else {
+                    return Decision::Allow;
+                };
+                Some(url)
             }
-        }
-        if t.view.is_none()
-            && !t.creating
-            && !t.loading
-            && !matches!(
-                call,
-                Call::Agent(mcp::agent::Command { op: Op::Status, .. })
-            )
-        {
-            load = true;
-            check_only = false;
-        }
-        let Some(site) = Site::parse(target.as_deref().unwrap_or(&t.url)) else {
+            _ => None,
+        };
+        let Some(site) = Site::parse(destination.as_deref().unwrap_or(&t.url)) else {
             return Decision::Allow;
         };
         if let Some(mut status) = self.sites.blocked(&site, now) {
             status["tab"] = json!(t.id);
             return Decision::Stop(status);
         }
-        if scroll && site.sensitive {
+        if matches!(request, Request::Scroll) && site.sensitive {
             return Decision::Stop(json!({"status":"scroll_refused","host":site.host,
                 "message":"Automated scrolling is disabled on this site."}));
         }
-        if check_only {
+        if matches!(request, Request::Check | Request::Scroll) {
             return Decision::Allow;
         }
+        let load = restore || matches!(request, Request::Load(_) | Request::History(_));
         self.sites.admit(site, load.then_some(t.id), &self.cfg, now)
     }
 
@@ -363,13 +387,12 @@ impl App {
             return;
         }
         let id = tab.id;
-        view.execute_script(include_str!("agent-block.js"), move |result| {
-            let reason = match result.as_deref() {
-                Ok("\"verification\"") => Some("verification"),
-                Ok("\"consent\"") => Some("consent"),
-                Ok("\"unusual_traffic\"") => Some("unusual_traffic"),
-                _ => None,
-            };
+        view.execute_script(mcp::agent::BLOCK_CHECK, move |result| {
+            let reason = result
+                .ok()
+                .and_then(|v| serde_json::from_str::<String>(&v).ok())
+                .as_deref()
+                .and_then(mcp::agent::block_reason);
             post(Event::Engine(
                 id,
                 EngineEvent::AgentChecked(started, reason),
@@ -385,6 +408,12 @@ impl App {
         if let Some(reason) = reason {
             self.sites
                 .block(&flight.site, reason, self.cfg.agent_cooldown_secs);
+            if let Some(tx) = flight.legacy.take() {
+                if let Some(mut status) = self.sites.blocked(&flight.site, Instant::now()) {
+                    status["tab"] = json!(tab.id);
+                    let _ = tx.send(Reply::Stop(status));
+                }
+            }
             // A YouTube request may end at Google's unusual-traffic check.
             if let Some(final_site) = Site::parse(&tab.url) {
                 self.sites
@@ -392,6 +421,17 @@ impl App {
             }
         }
     }
+}
+
+pub(super) fn legacy_navigation(call: &Call) -> bool {
+    matches!(
+        call,
+        Call::NewTab(_)
+            | Call::Navigate { .. }
+            | Call::Back { .. }
+            | Call::Forward { .. }
+            | Call::Reload { .. }
+    )
 }
 
 #[cfg(test)]

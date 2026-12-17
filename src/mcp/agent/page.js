@@ -135,8 +135,10 @@ async ({op, args: a, session}, search, view, report, extra) => {
     if (!target && a.x != null && a.y != null) return {x:a.x,y:a.y};
     if (!target) throw Error('Specify an element, selector or x and y');
     if (op === 'point' && target.matches(':disabled')) throw Error('Element disabled');
-    target.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+    if (!a.prevent_scroll) target.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
     const r = target.getBoundingClientRect();
+    if (a.prevent_scroll && (r.right<=0 || r.bottom<=0 || r.left>=innerWidth || r.top>=innerHeight))
+      throw Error('Element outside the viewport. Automated scrolling is disabled on this site.');
     const x = (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
     const y = (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
     const hit = document.elementFromPoint(x,y);
