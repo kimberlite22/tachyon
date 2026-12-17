@@ -183,6 +183,60 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
     }
 }
 
+/// A key or chord like Enter, ArrowDown or Ctrl+A, as Chromium's key events take it.
+struct Chord<'a> {
+    key: &'a str,
+    modifiers: i32,
+    code: i32,
+    text: &'a str,
+}
+
+/// Also run when a request is validated, so a batch with an unknown key sends nothing.
+fn parse_chord(chord: &str) -> Result<Chord<'_>, String> {
+    let mut parts = chord.split('+');
+    let key = parts.next_back().ok_or("Missing key")?;
+    let mut modifiers = 0;
+    for modifier in parts {
+        modifiers |= match modifier.to_lowercase().as_str() {
+            "ctrl" | "control" => 2,
+            "alt" => 1,
+            "shift" => 8,
+            "meta" => 4,
+            _ => return Err(format!("Unknown modifier: {modifier}")),
+        };
+    }
+    let code = match key {
+        "Enter" => 13,
+        "Tab" => 9,
+        "Escape" => 27,
+        "Backspace" => 8,
+        "Delete" => 46,
+        "Space" => 32,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Home" => 36,
+        "End" => 35,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        s if s.len() == 1 => i32::from(s.as_bytes()[0].to_ascii_uppercase()),
+        _ => return Err("Unknown key. Use a single character, editing or navigation key.".into()),
+    };
+    let text = match key {
+        "Enter" => "\r",
+        "Space" => " ",
+        s if s.len() == 1 => s,
+        _ => "",
+    };
+    Ok(Chord {
+        key: if key == "Space" { " " } else { key },
+        modifiers,
+        code,
+        text,
+    })
+}
+
 fn first_batch_action(args: &Value) -> Result<&str, String> {
     let steps = args["actions"].as_array().ok_or("Provide actions")?;
     if !(1..=40).contains(&steps.len()) {
@@ -883,49 +937,18 @@ impl Job<'_> {
     }
 
     fn press(&self, chord: &str) -> ResultValue {
-        let mut parts = chord.split('+');
-        let key = parts.next_back().ok_or("Missing key")?;
-        let mut mods = 0;
-        for modifier in parts {
-            mods |= match modifier.to_lowercase().as_str() {
-                "ctrl" | "control" => 2,
-                "alt" => 1,
-                "shift" => 8,
-                "meta" => 4,
-                _ => return Err(format!("Unknown modifier: {modifier}")),
-            };
-        }
-        let code = match key {
-            "Enter" => 13,
-            "Tab" => 9,
-            "Escape" => 27,
-            "Backspace" => 8,
-            "Delete" => 46,
-            "Space" => 32,
-            "ArrowLeft" => 37,
-            "ArrowUp" => 38,
-            "ArrowRight" => 39,
-            "ArrowDown" => 40,
-            "Home" => 36,
-            "End" => 35,
-            "PageUp" => 33,
-            "PageDown" => 34,
-            s if s.len() == 1 => i32::from(s.as_bytes()[0].to_ascii_uppercase()),
-            _ => {
-                return Err(
-                    "Unknown key. Use a single character, editing or navigation key.".into(),
-                )
-            }
-        };
-        let value = match key {
-            "Enter" => "\r",
-            "Space" => " ",
-            s if s.len() == 1 => s,
-            _ => "",
-        };
+        let Chord {
+            key,
+            modifiers,
+            code,
+            text,
+        } = parse_chord(chord)?;
         for kind in ["keyDown", "keyUp"] {
-            self.cdp("Input.dispatchKeyEvent",json!({"type":kind,"key":if key=="Space" {" "} else {key},"modifiers":mods,"windowsVirtualKeyCode":code,
-                "text":if kind=="keyDown" && mods&7==0 {value}else{""}}))?;
+            self.cdp(
+                "Input.dispatchKeyEvent",
+                json!({"type":kind,"key":key,"modifiers":modifiers,"windowsVirtualKeyCode":code,
+                "text":if kind=="keyDown" && modifiers&7==0 {text}else{""}}),
+            )?;
         }
         Ok(json!({"pressed":chord}))
     }

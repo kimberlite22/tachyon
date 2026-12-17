@@ -2215,8 +2215,8 @@ impl App {
         self.log_ui_event(&event);
         match &event {
             UiEvent::MoveTab(i, _) | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
+            // Enter with a modifier counts only once it stays in this tab: see navigate_with.
             UiEvent::Navigate(_)
-            | UiEvent::NavigateWith { .. }
             | UiEvent::Command(_)
             | UiEvent::Back
             | UiEvent::Forward
@@ -2670,10 +2670,11 @@ impl App {
             return;
         };
         if !shift && !alt {
+            self.user_touch(self.active);
             self.navigate_active(url);
             return;
         }
-        // This tab's bar shows its own page again.
+        // This tab's bar shows its own page again, and an agent's tab stays untouched.
         self.address_edited = false;
         self.set_suggestions_open(false);
         self.sync_address();
@@ -2683,6 +2684,8 @@ impl App {
         } else {
             let opener = self.tabs[self.active].id;
             let idx = self.insert_tab(self.active + 1, url, String::new(), Some(opener));
+            // Beside an agent's tab the new one joins its group, but Tim opened it.
+            self.user_touch(idx);
             self.activate(idx);
         }
     }

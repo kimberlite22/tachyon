@@ -1366,6 +1366,24 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
     app.run_shortcut(Shortcut::CloseTab);
     assert_eq!(app.tabs[app.active].id, id);
     taken(&app, app.active);
+    // Alt+Enter opens Tim's page in a new tab and leaves the agent's tab untouched.
+    let enter = |text: &str, ctrl, alt| UiEvent::NavigateWith {
+        text: text.into(),
+        ctrl,
+        shift: false,
+        alt,
+    };
+    let (i, id) = sleeper(&mut app);
+    app.activate_for(i, ResumeCause::Agent);
+    app.handle_ui(enter("https://example.test/next", false, true));
+    assert_ne!(app.tabs[app.active].id, id);
+    assert!(app.tabs[app.active].work.important);
+    let i = app.index_of(id).unwrap();
+    assert!(!app.tabs[i].work.important);
+    // Ctrl+Enter stays in the tab.
+    app.activate_for(i, ResumeCause::Agent);
+    app.handle_ui(enter("example", true, false));
+    taken(&app, i);
 }
 
 #[test]
