@@ -123,17 +123,30 @@ void tachyon_remove_view(void *handle) {
     }
 }
 
-void tachyon_layout_view(void *handle, int x, int y, int width, int height, bool visible) {
+// Chromium reports a hidden NSView to the page as hidden and runs no animation
+// frames in it. A page that must keep drawing stays unhidden at its current
+// size, parked left of the window, where it can be neither seen nor clicked.
+// A tab that was never shown keeps the size it was created with.
+void tachyon_layout_view(void *handle, int x, int y, int width, int height, bool shown,
+                         bool drawing) {
     NSView *child = (__bridge NSView *)handle;
     NSView *parent = child.superview;
     if (!child || !parent) return;
-    if (visible) {
+    if (shown) {
         CGFloat scale = child.window.backingScaleFactor ?: 1;
         NSRect rect = NSMakeRect(x / scale, y / scale, width / scale, height / scale);
         if (!parent.isFlipped) rect.origin.y = NSHeight(parent.bounds) - NSMaxY(rect);
         child.frame = rect;
+    } else if (drawing) {
+        NSRect outside = [parent convertRect:child.frame toView:nil];
+        outside.origin.x = -NSWidth(outside) - 1;
+        child.frame = [parent convertRect:outside fromView:nil];
+        // Keys belong to what is on screen, as they would if the view were hidden.
+        NSResponder *focus = child.window.firstResponder;
+        if ([focus isKindOfClass:NSView.class] && [(NSView *)focus isDescendantOf:child])
+            [child.window makeFirstResponder:parent];
     }
-    child.hidden = !visible;
+    child.hidden = !shown && !drawing;
 }
 
 void tachyon_focus_view(void *handle) {

@@ -1202,7 +1202,8 @@ mod imp {
             y: i32,
             width: i32,
             height: i32,
-            visible: bool,
+            shown: bool,
+            drawing: bool,
         );
         fn tachyon_focus_view(handle: *mut libc::c_void);
         fn tachyon_raise_window(handle: *mut libc::c_void) -> bool;
@@ -1237,9 +1238,11 @@ mod imp {
             }
             XFlush(display);
         }
+        // A hidden view stops Chromium's frame clock, unlike an unmapped X window.
         #[cfg(target_os = "macos")]
         unsafe {
-            tachyon_layout_view(child, bounds.left, bounds.top, w, h, visible);
+            let drawing = visibility == PageVisibility::Covered;
+            tachyon_layout_view(child, bounds.left, bounds.top, w, h, visible, drawing);
         }
     }
 
