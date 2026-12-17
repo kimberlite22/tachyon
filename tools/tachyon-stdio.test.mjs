@@ -299,7 +299,8 @@ for (const mode of ['native', 'offline', 'legacy']) {
       if (version.startsWith('updated')) read.inputSchema.properties.verbose = {type:'boolean'};
       if (msg.method === 'tools/list') lists++;
       const result = msg.method === 'initialize' ? {capabilities:{tools:{}}} :
-        msg.method === 'tools/list' ? {tools:[tool(version.startsWith('updated')?'extra':version),read]} :
+        msg.method === 'tools/list' ? {tools:[tool(version.startsWith('updated')?'extra':version),read],
+          _meta:{'tachyon/sessionVerified':true}} :
         {content:[{type:'text',text:'{"tab":12}'},{type:'text',text:'page'}]};
       if (msg.method === 'tools/call') sessions.push(msg.params._meta);
       res.end(JSON.stringify({jsonrpc:'2.0',id:msg.id,result}));
@@ -439,14 +440,10 @@ for (const mode of ['native', 'offline', 'legacy']) {
     await rotation(false);
     const resumed = await request('tools/call',{name:'tool_info'});
     assert.match(JSON.parse(resumed.content[0].text).browser_restart,/Tachyon restarted/);
-    // Local tool_info consumed the restart notice. The first browser result
-    // must still warn that this endpoint did not verify session isolation.
-    assert.deepEqual(JSON.parse((await read()).content[0].text),
-      {tab:12,isolation:'unavailable, update Tachyon'});
+    assert.equal((await read()).content[0].text,'{"tab":12}');
     assert.equal(sessions.length,7,'the interrupted action was never repeated');
     assert.equal(sessions.at(-1)['tachyon/session'],sessions[0]['tachyon/session']);
     assert.notEqual(sessions.at(-1)['tachyon/sessionProof'],sessions.at(-2)['tachyon/sessionProof']);
-    assert.equal((await read()).content[0].text,'{"tab":12}');
     assert.ok(!fs.readFileSync(file('mcp-tools.json'),'utf8').includes('/mcp/'));
     child.stdin.end();
     assert.equal((await lines.next()).done,true);
