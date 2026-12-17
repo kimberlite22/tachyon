@@ -130,10 +130,13 @@ jobs:
 
       - name: Capture the isolated settings and extensions pages
         run: ./tools/capture-shell.ps1
-      - uses: actions/upload-artifact@v7
+      - name: Keep the available isolated previews even after a later check fails
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
           name: tachyon-shell
-          path: previews/
+          path: previews/*.png
+          if-no-files-found: warn
           retention-days: 7
 
       # Publish the full ZIP only. A standalone bootstrap would break users of the old EXE updater.
