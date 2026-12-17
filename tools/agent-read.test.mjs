@@ -309,7 +309,8 @@ async function read(text, args, section, root) {
     querySelector: name => name === 'main' && {innerText:section, isConnected:true},
   };
   const input = JSON.stringify({op:'read', args, session:'test'});
-  const code = '(' + page + ')(' + input + ',' + (args.find == null ? 'null' : search) + ',' + (args.view ? view : '') + ')';
+  const code = '(' + page + ')(' + input + ',' + (args.find == null ? 'null' : search) + ',' +
+    (args.view ? view : 'null') + ',' + (args.report ? source('report.js') : 'null') + ')';
   return structuredClone(await runInNewContext(code, {window:{}, document, crypto:webcrypto,location:{href:'https://example.com/doc'}}));
 }
 
@@ -335,6 +336,40 @@ test('tables keep row labels, column gaps and empty cells and require explicit h
   assert.equal((await read('',{view:'tables'},null,root)).text,'');
   const result = await read('',{view:'tables',collapsed:true},null,root);
   assert.deepEqual(JSON.parse(result.text),{table:'Pricing',id:'country',hidden:true,cells:['DE',null,'']});
+});
+
+test('reports keep the visible heading in its own panel and read filters with the table', async () => {
+  const panel = {}, other = {};
+  const title = (text, section) => control({}, {matches:()=>true, closest:()=>section, innerText:text});
+  const hidden = title('Old report', panel);
+  hidden.checkVisibility = () => false;
+  const row = control({}, {id:'row', matches:()=>false, closest:s=>s.startsWith('section') ? panel : null});
+  row.querySelectorAll = () => [control({}, {closest:()=>row,innerText:'€29'})];
+  const matches = {
+    '.filter':[control({}, {innerText:'Shorts'}),control({}, {innerText:'user@example.com'}),
+      control({}, {innerText:'hidden',checkVisibility:()=>false}),control({}, {innerText:'inactive',matches:()=>true})],
+    '.dates':[control({}, {innerText:'Last 28 days'})],
+    '.market':[control({}, {localName:'select',innerText:'France Germany',selectedOptions:[{label:'Germany'}]})],
+    '.currency':[]
+  };
+  const root = control({}, {innerText:'€29 EUR $32 €30',querySelectorAll:s=>matches[s] ??
+    [title('Obsolete', panel),title('Traffic',panel),hidden,title('Revenue',other),row]});
+  const report = {filters:'.filter',date_range:'.dates',region:'.market',currency:'.currency'};
+  const result = await read('',{view:'tables',mask:true,report},null,root);
+  assert.equal(JSON.parse(result.text).heading,'Traffic');
+  assert.deepEqual(result.report,{filters:['Shorts','[email]'],date_range:['Last 28 days'],
+    region:['Germany'],currency:[],currency_markers:['€','EUR','$']});
+});
+
+test('pricing context stays bounded even during search and never infers region', async () => {
+  const root = control({}, {innerText:'$8 per month', querySelectorAll:()=>
+    Array.from({length:20},()=>control({}, {innerText:'item'}))});
+  const result = await read('',{find:'month',report:{filters:'.chip'}},null,root);
+  assert.equal(result.matches.length,1);
+  assert.deepEqual(result.report.currency_markers,['$']);
+  assert.equal(result.report.region,undefined);
+  assert.equal(result.report.filters.length,16);
+  assert.equal(result.report.truncated,true);
 });
 
 test('sections retain headings and article reads can mask emails before filtering', async () => {

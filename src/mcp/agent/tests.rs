@@ -168,6 +168,48 @@ fn settled_page_status_keeps_readiness_details_private_and_does_not_scroll() {
 }
 
 #[test]
+fn report_read_waits_before_collecting_scoped_context() {
+    let args = json!({"tab":1, "session":"agent", "view":"tables", "mask":true,
+        "report":{"filters":".active","date_range":"#dates","currency":".money","region":"#region"},
+        "ready":{"selected":"#advanced","absent":"Overview","selector":"#panel"}});
+    let waited = Mutex::new(false);
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Cdp(_, params) => {
+                let expr = params["expression"].as_str().unwrap();
+                if expr.contains("currency_markers") {
+                    assert!(*waited.lock().unwrap());
+                    assert!(expr.contains("rowSelector"));
+                    Ok(json!({"result":{"value":{"text":"rows","report":{"filters":["Shorts"]}}}}))
+                } else {
+                    assert!(expr.contains("control not selected"));
+                    *waited.lock().unwrap() = true;
+                    Ok(json!({"result":{"value":{"matched":true,"title":"private title"}}}))
+                }
+            }
+            Op::Begin(_) | Op::Status | Op::End => {
+                Ok(json!({"tab":1,"loaded":true,"title":"private title"}))
+            }
+            _ => panic!(),
+        }
+    });
+    let response = call("read", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(response["isError"], false);
+    assert!(response.to_string().contains("Shorts"));
+    assert!(!response.to_string().contains("private title"));
+    for bad in [
+        json!({"report":{"filters":" "}}),
+        json!({"report":{"region":false}}),
+        json!({"report":{"other":".item"}}),
+        json!({"ready":{"selector":"main","scroll":true}}),
+        json!({"timeout":20}),
+    ] {
+        assert!(catalog::validate_step("read", &bad).is_err());
+    }
+}
+
+#[test]
 fn read_views_require_explicit_table_context_for_hidden_rows() {
     let table = json!({"tab":4, "view":"tables", "collapsed":true,"mask":true});
     assert!(catalog::validate("read", &table).is_ok());

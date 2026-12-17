@@ -201,7 +201,8 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     let start = job.send(Op::Begin(name.to_owned()))?;
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
-    let wait_for_content = matches!(name, "wait" | "page_status") && args.get("ready").is_some();
+    let wait_for_content =
+        matches!(name, "wait" | "page_status" | "read") && args.get("ready").is_some();
     let output = if name == "video_frames" && (start["mine"] != true || start["important"] == true)
     {
         Err("Only sample video on an untouched tab opened by this session".into())
@@ -248,7 +249,7 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
         info["title_pending"] = json!(true);
     }
     if name == "page_status"
-        || (name == "snapshot" && args["mask"] == true)
+        || (matches!(name, "snapshot" | "read") && args["mask"] == true)
         || (name == "diagnostics" && args["summary"] == true)
     {
         // A navigation during the request must not bring a personal URL, page title
@@ -333,14 +334,20 @@ impl Job<'_> {
         } else if action == "read" && args.get("view").is_some() {
             include_str!("agent/view.js")
         } else {
-            ""
+            "null"
+        };
+        let report = if action == "read" && args.get("report").is_some() {
+            include_str!("agent/report.js")
+        } else {
+            "null"
         };
         let expr = format!(
-            "({})({},{},{})",
+            "({})({},{},{},{})",
             include_str!("agent/page.js"),
             json!({"op":action,"args":args,"session":self.who.session}),
             search,
-            view
+            view,
+            report
         );
         self.eval(&expr)
     }
@@ -612,6 +619,11 @@ impl Job<'_> {
                 } else {
                     self.ready(args)
                 }
+            }
+            "read" if args.get("ready").is_some() => {
+                self.wait_for_view(args, None)
+                    .map_err(|_| "Requested report content did not settle")?;
+                self.page(name, args)
             }
             "read" | "snapshot" | "select" | "scroll" | "media" => self.page(name, args),
             "page_status" => self.page_markers(args),
