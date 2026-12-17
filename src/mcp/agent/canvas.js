@@ -60,6 +60,10 @@ function mount(url, toolbar, colors, content, token) {
   function feedback(data) {
     if (typeof data?.name !== 'string') return;
     if (!['boolean','string'].includes(typeof data.value)) return;
+    if (data.name==='comparison' && (data.phase==='start'||data.phase==='end') && typeof data.value==='string') {
+      record({name:'comparison',value:data.value.slice(0,100),phase:data.phase});
+      return;
+    }
     record({name: data.name.slice(0, 100),
       value: typeof data.value === 'boolean' ? data.value : data.value.slice(0, 512)});
   }

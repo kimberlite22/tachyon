@@ -10,6 +10,59 @@ const search = source('find.js');
 const ready = source('ready.js');
 const view = source('view.js');
 
+function comparisonFixture(live=true) {
+  const events = [], listeners = {}, changes = new Map([['src','current']]);
+  const previous = {localName:'img',currentSrc:'earlier',complete:true,naturalWidth:480};
+  const node = {
+    localName:'img', dataset:{compare:'old',send:'choose'},getRootNode:()=>({getElementById:()=>previous}),
+    setPointerCapture(){},matches:()=>false,closest:()=>null,
+    setAttribute:(name,value)=>changes.set(name,value),hasAttribute:name=>changes.has(name),
+    getAttribute:name=>changes.get(name),removeAttribute:name=>changes.delete(name),
+  };
+  class Channel { port1 = {postMessage:event=>events.push({...event})}; }
+  const content = runInNewContext('('+source('canvas-content.js')+')',{
+    MessageChannel:Channel,addEventListener:(type,fn)=>(listeners[type]??=[]).push(fn),
+    document:{hidden:false}
+  });
+  content({},live,null);
+  const fire = (type,args={})=>{
+    let stopped = false;
+    const e = {isTrusted:true,type,button:0,isPrimary:true,composedPath:()=>[node,{}],
+      preventDefault(){},stopImmediatePropagation(){stopped=true;},...args};
+    for (const fn of listeners[type]) if (!stopped) fn(e);
+    return stopped;
+  };
+  return {events,fire,changes};
+}
+
+test('comparison holds never submit choices and only the active pointer can release',()=>{
+  const {events,fire,changes} = comparisonFixture();
+  fire('pointerdown',{isTrusted:false,pointerId:1});
+  assert.equal(changes.get('src'),'current');
+  fire('pointerdown',{pointerId:1});
+  fire('pointerdown',{pointerId:2});
+  fire('pointerup',{pointerId:2});
+  assert.equal(changes.get('src'),'earlier');
+  assert.equal(changes.has('data-comparing'),true);
+  fire('pointercancel',{pointerId:1});
+  fire('lostpointercapture',{pointerId:1});
+  assert.equal(changes.get('src'),'current');
+  assert.equal(fire('click'),true);
+  assert.deepEqual(events,[{name:'comparison',value:'old',phase:'start'},{name:'comparison',value:'old',phase:'end'}]);
+});
+
+test('keyboard comparison restores on focus loss and standalone copies do not send events',()=>{
+  for (const live of [true,false]) {
+    const {events,fire,changes} = comparisonFixture(live);
+    fire('keydown',{key:' '});
+    fire('keydown',{key:' ',repeat:true});
+    assert.equal(changes.get('src'),'earlier');
+    fire('blur');
+    assert.equal(changes.get('src'),'current');
+    assert.equal(events.length,live ? 2 : 0);
+  }
+});
+
 function playerFixture() {
   const draws = [], labels = [], steps = [];
   let handler;

@@ -21,7 +21,7 @@ function content(replay, live, saved) {
   const choices = 'select,input[type=range],input[type=checkbox],input[type=radio]';
   const allowed = 'button,[role=button]:not(input,textarea),' + choices;
   const nodes = () => [...document.querySelectorAll('[data-send]')]
-    .filter(n => n.matches(allowed) && !n.isContentEditable);
+    .filter(n => n.matches(allowed) && !n.isContentEditable && !n.closest('[data-compare]'));
   const value = n => n.type === 'checkbox' ? n.checked :
     short(n.value || (n.matches(choices) ? '' : n.textContent),512);
   const label = n => short(n.getAttribute('aria-label') || n.labels?.[0]?.textContent ||
@@ -110,6 +110,57 @@ function content(replay, live, saved) {
       requestAnimationFrame(()=>requestAnimationFrame(done));
     });
   }
+  // A held comparison is temporary. Keep the underlying selection and control
+  // snapshot untouched, even when the pointer leaves the image or focus moves.
+  let held;
+  const comparison = e => e.composedPath().find(n=>n.dataset?.compare);
+  function start(e) {
+    if (!e.isTrusted || held || e.repeat) return;
+    const pointer = e.type==='pointerdown';
+    if (pointer ? e.button!==0 || !e.isPrimary : !['Enter',' '].includes(e.key)) return;
+    const n = comparison(e);
+    if (!n || n.isContentEditable || n.disabled || n.matches('input,textarea,select')) return;
+    const name = short(n.dataset.compare,100);
+    if (!name) return;
+    let restore;
+    if (n.localName==='img') {
+      const old = n.getRootNode().getElementById(n.dataset.compare);
+      if (old?.localName!=='img' || !old.complete || !old.naturalWidth || !old.currentSrc ||
+          n.hasAttribute('srcset') || n.closest('picture')) return;
+      const src = n.getAttribute('src');
+      restore = () => src==null ? n.removeAttribute('src') : n.setAttribute('src',src);
+      n.setAttribute('src',old.currentSrc);
+    }
+    if (pointer) {
+      try { n.setPointerCapture(e.pointerId); } catch { /* Window events still end the hold. */ }
+    }
+    held = {n,name,restore,pointerId:e.pointerId,key:e.key};
+    n.setAttribute('data-comparing','');
+    e.preventDefault();
+    if (live) post({name:'comparison',value:name,phase:'start'});
+  }
+  function release() {
+    if (!held) return;
+    const {n,restore,name} = held;
+    held = null;
+    n.removeAttribute('data-comparing');
+    restore?.();
+    if (live) post({name:'comparison',value:name,phase:'end'});
+  }
+  function end(e) {
+    if (!e.isTrusted || !held) return;
+    if (e.type==='keyup' ? e.key===held.key : e.pointerId===held.pointerId) release();
+  }
+  for (const type of ['pointerdown','keydown']) addEventListener(type,start,true);
+  for (const type of ['pointerup','pointercancel','lostpointercapture','keyup']) addEventListener(type,end,true);
+  addEventListener('blur',release);
+  addEventListener('visibilitychange',()=>{ if (document.hidden) release(); });
+  addEventListener('click',e=>{
+    if (comparison(e)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  },true);
   if (live) {
     addEventListener('error',report);
     addEventListener('unhandledrejection',report);
@@ -117,8 +168,8 @@ function content(replay, live, saved) {
       if (e.target instanceof HTMLImageElement) post({issue:'Image failed to load'});
     },true);
     function send(e) {
-      if (!e.isTrusted) return;
-      const n = e.target.closest('[data-send]');
+      if (!e.isTrusted || comparison(e)) return;
+      const n = e.composedPath().find(item=>item.dataset?.send);
       if (!n?.dataset.send || !n.matches(allowed) || n.isContentEditable ||
           n.matches(choices) !== (e.type==='change')) return;
       post({name:short(n.dataset.send,100),value:value(n)});
@@ -128,6 +179,7 @@ function content(replay, live, saved) {
     channel.port1.onmessage = async ({data:{id,patch,at}}) => {
       try {
         if (patch) {
+          release();
           apply(patch);
           await painted();
         }
