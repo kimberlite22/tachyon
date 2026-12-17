@@ -3140,6 +3140,19 @@ impl App {
         self.close_tab_for(idx, ResumeCause::Activation);
     }
 
+    /// An agent's close never quits the browser: its last tab gets a blank
+    /// tab first. That personal tab sorts ahead of agent tabs, so find the
+    /// closing tab again by ID.
+    fn close_agent_tab(&mut self, idx: usize) {
+        let id = self.tabs[idx].id;
+        if self.tabs.len() == 1 && self.parked.is_empty() {
+            self.push_tab(String::new(), String::new());
+        }
+        if let Some(idx) = self.index_of(id) {
+            self.close_tab(idx);
+        }
+    }
+
     fn close_tab_for(&mut self, idx: usize, cause: ResumeCause) {
         if idx >= self.tabs.len() {
             return;
@@ -5901,11 +5914,7 @@ impl App {
                 let result = self.mcp_tab_index(Some(tab)).and_then(|idx| {
                     let who = who.as_ref().ok_or("Use a verified agent session")?;
                     self.tabs[idx].require_closable(who)?;
-                    // Like cleanup, an agent close never quits the browser.
-                    if self.tabs.len() == 1 && self.parked.is_empty() {
-                        self.push_tab(String::new(), String::new());
-                    }
-                    self.close_tab(idx);
+                    self.close_agent_tab(idx);
                     Ok(serde_json::json!({ "closed": tab }))
                 });
                 reply(&answer, result);

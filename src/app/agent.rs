@@ -595,10 +595,7 @@ impl App {
                     .collect();
                 for &id in &ids {
                     let i = self.mcp_tab_index(Some(id))?;
-                    if self.tabs.len() == 1 && self.parked.is_empty() {
-                        self.push_tab(String::new(), String::new());
-                    }
-                    self.close_tab(i);
+                    self.close_agent_tab(i);
                 }
                 return Ok(Some(
                     json!({"closed":ids,"kept_important_or_busy":kept,"kept_for_review":reviews}),
@@ -618,10 +615,7 @@ impl App {
                     return Ok(Some(json!({"closed":false})));
                 }
                 let i = self.mcp_tab_index(Some(id))?;
-                if self.tabs.len() == 1 && self.parked.is_empty() {
-                    self.push_tab(String::new(), String::new());
-                }
-                self.close_tab(i);
+                self.close_agent_tab(i);
                 return Ok(Some(json!({"closed":true})));
             }
             Op::Label => {

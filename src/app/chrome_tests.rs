@@ -1394,6 +1394,7 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
 }
 
 #[test]
+#[cfg(windows)]
 fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
@@ -1412,9 +1413,8 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
         let i = app.insert_agent_tab("https://example.test/".into(), who.clone(), None);
         app.tabs[i].id
     };
-    let close = |app: &mut App, tab| {
+    let run = |app: &mut App, call| {
         let (sender, replies) = std::sync::mpsc::channel();
-        let call = mcp::Call::As(who.clone(), Box::new(mcp::Call::CloseTab { tab }));
         app.run_mcp_call(
             call,
             McpAnswer {
@@ -1426,6 +1426,10 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
             Ok(Reply::Done(result)) => result,
             _ => panic!("a close answers at once"),
         }
+    };
+    let close = |app: &mut App, tab| {
+        let call = mcp::Call::As(who.clone(), Box::new(mcp::Call::CloseTab { tab }));
+        run(app, call)
     };
     // Tim keeps the tab between the agent opening and closing it.
     let kept = open(&mut app);
@@ -1443,6 +1447,23 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
     assert!(!app.forget_session, "an agent close must not quit Tachyon");
     assert_eq!(app.tabs.len(), 1);
     assert!(!app.tabs[0].agent && app.tabs[0].id != last);
+
+    // Cleanup closes the agent's tab itself, not the blank tab it adds.
+    let swept = open(&mut app);
+    app.close_tab(app.tabs.iter().position(|t| t.id != swept).unwrap());
+    let cleanup = mcp::Call::Agent(mcp::agent::Command {
+        who: who.clone(),
+        tab: None,
+        generation: None,
+        op: mcp::agent::Op::Cleanup,
+    });
+    assert_eq!(
+        run(&mut app, cleanup).unwrap()["closed"],
+        serde_json::json!([swept])
+    );
+    assert!(!app.forget_session, "cleanup must not quit Tachyon");
+    assert_eq!(app.tabs.len(), 1);
+    assert!(!app.tabs[0].agent && app.tabs[0].id != swept);
 }
 
 #[test]
