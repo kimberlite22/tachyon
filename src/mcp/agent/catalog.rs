@@ -16,14 +16,14 @@ const TOOLS:&[Tool]=&[
     Tool{name:"open",desc:"Open in the background, silent by default. Returns a reusable tab ID, its cdp_target once loaded, page status and compact snapshot. A label sets your tab group's label. Site limits are shared. Retry paced calls later. Stop on blocked. Avoid bulk fetches in scripts or external downloaders.",fields:"url label? activate? private? muted? wait? timeout? snapshot? ready?"},
     Tool{name:"label",desc:"Change your tab group's label at any time, e.g. to say what Tim should do in your tabs. An empty label removes it.",fields:"label"},
     Tool{name:"browser_status",desc:"Read the running Tachyon version, commit and uptime, the newest release the updater already found (no new check), whether an update waits for a restart, and what a restart would interrupt now. request_restart shows Tachyon's own update notice with Restart now for Tim to click, only when an update is downloaded and nothing blocks. Never restarts, focuses or moves windows.",fields:"request_restart?"},
-    Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_tab explicitly for a particular tab.",fields:""},
+    Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_page explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List this session's recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
-    Tool{name:"read",desc:"Read text, optionally in an element. Use ready to wait for the selected tab and changed panel text. Use find for up to 20 excerpts. Reuse next as offset with the same view. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask? report? ready? timeout?"},
+    Tool{name:"read",desc:"Read text, optionally in an element. Read PDFs in untouched tabs opened by this session. Returns numbered pages (first 10 by default). If truncated at 50000 UTF-16 units, narrow the page range. Use ready to wait for the selected tab and changed panel text. Use find for up to 20 excerpts. Reuse next as offset with the same view and page range. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
     Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible markers without returning page text, names or URLs. Use ready to wait for stable content before counting sections. Login links in dialogs do not establish account status. Blocker selectors describe visible evidence only.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
     Tool{name:"check",desc:"Load a URL in a new muted background tab of this session, wait, and return the final URL, hash, title, HTTP status when known and the state of one element: count, exists, visible, text, value and checked. Never touches existing tabs and closes its tab unless keep is set. Add ready, for example with the same selector, to wait for content rendered after load. Set visitor to load it as a signed-out visitor in a new temporary private profile, closed afterward: adds whether the visit was signed out, every page load from the first request with its HTTP status or page redirect and reason where known (consent, sign-in, region, https, www), and the section count once content settles. Query strings are removed.",fields:"url selector? ready? keep? private? label? timeout? visitor? sections? signed_in? signed_out? consent?"},
-    Tool{name:"capture",desc:"PNG of a tab, element or page region without selecting the tab. An element capture stops and reports a failed page or the dialog or fixed layer covering the target. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout? hide_popups? hide? allow_blocked?"},
+    Tool{name:"capture",desc:"PNG of a tab, PDF page, element or page region without selecting the tab. PDF pages require an untouched tab opened by this session. An element capture stops and reports a failed page or the dialog or fixed layer covering the target. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout? hide_popups? hide? allow_blocked? page?"},
     Tool{name:"images",desc:"Load the images of a selector or of snapshot element IDs, up to 200, and report loaded and missing ones separately with a reason. Lazy images load in place. Images waiting for the site's loader are scrolled into view only in an untouched tab opened by this session, and every scroll position is restored unless Tim used the tab meanwhile.",fields:"tab selector? elements? limit? scroll? timeout?"},
     Tool{name:"image",desc:"Inspect a public image URL directly, without opening the page that lists it: type, pixel size, HTTP status and a capture. Uses a temporary private background tab without personal cookies and closes it.",fields:"url max_size? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport x,y. Optionally wait for the resulting panel before returning changes.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
@@ -82,6 +82,7 @@ pub fn batchable(name: &str) -> bool {
 
 fn kind(field: &str) -> &'static str {
     match field {
+        "page" | "end_page" => "integer",
         "seconds" | "frames" | "tab" | "wait_for" | "timeout" | "offset" | "limit" | "track"
         | "after" | "wait_ms" | "context" | "padding" | "stable_ms" | "frame_width"
         | "frame_timeout_ms" | "count" | "max_size" | "cpu_seconds" => "integer",
@@ -191,6 +192,12 @@ fn describe(tool: &Tool) -> Value {
             }
             "frame_timeout_ms" => {
                 json!({"type":"integer","minimum":100,"maximum":super::video::FRAME_LIMIT_MS,"default":super::video::FRAME_DEFAULT_MS,"description":"Wait for each frame on its own."})
+            }
+            "page" => {
+                json!({"type":"integer","minimum":1,"description":"One-based PDF page number. Omit HTML selectors and regions."})
+            }
+            "end_page" => {
+                json!({"type":"integer","minimum":1,"description":"Last PDF page to read, inclusive. Use with page for a range of up to 20 pages."})
             }
             "view" => {
                 json!({"type":"string","enum":["article","links","tables","sections"],
@@ -510,6 +517,31 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
             {
                 return Err("Use an 11-character YouTube video ID".into());
             }
+        }
+    }
+    if args.get("page").is_some() || args.get("end_page").is_some() {
+        let first = args["page"].as_u64().unwrap_or(0);
+        let last = args["end_page"].as_u64().unwrap_or(first);
+        if first == 0 || last < first || last - first >= 20 || last > u32::MAX as u64 {
+            return Err(
+                "Supply a PDF page starting at 1 and optionally end_page for up to 20 pages".into(),
+            );
+        }
+        if [
+            "selector",
+            "element",
+            "region",
+            "view",
+            "report",
+            "ready",
+            "hide",
+            "hide_popups",
+            "allow_blocked",
+        ]
+        .iter()
+        .any(|key| args.get(key).is_some())
+        {
+            return Err("Use PDF page numbers without HTML or region options".into());
         }
     }
     if name == "capture" {

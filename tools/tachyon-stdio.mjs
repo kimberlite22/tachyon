@@ -38,7 +38,10 @@ export function identity(env, name, directory) {
 const aliases = { new_page: 'open', close_all_pages: 'cleanup', list_pages: 'tabs' };
 const legacy = new Set(['new_tab', 'close_agent_tabs', 'list_tabs', 'get_page_text',
   'get_page_html', 'execute_js', 'screenshot', 'navigate']);
-const usesId = new Set(['close_tab','activate_tab','go_back','go_forward','reload']);
+const usesId = new Set(['close_page','close_tab','activate_tab','go_back','go_forward','reload']);
+// A browser without close_page lets close_tab close any tab, even Tim's own.
+const closes = new Set(['close_page','close_tab']);
+const closeUpdate = 'Update Tachyon to close a single tab. This version could also close tabs Tim uses, so the bridge does not send it. close_all_pages still closes your idle tabs.';
 const toolInfo = {
   name:'tool_info',
   description:'List current Tachyon tools or give a name to see its exact arguments after a browser update.',
@@ -63,7 +66,8 @@ function processRunning() {
 }
 
 export function catalog(tools) {
-  const result = tools.filter(tool => !legacy.has(tool.name));
+  const ownCloses = tools.some(tool => tool.name === 'close_page');
+  const result = tools.filter(tool => !legacy.has(tool.name) && (ownCloses || !closes.has(tool.name)));
   for (const {name,inputSchema} of result) {
     if (usesId.has(name)) {
       inputSchema.properties = {tab:{type:'integer',description:'Tab ID from open or tabs'}};
@@ -106,7 +110,7 @@ export function translate(message, who) {
     parameters.activate = args.background === false;
     delete parameters.background;
   }
-  if (usesId.has(name)) {
+  if (usesId.has(command)) {
     if (!Number.isSafeInteger(args.tab)) throw Error('Provide the tab ID');
     parameters.tab_id = args.tab;
     delete parameters.tab;
@@ -480,6 +484,14 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
       catch (error) {
         if (!sameEndpoint(endpoint,link.read())) throw Error('Tachyon changed during tool discovery. The action was not sent. Check tabs before continuing.');
         process.stderr.write('Tachyon tool refresh failed: ' + error.message + '\n');
+      }
+    }
+    // Send a close only to a browser whose own catalog has close_page. Its
+    // close_tab is limited to this session's tabs Tim has not used.
+    if (call && closes.has(message.params?.name)) {
+      if (!sameEndpoint(last?.endpoint,endpoint)) await list(endpoint).catch(() => {});
+      if (!sameEndpoint(last?.endpoint,endpoint) || !last.signatures.has('close_page')) {
+        return respond({isError:true,content:[{type:'text',text:closeUpdate}]});
       }
     }
     const request = call ? translate(message,sign(endpoint)) : message;

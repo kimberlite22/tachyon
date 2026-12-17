@@ -3,6 +3,9 @@ use super::*;
 use crate::mcp::agent::{Command, Identity, Op, TAKEN};
 use serde_json::{json, Value};
 
+/// Bridges match this prefix to keep a tab Tim used without failing the whole close.
+pub(super) const USED_BY_TIM: &str = "Tim used this tab, so it stays open for him";
+
 pub(super) fn id_base() -> u64 {
     // Don't retarget old tool calls after a restart. Keep IDs exact in JavaScript.
     let mut bytes = [0; 4];
@@ -96,19 +99,8 @@ impl Activity {
         self.mine(who) && self.review.is_none() && !self.canvas && !self.important && !self.busy()
     }
 
-    fn owned_eval(&self, who: &Identity, params: Value) -> Result<Op, String> {
-        self.owned(who, "Runtime.evaluate", params)
-    }
-
     pub(super) fn untouched_and_owned_by(&self, who: &Identity) -> bool {
         self.mine(who) && !self.important
-    }
-
-    fn owned(&self, who: &Identity, method: &str, params: Value) -> Result<Op, String> {
-        if !self.untouched_and_owned_by(who) {
-            return Err(TAKEN.into());
-        }
-        Ok(Op::Cdp(method.into(), params))
     }
 
     fn park(&mut self, who: &Identity, place: Value) -> Result<(), String> {
@@ -286,6 +278,24 @@ impl Tab {
             nav.takeover();
         }
         !std::mem::replace(&mut self.work.important, true)
+    }
+
+    /// An explicit close, like cleanup, leaves a tab Tim used. He may have work in it.
+    pub(super) fn require_closable(&self, who: &Identity) -> Result<(), String> {
+        if !self.agent || !self.work.mine(who) {
+            return Err("Use an agent tab opened by this session".into());
+        }
+        if self.work.important {
+            return Err(USED_BY_TIM.into());
+        }
+        Ok(())
+    }
+
+    fn require_untouched_owner(&self, who: &Identity) -> Result<(), String> {
+        if !self.agent || !self.work.untouched_and_owned_by(who) {
+            return Err(TAKEN.into());
+        }
+        Ok(())
     }
 }
 
@@ -585,10 +595,7 @@ impl App {
                     .collect();
                 for &id in &ids {
                     let i = self.mcp_tab_index(Some(id))?;
-                    if self.tabs.len() == 1 && self.parked.is_empty() {
-                        self.push_tab(String::new(), String::new());
-                    }
-                    self.close_tab(i);
+                    self.close_agent_tab(i);
                 }
                 return Ok(Some(
                     json!({"closed":ids,"kept_important_or_busy":kept,"kept_for_review":reviews}),
@@ -608,10 +615,7 @@ impl App {
                     return Ok(Some(json!({"closed":false})));
                 }
                 let i = self.mcp_tab_index(Some(id))?;
-                if self.tabs.len() == 1 && self.parked.is_empty() {
-                    self.push_tab(String::new(), String::new());
-                }
-                self.close_tab(i);
+                self.close_agent_tab(i);
                 return Ok(Some(json!({"closed":true})));
             }
             Op::Label => {
@@ -689,14 +693,75 @@ impl App {
             None
         };
         let t = &mut self.tabs[idx];
-        if generation.is_some_and(|g| g != t.work.generation) {
+        let stopped = generation.is_some_and(|g| g != t.work.generation);
+        if let Op::PdfDetach(session) = op {
+            // Detach is cleanup only. Never hand a pending result back after takeover.
+            let owner = t.require_untouched_owner(&who);
+            let tx = answer.clone();
+            let view = t.view.as_ref().ok_or("PDF frame closed")?;
+            view.close_pdf_decoder(Some(&session));
+            view.agent_cdp(
+                "Target.detachFromTarget",
+                json!({"sessionId":session}),
+                move |v| {
+                    let _ = tx.send(owner.and(v));
+                },
+            );
+            return Ok(None);
+        }
+        if stopped {
             return Err("Stopped by Tim. Observe the tab again before continuing.".into());
         }
-        // A separate status request would leave a takeover window before dispatch.
+        // Repeat on the UI thread after each wait, including immediately before
+        // evaluating in the plugin. A tab ID or an earlier status is not proof.
         let op = match op {
-            Op::OwnedEval(params) => t.work.owned_eval(&who, params)?,
-            Op::OwnedNavigate(url) => t.work.owned(&who, "Page.navigate", json!({"url":url}))?,
             Op::ChildNavigate(params) => Op::Cdp("Page.navigate".into(), params),
+            Op::OwnedNavigate(url) => {
+                t.require_untouched_owner(&who)?;
+                Op::Cdp("Page.navigate".into(), json!({"url":url}))
+            }
+            Op::OwnedEval(params, session) => {
+                t.require_untouched_owner(&who)?;
+                if let Some(session) = session {
+                    let tx = answer.clone();
+                    self.mcp_live_view(idx)?
+                        .evaluate_frame(&session, params, move |v| {
+                            let _ = tx.send(v);
+                        });
+                    return Ok(None);
+                }
+                Op::Cdp("Runtime.evaluate".into(), params)
+            }
+            // Checked before Begin, so it never resumes or restores the tab.
+            Op::PdfOwner => {
+                t.require_untouched_owner(&who)?;
+                return Ok(Some(json!({})));
+            }
+            Op::PdfStart(session, deadline) => {
+                t.require_untouched_owner(&who)?;
+                let tx = answer.clone();
+                self.mcp_live_view(idx)?
+                    .start_pdf_decoder(session, deadline, move |v| {
+                        let _ = tx.send(v);
+                    })?;
+                return Ok(None);
+            }
+            Op::PdfEval(session, script) => {
+                t.require_untouched_owner(&who)?;
+                let tx = answer.clone();
+                self.mcp_live_view(idx)?
+                    .eval_pdf(&session, script, move |v| {
+                        let _ = tx.send(v);
+                    })?;
+                return Ok(None);
+            }
+            Op::PdfCdp(method, params) => {
+                t.require_untouched_owner(&who)?;
+                // The plugin needs to load its child frame even for a text read.
+                t.work.page_work = t.work.page_work.max(PageWork::RunHidden);
+                t.resume(ResumeCause::Agent);
+                Op::Cdp(method.into(), params)
+            }
             op => op,
         };
         let batch = matches!(op, Op::BeginBatch(_));
@@ -965,21 +1030,18 @@ mod tests {
     #[test]
     fn chart_hover_checks_the_current_owner_and_takeover_at_dispatch() {
         let who = Identity::new("one", "Codex", "Research");
-        let mut work = Activity {
-            owner: Some(who.clone()),
-            ..Default::default()
-        };
-        work.begin(who.clone(), "chart_hover".into());
-        assert!(
-            matches!(work.owned_eval(&who, Value::Null), Ok(Op::Cdp(method, _)) if method == "Runtime.evaluate")
-        );
-        work.important = true;
-        assert!(work.owned_eval(&who, Value::Null).is_err());
-        work.important = false;
-        work.owner = Some(Identity::new("two", "Codex", "Research"));
-        assert!(work.owned_eval(&who, Value::Null).is_err());
-        assert!(work.end());
-        assert!(!work.busy());
+        let mut tab = Tab::new(1, String::new(), String::new());
+        tab.agent = true;
+        tab.work.owner = Some(who.clone());
+        tab.work.begin(who.clone(), "chart_hover".into());
+        assert!(tab.require_untouched_owner(&who).is_ok());
+        tab.work.important = true;
+        assert_eq!(tab.require_untouched_owner(&who).unwrap_err(), TAKEN);
+        tab.work.important = false;
+        tab.work.owner = Some(Identity::new("two", "Codex", "Research"));
+        assert_eq!(tab.require_untouched_owner(&who).unwrap_err(), TAKEN);
+        assert!(tab.work.end());
+        assert!(!tab.work.busy());
     }
 
     #[test]
@@ -1033,6 +1095,28 @@ mod tests {
             assert!(work.end());
             assert!(work.page_work == PageWork::Inspect);
         }
+    }
+
+    #[test]
+    fn pdf_and_close_require_current_agent_ownership() {
+        let mut tab = Tab::new(1, String::new(), String::new());
+        let who = Identity::new("one", "Agent", "PDF");
+        tab.work.owner = Some(who.clone());
+        assert!(tab.require_closable(&who).is_err());
+        assert!(tab.require_untouched_owner(&who).is_err());
+        tab.agent = true;
+        assert!(tab.require_closable(&who).is_ok());
+        assert!(tab.require_untouched_owner(&who).is_ok());
+        // Tim's click or Keep between open and close keeps the tab for him.
+        assert!(tab.user_input(false));
+        assert_eq!(tab.require_closable(&who).unwrap_err(), USED_BY_TIM);
+        assert!(tab.require_untouched_owner(&who).is_err());
+        tab.work.important = false;
+        tab.work.owner = Some(Identity::new("two", "Agent", "PDF"));
+        assert!(tab.require_untouched_owner(&who).is_err());
+        assert!(tab.require_closable(&who).is_err());
+        tab.work.owner = None;
+        assert!(tab.require_closable(&who).is_err());
     }
 
     #[test]

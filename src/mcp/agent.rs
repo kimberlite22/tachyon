@@ -12,6 +12,7 @@ mod chart;
 mod diagnostics;
 mod images;
 mod media;
+mod pdf;
 mod preview;
 mod renderers;
 #[cfg(test)]
@@ -87,7 +88,8 @@ pub enum Op {
     /// Runtime.evaluate params, sent only while this session owns the tab and Tim has
     /// not used it. The UI thread checks both as it dispatches, so a takeover during
     /// an earlier wait is never missed. Refused with [`TAKEN`].
-    OwnedEval(Value),
+    /// The optional child session targets the PDF plugin instead of the main frame.
+    OwnedEval(Value, Option<String>),
     /// Page.navigate to this URL, checked at dispatch like [`Op::OwnedEval`].
     OwnedNavigate(String),
     /// An explicit Page.navigate target outside the main frame. CEF only
@@ -97,6 +99,12 @@ pub enum Op {
     CanvasRead(String),
     /// The composited viewport of this session's own Canvas, checked when taken.
     CanvasShot,
+    /// Refuses a PDF page request before Begin can resume or restore a tab it may not read.
+    PdfOwner,
+    PdfCdp(&'static str, Value),
+    PdfStart(String, Instant),
+    PdfEval(String, String),
+    PdfDetach(String),
     Cdp(String, Value),
     /// The page's Chromium DevTools target ID, or null without a live page. Never wakes it.
     Target,
@@ -376,6 +384,13 @@ pub(crate) fn call_as(
         }
         _ => {}
     }
+    // Begin wakes and may reload a discarded tab. Check a PDF page request
+    // first, so a tab this session may not decode is never loaded for it.
+    if matches!(name, "read" | "capture")
+        && (args.get("page").is_some() || args.get("end_page").is_some())
+    {
+        job.send(Op::PdfOwner)?;
+    }
     let begin = if name == "perform" {
         match first_batch_action(args) {
             Ok(action) => Op::BeginBatch(action.to_owned()),
@@ -511,7 +526,8 @@ pub(crate) fn call_as(
 
 impl Job<'_> {
     fn send(&self, op: Op) -> ResultValue {
-        if !matches!(op, Op::End | Op::Close) && Instant::now() >= self.deadline {
+        if !matches!(op, Op::End | Op::Close | Op::PdfDetach(_)) && Instant::now() >= self.deadline
+        {
             return Err("Operation timed out".into());
         }
         (self.dispatch)(Call::Agent(Command {
@@ -565,7 +581,7 @@ impl Job<'_> {
     /// Runs a script that changes what Tim would see, only in an untouched tab of
     /// this session as the UI thread finds it at dispatch. None when it was refused.
     fn owned_eval(&self, expression: &str) -> Result<Option<Value>, String> {
-        match self.send(Op::OwnedEval(eval_params(expression))) {
+        match self.send(Op::OwnedEval(eval_params(expression), None)) {
             Err(e) if e == TAKEN => Ok(None),
             reply => Self::eval_result(reply?).map(Some),
         }
@@ -633,11 +649,15 @@ impl Job<'_> {
 
     fn page(&self, action: &str, args: &Value) -> ResultValue {
         let expr = self.script(action, args);
-        if matches!(action, "read" | "snapshot" | "wait") {
+        let value = if matches!(action, "read" | "snapshot" | "wait") {
             self.inspect(&expr)
         } else {
             self.eval(&expr)
+        }?;
+        if action == "read" && value["pdf"] == true {
+            return self.pdf(args, false);
         }
+        Ok(value)
     }
 
     /// A page step that changes what Tim would see. See [`Job::owned_eval`].
@@ -969,6 +989,7 @@ impl Job<'_> {
                 self.send(Op::Mute(muted))?;
                 Ok(json!({"muted":muted}))
             }
+            "capture" if args.get("page").is_some() => self.pdf(args, true),
             "capture" => self.checked_capture(args),
             "images" => self.images(args),
             "click" | "hover" => {

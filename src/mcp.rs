@@ -24,6 +24,7 @@ pub enum Call {
     As(agent::Identity, Box<Call>),
     ListTabs,
     NewTab(NewTab),
+    /// Only an agent tab of the verified caller given by [`Call::As`].
     CloseTab {
         tab: u64,
     },
@@ -386,9 +387,11 @@ fn call_tool(
             };
             legacy_tabs(owner, &args, name == "new_tab")
         }
-        "close_tab" => match tab {
+        // Both names close only the verified caller's own agent tab.
+        "close_page" | "close_tab" => match tab {
+            None => return Ok(tool_error(&format!("{name} needs tab_id"))),
+            Some(_) if who.is_none() => return Ok(tool_error(session::REQUIRED)),
             Some(tab) => Call::CloseTab { tab },
-            None => return Ok(tool_error("close_tab needs tab_id")),
         },
         "activate_tab" => match tab {
             Some(tab) => Call::ActivateTab { tab },
@@ -469,8 +472,13 @@ pub fn tool_definitions() -> Vec<Value> {
             },
         }),
         json!({
+            "name": "close_page",
+            "description": "Close an agent tab opened by this session.",
+            "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
+        }),
+        json!({
             "name": "close_tab",
-            "description": "Close a tab by id.",
+            "description": "Alias for close_page. Only closes this session's agent tabs.",
             "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
         }),
         no_args("close_agent_tabs", "Close this session's idle tabs, keeping Canvases, review tabs and tabs Tim used.", false),
@@ -582,6 +590,7 @@ mod tests {
             ),
             ("read", json!({"tab":1})),
             ("new_tab", json!({})),
+            ("close_page", json!({"tab_id":1})),
             ("close_tab", json!({"tab_id":1})),
             ("close_agent_tabs", json!({})),
         ] {
@@ -682,7 +691,7 @@ mod tests {
             let name = tool["name"].as_str().unwrap();
             // Supply the arguments each tool requires.
             let args = match name {
-                "close_tab" | "activate_tab" => json!({ "tab_id": 3 }),
+                "close_page" | "close_tab" | "activate_tab" => json!({ "tab_id": 3 }),
                 "navigate" => json!({ "url": "https://example.com" }),
                 "execute_js" => json!({ "script": "1+1" }),
                 _ => json!({}),
@@ -699,6 +708,25 @@ mod tests {
             );
         }
         assert_eq!(seen.lock().unwrap().len(), tools.len());
+    }
+
+    #[test]
+    fn close_aliases_close_only_as_the_verified_caller() {
+        let (dispatch, seen) = recorder();
+        for name in ["close_page", "close_tab"] {
+            // No identity, or a session named only in the arguments, never reaches the browser.
+            for args in [json!({"tab_id":7}), json!({"tab_id":7,"session":"other"})] {
+                let reply = handle_message(&call(name, args), &dispatch).unwrap();
+                assert_eq!(reply["result"]["isError"], true);
+            }
+            let reply = handle_message(&http_call(name, json!({"tab_id":7})), &dispatch).unwrap();
+            assert_ne!(reply["result"]["isError"], true);
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|c| matches!(c,
+            Call::As(who, call) if who.session.starts_with("http-")
+                && **call == Call::CloseTab { tab: 7 })));
     }
 
     #[test]

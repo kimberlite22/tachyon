@@ -273,6 +273,8 @@ pub enum UiEvent {
     CloseWindow,
     /// Alt+F4, or "close window" from the taskbar or Task Manager.
     SystemCloseWindow,
+    #[cfg(target_os = "macos")]
+    QuitApplication,
     RefreshImport,
     ImportRun {
         bookmarks: bool,
@@ -2518,6 +2520,8 @@ impl App {
             UiEvent::SystemCloseWindow => self.close_window(
                 "the window was closed by the system (Alt+F4, taskbar or Task Manager)",
             ),
+            #[cfg(target_os = "macos")]
+            UiEvent::QuitApplication => self.quit("macOS Quit"),
             UiEvent::RefreshImport => self.refresh_import(),
             UiEvent::ImportRun { bookmarks, history } => self.run_import(bookmarks, history),
             UiEvent::ImportPasswordsCsv => self.import_passwords_csv(),
@@ -3134,6 +3138,19 @@ impl App {
 
     fn close_tab(&mut self, idx: usize) {
         self.close_tab_for(idx, ResumeCause::Activation);
+    }
+
+    /// An agent's close never quits the browser: its last tab gets a blank
+    /// tab first. That personal tab sorts ahead of agent tabs, so find the
+    /// closing tab again by ID.
+    fn close_agent_tab(&mut self, idx: usize) {
+        let id = self.tabs[idx].id;
+        if self.tabs.len() == 1 && self.parked.is_empty() {
+            self.push_tab(String::new(), String::new());
+        }
+        if let Some(idx) = self.index_of(id) {
+            self.close_tab(idx);
+        }
     }
 
     fn close_tab_for(&mut self, idx: usize, cause: ResumeCause) {
@@ -5891,13 +5908,17 @@ impl App {
                     Ok(serde_json::json!({ "tab_id": id, "agent": true, "group": label })),
                 );
             }
-            Call::CloseTab { tab } => match self.mcp_tab_index(Some(tab)) {
-                Ok(idx) => {
-                    self.close_tab(idx);
-                    reply(&answer, Ok(serde_json::json!({ "closed": tab })));
-                }
-                Err(e) => reply(&answer, Err(e)),
-            },
+            Call::CloseTab { tab } => {
+                // close_page and close_tab never reach a personal tab, another
+                // session's tab or one Tim used.
+                let result = self.mcp_tab_index(Some(tab)).and_then(|idx| {
+                    let who = who.as_ref().ok_or("Use a verified agent session")?;
+                    self.tabs[idx].require_closable(who)?;
+                    self.close_agent_tab(idx);
+                    Ok(serde_json::json!({ "closed": tab }))
+                });
+                reply(&answer, result);
+            }
             Call::CloseAgentTabs { owner, group } => {
                 let closed = self.close_agent_tabs_matching(group.as_deref(), Some(&owner));
                 reply(&answer, Ok(serde_json::json!({ "closed": closed })));

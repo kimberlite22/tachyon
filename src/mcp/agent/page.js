@@ -1,4 +1,10 @@
 async ({op, args: a, cacheKey}, search, view, report, extra) => {
+  if (op === 'snapshot' && document.contentType === 'application/pdf')
+    return {format:'PDF',view:'PDF document. Use read for text or capture with page for a PNG.',next:null};
+  if (op === 'read') {
+    if (document.contentType === 'application/pdf') return {pdf:true};
+    if (a.page != null) throw Error('This tab is not a PDF');
+  }
   // IDs belong to one document. Never put attributes in the site's DOM or
   // resolve a stale ID to the element which happened to take its place.
   const key = Symbol.for('tachyon.page.v1');

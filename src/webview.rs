@@ -27,6 +27,7 @@ use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use std::rc::Weak;
 
 mod audio;
+mod pdf;
 mod profiles;
 pub use profiles::{purge_removed_profiles, Profile};
 
@@ -618,6 +619,8 @@ struct CdpState {
     tab: TabId,
     parent: NativeWindow,
     pending: HashMap<i32, CdpCallback>,
+    /// The one outstanding request to this view's PDF frame: its callback key and CDP session.
+    pdf_call: Option<(i32, Box<str>)>,
     dialog: Option<serde_json::Value>,
     audio: Arc<Mutex<audio::Tap>>,
     // Per-view intent, independent of whether agent audio capture is enabled.
@@ -633,6 +636,7 @@ impl CdpState {
             tab,
             parent,
             pending: HashMap::new(),
+            pdf_call: None,
             dialog: None,
             audio: Default::default(),
             speaker_muted: false,
@@ -738,6 +742,81 @@ wrap_dev_tools_message_observer! {
     }
 }
 
+// CEF's normal method-result callback does not include the child session.
+// Register only for the lifetime of a single out-of-process frame request.
+wrap_dev_tools_message_observer! {
+    struct FrameObserver {
+        state: std::rc::Weak<RefCell<CdpState>>,
+        id: i32,
+        session: String,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            message: Option<&[u8]>,
+        ) -> ::std::os::raw::c_int {
+            let Some(state) = self.state.upgrade() else { return 0 };
+            let Ok(reply) = serde_json::from_slice::<serde_json::Value>(message.unwrap_or_default()) else { return 0 };
+            // Navigation can discard a frame without a Runtime.evaluate reply.
+            let detached = reply["method"] == "Target.detachedFromTarget"
+                && reply["params"]["sessionId"] == self.session;
+            if !detached && (reply["id"] != self.id || reply["sessionId"] != self.session) {
+                return 0;
+            }
+            let cb = state.borrow_mut().pending.remove(&-self.id);
+            if let Some(cb) = cb {
+                cb(match reply.get("result") {
+                    Some(value) => Ok(value.to_string()),
+                    None if detached => Err("PDF frame closed during the request".into()),
+                    None => Err("PDF frame command failed".into()),
+                });
+            }
+            1
+        }
+    }
+}
+
+/// Tracks the one outstanding request to a PDF frame. `keep`, its observer
+/// registration, lives until the request completes or is failed.
+fn track_frame_call(
+    state: &Rc<RefCell<CdpState>>,
+    id: i32,
+    session: &str,
+    keep: impl Sized + 'static,
+    done: impl FnOnce(Result<String, String>) + 'static,
+) {
+    let weak = Rc::downgrade(state);
+    let mut tracked = state.borrow_mut();
+    tracked.pdf_call = Some((id, session.into()));
+    tracked.pending.insert(
+        -id,
+        Box::new(move |result| {
+            if let Some(state) = weak.upgrade() {
+                let mut state = state.borrow_mut();
+                if state.pdf_call.as_ref().is_some_and(|(call, _)| *call == id) {
+                    state.pdf_call = None;
+                }
+            }
+            drop(keep);
+            done(result);
+        }),
+    );
+}
+
+/// The PDF frame's renderer may never answer. Its decoder's deadline,
+/// cancellation or exit ends the request here instead of after the dispatch
+/// timeout, and frees the tab for the next request.
+fn fail_frame_call(state: &RefCell<CdpState>, reason: &str) {
+    let id = state.borrow().pdf_call.as_ref().map(|(id, _)| *id);
+    let callback = id.and_then(|id| state.borrow_mut().pending.remove(&-id));
+    match callback {
+        Some(callback) => callback(Err(reason.into())),
+        None => state.borrow_mut().pdf_call = None,
+    }
+}
+
 fn send_cdp(
     host: &BrowserHost,
     state: &Rc<RefCell<CdpState>>,
@@ -829,6 +908,7 @@ wrap_life_span_handler! {
             }
             let view = WebView {
                 browser,
+                decoder: RefCell::default(),
                 cdp: self.cdp.clone(),
                 _cdp_reg: registration,
                 bounds: Cell::new(Bounds::default()),
@@ -1575,6 +1655,7 @@ fn frame_client(id: &str) -> Option<u32> {
 
 pub struct WebView {
     browser: Browser,
+    decoder: RefCell<Option<Rc<pdf::Decoder>>>,
     cdp: Rc<RefCell<CdpState>>,
     _cdp_reg: Option<Registration>,
     bounds: Cell<Bounds>,
@@ -1583,6 +1664,7 @@ pub struct WebView {
 
 impl Drop for WebView {
     fn drop(&mut self) {
+        self.close_pdf_decoder(None);
         self._cdp_reg = None;
         let mut state = self.cdp.borrow_mut();
         if state.closing {
@@ -1976,7 +2058,64 @@ impl WebView {
         );
     }
 
+    pub fn evaluate_frame(
+        &self,
+        session: &str,
+        params: serde_json::Value,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
+    ) {
+        let Some(host) = self.host() else {
+            return done(Err("Browser host unavailable".into()));
+        };
+        // Only a live decoder can end a frame request that never answers.
+        if !self
+            .decoder
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.accepts(session))
+        {
+            return done(Err("PDF decoder closed".into()));
+        }
+        if self.cdp.borrow().pdf_call.is_some() {
+            return done(Err("A PDF request is already running on this tab".into()));
+        }
+        // Store the registration under -id so the main observer, which sees
+        // the same wire id but no session, cannot consume this callback.
+        let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
+        let mut observer = FrameObserver::new(Rc::downgrade(&self.cdp), id, session.to_owned());
+        let Some(registration) = host.add_dev_tools_message_observer(Some(&mut observer)) else {
+            return done(Err("Could not observe the PDF frame".into()));
+        };
+        track_frame_call(&self.cdp, id, session, registration, move |result| {
+            done(result.and_then(|body| serde_json::from_str(&body).map_err(|e| e.to_string())))
+        });
+        let mut message =
+            serde_json::json!({"id":id, "sessionId":session, "method":"Runtime.evaluate"});
+        message["params"] = params;
+        let message = message.to_string();
+        if host.send_dev_tools_message(Some(message.as_bytes())) == 0 {
+            let cb = self.cdp.borrow_mut().pending.remove(&-id);
+            if let Some(cb) = cb {
+                cb(Err("Cannot reach the PDF frame".into()));
+            }
+        } else {
+            arm_pump(Instant::now());
+        }
+    }
+
     pub fn cancel_capture(&self) {
+        let session = self.cdp.borrow().pdf_call.as_ref().map(|(_, s)| s.clone());
+        self.close_pdf_decoder(None);
+        if let (Some(session), Some(host)) = (session, self.host()) {
+            let message = serde_json::json!({
+                "id":NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed),
+                "sessionId":session, "method":"Runtime.evaluate",
+                "params":{"expression":"window[Symbol.for('tachyon.pdf.v1')]?.()"}
+            })
+            .to_string();
+            host.send_dev_tools_message(Some(message.as_bytes()));
+            arm_pump(Instant::now());
+        }
         if let Ok(mut tap) = self.cdp.borrow().audio.lock() {
             tap.cancel();
         }
@@ -2182,6 +2321,11 @@ impl WebView {
     pub fn task_memory(&self, env: &CefEnvironment) -> Option<u64> {
         let manager = env.tasks.as_ref()?;
         let id = manager.task_id_for_browser_id(self.browser.identifier());
+        let info = Self::task_info(manager, id)?;
+        (info.memory > 0).then_some(info.memory as u64)
+    }
+
+    fn task_info(manager: &TaskManager, id: i64) -> Option<TaskInfo> {
         if id < 0 {
             return None;
         }
@@ -2198,7 +2342,7 @@ impl WebView {
             sys::cef_string_utf16_clear(&mut info.title);
             result != 0
         };
-        (ok && info.memory > 0).then_some(info.memory as u64)
+        ok.then(|| info.into())
     }
 }
 
@@ -2323,6 +2467,42 @@ mod tests {
         assert_eq!(frame_client(&format!("0-{token}")), None);
         assert_eq!(frame_client("12-XYZ"), None);
         assert_eq!(frame_client(""), None);
+    }
+
+    #[test]
+    fn a_stalled_pdf_frame_request_ends_when_its_decoder_stops() {
+        // The PDF frame's renderer never answers the byte relay. Separately
+        // from a stalled decoder, which is killed, the stop must fail this
+        // request, drop its observer and accept the next request at once.
+        let window = NativeWindow(unsafe { std::mem::zeroed() });
+        let state = Rc::new(RefCell::new(CdpState::new(1, window)));
+        let replies = Rc::new(RefCell::new(Vec::new()));
+        let record = || {
+            let replies = replies.clone();
+            move |reply: Result<String, String>| replies.borrow_mut().push(reply)
+        };
+        let registration = Rc::new(());
+        track_frame_call(&state, 7, "plugin", registration.clone(), record());
+        assert_eq!(Rc::strong_count(&registration), 2);
+        fail_frame_call(&state, "PDF decoding timed out");
+        assert_eq!(
+            *replies.borrow(),
+            [Err("PDF decoding timed out".to_string())]
+        );
+        assert_eq!(
+            Rc::strong_count(&registration),
+            1,
+            "observer still registered"
+        );
+        assert!(state.borrow().pdf_call.is_none() && state.borrow().pending.is_empty());
+        // A second stop or a late reply finds nothing to complete.
+        fail_frame_call(&state, "PDF request cancelled");
+        assert_eq!(replies.borrow().len(), 1);
+        track_frame_call(&state, 8, "plugin", (), record());
+        let callback = state.borrow_mut().pending.remove(&-8).unwrap();
+        callback(Ok("{}".into()));
+        assert!(state.borrow().pdf_call.is_none());
+        assert_eq!(replies.borrow()[1], Ok("{}".to_string()));
     }
 
     #[test]
