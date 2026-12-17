@@ -186,6 +186,46 @@ test('snapshot identifies active options, accessible counts and dialog links', a
   assert.match(result.view, /Sign in in-dialog/);
 });
 
+test('masked account snapshots keep the selected channel and omit other names, emails and link parameters', async ()=>{
+  const row = selected=>({matches:()=>selected});
+  const nodes = [true,false].map(active=>control({'aria-selected':String(active)}, {
+    localName:'a',innerText:active?'Main contact@example.org':'Other name',href:'https://example.org/a?secret#hash',
+    closest:sel=>sel==='.account'?row(active):null
+  }));
+  const body=control({}, {localName:'body',matches:()=>false,querySelectorAll:()=>nodes,innerText:'Other name'});
+  const args={account_rows:'.account',mask:true};
+  const result = await inspect('snapshot',{body},args);
+  assert.match(result.view,/Main \[email\] selected/);
+  assert.doesNotMatch(result.view,/Other name|contact@|secret|hash/);
+  nodes.length=0;
+  assert.equal((await inspect('snapshot',{body},args)).view,'');
+});
+
+test('page status reports only requested evidence and treats conflicting or dialog-only signs as unknown',()=>{
+  const elements = {
+    out:[control({}, {closest:()=>({})})], handle:[control({}, {innerText:'@Channel'})],
+    rows:[control(),control(),control({}, {checkVisibility:()=>false})],
+    confirmed:[control()]
+  };
+  const status=runInNewContext('('+source('page-status.js')+')',{
+    document:{readyState:'complete',querySelectorAll:key=>elements[key]??[]}
+  });
+  const options={signed_in:'account',signed_out:'out',current_handle:'handle',expected_handle:'@channel',sections:'rows',confirmation:'confirmed'};
+  const first=status(options);
+  assert.equal(first.account,'unknown');
+  assert.equal(first.dialog_sign_in,true);
+  assert.equal(first.handle_matches,true);
+  assert.equal(first.sections,2);
+  assert.equal(first.confirmation,true);
+  assert.doesNotMatch(JSON.stringify(first),/@channel/i);
+  elements.account=[control()];
+  assert.equal(status(options).account,'signed_in_marker');
+  elements.out.push(control());
+  elements.handle.push(control({}, {innerText:'@Other'}));
+  assert.equal(status(options).account,'unknown');
+  assert.equal(status(options).handle_matches,null);
+});
+
 test('a covered target is centered once and identifies the covering dialog', async () => {
   const scrolls = [];
   const target = control({}, {contains:()=>false,scrollIntoView:opts=>scrolls.push(opts),

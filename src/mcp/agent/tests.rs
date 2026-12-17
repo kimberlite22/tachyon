@@ -95,6 +95,39 @@ fn stable_capture_rejects_moving_targets_without_returning_the_frame() {
 }
 
 #[test]
+fn private_checks_skip_personal_metadata_even_after_a_navigation() {
+    let dispatcher: Dispatcher = Arc::new(|call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Cdp(_, _) => Ok(json!({"result":{"value":{"handle_matches":true}}})),
+            Op::Begin(_) | Op::End => Ok(
+                json!({"tab":1,"private":true,"url":"https://x.test/private","title":"secret","task":"secret","session":"secret","generation":0}),
+            ),
+            _ => panic!("read woke extra services"),
+        }
+    });
+    for (name, args) in [
+        (
+            "snapshot",
+            json!({"mask":true,"account_rows":".row","verbose":true,"tab":1,"session":"test"}),
+        ),
+        (
+            "page_status",
+            json!({"current_handle":".current","expected_handle":"@example","tab":1,"session":"test"}),
+        ),
+    ] {
+        let answer = call(name, &args, &Value::Null, &dispatcher).unwrap();
+        let info: Value =
+            serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(info, json!({"tab":1,"private":true}));
+        assert!(!answer.to_string().contains("secret"));
+    }
+    assert!(catalog::validate("snapshot", &json!({"tab":1,"account_rows":"div"})).is_err());
+    assert!(!catalog::batchable("page_status"));
+    assert!(catalog::validate("page_status", &json!({"tab":1,"current_handle":".all"})).is_err());
+}
+
+#[test]
 fn read_views_require_explicit_table_context_for_hidden_rows() {
     let table = json!({"tab":4, "view":"tables", "collapsed":true,"mask":true});
     assert!(catalog::validate("read", &table).is_ok());

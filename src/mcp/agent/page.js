@@ -34,10 +34,11 @@ async ({op, args: a, session}, search, view) => {
   const root = target ?? document.body ?? document.documentElement;
   const offset = a.offset ?? 0;
   const limit = Math.min(50000, Math.max(1, a.limit ?? 12000));
+  const mask = value => value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
+    .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
   if (op === 'read') {
     let value = view ? view(root, a, visible, labelOf) : root.innerText ?? root.textContent;
-    if (a.mask) value = value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
-      .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
+    if (a.mask) value = mask(value);
     if (search) return search(value, a.find, a.context ?? 100, offset, limit);
     const start = Math.min(offset, value.length);
     const end = Math.min(start + limit, value.length);
@@ -52,7 +53,9 @@ async ({op, args: a, session}, search, view) => {
       if (!visible(el)) return;
       const tag = el.localName;
       const kind = el.getAttribute('role') || (tag === 'input' ? el.type : tag);
-      const label = labelOf(el);
+      const account = a.account_rows && el.closest(a.account_rows);
+      const hide = a.account_rows && (!account || !account.matches(':checked,[aria-current=page],[aria-current=true],[aria-selected=true],[aria-checked=true]'));
+      const label = hide ? '[masked]' : labelOf(el);
       const interactive = el.matches('a,button,input,textarea,select,summary,[role],[tabindex],[contenteditable=true],video,audio,iframe');
       if (!interactive && !label) return;
       if (index++ < offset) return;
@@ -65,8 +68,9 @@ async ({op, args: a, session}, search, view) => {
       }
       const dialog = el.closest('dialog,[role=dialog],[role=alertdialog]');
       if (dialog && dialog !== el) flags.push('in-dialog');
-      const line = [interactive ? '['+id(el)+']' : '', kind, label, ...flags,
-        tag === 'a' && el.href?.slice(0,200)].filter(Boolean).join(' ');
+      const parts = [interactive ? '['+id(el)+']' : '', kind, label, ...flags,
+        !hide && tag === 'a' && (a.mask ? el.href?.split(/[?#]/)[0] : el.href)?.slice(0,200)].filter(Boolean).join(' ');
+      const line = a.mask ? mask(parts) : parts;
       if (size && size + line.length > limit) { next = index - 1; return; }
       rows.push(line);
       size += line.length + 1;
@@ -76,8 +80,11 @@ async ({op, args: a, session}, search, view) => {
       add(el);
       if (next != null) break;
     }
-    if (!rows.length && !offset) rows.push((root.innerText || '').slice(0,limit));
-    const scope = JSON.stringify([session, a.selector, a.element, offset, limit]);
+    if (!rows.length && !offset && !a.account_rows) {
+      const fallback = root.innerText || '';
+      rows.push((a.mask ? mask(fallback) : fallback).slice(0,limit));
+    }
+    const scope = JSON.stringify([session, a.selector, a.element, offset, limit, !!a.mask, a.account_rows]);
     const old = state.snapshots.get(scope);
     if (state.snapshots.size >= 12) state.snapshots.delete(state.snapshots.keys().next().value);
     state.snapshots.set(scope,rows);

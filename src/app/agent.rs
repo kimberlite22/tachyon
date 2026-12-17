@@ -161,7 +161,7 @@ impl Activity {
 
     fn begin(&mut self, who: Identity, action: String) {
         self.page_work = self.page_work.max(match action.as_str() {
-            "read" | "snapshot" => PageWork::Inspect,
+            "read" | "snapshot" | "page_status" => PageWork::Inspect,
             "diagnostics" | "mute" => PageWork::RunHidden,
             _ => PageWork::Draw,
         });
@@ -181,7 +181,7 @@ impl Activity {
 
     fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
         json!({
-            "tab":tab.id, "owner":self.owner(tab.agent), "mine":self.mine(who),
+            "tab":tab.id, "owner":self.owner(tab.agent), "mine":self.mine(who), "private":tab.private,
             "session":self.owner.as_ref().map(|o| &o.session),
             "task":(!task.is_empty()).then_some(task),
             "important":self.important,
@@ -547,7 +547,7 @@ mod tests {
     fn inspections_do_not_extend_idle_time_or_cancel_overlapping_work() {
         let who = Identity::new("one", "Codex", "Research");
         let mut work = Activity::default();
-        for action in ["read", "snapshot"] {
+        for action in ["read", "snapshot", "page_status"] {
             work.begin(who.clone(), action.into());
             assert!(work.page_work == PageWork::Inspect);
             assert!(!work.end());
