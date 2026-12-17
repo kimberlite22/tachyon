@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod canvas;
 mod capture;
 mod catalog;
+mod diagnostics;
 mod media;
 #[cfg(test)]
 mod tests;
@@ -244,6 +245,18 @@ pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> Re
     }
     if info["loading"] == true && info.get("title").is_some() {
         info["title_pending"] = json!(true);
+    }
+    if name == "diagnostics" && args["summary"] == true {
+        // A navigation during the request must not bring a personal URL, page title
+        // or dialog back into an otherwise anonymous network summary.
+        if let Some(fields) = info.as_object_mut() {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "tab" | "important" | "loading" | "loaded" | "tool_errors"
+                )
+            });
+        }
     }
     if info["important"] == true {
         info["notice"] =
@@ -630,7 +643,8 @@ impl Job<'_> {
                         )?;
                     }
                 }
-                self.send(Op::Events(enabled.filter(|x| !*x), args["clear"] == true))
+                let events = self.send(Op::Events(enabled.filter(|x| !*x), args["clear"] == true))?;
+                Ok(diagnostics::report(events, args))
             }
             "dialog" => self.cdp("Page.handleJavaScriptDialog",json!({"accept":args["accept"],"promptText":args["text"].as_str().unwrap_or_default()})),
             "devtools" => self.cdp(
@@ -732,10 +746,10 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
     };
     let detail = match method {
         "Network.requestWillBeSent" => {
-            json!({"method":v["request"]["method"],"url":short(&v["request"]["url"])})
+            json!({"method":v["request"]["method"],"url":diagnostics::url(&v["request"]["url"])})
         }
         "Network.responseReceived" => {
-            json!({"status":v["response"]["status"],"url":short(&v["response"]["url"])})
+            diagnostics::response(&v["response"], v["type"] == "Document")
         }
         "Network.loadingFailed" => json!(short(&v["errorText"])),
         "Runtime.consoleAPICalled" => {
