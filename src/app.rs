@@ -1851,7 +1851,8 @@ impl App {
         self.parked.push(WindowSlot::new(id, ui));
         self.enter(id);
         self.window_state = state;
-        // Size and place it before it is shown: Slint makes the native window so.
+        // Size and place it before it is shown: Slint makes the native window so. `at` is where its
+        // contents start: on Windows its resize border goes round them (`win::prepare_main_window`).
         self.restore_window();
         if let Some((x, y)) = at {
             self.ui
@@ -1964,9 +1965,19 @@ impl App {
     /// The button may already be up by the time the new native window is ready.
     fn follow_pointer(&mut self, grab: (i32, i32)) {
         let (x, y) = win::cursor_pos();
-        self.ui
-            .window()
-            .set_position(slint::PhysicalPosition::new(x - grab.0, y - grab.1));
+        let window = self.ui.window();
+        // `grab` is from the corner of the contents. On Windows the window's own corner lies
+        // outside them, past its resize border.
+        #[cfg(windows)]
+        let (x, y) = match self.hwnd {
+            Some(hwnd) => {
+                let corner = window.position();
+                let ((left, top), _) = win::client_origin_and_width(hwnd);
+                (x - (left - corner.x), y - (top - corner.y))
+            }
+            None => (x, y),
+        };
+        window.set_position(slint::PhysicalPosition::new(x - grab.0, y - grab.1));
         self.start_window_drag();
     }
 
@@ -2082,7 +2093,11 @@ impl App {
             return;
         };
         self.hwnd = Some(hwnd);
-        win::prepare_main_window(hwnd);
+        win::prepare_main_window(
+            hwnd,
+            FIRST_TAB_ORIGIN.1,
+            self.ui.get_caption_buttons_width(),
+        );
         #[cfg(unix)]
         win::watch_window(self.ui.window(), hwnd);
         if self.win == FIRST_WINDOW {
@@ -5436,7 +5451,7 @@ impl App {
         let (w, h) = ((440.0 * scale) as i32, (250.0 * scale) as i32);
         #[cfg(windows)]
         let (x, y) = {
-            let ((px, py), frame) = win::cursor_and_window_rect(hwnd);
+            let ((px, py), frame) = win::cursor_and_client_rect(hwnd);
             let x = (px - (24.0 * scale) as i32)
                 .min(frame.right - w - 8)
                 .max(frame.left + 8);

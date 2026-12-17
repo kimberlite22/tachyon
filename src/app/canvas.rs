@@ -324,6 +324,14 @@ impl App {
     pub(super) fn canvas_window(&self) -> Value {
         use slint::winit_030::WinitWindowAccessor;
         let w = self.ui.window();
+        // Where the contents start, which is how `new_window` places a window again. On Windows
+        // the window's own corner lies outside them, past its resize border.
+        #[cfg(windows)]
+        let pos = self.hwnd.map_or(w.position(), |hwnd| {
+            let ((x, y), _) = win::client_origin_and_width(hwnd);
+            slint::PhysicalPosition::new(x, y)
+        });
+        #[cfg(unix)]
         let pos = w.position();
         let size = self.restored_size();
         let display = w
