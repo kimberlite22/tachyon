@@ -6254,7 +6254,7 @@ impl App {
                 | Op::CanvasLibrary(_)
                 | Op::BrowserStatus { .. }
                 | Op::RequestApproval(_)
-                | Op::ClearSiteBlock(_)
+                | Op::ClearSiteBlock(..)
                 | Op::Open { .. } => return Ok(()),
                 _ => (
                     Some(cmd.tab.ok_or("Provide tab from tabs or open")?),

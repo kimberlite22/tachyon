@@ -145,6 +145,12 @@ impl Site {
             "message":"Access to this page was denied. Other pages on this site are still available."})
     }
 
+    /// A captcha, bot check, rate limit or consent wall on this page while site pauses are off.
+    fn challenged(&self, tab: TabId, reason: &str) -> Value {
+        json!({"status":"challenge","reason":reason,"host":self.host,"url":self.origin,"tab":tab,
+            "message":"This page asks to prove a person is using it, so Tachyon returns this instead of the page. Other pages on this site and other agents are not affected. Ask the user to solve it in this tab, or use another page."})
+    }
+
     fn parse(url: &str) -> Option<Self> {
         if !url
             .trim_start()
@@ -270,13 +276,16 @@ impl Sites {
     }
 
     fn block(&mut self, site: &Site, reason: &str, secs: u64) -> bool {
+        if secs == 0 {
+            return true;
+        }
         let now = Instant::now();
         if self.full_for(&site.host, now) {
             return false;
         }
         let status = json!({"status":"blocked","host":site.host,"url":site.origin,"reason":reason,
             "until_unix_seconds":storage::now_secs().saturating_add(secs),
-            "message":"Stop using this site until the pause expires or it has been reviewed. Use clear_site_block with a reason after review."});
+            "message":"After a challenge on this site, every agent stays off it until the pause expires (agent_cooldown_secs in config.toml). Use clear_site_block with a reason once the user has looked at it."});
         self.0.entry(site.host.clone()).or_default().block =
             Some((later(now, Duration::from_secs(secs)), status));
         true
@@ -349,7 +358,8 @@ enum Phase {
 
 enum Refusal {
     Redirect(String),
-    Forbidden(Value),
+    /// This page only: a denied page, or a challenge while site pauses are off.
+    Page(Value),
 }
 
 // Only an agent tab owns this object. CEF holds weak references, so closing
@@ -400,7 +410,7 @@ impl Navigation {
     fn refusal(&self, now: Instant) -> Option<Value> {
         let mut refused = self.refused.borrow_mut();
         let host = match refused.as_ref()? {
-            Refusal::Forbidden(status) => return Some(status.clone()),
+            Refusal::Page(status) => return Some(status.clone()),
             Refusal::Redirect(host) => host,
         };
         // A cancelled redirect never commits. Consult the current destination
@@ -646,6 +656,9 @@ impl App {
                                 if *reason == "http_403" {
                                     return Decision::Stop(site.forbidden(t.id));
                                 }
+                                if self.cfg.agent_cooldown_secs == 0 {
+                                    return Decision::Stop(site.challenged(t.id, reason));
+                                }
                                 if !self.sites.borrow_mut().block(
                                     &site,
                                     reason,
@@ -829,12 +842,16 @@ impl App {
         else {
             return;
         };
-        if reason == "http_403" {
-            let status = final_site.forbidden(tab.id);
+        if reason == "http_403" || self.cfg.agent_cooldown_secs == 0 {
+            let status = if reason == "http_403" {
+                final_site.forbidden(tab.id)
+            } else {
+                final_site.challenged(tab.id, reason)
+            };
             if let Some(tx) = flight.legacy.take() {
                 let _ = tx.send(Reply::Stop(status.clone()));
             }
-            nav.refused.replace(Some(Refusal::Forbidden(status)));
+            nav.refused.replace(Some(Refusal::Page(status)));
         } else {
             sites.block(&final_site, reason, self.cfg.agent_cooldown_secs);
             sites.block(&flight.site, reason, self.cfg.agent_cooldown_secs);
@@ -1079,12 +1096,38 @@ mod tests {
     }
 
     #[test]
+    fn without_a_cooldown_a_challenge_refuses_only_its_page() {
+        let mut sites = Sites::default();
+        let cfg = Config::default();
+        assert_eq!(cfg.agent_cooldown_secs, 0);
+        let page = site("https://example.org/sorry?continue=private");
+        assert!(sites.block(&page, "verification", cfg.agent_cooldown_secs));
+        assert!(sites.0.is_empty());
+        let status = page.challenged(4, "verification");
+        assert_eq!(status["status"], "challenge");
+        assert_eq!(
+            (status["url"].as_str(), status["tab"].as_u64()),
+            (Some("https://example.org"), Some(4))
+        );
+        assert!(!status.to_string().contains("private"));
+        assert!(matches!(
+            sites.admit(
+                site("https://example.org/other"),
+                Some(5),
+                (&cfg).into(),
+                Instant::now()
+            ),
+            Decision::Load(..)
+        ));
+    }
+
+    #[test]
     fn blank_document_does_not_inherit_the_previous_pages_forbidden_result() {
         let sites = Rc::new(RefCell::new(Sites::default()));
         let nav = Navigation::new(&sites, &Config::default());
         let denied = site("https://example.org/private?key=secret");
         nav.refused
-            .replace(Some(Refusal::Forbidden(denied.forbidden(1))));
+            .replace(Some(Refusal::Page(denied.forbidden(1))));
         let status = nav.refusal(Instant::now()).unwrap();
         assert_eq!(status["status"], "forbidden");
         assert_eq!(status["url"], "https://example.org");
