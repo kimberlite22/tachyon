@@ -114,17 +114,29 @@ state what they add or save, measured when you can. When you spot waste outside 
 in its own small PR if safe; otherwise tell Tim.
 
 **Private and secure, always.** Tachyon never sends anything about its user or how they use it
-to anyone: no telemetry, usage stats, crash or error reports, accounts, or server of its own to
-phone home to. It connects only where the user sends it (pages they open, extensions they install,
-an update check they turned on, which is off by default) and keeps Chromium's own background
-traffic off (the switches in `src/config.rs`). Logs, crash records, and dumps stay on the PC, where
-the user's own agents read them; debug symbols ship beside each release for those agents, and
-Tachyon itself never fetches them. Agent features stay local: the MCP server and debug port
-listen on this machine only, unless the user changes that. Any new request Tachyon would make on
-its own needs Tim's OK and a setting that is off by default. Never weaken Chromium's sandbox, site
-isolation, certificate checks, or the encrypted password store to save resources. Tachyon is open
-source (GPL-3.0): keep secrets, tokens, and personal data out of the repo, its tests, PRs, and
-issues.
+to anyone: no telemetry, usage stats, crash or error reports, accounts, or server of its own, and
+no switch that turns any of that on. It connects only where the user sends it (pages they open,
+extensions they install, an update check they turned on, which is off by default) and keeps
+Chromium's own background traffic off (the switches in `src/config.rs`). Logs, crash records, and
+dumps stay on the PC, where the user's own agents read them; debug symbols ship beside each
+release for those agents, and Tachyon itself never fetches them. Agent features stay local: the
+MCP server and debug port listen on this machine only, unless the user changes that. Any new
+request Tachyon would make on its own needs Tim's OK and a setting that is off by default. Never
+weaken Chromium's sandbox, site isolation, certificate checks, or the encrypted password store to
+save resources. Tachyon is open source (GPL-3.0): keep secrets, tokens, and personal data out of
+the repo, its tests, PRs, and issues.
+
+**Nothing hidden.** Tachyon never hides or silently leaves out anything from its user, Tim, or
+agents. Every limit, cap, cut-off, block, throttle, and guardrail shows where it applies (in the
+window for people, in the tool result for agents), says why, and has a setting or tool argument
+that changes or turns it off; tool descriptions name the defaults. Prefer limits that warn or slow
+down over absolute ones, and never use a hidden quota such as "20 a day". Errors reach the person
+or agent who can act on them, not only `tachyon.log`, and a new message never hides an older one
+that still matters.
+
+**Customizable everywhere.** Every behavior, limit, and look is a setting (`config.toml`,
+`theme.toml`, `user.css`) with a sensible default, not a choice hard-coded for the user. Build
+features from small reusable parts and shared `Theme` tokens.
 
 ### Machine safety and CI
 
