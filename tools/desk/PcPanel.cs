@@ -16,9 +16,11 @@ sealed class PcPanel : Form
     readonly Timer expiry = new() { Interval = 45000 };
     readonly Timer fade = new() { Interval = 8000 };
     readonly ForegroundChanged onFocus;
+    readonly PcCard card;
     IntPtr focusHook;
     bool input, hotkey, notifications, physicalDown, physicalClick;
     Point pressed = new(-1, -1);
+    Rectangle hovered;
     Form? marker;
     PcView? view;
     float scale;
@@ -65,12 +67,14 @@ sealed class PcPanel : Form
     PcPanel(PcGrant grant, TaskCompletionSource<PcPanel> answer)
     {
         Grant = grant;
+        card = new PcCard(grant.Mode, grant.Label);
         decision = answer;
         onFocus = (_, _, window, _, _, _, _) =>
         {
             if (Grant.Active && window != Target.Handle) End("The shared window lost focus.");
         };
         Text = "Tachyon PC access";
+        BackColor = Color.Black;
         FormBorderStyle = FormBorderStyle.None;
         AutoScaleMode = AutoScaleMode.None;
         ShowInTaskbar = false;
@@ -92,9 +96,13 @@ sealed class PcPanel : Form
     {
         var area = Screen.PrimaryScreen!.WorkingArea;
         scale = Math.Min(DeviceDpi / 96f, (area.Width - 32f) / PcCard.Width);
-        var size = new Size((int)Math.Ceiling(PcCard.Width * scale),
-            (int)Math.Ceiling((Grant.Active ? PcCard.Bar : PcCard.Height) * scale));
+        var logical = card.SizeFor(Grant.Active);
+        var size = new Size((int)Math.Ceiling(logical.Width * scale), (int)Math.Ceiling(logical.Height * scale));
+        hovered = Rectangle.Empty;
+        Cursor = Cursors.Default;
         Bounds = new Rectangle(area.Right - size.Width - 16, area.Bottom - size.Height - 16, size.Width, size.Height);
+        using var outline = PcCard.Outline(size, scale);
+        Region = new Region(outline);
         Invalidate();
     }
 
@@ -115,14 +123,35 @@ sealed class PcPanel : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.ScaleTransform(scale, scale);
-        PcCard.Paint(e.Graphics, Grant.Mode, Grant.Label, Grant.Active);
+        card.Paint(e.Graphics, Grant.Active, hovered, hovered.Contains(pressed));
     }
 
     Point Logical(MouseEventArgs e) => new((int)(e.X / scale), (int)(e.Y / scale));
 
+    void Hover(Rectangle next)
+    {
+        if (next == hovered) return;
+        hovered = next;
+        Cursor = hovered.IsEmpty ? Cursors.Default : Cursors.Hand;
+        Invalidate();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        Hover(card.ButtonAt(Logical(e), Grant.Active));
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        Hover(Rectangle.Empty);
+        base.OnMouseLeave(e);
+    }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         pressed = e.Button == MouseButtons.Left ? Logical(e) : new(-1, -1);
+        Invalidate();
         base.OnMouseDown(e);
     }
 
@@ -131,14 +160,15 @@ sealed class PcPanel : Form
         base.OnMouseUp(e);
         var down = pressed;
         pressed = new(-1, -1);
+        Invalidate();
         bool Clicked(Rectangle rect) => e.Button == MouseButtons.Left && rect.Contains(down) && rect.Contains(Logical(e));
         if (Grant.Active)
         {
             if (Clicked(PcCard.Stop)) End("The user stopped PC sharing.");
             return;
         }
-        if (Clicked(PcCard.Deny)) { End("The user declined PC access."); return; }
-        if (!Clicked(PcCard.Allow)) return;
+        if (Clicked(card.Deny)) { End("The user declined PC access."); return; }
+        if (!Clicked(card.Allow)) return;
         if (!physicalClick) { End("Permission requires a physical click on this PC."); return; }
         try
         {
@@ -243,6 +273,7 @@ sealed class PcPanel : Form
         if (notifications) WTSUnRegisterSessionNotification(Handle);
         if (focusHook != IntPtr.Zero) UnhookWinEvent(focusHook);
         marker?.Dispose();
+        card.Dispose();
         expiry.Dispose();
         fade.Dispose();
         base.OnFormClosing(e);
