@@ -1,6 +1,6 @@
 // Sent to the renderer only for a search. Match the original string so that
 // skipped layout breaks and Unicode case folding never shift the offsets.
-(value, query, context, offset, limit) => {
+(value, query, context, offset, limit, maxMatches = 20) => {
   const chars = Array.from(query.replace(/[\u200b\u00ad]/g, ''));
   if (!chars.length) throw Error('Empty search');
   const pattern = chars.map(c => c.replace(/[.*+?^${}()[\]\\]/g, '\\$&')).join('[\u200b\u00ad]*');
@@ -11,7 +11,7 @@
   for (let hit; (hit = re.exec(value));) {
     if (hit.index < offset) continue; // offset inside a surrogate pair
     const length = hit[0].length;
-    if (matches.length === 20 || length > limit) {
+    if (matches.length === maxMatches || length > limit) {
       if (!matches.length) throw Error('Match exceeds the text budget. Increase limit or shorten find.');
       next = hit.index;
       break;

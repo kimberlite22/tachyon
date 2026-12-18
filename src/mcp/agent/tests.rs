@@ -2,6 +2,79 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn multi_step_history_uses_the_destination_entry_once_and_stays_on_the_same_tab() {
+    let dispatch: Dispatcher = Arc::new(|call| {
+        let Call::Agent(Command {
+            op, tab: Some(9), ..
+        }) = call
+        else {
+            panic!()
+        };
+        match op {
+            Op::Begin(_) | Op::End => Ok(json!({"generation":3})),
+            Op::Cdp(method, _) if method == "Page.getNavigationHistory" => Ok(
+                json!({"currentIndex":2,"entries":[{"id":7,"url":"https://first.test/"},{},{},{},{"id":11,"url":"https://last.test/"}]}),
+            ),
+            Op::HistoryEntry { entry, url } => {
+                assert!(matches!(
+                    (entry, url.as_str()),
+                    (7, "https://first.test/") | (11, "https://last.test/")
+                ));
+                Ok(json!({}))
+            }
+            other => panic!("Unexpected history step {other:?}"),
+        }
+    });
+    for forward in [true, false] {
+        let who = Identity::new("one", "agent", "");
+        assert!(jump(who.clone(), 9, forward, 2, &dispatch).is_ok());
+        assert!(jump(who, 9, forward, 3, &dispatch).is_err());
+    }
+}
+
+#[test]
+fn key_sequences_validate_before_input_and_release_each_press() {
+    for invalid in [
+        json!({"keys":[]}),
+        json!({"key":"Enter","keys":["A"]}),
+        json!({"key":"Tab","repeat":0}),
+        json!({"key":"Enter","hold_ms":90000}),
+    ] {
+        let mut args = invalid;
+        args["tab"] = json!(2);
+        assert!(catalog::validate("press", &args).is_err());
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({"generation":1})),
+            Op::Cdp(method, p) if method == "Input.dispatchKeyEvent" => {
+                assert_eq!(p["modifiers"], 10);
+                seen.lock()
+                    .unwrap()
+                    .push(p["type"].as_str().unwrap().to_string());
+                Ok(json!({}))
+            }
+            other => panic!("Unexpected press step {other:?}"),
+        }
+    });
+    let reply = call(
+        "press",
+        &json!({"session":"a","tab":2,"keys":["Control","Shift","A"],"repeat":2,"snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false);
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["keyDown", "keyUp", "keyDown", "keyUp"]
+    );
+}
+
+#[test]
 fn explicit_page_navigation_only_reserves_the_main_frame() {
     let dispatch: Dispatcher = Arc::new(|call| {
         let Call::Agent(cmd) = call else { panic!() };
@@ -39,6 +112,32 @@ fn clearing_site_block_requires_an_explicit_reason_and_cannot_be_batched() {
         assert!(call("clear_site_block", &args, &Value::Null, &dispatch).is_err());
     }
     assert!(!catalog::batchable("clear_site_block"));
+    for fields in [
+        json!({"scope":"all"}),
+        json!({"clear_site":"site.test","scope":"selected_sessions"}),
+        json!({"clear_site":"site.test","off":["site_spacing"]}),
+    ] {
+        assert!(catalog::validate("guardrails", &fields).is_err());
+    }
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(Command {
+            op: Op::ClearSiteBlock(host, _, scope),
+            ..
+        }) = c
+        else {
+            panic!()
+        };
+        assert_eq!(host, "site.test");
+        assert_eq!(scope, PauseScope::Session);
+        Ok(json!({"status":"cleared"}))
+    });
+    call(
+        "guardrails",
+        &json!({"session":"a","clear_site":"site.test","reason":"Reviewed"}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -72,14 +171,17 @@ fn pdf_arguments_are_checked_before_batch_input() {
         json!({"page":-1}),
         json!({"page":1.5}),
         json!({"page":9,"end_page":4}),
-        json!({"page":2,"end_page":22}),
+        json!({"page":2,"scan_limit":0}),
         json!({"end_page":4}),
         json!({"page":1,"selector":"main"}),
     ] {
         assert!(catalog::validate_step("read", &invalid).is_err());
         assert!(catalog::validate_step("capture", &invalid).is_err());
     }
-    let range = json!({"page":21,"end_page":40});
+    let range = json!({"page":21,"end_page":70});
+    assert!(
+        catalog::validate_step("read", &json!({"page":2,"end_page":22,"scan_limit":70000})).is_ok()
+    );
     assert!(catalog::validate_step("read", &range).is_ok());
     assert!(catalog::validate_step("capture", &range).is_err());
     assert!(catalog::validate_step("capture", &json!({"page":2})).is_ok());
@@ -91,6 +193,22 @@ fn pdf_arguments_are_checked_before_batch_input() {
     ] {
         assert!(catalog::validate_step("capture", &mixed).is_err());
     }
+}
+
+#[test]
+fn scope_and_cleanup_args_are_unambiguous() {
+    assert_eq!(TabScope::parse(&json!({"mine":true})), Ok(TabScope::Mine));
+    assert_eq!(
+        TabScope::parse(&json!({"scope":"agents"})),
+        Ok(TabScope::Agents)
+    );
+    assert!(catalog::validate("tabs", &json!({"mine":true,"scope":"user"})).is_err());
+    assert!(catalog::validate(
+        "cleanup",
+        &json!({"preview":true,"idle_seconds":30,"keep_review":false})
+    )
+    .is_ok());
+    assert!(catalog::validate("cleanup", &json!({"preview":{}})).is_err());
 }
 
 #[test]
@@ -232,6 +350,21 @@ fn video_sampling_requires_ownership_and_limits_each_frame() {
     let args =
         json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":8000});
     assert!(catalog::validate("video_frames", &args).is_ok());
+    assert!(catalog::validate(
+        "video_frames",
+        &json!({"tab":1,"resume":{"times":[2.0],"video_id":"abcdefghijk"}})
+    )
+    .is_ok());
+    assert!(catalog::validate(
+        "video_frames",
+        &json!({"tab":1,"times":[1.0],"resume":{"times":[2.0]}})
+    )
+    .is_err());
+    assert!(catalog::validate(
+        "video_frames",
+        &json!({"tab":1,"resume":{"times":[2.0],"video_id":42}})
+    )
+    .is_err());
     assert!(!catalog::batchable("video_frames") && !catalog::batchable("park"));
     assert!(catalog::validate("park", &json!({"tab":1,"blank":true})).is_ok());
     for bad in [
@@ -808,7 +941,7 @@ fn review_and_tab_inventory_do_not_wake_the_page() {
         let Call::Agent(cmd) = c else { panic!() };
         match cmd.op {
             Op::Tabs {
-                mine: true,
+                scope: TabScope::Mine,
                 details: true,
             } => Ok(json!({"tabs":[]})),
             Op::Review(true) => {
@@ -990,6 +1123,25 @@ fn check_browser(seen: Arc<Mutex<Vec<Op>>>, load_error: Option<&'static str>) ->
 }
 
 #[test]
+fn existing_tab_check_never_opens_navigates_or_closes() {
+    for err in [None, Some("Page failed")] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = check_browser(seen.clone(), err);
+        let args = json!({"session":"s","tab":5,"selector":"#price"});
+        let reply = call("check", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(reply["isError"], err.is_some());
+        let seen = seen.lock().unwrap();
+        assert!(matches!(seen.first(),Some(Op::Begin(name)) if name=="check_existing"));
+        assert!(matches!(seen.last(), Some(Op::End)));
+        assert!(!seen
+            .iter()
+            .any(|op| matches!(op, Op::Open { .. } | Op::Close | Op::OwnedNavigate(_))));
+    }
+    assert!(catalog::validate("check", &json!({"url":"https://a.test","muted":false})).is_ok());
+    assert!(catalog::validate("read", &json!({"tab":1,"max_matches":0,"find":"a"})).is_err());
+}
+
+#[test]
 fn check_reads_a_fresh_background_tab_once_and_closes_only_that_tab() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let dispatch = check_browser(seen.clone(), None);
@@ -1019,7 +1171,9 @@ fn check_reads_a_fresh_background_tab_once_and_closes_only_that_tab() {
     for bad in [
         json!({"url":"https://a.test","tab":1}),
         json!({"url":"https://a.test","activate":true}),
-        json!({"url":"https://a.test","muted":false}),
+        json!({"tab":5,"muted":false}),
+        json!({"tab":5,"keep":false}),
+        json!({"tab":5,"visitor":true}),
         json!({"url":"https://a.test","keep":"yes"}),
         json!({"selector":"main"}),
     ] {

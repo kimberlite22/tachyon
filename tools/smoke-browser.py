@@ -1107,7 +1107,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                  script="setTimeout(() => prompt('Private confirmation'), 100); true")
             dialog = wait_for("JavaScript prompt", lambda: row(signed)["dialog"], 8)
             assert dialog["message"] == "Private confirmation", dialog
-            assert set(row(owner)) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}
+            assert set(row(owner)) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}
+            assert row(owner)["limited"] == "other_session"
             assert "title" not in next(t for t in state(meta=owner)["tabs"] if t["tab_id"] == tab)
             call("dialog", meta=signed, tab=tab, accept=False)
             print("Only the owner saw the JavaScript prompt and page details", flush=True)
@@ -1302,7 +1303,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
             assert by_id[mine]["session"] == listing["session"], listing
             assert by_id[mine]["title"] == "Page 0" and by_id[mine]["url"] == pages[0]
-            assert set(by_id[other]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}
+            assert set(by_id[other]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}
             assert by_id[other]["owner"] == "Smoke"
             assert by_id[ids[2]]["title"] == "Page 1" and by_id[ids[2]]["url"] == pages[1]
             assert listing["connection"]["state"] == "connected" and "isolation" not in listing["connection"]
@@ -1401,7 +1402,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert output_muted() is True
             meter.finish()
             print("Confirmed Chromium speaker mute, live WAV capture and timed background frames", flush=True)
-        assert first("first", "close_all_pages")["closed"] == [tab]
+        plan = first("first", "cleanup", preview=True)
+        assert plan["would_close"] == [tab] and plan["closed"] == [], plan
+        cleanup = first("first", "close_all_pages")
+        assert cleanup["closed"] == [tab], cleanup
         assert first("second", "cleanup")["closed"] == [second]
         check_charts(root, request)
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
@@ -1916,7 +1920,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
 
     check_personal(rows)
     for tab in (media, batch_media, batch_go):
-        assert set(rows[tab]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}, rows[tab]
+        assert set(rows[tab]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}, rows[tab]
     fields = ("renderer_pid", "renderer_shared", "renderer_shared_with_tabs", "renderer_cpu_percent", "renderer_note", "cpu_note")
     print("Renderer sample (ms)", sample["cpu_sample_ms"],
           [{k: rows[t].get(k) for k in fields} for t in (busy, idle, first, second)], flush=True)
@@ -1995,21 +1999,23 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
         key(window, vk)
     wait_for("address suggestion selection", lambda: details()[suggest]["active"], 5)
     taken = details()
-    assert taken[suggest]["important"] and not taken[suggest]["suspended"], taken[suggest]
-    protected(taken[suggest])
-    # Keep the sleeping pair for the personal-page check below. Only the
-    # two tabs Tim took over should survive cleanup without a review hold.
+    assert not taken[suggest]["important"] and not taken[suggest]["suspended"], taken[suggest]
+    # Viewing a tab is not a takeover. Hold it explicitly for the check below.
+    preview = agent("cpu", "cleanup", preview=True)
+    assert not preview["closed"] and suggest in preview["would_close"], preview
+    assert any(row["tab"] == menu and row["reason"] == "user_interacted" for row in preview["kept"]), preview
+    agent("cpu", "review_tab", tab=suggest, keep=True)
     for tab in (first, second):
         agent("cpu", "review_tab", tab=tab, keep=True)
     kept = agent("cpu", "cleanup")
     assert set(kept["kept_important_or_busy"]) == {first, second, suggest, menu}, kept
-    assert {r["tab"] for r in kept["kept_for_review"]} == {first, second}, kept
+    assert {r["tab"] for r in kept["kept_for_review"]} == {first, second, suggest}, kept
     for tab in (first, second):
         agent("cpu", "review_tab", tab=tab, keep=False)
-    print("Address suggestion hid the wake and cleanup kept both tabs", flush=True)
+    print("Viewing preserved agent ownership and the cleanup preview left tabs open", flush=True)
     call("activate_tab", session="cpu", tab_id=personal[0])
-    for tab in (suggest, menu):
-        close_as_tim(call, "cpu", tab, root, wait_for)
+    call("close_page", session="cpu", tab_id=suggest)
+    close_as_tim(call, "cpu", menu, root, wait_for)
     assert details()[first]["renderer_shared_with_tabs"] == 1
 
     # A busy personal page joins the idle agent pair. Even a full inventory
@@ -2646,12 +2652,14 @@ def check_page_captures(root):
             assert [r["i"] for r in other["loaded"]] == [0, 1, 2], other
             assert [(r["i"], r["reason"]) for r in other["missing"]] == [
                 (3, "no source"), (4, "no source"), (5, "failed"), (6, "no image")], other
-            assert other["started_lazy"] == 3 and "untouched tabs" in other["not_scrolled"], other
+            assert other["started_lazy"] == 3 and other["scroll_status"] == "disabled", other
+            assert "scroll=false" in other["not_scrolled"] and "interrupted_by" not in other, other
             assert js(shorts, "scrollY") == 120
             own = json.loads(ok("images", tab=shorts, selector=".card", timeout=20000)[1]["text"])
             assert [r["i"] for r in own["loaded"]] == [0, 1, 2, 3, 4], own
             assert [(r["i"], r["reason"]) for r in own["missing"]] == [(5, "failed"), (6, "no image")], own
-            assert own["scrolled_and_restored"] and js(shorts, "scrollY") == 120, own
+            assert own["scrolled_and_restored"] and own["scroll_status"] == "restored", own
+            assert js(shorts, "scrollY") == 120, own
             print("Image pass loaded lazy and loader-driven thumbnails, reported missing ones and restored the view",
                   flush=True)
 

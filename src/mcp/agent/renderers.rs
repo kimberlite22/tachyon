@@ -7,14 +7,10 @@ use std::time::Duration;
 
 impl Job<'_> {
     pub(super) fn tabs(&self, args: &Value) -> ResultValue {
+        let scope = super::TabScope::parse(args)?;
         let seconds = args["cpu_seconds"].as_u64();
         let details = args["details"] == true || seconds.is_some();
-        let list = || {
-            self.send(Op::Tabs {
-                mine: args["mine"] == true,
-                details,
-            })
-        };
+        let list = || self.send(Op::Tabs { scope, details });
         if !details {
             return list();
         }

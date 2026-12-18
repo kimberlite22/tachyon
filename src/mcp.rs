@@ -49,6 +49,7 @@ pub enum Call {
     },
     Reload {
         tab: Option<u64>,
+        bypass_cache: bool,
     },
     PageText {
         tab: Option<u64>,
@@ -413,9 +414,31 @@ fn call_tool(
             Some(url) => Call::Navigate { tab, url },
             None => return Ok(tool_error("navigate needs url")),
         },
+        "go_back" | "go_forward"
+            if args.get("steps").is_some() && args["steps"].as_u64() != Some(1) =>
+        {
+            let Some(steps) = args["steps"].as_u64().filter(|n| *n > 0) else {
+                return Ok(tool_error("steps must be a positive integer"));
+            };
+            let Some(tab) = tab else {
+                return Ok(tool_error("Supply a tab for a multi-step history move"));
+            };
+            let Some(who) = who else {
+                return Ok(tool_error(session::REQUIRED));
+            };
+            return Ok(agent::jump(who, tab, name == "go_forward", steps, dispatch)
+                .unwrap_or_else(|e| tool_error(&e)));
+        }
         "go_back" => Call::Back { tab },
         "go_forward" => Call::Forward { tab },
-        "reload" => Call::Reload { tab },
+        "reload" => Call::Reload {
+            tab,
+            bypass_cache: match args.get("bypass_cache") {
+                None => false,
+                Some(Value::Bool(v)) => *v,
+                _ => return Ok(tool_error("bypass_cache must be a boolean")),
+            },
+        },
         "get_page_text" => Call::PageText { tab },
         "get_page_html" => Call::PageHtml { tab },
         "execute_js" => match text_arg("script") {
@@ -485,7 +508,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "close_page",
-            "description": "Close an agent tab opened by this session.",
+            "description": "Close this session's tab unless the user took it over by interacting with the page or choosing Keep.",
             "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
         }),
         json!({
@@ -496,7 +519,7 @@ pub fn tool_definitions() -> Vec<Value> {
         no_args("close_agent_tabs", "Close this session's idle tabs, keeping Canvases, review tabs and tabs Tim used.", false),
         json!({
             "name": "activate_tab",
-            "description": "Bring a tab to the foreground by id.",
+            "description": "Bring the tab to the foreground.",
             "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
         }),
         json!({
@@ -529,6 +552,18 @@ pub fn tool_definitions() -> Vec<Value> {
             true,
         ),
     ];
+    for tool in &mut tools {
+        match tool["name"].as_str() {
+            Some("go_back" | "go_forward") => {
+                tool["inputSchema"]["properties"]["steps"] =
+                    json!({"type":"integer","minimum":1,"default":1})
+            }
+            Some("reload") => {
+                tool["inputSchema"]["properties"]["bypass_cache"] = json!({"type":"boolean","default":false,"description":"Ignore cached resources for this reload only."})
+            }
+            _ => {}
+        }
+    }
     tools.extend(agent::tools());
     tools
 }

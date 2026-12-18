@@ -2569,7 +2569,7 @@ impl App {
     fn handle_ui(&mut self, event: UiEvent) {
         self.log_ui_event(&event);
         match &event {
-            // Selecting and muting a tab count where they happen, in activate_for and toggle_mute.
+            // Selecting a tab only views it. Explicit input and navigation still take it over.
             UiEvent::MoveTab(i, _) | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
             UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
             UiEvent::AddressEdited(_) | UiEvent::Stop | UiEvent::Command(_) => {
@@ -3352,7 +3352,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
-        if matches!(cause, ResumeCause::UserInput) {
+        if matches!(cause, ResumeCause::UserInput) && !self.tabs[idx].agent {
             self.user_touch(idx);
         }
         self.ui.set_accounts_open(false);
@@ -3617,7 +3617,8 @@ impl App {
             return;
         }
         if tab.agent && tab.work.navigation.is_none() {
-            let nav = pacing::Navigation::new(&self.sites, &self.cfg);
+            let nav =
+                pacing::Navigation::for_owner(&self.sites, &self.cfg, tab.work.owner.as_ref());
             if let Some((_, flight)) = self.pending_load.take_if(|(id, _)| *id == tab.id) {
                 nav.reserve(flight);
             } else if tab.work.important {
@@ -5494,8 +5495,12 @@ impl App {
             return;
         };
         match action {
-            TabAction::KeepTab => self.user_touch(idx),
+            TabAction::KeepTab => {
+                self.tabs[idx].work.user_kept = true;
+                self.user_touch(idx);
+            }
             TabAction::StopAgent => {
+                self.tabs[idx].work.user_kept = true;
                 let busy = self.tabs[idx].work.busy();
                 self.user_touch(idx);
                 let tab = &mut self.tabs[idx];
@@ -6297,7 +6302,7 @@ impl App {
                 // refer to closed tabs and cleanup can race with manual close.
                 Op::Tabs { .. }
                 | Op::Downloads
-                | Op::Cleanup
+                | Op::Cleanup(_)
                 | Op::Close
                 | Op::Review(_)
                 | Op::Label
@@ -6316,7 +6321,7 @@ impl App {
             Call::Navigate { tab, .. }
             | Call::Back { tab }
             | Call::Forward { tab }
-            | Call::Reload { tab }
+            | Call::Reload { tab, .. }
             | Call::PageText { tab }
             | Call::PageHtml { tab }
             | Call::ExecuteJs { tab, .. }
@@ -6482,7 +6487,7 @@ impl App {
                     Err(e) => reply(&answer, Err(e)),
                 }
             }
-            Call::Back { tab } | Call::Forward { tab } | Call::Reload { tab } => {
+            Call::Back { tab } | Call::Forward { tab } | Call::Reload { tab, .. } => {
                 let is_back = matches!(call, Call::Back { .. });
                 let is_forward = matches!(call, Call::Forward { .. });
                 let result = self.mcp_tab_index(tab).and_then(|idx| {
@@ -6492,7 +6497,16 @@ impl App {
                     } else if is_forward {
                         view.go_forward();
                     } else {
-                        self.reload_tab(idx, false);
+                        self.reload_tab(
+                            idx,
+                            matches!(
+                                call,
+                                Call::Reload {
+                                    bypass_cache: true,
+                                    ..
+                                }
+                            ),
+                        );
                     }
                     Ok(serde_json::json!({ "ok": true }))
                 });

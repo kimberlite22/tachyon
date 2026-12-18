@@ -28,14 +28,15 @@ impl Job<'_> {
         args: &Value,
         out: &mut Vec<Value>,
     ) -> Result<Option<Value>, String> {
-        let times = args["times"].as_array().ok_or("Provide video times")?;
+        let source = args.get("resume").unwrap_or(args);
+        let times = source["times"].as_array().ok_or("Provide video times")?;
         let limit = args["frame_timeout_ms"]
             .as_u64()
             .unwrap_or(FRAME_DEFAULT_MS)
             .min(FRAME_LIMIT_MS);
         let step = |phase: &str, extra: Value| {
             let mut options = json!({"phase":phase,"selector":args["selector"],
-                "frame_width":args["frame_width"],"video_id":args["video_id"]});
+                "frame_width":args["frame_width"],"video_id":source["video_id"]});
             if let (Some(options), Value::Object(extra)) = (options.as_object_mut(), extra) {
                 options.extend(extra);
             }

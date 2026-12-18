@@ -224,7 +224,13 @@ pub(super) struct Flight {
 struct Slot {
     next: Option<Instant>,
     flight: Weak<Flight>,
-    block: Option<(Instant, Value)>,
+    block: Option<Box<Pause>>,
+}
+
+struct Pause {
+    until: Instant,
+    status: Value,
+    exceptions: Vec<String>,
 }
 
 impl Slot {
@@ -234,9 +240,14 @@ impl Slot {
         (!delay.is_zero() || flight.is_some()).then_some((delay, flight))
     }
 
-    fn blocked(&self, now: Instant) -> Option<Value> {
-        let (until, status) = self.block.as_ref()?;
-        (*until > now).then(|| status.clone())
+    fn blocked(&self, now: Instant, session: Option<&str>) -> Option<Value> {
+        let pause = self.block.as_ref()?;
+        (pause.until > now
+            && !pause
+                .exceptions
+                .iter()
+                .any(|id| Some(id.as_str()) == session))
+        .then(|| pause.status.clone())
     }
 }
 
@@ -261,8 +272,13 @@ impl Sites {
             if let Some(end) = t.url.find(['?', '#']) {
                 status["url"] = json!(&t.url[..end]);
             }
-            if let Some(block) = Site::parse(&t.url).and_then(|s| self.blocked(&s, Instant::now()))
-            {
+            if let Some(block) = Site::parse(&t.url).and_then(|s| {
+                self.blocked_for(
+                    &s,
+                    Instant::now(),
+                    t.work.owner.as_ref().map(|o| o.session.as_str()),
+                )
+            }) {
                 status["url"] = block["url"].clone();
                 status["title"] = json!("Blocked");
                 status["blocked"] = block;
@@ -275,7 +291,11 @@ impl Sites {
     }
 
     fn blocked(&self, site: &Site, now: Instant) -> Option<Value> {
-        self.0.get(&site.host)?.blocked(now)
+        self.blocked_for(site, now, None)
+    }
+
+    fn blocked_for(&self, site: &Site, now: Instant, session: Option<&str>) -> Option<Value> {
+        self.0.get(&site.host)?.blocked(now, session)
     }
 
     // Never evict a live interval, navigation or pause to admit a new host.
@@ -285,7 +305,7 @@ impl Sites {
             return false;
         }
         self.0.retain(|_, slot| {
-            slot.busy(now).is_some() || slot.block.as_ref().is_some_and(|(until, _)| *until > now)
+            slot.busy(now).is_some() || slot.block.as_ref().is_some_and(|p| p.until > now)
         });
         self.0.len() >= MAX_SITES
     }
@@ -300,10 +320,30 @@ impl Sites {
         }
         let status = json!({"status":"blocked","host":site.host,"url":site.origin,"reason":reason,
             "until_unix_seconds":storage::now_secs().saturating_add(secs),
-            "message":"After a challenge on this site, every agent stays off it until the pause expires (agent_cooldown_secs in config.toml). Use clear_site_block with a reason once the user has looked at it."});
-        self.0.entry(site.host.clone()).or_default().block =
-            Some((later(now, Duration::from_secs(secs)), status));
+            "message":"This site is paused after a challenge (agent_cooldown_secs). guardrails accepts clear_site, scope and reason."});
+        self.0.entry(site.host.clone()).or_default().block = Some(Box::new(Pause {
+            until: later(now, Duration::from_secs(secs)),
+            status,
+            exceptions: Vec::new(),
+        }));
         true
+    }
+
+    pub(super) fn exempt(&mut self, host: &str, sessions: Vec<String>) -> Result<Value, String> {
+        let pause = self
+            .0
+            .get_mut(host)
+            .and_then(|s| s.block.as_mut())
+            .filter(|p| p.until > Instant::now())
+            .ok_or("No active pause for this host")?;
+        for session in sessions {
+            if !pause.exceptions.contains(&session) {
+                pause.exceptions.push(session);
+            }
+        }
+        Ok(
+            json!({"status":"cleared","host":host,"until_unix_seconds":pause.status["until_unix_seconds"]}),
+        )
     }
 
     pub fn clear(&mut self, host: &str) -> Result<Value, String> {
@@ -314,8 +354,20 @@ impl Sites {
         Ok(json!({"status":"cleared","host":host}))
     }
 
+    #[cfg(test)]
     fn admit(&mut self, site: Site, tab: Option<TabId>, rates: Rates, now: Instant) -> Decision {
-        if let Some(status) = self.blocked(&site, now) {
+        self.admit_for(site, tab, rates, now, None)
+    }
+
+    fn admit_for(
+        &mut self,
+        site: Site,
+        tab: Option<TabId>,
+        rates: Rates,
+        now: Instant,
+        session: Option<&str>,
+    ) -> Decision {
+        if let Some(status) = self.blocked_for(&site, now, session) {
             return Decision::Stop(status);
         }
         if self.full_for(&site.host, now) {
@@ -382,6 +434,7 @@ enum Refusal {
 pub(crate) struct Navigation {
     sites: Rc<RefCell<Sites>>,
     rates: Rates,
+    session: Option<Box<str>>,
     flight: RefCell<Option<Rc<Flight>>>,
     refused: RefCell<Option<Refusal>>,
     manual: Cell<bool>,
@@ -389,10 +442,19 @@ pub(crate) struct Navigation {
 }
 
 impl Navigation {
+    #[cfg(test)]
     pub(super) fn new(sites: &Rc<RefCell<Sites>>, cfg: &Config) -> Rc<Self> {
+        Self::for_owner(sites, cfg, None)
+    }
+    pub(super) fn for_owner(
+        sites: &Rc<RefCell<Sites>>,
+        cfg: &Config,
+        owner: Option<&mcp::agent::Identity>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             sites: sites.clone(),
             rates: cfg.into(),
+            session: owner.map(|o| o.session.as_str().into()),
             flight: Default::default(),
             refused: Default::default(),
             manual: Cell::new(false),
@@ -435,7 +497,7 @@ impl Navigation {
             return Some(paced_redirect(host, Duration::from_secs(1)));
         }
         let status = sites.0.get(host).and_then(|slot| {
-            slot.blocked(now)
+            slot.blocked(now, self.session.as_deref())
                 .or_else(|| slot.busy(now).map(|(delay, _)| paced_redirect(host, delay)))
         });
         if status.is_none() {
@@ -483,7 +545,13 @@ impl Navigation {
         }
         let host = site.host.clone();
         let document = site.document;
-        let status = match sites.admit(site, chain.is_none().then_some(tab), self.rates, now) {
+        let status = match sites.admit_for(
+            site,
+            chain.is_none().then_some(tab),
+            self.rates,
+            now,
+            self.session.as_deref(),
+        ) {
             Decision::Allow => {
                 let flight = chain.unwrap();
                 flight.document.set(document);
@@ -639,7 +707,7 @@ impl App {
         }
         let open = |sites: &mut Sites, url: &str| match expand(url).as_deref().and_then(Site::parse)
         {
-            Some(site) if spacing => sites.admit(site, Some(self.next_id), rates, now),
+            Some(site) if spacing => sites.admit_for(site, Some(self.next_id), rates, now, session),
             _ => Decision::Allow,
         };
         let generation = match &*call {
@@ -663,7 +731,7 @@ impl App {
             }
             Call::Back { tab } => (tab, Request::History(false)),
             Call::Forward { tab } => (tab, Request::History(true)),
-            Call::Reload { tab } => (tab, Request::Reload),
+            Call::Reload { tab, .. } => (tab, Request::Reload),
             Call::PageText { tab }
             | Call::PageHtml { tab }
             | Call::Screenshot { tab }
@@ -711,6 +779,7 @@ impl App {
                     }
                     Op::CheckScroll => Request::Scroll,
                     Op::Status => Request::Check,
+                    Op::HistoryEntry { url, .. } => Request::Load(url.clone()),
                     Op::OwnedNavigate(url) => {
                         // Visitor checks open about:blank first. Don't reserve
                         // their real destination if dispatch will reject them.
@@ -779,7 +848,7 @@ impl App {
         let Some(site) = Site::parse(destination.as_deref().unwrap_or(&t.url)) else {
             return Decision::Allow;
         };
-        if let Some(mut status) = self.sites.borrow().blocked(&site, now) {
+        if let Some(mut status) = self.sites.borrow().blocked_for(&site, now, session) {
             status["tab"] = json!(t.id);
             return Decision::Stop(status);
         }
@@ -798,10 +867,13 @@ impl App {
         // Explicit child navigations spend the destination interval but have
         // no main-frame completion callback to release a reservation.
         let load = !matches!(request, Request::Child(_)) && (restore || navigating);
-        let mut decision =
-            self.sites
-                .borrow_mut()
-                .admit(site, load.then_some(t.id), (&self.cfg).into(), now);
+        let mut decision = self.sites.borrow_mut().admit_for(
+            site,
+            load.then_some(t.id),
+            (&self.cfg).into(),
+            now,
+            session,
+        );
         if let Decision::Wait(wait) = &mut decision {
             wait.resume = Some(t.wait_token());
         }
@@ -815,11 +887,16 @@ impl App {
         let Some(site) = Site::parse(url) else {
             return true;
         };
-        let decision = self.sites.borrow_mut().admit(
+        let decision = self.sites.borrow_mut().admit_for(
             site,
             Some(self.next_id),
             (&self.cfg).into(),
             Instant::now(),
+            self.tabs[opener]
+                .work
+                .owner
+                .as_ref()
+                .map(|o| o.session.as_str()),
         );
         let Decision::Load(id, flight) = decision else {
             return false;
@@ -1252,6 +1329,39 @@ mod tests {
             assert!(nav.refusal(Instant::now() + elapsed).is_none());
             assert!(nav.refused.borrow().is_none());
         }
+    }
+
+    #[test]
+    fn exemptions_apply_to_one_pause_and_follow_session_through_redirects() {
+        let sites = Rc::new(RefCell::new(Sites::default()));
+        let cfg = Config::default();
+        let owner = mcp::agent::Identity::new("one", "agent", "");
+        let nav = Navigation::for_owner(&sites, &cfg, Some(&owner));
+        let url = "https://blocked.test/page";
+        assert!(sites.borrow_mut().block(&site(url), "verification", 120));
+        assert!(nav.cancel_browse(1, url, false));
+        sites
+            .borrow_mut()
+            .exempt("blocked.test", vec!["one".into(), "another".into()])
+            .unwrap();
+        assert!(nav.refusal(Instant::now()).is_none());
+        assert!(!nav.cancel_browse(1, "https://other.test/", false));
+        assert!(!nav.cancel_browse(1, url, true));
+        assert!(sites
+            .borrow()
+            .blocked_for(&site(url), Instant::now(), Some("two"))
+            .is_some());
+        assert!(sites
+            .borrow()
+            .blocked_for(&site(url), Instant::now(), Some("another"))
+            .is_none());
+        assert!(sites.borrow_mut().block(&site(url), "verification", 120));
+        assert!(sites
+            .borrow()
+            .blocked_for(&site(url), Instant::now(), Some("one"))
+            .is_some());
+        sites.borrow_mut().clear("blocked.test").unwrap();
+        assert!(sites.borrow().blocked(&site(url), Instant::now()).is_none());
     }
 
     #[test]

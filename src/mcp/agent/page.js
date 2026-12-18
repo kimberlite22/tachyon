@@ -7,7 +7,7 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     if (document.contentType === 'application/pdf' && (a.revision != null || a.within != null))
       throw Error('This scope belongs to an HTML document. PDF reads use page numbers.');
     if (document.contentType === 'application/pdf') return {pdf:true};
-    if (a.page != null) throw Error('This tab is not a PDF');
+    if (a.page != null || a.scan_limit != null) throw Error('This tab is not a PDF');
   }
   // IDs belong to one document. Never put attributes in the site's DOM or
   // resolve a stale ID to the element which happened to take its place.
@@ -160,10 +160,11 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     const start = Math.min(offset, value.length);
     let end = Math.min(start + limit, value.length);
     if (end < value.length && /[\uD800-\uDBFF]/.test(value[end-1])) end += end === start + 1 ? 1 : -1;
-    const result = search ? search(value, a.find, a.context ?? 100, offset, limit) :
+    const result = search ? search(value, a.find, a.context ?? 100, offset, limit, a.max_matches) :
       {text: value.slice(start, end), start, end, total: value.length,
         next: end < value.length ? end : null};
     if (result.next != null || checked != null || offset) result.revision = checked ?? revision();
+    if (result.next != null) result.continue_with = {offset:result.next,revision:result.revision};
     if (checked != null) result.changed = false;
     if (offset && checked == null) result.continuity = 'unchecked';
     if (!search && end - start > limit) result.extra_utf16_units = end - start - limit;

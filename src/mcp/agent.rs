@@ -55,17 +55,55 @@ pub struct Command {
     pub op: Op,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TabScope {
+    All,
+    Mine,
+    Agents,
+    User,
+}
+impl TabScope {
+    fn parse(args: &Value) -> Result<Self, String> {
+        let mine = args["mine"] == true;
+        match args.get("scope").map(|v| v.as_str().unwrap_or("")) {
+            Some("mine") => Ok(Self::Mine),
+            Some(_) if mine => Err("mine=true conflicts with this scope".into()),
+            Some("agents") => Ok(Self::Agents),
+            Some("user") => Ok(Self::User),
+            Some("all") => Ok(Self::All),
+            None => Ok(if mine { Self::Mine } else { Self::All }),
+            _ => Err("Unknown tab scope".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CleanupOptions {
+    pub include_canvas: bool,
+    pub include_review: bool,
+    pub include_interacted: bool,
+    pub idle_seconds: u64,
+    pub preview: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PauseScope {
+    Session,
+    Selected(Vec<u64>),
+    All,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Tabs {
-        mine: bool,
+        scope: TabScope,
         details: bool,
     },
     Review(bool),
     Downloads,
-    Cleanup,
+    Cleanup(CleanupOptions),
     /// Host and the agent's reason.
-    ClearSiteBlock(String, String),
+    ClearSiteBlock(String, String, PauseScope),
     CheckScroll,
     BatchRead,
     PageIssue(&'static str, String),
@@ -94,6 +132,10 @@ pub enum Op {
     OwnedEval(Value, Option<String>),
     /// Page.navigate to this URL, checked at dispatch like [`Op::OwnedEval`].
     OwnedNavigate(String),
+    HistoryEntry {
+        entry: i64,
+        url: String,
+    },
     /// An explicit Page.navigate target outside the main frame. CEF only
     /// delivers the main frame's load events to the site budget.
     ChildNavigate(Value),
@@ -204,6 +246,7 @@ pub fn page_read(action: &str) -> bool {
     matches!(
         action,
         "read"
+            | "check_existing"
             | "snapshot"
             | "page_status"
             | "evaluate"
@@ -346,6 +389,25 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
     }
 }
 
+/// Keep a chord in one representation for validation and dispatch.
+fn key_chord(args: &Value) -> Result<String, String> {
+    let chord = match (args.get("key"), args.get("keys")) {
+        (Some(Value::String(key)), None) => key.clone(),
+        (None, Some(Value::Array(keys))) if !keys.is_empty() => keys
+            .iter()
+            .map(|k| {
+                k.as_str()
+                    .filter(|s| !s.contains('+'))
+                    .ok_or("Expected individual key names")
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("+"),
+        _ => return Err("Supply key or keys".into()),
+    };
+    parse_chord(&chord)?;
+    Ok(chord)
+}
+
 /// A key or chord like Enter, ArrowDown or Ctrl+A, as Chromium's key events take it.
 struct Chord<'a> {
     key: &'a str,
@@ -415,6 +477,50 @@ fn first_batch_action(args: &Value) -> Result<&str, String> {
     string(&steps[0], "action")
 }
 
+/// Resolve a multi-step move once. Chromium checks the entry ID again when it navigates.
+pub(super) fn jump(
+    who: Identity,
+    tab: u64,
+    forward: bool,
+    steps: u64,
+    dispatch: &Dispatcher,
+) -> ResultValue {
+    let mut job = Job {
+        agent_page: false,
+        dispatch,
+        who,
+        tab: Some(tab),
+        generation: None,
+        deadline: Instant::now() + Duration::from_secs(90),
+    };
+    let start = job.send(Op::Begin("history".into()))?;
+    job.generation = start["generation"].as_u64();
+    let moved: ResultValue = (|| {
+        let history = job.cdp("Page.getNavigationHistory", json!({}))?;
+        let current = history["currentIndex"]
+            .as_u64()
+            .ok_or("Missing history position")?;
+        let index = if forward {
+            current.checked_add(steps)
+        } else {
+            current.checked_sub(steps)
+        }
+        .and_then(|i| usize::try_from(i).ok())
+        .ok_or("No history entry at that distance")?;
+        let dest = &history["entries"][index];
+        let entry = dest["id"]
+            .as_i64()
+            .ok_or("No history entry at that distance")?;
+        let url = string(dest, "url")?.to_owned();
+        job.send(Op::HistoryEntry { entry, url })?;
+        Ok(json!({"ok":true,"steps":steps}))
+    })();
+    let end = job.send(Op::End);
+    let response: Value = moved?;
+    end?;
+    Ok(result(response))
+}
+
 #[cfg(test)]
 pub fn call(name: &str, args: &Value, meta: &Value, dispatch: &Dispatcher) -> ResultValue {
     let session = meta["tachyon/session"]
@@ -452,17 +558,34 @@ pub(crate) fn call_as(
             + Duration::from_millis(args["queue_timeout_ms"].as_u64().unwrap_or(0)),
     };
     match name {
-        "guardrails" => return super::guardrails::call(&job.who, args).map(result),
-        "clear_site_block" => {
+        "guardrails" if args.get("clear_site").is_none() => {
+            return super::guardrails::call(&job.who, args).map(result)
+        }
+        "clear_site_block" | "guardrails" => {
+            let (host, scope) = if name == "clear_site_block" {
+                (string(args, "host")?, PauseScope::All)
+            } else {
+                let scope = match args["scope"].as_str().unwrap_or("session") {
+                    "session" => PauseScope::Session,
+                    "all" => PauseScope::All,
+                    "selected_sessions" => PauseScope::Selected(
+                        args["session_tabs"]
+                            .as_array()
+                            .ok_or("Missing session_tabs")?
+                            .iter()
+                            .map(|t| t.as_u64().ok_or("Invalid tab ID"))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    ),
+                    _ => return Err("Unknown site pause scope".into()),
+                };
+                (string(args, "clear_site")?, scope)
+            };
             let reason = string(args, "reason")?.trim();
             if reason.is_empty() {
                 return Err("Explain why the site pause can be cleared".into());
             }
             return job
-                .send(Op::ClearSiteBlock(
-                    string(args, "host")?.into(),
-                    reason.into(),
-                ))
+                .send(Op::ClearSiteBlock(host.into(), reason.into(), scope))
                 .map(result);
         }
         "tabs" => {
@@ -480,7 +603,17 @@ pub(crate) fn call_as(
         }
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
         "plugins" => return job.send(Op::Plugins(PluginAction::of(args)?)).map(result),
-        "cleanup" => return job.send(Op::Cleanup).map(result),
+        "cleanup" => {
+            return job
+                .send(Op::Cleanup(CleanupOptions {
+                    include_canvas: args["keep_canvas"] == false,
+                    include_review: args["keep_review"] == false,
+                    include_interacted: args["keep_user_modified"] == false,
+                    idle_seconds: args["idle_seconds"].as_u64().unwrap_or(0),
+                    preview: args["preview"] == true,
+                }))
+                .map(result)
+        }
         "label" => return job.send(Op::Label).map(result),
         "browser_status" => {
             return job
@@ -499,6 +632,7 @@ pub(crate) fn call_as(
             answer["content"].as_array_mut().unwrap().extend(images);
             return Ok(answer);
         }
+        "check" if job.tab.is_some() => {}
         "open" | "check" => {
             let url = string(args, "url")?;
             let visitor = args["visitor"] == true;
@@ -522,7 +656,11 @@ pub(crate) fn call_as(
     {
         job.send(Op::PdfOwner)?;
     }
-    let begin = if name == "perform" {
+    let existing_check = name == "check" && args.get("tab").is_some();
+    let close_after_check = name == "check" && !existing_check && args["keep"] != true;
+    let begin = if existing_check {
+        Op::Begin("check_existing".into())
+    } else if name == "perform" {
         match first_batch_action(args) {
             Ok(action) => Op::BeginBatch(action.to_owned()),
             Err(error) => {
@@ -534,7 +672,7 @@ pub(crate) fn call_as(
         Op::Begin(name.to_owned())
     };
     let start = job.send(begin).inspect_err(|_| {
-        if name == "check" && args["keep"] != true {
+        if close_after_check {
             let _ = job.send(Op::Close);
         }
     })?;
@@ -583,7 +721,7 @@ pub(crate) fn call_as(
         .then(|| job.send(Op::Target).ok())
         .flatten()
         .filter(Value::is_string);
-    let closed = (name == "check" && args["keep"] != true).then(|| job.send(Op::Close));
+    let closed = close_after_check.then(|| job.send(Op::Close));
     let mut errors = Vec::new();
     let value = output.unwrap_or_else(|e| {
         errors.push(e);
@@ -665,7 +803,9 @@ pub(crate) fn call_as(
 
 impl Job<'_> {
     fn send(&self, op: Op) -> ResultValue {
-        if !matches!(op, Op::End | Op::Close | Op::PdfDetach(_)) && Instant::now() >= self.deadline
+        if !matches!(op, Op::End | Op::Close | Op::PdfDetach(_))
+            && !matches!(&op, Op::Cdp(method,p) if method=="Input.dispatchKeyEvent" && p["type"]=="keyUp")
+            && Instant::now() >= self.deadline
         {
             return Err("Operation timed out".into());
         }
@@ -1188,7 +1328,7 @@ impl Job<'_> {
                 let text = string(args, "text")?;
                 progress.delivery = Some("unknown");
                 let typed = if name == "fill" && text.is_empty() {
-                    self.press("Backspace")?
+                    self.press("Backspace",Duration::ZERO)?
                 } else {
                     self.cdp("Input.insertText", json!({"text": text}))?
                 };
@@ -1210,11 +1350,20 @@ impl Job<'_> {
                 Ok(if answer == json!({}) { typed } else { answer })
             }
             "press" => {
-                let key = string(args, "key")?;
-                progress.delivery = Some("unknown");
-                let result = self.press(key)?;
-                progress.sent();
-                Ok(result)
+                let key = key_chord(args)?;
+                let hold = Duration::from_millis(args["hold_ms"].as_u64().unwrap_or(0));
+                let gap = Duration::from_millis(args["interval_ms"].as_u64().unwrap_or(0));
+                let repeat = args["repeat"].as_u64().unwrap_or(1);
+                for i in 0..repeat {
+                    if i>0 {std::thread::sleep(gap);}
+                    if self.deadline.saturating_duration_since(Instant::now()) <= hold {
+                        return Err(format!("Not enough time for another press. {i} of {repeat} completed."));
+                    }
+                    progress.delivery = Some("unknown");
+                    self.press(&key,hold).map_err(|e|format!("Press {} of {repeat}: {e}",i+1))?;
+                    progress.sent();
+                }
+                Ok(json!({"pressed":key,"count":repeat}))
             }
             "diagnostics" => {
                 let enabled = args["enabled"].as_bool();
@@ -1291,7 +1440,7 @@ impl Job<'_> {
         }
     }
 
-    fn press(&self, chord: &str) -> ResultValue {
+    fn press(&self, chord: &str, hold: Duration) -> ResultValue {
         let Chord {
             key,
             modifiers,
@@ -1299,6 +1448,11 @@ impl Job<'_> {
             text,
         } = parse_chord(chord)?;
         for kind in ["keyDown", "keyUp"] {
+            if kind == "keyUp" && !hold.is_zero() {
+                std::thread::sleep(
+                    hold.min(self.deadline.saturating_duration_since(Instant::now())),
+                );
+            }
             self.cdp(
                 "Input.dispatchKeyEvent",
                 json!({"type":kind,"key":key,"modifiers":modifiers,"windowsVirtualKeyCode":code,

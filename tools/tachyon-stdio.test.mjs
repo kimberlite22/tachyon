@@ -22,6 +22,25 @@ test('long waits extend only the relevant calls and keep the original page timeo
 const bridge = fileURLToPath(new URL('./tachyon-mcp-bridge.mjs', import.meta.url));
 const tool = name => ({ name, inputSchema: { type:'object', properties:{} } });
 
+test('only consolidate site clearing when guardrails supports it',()=>{
+  const set=[tool('guardrails'),tool('clear_site_block')];
+  assert.ok(catalog(set).some(t=>t.name==='clear_site_block'));
+  set[0].inputSchema.properties.clear_site={type:'string'};
+  assert.ok(!catalog(set).some(t=>t.name==='clear_site_block'));
+  assert.equal(translate({method:'tools/call',params:{name:'clear_site_block',arguments:{host:'test'}}},{}).params.name,'clear_site_block');
+});
+
+test('tab ID translation keeps history and reload arguments',()=>{
+  for(const [name,field,value] of [['go_back','steps',3],['go_forward','steps',2],['reload','bypass_cache',true]]){
+    const raw=tool(name);
+    raw.inputSchema.properties={tab_id:{},[field]:{default:1}};
+    const {properties}=catalog([raw])[0].inputSchema;
+    assert.ok(properties.tab && properties[field] && !properties.tab_id);
+    const request=translate({method:'tools/call',params:{name,arguments:{tab:9,[field]:value}}},{});
+    assert.deepEqual(request.params.arguments,{tab_id:9,[field]:value});
+  }
+});
+
 test('only the bridge can supply session metadata, including for aliases and old catalogs', () => {
   const who = {'tachyon/session':'mine','tachyon/sessionProof':'issued'};
   const stale = tool('tabs');
@@ -113,10 +132,17 @@ test('a new bridge refuses both closes on an older browser and sends them to a c
   assert.ok((await close('close_tab')).isError);
   assert.deepEqual(calls,[]);
 
-  tools = ['open','tabs','cleanup','close_page','close_tab'];
+  tools = ['open','tabs','cleanup','close_page','close_tab','plugins','canvas'];
   endpoint = {...endpoint,token:'current-browser'};
   const current = await listed();
   assert.ok(current.includes('close_page') && !current.includes('close_tab'));
+  assert.ok(!current.includes('canvas'));
+  for (const [name,marker] of [['plugins','plugin.toml'],['canvas','data-canvas-id'],['list_pages','cdp_target']]) {
+    await handle({id:3,method:'tools/call',params:{name:'tool_info',arguments:{name}}});
+    const info = JSON.parse(messages.at(-1).result.content[0].text);
+    assert.ok(info.help.includes(marker));
+  }
+  assert.ok((await listed()).includes('canvas'));
   for (const name of ['open','tabs','close_tab','close_all_pages']) {
     assert.ok(!current.includes(name));
     await handle({id:4,method:'tools/call',params:{name:'tool_info',arguments:{name}}});
