@@ -5625,7 +5625,10 @@ export component ApprovalNotice inherits Window {
                             height: 1px;
                             background: Theme.popup-border;
                         }
+                        // The list's width inside its border, not from the list's layout, which
+                        // needs the wrapped height first and would measure the reason on one line.
                         ApprovalRow {
+                            width: root.natural-width - 2px;
                             reason: request.reason;
                             answer(allowed) => {
                                 root.answer(request.id, allowed);
