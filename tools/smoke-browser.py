@@ -959,18 +959,16 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         prior_session = json.loads(session_file.read_text(encoding="utf-8"))
         startup["canvases"] = prior_session["canvases"]
         assert len(startup["canvases"]) == 1 and "Restart review" not in str(prior_session)
+    if resume:
+        # An agent's tab as the outgoing browser saves it, with the IDs its run handed out.
+        session = hashlib.sha256(b"first").hexdigest()[:24]
+        startup["tabs"] = [*tabs, {"url": pages[0], "title": "Example", "agent": {
+            "id": 44, "owner": {"session": session, "name": "Smoke", "label": "Research"}, "muted": True}}]
+        startup["groups"] = {session: {"label": "Research"}}
+        startup["ids"] = [40, 45]
     session_file.write_text(json.dumps(startup), encoding="utf-8")
     process = subprocess.Popen([executable, *(["--resume-agent-tabs"] if resume else [])],
-                               cwd=executable.parent, stdin=subprocess.PIPE if resume else None,
-                               env={**os.environ, "TACHYON_DATA": str(root)})
-    if resume:
-        # Feed the packaged launcher the pipe the outgoing browser writes.
-        with process.stdin:
-            process.stdin.write(json.dumps({"next_id": 45, "tabs": [
-                {"id": 44, "opener": None, "url": pages[0], "title": "Example",
-                 "owner": {"session": hashlib.sha256(b"first").hexdigest()[:24], "name": "Smoke", "label": "Research"},
-                 "muted": True, "profile": 0}
-            ]}).encode())
+                               cwd=executable.parent, env={**os.environ, "TACHYON_DATA": str(root)})
 
     def wait_for(description, check, timeout=30):
         until = time.monotonic() + timeout
@@ -1561,11 +1559,20 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             tab, = [t for t in listing["tabs"] if t["mine"]]
             assert tab["previous_tab"] == 44 and tab["tab"] >= 45
             assert not tab["active"] and tab["muted"] and tab["task"] == "Research"
+            # The agent hears once, on its first result, which of its tabs came back as which.
+            assert listing["browser_restarted"]["tabs"] == [{"previous_tab": 44, "tab": tab["tab"]}], listing
+            again = json.loads(call("tabs", session="first")["text"])
+            assert "browser_restarted" not in again, again
             try:
                 call("close_tab", session="first", tab_id=44)
                 raise AssertionError("A stale command closed a restored tab")
             except RuntimeError as error:
                 assert f"now tab {tab['tab']}" in str(error)
+            try:
+                call("close_tab", session="first", tab_id=43)
+                raise AssertionError("A tab from before the restart was found")
+            except RuntimeError as error:
+                assert "from before Tachyon restarted" in str(error), error
             assert not json.loads(call("cleanup", session="other")["text"])["closed"]
             status = json.loads(call("snapshot", session="first", tab=tab["tab"])["text"])
             assert status["tab"] == tab["tab"]

@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 pub(crate) mod agent;
 pub(crate) mod pacing;
+pub(crate) mod restored;
 mod session;
 
 /// What an LLM asked the browser to do. Executed on the UI thread.
@@ -313,13 +314,21 @@ fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Opt
             )
         }
         "tools/call" => {
-            let result = call_tool(&params, key, dispatch);
+            let mut caller = None;
+            let result = call_tool(&params, key, dispatch, &mut caller);
             let report = pacing::take();
             let raw = matches!(
                 params["name"].as_str(),
                 Some("get_page_text" | "get_page_html" | "execute_js" | "screenshot")
             );
-            result.map(|reply| report.finish(reply, raw))
+            result.map(|reply| {
+                let mut reply = report.finish(reply, raw);
+                // After `finish`, which replaces a reply that hit a site block.
+                if let Some(notice) = caller.as_deref().and_then(restored::take) {
+                    restored::annotate(&mut reply, notice, raw);
+                }
+                reply
+            })
         }
         _ if is_notification => return None,
         _ => Err((-32601, format!("unknown method: {method}"))),
@@ -339,11 +348,12 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 }
 
 /// Runs a `tools/call`. Tool failures are reported as `isError` results, not JSON-RPC errors,
-/// so the model sees the message and can adjust.
+/// so the model sees the message and can adjust. `caller` gets the verified session, if any.
 fn call_tool(
     params: &Value,
     key: &[u8; 32],
     dispatch: &Dispatcher,
+    caller: &mut Option<String>,
 ) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
@@ -361,6 +371,7 @@ fn call_tool(
             return Ok(error);
         }
     };
+    *caller = who.as_ref().map(|who| who.session.clone());
     if agent::known(name) {
         let Some(who) = who else {
             return Ok(tool_error(session::RECONNECT));

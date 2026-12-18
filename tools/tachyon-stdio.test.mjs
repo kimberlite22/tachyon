@@ -98,6 +98,57 @@ test('a new bridge refuses both closes on an older browser and sends them to a c
     [['close_page',{tab_id:3}],['close_tab',{tab_id:3}]]);
 });
 
+test('an agent hears about a restart once, from Tachyon itself when it names the tabs that came back', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-restored-'));
+  let notice = null, plain = false;
+  const messages = [];
+  const server = createServer(async (req,res) => {
+    let input = '';
+    for await (const chunk of req) input += chunk;
+    const request = JSON.parse(input);
+    const status = notice ? {tab:7,browser_restarted:notice} : {tab:7};
+    const content = plain ? [{type:'text',text:'page'},{type:'text',text:JSON.stringify({browser_restarted:notice})}] :
+      [{type:'text',text:JSON.stringify(status)}];
+    const result = request.method === 'tools/list' ? {tools:[tool('read')]} : {content};
+    res.end(JSON.stringify({id:request.id,result}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  let endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'first'};
+  const output = message=>messages.push(message);
+  const link = connection(dir,()=>endpoint,endpoint,output);
+  const handle = nativeHandler(link,path.join(dir,'cache'),output,undefined,()=>true);
+  t.after(()=>{
+    link.close();
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  const read = async () => {
+    await handle({id:1,method:'tools/call',params:{name:'read',arguments:{tab:7}}});
+    return messages.at(-1).result.content;
+  };
+  assert.equal(JSON.parse((await read())[0].text).browser_restart,undefined);
+  endpoint = {...endpoint,token:'second'};
+  notice = {message:'Tachyon restarted just now.',tabs:[{previous_tab:3,tab:7}]};
+  const named = JSON.parse((await read())[0].text);
+  assert.deepEqual(named.browser_restarted,notice);
+  assert.equal(named.browser_restart,undefined,'one notice, not two');
+  notice = null;
+  assert.equal(JSON.parse((await read())[0].text).browser_restart,undefined,'the restart was told');
+  // The notice can follow plain page text in a block of its own.
+  endpoint = {...endpoint,token:'third'};
+  notice = {message:'Tachyon restarted just now.',tabs:[]};
+  plain = true;
+  const blocks = await read();
+  assert.equal(blocks.length,2);
+  assert.ok(blocks.every(block => !block.text.includes('"browser_restart"')));
+  // An agent with no tabs that came back still hears it from its bridge.
+  notice = null;
+  plain = false;
+  endpoint = {...endpoint,token:'fourth'};
+  assert.match(JSON.parse((await read())[0].text).browser_restart,/Tachyon restarted/);
+});
+
 test('connection diagnostics handle absent, stale and rotated endpoints without replaying calls', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-status-'));
   let endpoint = null, reachable = false, running = true;

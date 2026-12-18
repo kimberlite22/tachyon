@@ -1,6 +1,8 @@
 //! Bookmarks, history and the saved session, stored as small JSON files.
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use crate::mcp::agent::Identity;
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -565,10 +567,79 @@ pub struct SessionTab {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "is_default_profile")]
     pub roblox_profile: u64,
+    /// Set on an agent's tab, so it comes back to the same agent and group.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent: Option<AgentTab>,
 }
 
 fn is_default_profile(id: &u64) -> bool {
     *id == 0
+}
+
+/// A damaged record about agents loses only that, never Tim's own tabs with the whole session.
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(input)?).ok())
+}
+
+fn lenient_groups<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, SessionGroup>, D::Error> {
+    Ok(lenient(input)?.unwrap_or_default())
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// An agent's tab as it was left. Private tabs and Canvas pages are never saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentTab {
+    /// The ID the agent knew the tab by. The tab comes back under a new one.
+    pub id: u64,
+    pub owner: Identity,
+    /// Its tab group, when that is not its owner's own group.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_cdp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub muted: bool,
+    /// Tim used the tab, so it stays until he closes it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub important: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    /// Where the agent parked it, until the tab is used again.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub parked: Value,
+}
+
+impl AgentTab {
+    /// The key of its tab group.
+    pub fn group_key(&self) -> &str {
+        if self.group.is_empty() {
+            &self.owner.session
+        } else {
+            &self.group
+        }
+    }
+}
+
+/// An agent tab group's chip: the words its agent gave, and whether Tim folded it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionGroup {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub folded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -592,6 +663,21 @@ pub struct Session {
     /// The browser windows besides the first, in the order they were opened.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<SessionWindow>,
+    /// The groups of the agent tabs above, by key.
+    #[serde(
+        default,
+        deserialize_with = "lenient_groups",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub groups: BTreeMap<String, SessionGroup>,
+    /// The tab IDs this run handed out, from the first to the next one. The next run keeps
+    /// clear of them, so an agent's command for an old tab never reaches a new one.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ids: Option<(u64, u64)>,
 }
 
 /// One more browser window: its tabs, the one in front, and its size.
@@ -610,6 +696,19 @@ impl Session {
 
     pub fn save(&self, path: &Path) {
         let _ = save_json(path, self);
+    }
+
+    /// Tim turned session restore off: none of his tabs come back. With `keep_agents` the
+    /// agents' tabs still do, all in the first window.
+    pub fn only_agent_tabs(&mut self, keep_agents: bool) {
+        let windows = std::mem::take(&mut self.windows);
+        let tabs = std::mem::take(&mut self.tabs);
+        self.tabs = tabs
+            .into_iter()
+            .chain(windows.into_iter().flat_map(|w| w.tabs))
+            .filter(|t| keep_agents && t.agent.is_some())
+            .collect();
+        self.active = 0;
     }
 }
 
@@ -929,13 +1028,24 @@ mod tests {
     #[test]
     fn session_roundtrip() {
         let dir = temp_dir("session");
+        let agent = AgentTab {
+            id: 41,
+            owner: Identity::new("thread", "Agent", "Research"),
+            group: String::new(),
+            direct_cdp: false,
+            opener: Some(40),
+            muted: true,
+            important: true,
+            review: Some("Check prices".into()),
+            parked: serde_json::json!({"url":"https://c.com/v","time":12.5}),
+        };
         let s = Session {
             canvases: vec![("agent".into(), "board".into())],
             tabs: vec![SessionTab {
                 url: "https://a.com".into(),
                 title: "A".into(),
                 pinned: true,
-                roblox_profile: 0,
+                ..SessionTab::default()
             }],
             active: 0,
             window: Some(WindowState {
@@ -944,19 +1054,92 @@ mod tests {
                 maximized: true,
             }),
             windows: vec![SessionWindow {
-                tabs: vec![SessionTab {
-                    url: "https://b.com".into(),
-                    title: "B".into(),
-                    pinned: false,
-                    roblox_profile: 123,
-                }],
+                tabs: vec![
+                    SessionTab {
+                        url: "https://b.com".into(),
+                        title: "B".into(),
+                        roblox_profile: 123,
+                        ..SessionTab::default()
+                    },
+                    SessionTab {
+                        url: "about:blank".into(),
+                        agent: Some(agent),
+                        ..SessionTab::default()
+                    },
+                ],
                 active: 0,
                 window: None,
             }],
+            groups: BTreeMap::from([(
+                "thread".into(),
+                SessionGroup {
+                    label: "Research".into(),
+                    folded: true,
+                },
+            )]),
+            ids: Some((40, 42)),
         };
         s.save(&dir.join("s.json"));
         assert_eq!(Session::load(&dir.join("s.json")), s);
         assert_eq!(Session::load(&dir.join("missing.json")), Session::default());
+    }
+
+    #[test]
+    fn a_damaged_agent_record_keeps_the_rest_of_the_session() {
+        let dir = temp_dir("session-agent");
+        let path = dir.join("s.json");
+        std::fs::write(
+            &path,
+            r#"{"tabs":[{"url":"https://a.com","title":"A","agent":{"id":"x"}}],
+                "active":0,"ids":[1],"groups":{"k":5}}"#,
+        )
+        .unwrap();
+        let s = Session::load(&path);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs[0].url, "https://a.com");
+        assert!(s.tabs[0].agent.is_none() && s.ids.is_none() && s.groups.is_empty());
+    }
+
+    #[test]
+    fn without_session_restore_only_agent_tabs_come_back_and_only_when_asked() {
+        let tab = |url: &str, agent: bool| SessionTab {
+            url: url.into(),
+            agent: agent.then(|| AgentTab {
+                id: 1,
+                owner: Identity::new("thread", "Agent", ""),
+                group: String::new(),
+                direct_cdp: false,
+                opener: None,
+                muted: false,
+                important: false,
+                review: None,
+                parked: Value::Null,
+            }),
+            ..SessionTab::default()
+        };
+        let saved = Session {
+            tabs: vec![
+                tab("https://mine.test/", false),
+                tab("https://a.test/", true),
+            ],
+            active: 1,
+            windows: vec![SessionWindow {
+                tabs: vec![
+                    tab("https://b.test/", true),
+                    tab("https://other.test/", false),
+                ],
+                ..SessionWindow::default()
+            }],
+            ..Session::default()
+        };
+        let mut kept = saved.clone();
+        kept.only_agent_tabs(true);
+        let urls: Vec<_> = kept.tabs.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, ["https://a.test/", "https://b.test/"]);
+        assert!(kept.windows.is_empty() && kept.active == 0);
+        let mut fresh = saved;
+        fresh.only_agent_tabs(false);
+        assert!(fresh.tabs.is_empty() && fresh.windows.is_empty());
     }
 
     #[test]

@@ -240,6 +240,15 @@ function changes(previous, current) {
   }
 }
 
+// Tachyon itself tells an agent whose tabs came back which IDs they have now.
+function restartReported(content) {
+  return content.some(block => {
+    if (block?.type !== 'text' || !block.text?.startsWith('{')) return false;
+    try { return Object.hasOwn(JSON.parse(block.text),'browser_restarted'); }
+    catch { return false; }
+  });
+}
+
 // Preserve the position of image, audio and step results. Most calls already
 // have a JSON status block, but some legacy replies only contain plain text.
 function reportChanges(content, fields) {
@@ -400,7 +409,9 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     const respond = (result, sessionError = result?._meta?.['tachyon/sessionVerified'] === false) => {
       if (call && Array.isArray(result?.content)) {
         const restart = link.notice(endpoint);
-        const browser_restart = sessionError ? undefined : restart;
+        // Say it once: Tachyon's own notice already names the tabs that came back.
+        const browser_restart = restart && !sessionError && !restartReported(result.content) ?
+          restart : undefined;
         const tool_changes = sameEndpoint(last?.endpoint,endpoint) ? notice : undefined;
         if (restart) unread.clear();
         const owner=who['tachyon/session'];

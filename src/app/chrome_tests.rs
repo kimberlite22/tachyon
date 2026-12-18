@@ -1316,7 +1316,7 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
         None,
         Ok(Config::default()),
         Horizon::default(),
-        restart::Handoff::default(),
+        false,
     );
     assert_eq!(app.models.bookmarks.row_count(), 0);
     assert_eq!(app.models.bar.row_count(), 0);
@@ -1382,7 +1382,7 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
         None,
         Ok(Config::default()),
         Horizon::default(),
-        restart::Handoff::default(),
+        false,
     );
     let sleeper = |app: &mut App| {
         let owner = mcp::agent::Identity::new("test", "Agent", "");
@@ -1460,7 +1460,7 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
         None,
         Ok(Config::default()),
         Horizon::default(),
-        restart::Handoff::default(),
+        false,
     );
     let who = mcp::agent::Identity::new("test", "Agent", "");
     let open = |app: &mut App| {
@@ -1518,6 +1518,102 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
     assert!(!app.forget_session, "cleanup must not quit Tachyon");
     assert_eq!(app.tabs.len(), 1);
     assert!(!app.tabs[0].agent && app.tabs[0].id != swept);
+}
+
+#[test]
+#[cfg(windows)]
+fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let start = |restore_session, live_restart| {
+        App::new(
+            AppWindow::new().unwrap(),
+            Paths {
+                root: dir.path().into(),
+            },
+            None,
+            Ok(Config {
+                restore_session,
+                ..Config::default()
+            }),
+            Horizon::default(),
+            live_restart,
+        )
+    };
+    let research = mcp::agent::Identity::new("restart-one", "Agent", "Research");
+    let other = mcp::agent::Identity::new("restart-two", "Agent", "");
+    let mut app = start(true, false);
+    let opener = app.insert_agent_tab("https://a.test/".into(), research.clone(), None);
+    let opener = app.tabs[opener].id;
+    let popup = app.insert_agent_tab("https://a.test/popup".into(), research.clone(), None);
+    app.tabs[popup].opener = Some(opener);
+    let popup = app.tabs[popup].id;
+    let used = app.insert_agent_tab("https://b.test/".into(), other.clone(), None);
+    let used = app.tabs[used].id;
+    app.tab_menu_picked(used, TabAction::KeepTab);
+    let private = app.insert_agent_tab("https://c.test/".into(), other.clone(), None);
+    app.tabs[private].private = true;
+    let private = app.tabs[private].id;
+    app.group_menu_picked("restart-one", GroupAction::Toggle);
+    // Closing and reopening Tachyon, or a crash after the last save.
+    app.save_session();
+    let last_run = app.first_id..app.next_id;
+    drop(app);
+
+    let mut app = start(true, false);
+    let strip: Vec<_> = app
+        .tabs
+        .iter()
+        .map(|t| (t.url.as_str(), t.agent, t.work.previous_tab))
+        .collect();
+    assert_eq!(
+        strip,
+        [
+            ("", false, None),
+            ("https://a.test/", true, Some(opener)),
+            ("https://a.test/popup", true, Some(popup)),
+            ("https://b.test/", true, Some(used)),
+        ],
+        "in place, and never the private tab"
+    );
+    assert_eq!(app.active, 0, "Tim's own tab stays in front");
+    assert!(app.tabs.iter().all(|t| !last_run.contains(&t.id)));
+    let (a, b, c) = (app.tabs[1].id, app.tabs[2].id, app.tabs[3].id);
+    assert_eq!(app.tabs[1].work.owner.as_ref(), Some(&research));
+    assert_eq!(app.tabs[1].group, "restart-one");
+    assert_eq!(app.tabs[2].opener, Some(a));
+    assert!(app.tabs[3].work.important, "Tim's use still counts");
+    assert_eq!(app.tabs[3].work.owner.as_ref(), Some(&other));
+    let group = &app.agent_groups["restart-one"];
+    assert!(group.folded && group.label == "Research");
+
+    // Each agent hears once which of its tabs came back as which.
+    let notice = mcp::restored::take("restart-one").unwrap();
+    assert_eq!(
+        notice["tabs"],
+        serde_json::json!([{"previous_tab":opener,"tab":a},{"previous_tab":popup,"tab":b}])
+    );
+    assert_eq!(
+        mcp::restored::take("restart-two").unwrap()["tabs"],
+        serde_json::json!([{"previous_tab":used,"tab":c}])
+    );
+    // An old ID never reaches a new tab, and says what happened to it.
+    let stale = app.mcp_tab_index(Some(opener)).unwrap_err();
+    assert!(stale.contains(&format!("is now tab {a}")), "{stale}");
+    let gone = app.missing_tab(private);
+    assert!(gone.contains("from before Tachyon restarted"), "{gone}");
+    drop(app);
+
+    // Without session restore Tim starts on a new tab. Only Tachyon's own Restart brings the
+    // agents' tabs back, behind it.
+    let fresh = start(false, false);
+    assert_eq!(fresh.tabs.len(), 1);
+    assert!(!fresh.tabs[0].agent);
+    drop(fresh);
+    let restarted = start(false, true);
+    let agents: Vec<_> = restarted.tabs.iter().map(|t| t.agent).collect();
+    assert_eq!(agents, [false, true, true, true]);
+    assert_eq!(restarted.active, 0);
 }
 
 #[test]
