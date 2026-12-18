@@ -282,7 +282,9 @@ impl Activity {
             "speaker_muted":tab.view.as_ref().and_then(WebView::speaker_muted),
             "playing":tab.audible, "loaded":tab.view.is_some(), "loading":tab.loading || tab.creating,
             "dialog":tab.view.as_ref().and_then(WebView::dialog),
-            "error":self.load_error, "generation":self.generation, "parked":self.parked
+            "error":self.load_error, "generation":self.generation, "parked":self.parked,
+            "blocked_page":tab.blocked.as_ref().map(BlockedSite::agent_json),
+            "blocked":Some(tab.blocks.page()).filter(|p| !p.is_empty()).map(|p| p.to_json()),
         })
     }
 }
@@ -683,6 +685,7 @@ impl App {
                 muted,
                 private,
                 canvas,
+                unblock,
             } => {
                 let url = url_input::to_url_with_bangs(&url, &self.cfg.search_url, &self.cfg.bangs)
                     .ok_or("Invalid URL")?;
@@ -704,7 +707,7 @@ impl App {
                 } else {
                     false
                 };
-                let idx = self.insert_agent_tab(url, who, None);
+                let idx = self.insert_agent_tab(url, who.clone(), None);
                 let t = &mut self.tabs[idx];
                 t.private = private;
                 t.muted = muted;
@@ -713,6 +716,9 @@ impl App {
                 t.work.previous_tab = canvas.as_ref().and_then(|v| v["previous_tab"].as_u64());
                 t.work.started = Some(Instant::now());
                 let id = t.id;
+                if let Some(site) = unblock {
+                    self.agent_unblock(idx, &site, &who);
+                }
                 if activate || separate {
                     self.activate(idx);
                 } else {
@@ -812,6 +818,10 @@ impl App {
         let batch = matches!(op, Op::BeginBatch(_));
         match op {
             Op::CheckScroll | Op::BatchRead | Op::PageIssue(..) => return Ok(Some(Value::Null)),
+            Op::Unblock(url) => {
+                self.agent_unblock(idx, &url, &who);
+                return Ok(Some(Value::Null));
+            }
             Op::Begin(action) | Op::BeginBatch(action) => {
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
@@ -864,6 +874,7 @@ impl App {
                     "prevent_scroll":pacing::prevent_scroll(t),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url.split(['?', '#']).next(),
+                    "blocked_page":t.blocked.as_ref().map(BlockedSite::agent_json),
                 })))
             }
             Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),

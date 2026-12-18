@@ -210,6 +210,7 @@ impl Job<'_> {
                 activate: args["activate"] == true,
                 muted: true,
                 private: true,
+                unblock: None,
                 canvas: Some(Box::new(
                     json!({"display":args["display"],"restore":args["restore"],
                     "previous_tab":saved["previous_tab"],"window":saved["window"]}),
@@ -380,6 +381,7 @@ mod tests {
                 muted,
                 activate,
                 canvas,
+                ..
             } = op
             {
                 assert!(private && muted && canvas.is_some() && !activate);

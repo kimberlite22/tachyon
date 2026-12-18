@@ -19,6 +19,8 @@ pub(super) enum Topic {
     UpdateFailed,
     /// The last run crashed, hung or restarted after a display error.
     LastRun,
+    /// An allow line could not be written to or removed from blocklist.txt.
+    Blocklist,
 }
 
 impl Topic {
@@ -30,6 +32,7 @@ impl Topic {
             Topic::Update => "update",
             Topic::UpdateFailed => "update_failed",
             Topic::LastRun => "last_run",
+            Topic::Blocklist => "blocklist",
         }
     }
 }

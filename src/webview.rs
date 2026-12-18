@@ -15,7 +15,7 @@ use base64::Engine as _;
 use cef::rc::Rc as _;
 use cef::*;
 
-use crate::adblock::Blocklist;
+use crate::adblock::{Blocklist, Rule, TabBlocks};
 use crate::app::pacing::Navigation;
 use crate::app::{post, Event};
 use crate::crx;
@@ -138,6 +138,12 @@ pub enum EngineEvent {
     FindResult {
         count: i32,
         active: i32,
+    },
+    /// The ad blocker stopped the tab from opening `url`; the tab stays on its page.
+    Blocked {
+        url: String,
+        host: String,
+        rule: Rule,
     },
 }
 
@@ -1244,10 +1250,13 @@ wrap_load_handler! {
     }
 }
 
+// Runs on CEF's IO thread for every request. Only a host the list blocks costs more than the
+// lookup: the tab's sites opened once, and its page tally.
 wrap_resource_request_handler! {
     struct AdblockResourceHandler {
         tab: TabId,
         blocklist: Arc<Blocklist>,
+        blocks: Arc<TabBlocks>,
     }
 
     impl ResourceRequestHandler {
@@ -1262,18 +1271,21 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             };
             let url = CefString::from(&req.url()).to_string();
-            if self.blocklist.is_blocked_url(&url) {
-                BLOCKED_REQUESTS.fetch_add(1, Ordering::Relaxed);
-                if crate::logging::enabled(crate::logging::Level::Debug) {
-                    debug!(
-                        "tab {}: blocked a request to {}",
-                        self.tab,
-                        crate::url_input::host_slice(&url).unwrap_or_default()
-                    );
-                }
-                return ReturnValue::CANCEL;
+            let Some(host) = self.blocklist.blocked_host(&url) else {
+                return ReturnValue::CONTINUE;
+            };
+            if self.blocks.allows(&host) {
+                return ReturnValue::CONTINUE;
             }
-            ReturnValue::CONTINUE
+            // A page the tab opens was already turned away in on_before_browse, which says why.
+            if req.resource_type() != ResourceType::MAIN_FRAME {
+                self.blocks.record(&host);
+            }
+            BLOCKED_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            if crate::logging::enabled(crate::logging::Level::Debug) {
+                debug!("tab {}: blocked a request to {host}", self.tab);
+            }
+            ReturnValue::CANCEL
         }
     }
 }
@@ -1283,6 +1295,8 @@ wrap_request_handler! {
         tab: TabId,
         navigation: Weak<Navigation>,
         blocker: Option<ResourceRequestHandler>,
+        blocklist: Option<Arc<Blocklist>>,
+        blocks: Arc<TabBlocks>,
     }
 
     impl RequestHandler {
@@ -1294,9 +1308,25 @@ wrap_request_handler! {
             _user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
-            let (Some(nav), Some(request)) = (self.navigation.upgrade(), request) else {return 0;};
+            let Some(request) = request else {return 0;};
             if !frame.is_some_and(|f| f.is_main() != 0) {return 0;}
-            nav.cancel_browse(self.tab, &CefString::from(&request.url()).to_string(), is_redirect != 0) as i32
+            let url = CefString::from(&request.url()).to_string();
+            let host = crate::url_input::host_of(&url);
+            // Turned away before pacing takes a turn at the site: the page never loads.
+            if let (Some(list), Some(host)) = (&self.blocklist, &host) {
+                if let Some(rule) = list.rule(host).filter(|_| !self.blocks.allows(host)) {
+                    post_engine(self.tab, EngineEvent::Blocked { url, host: host.clone(), rule });
+                    return 1;
+                }
+            }
+            let cancel = self
+                .navigation
+                .upgrade()
+                .is_some_and(|nav| nav.cancel_browse(self.tab, &url, is_redirect != 0));
+            if !cancel && is_redirect == 0 {
+                self.blocks.page_started(host.as_deref());
+            }
+            cancel as i32
         }
 
         fn resource_request_handler(
@@ -1814,6 +1844,7 @@ pub fn create_view(
     profile: Profile,
     tab: TabId,
     blocklist: Option<Arc<Blocklist>>,
+    blocks: Arc<TabBlocks>,
     navigation: Weak<Navigation>,
     done: impl FnOnce(Result<WebView, String>) + 'static,
 ) -> Result<(), String> {
@@ -1827,7 +1858,11 @@ pub fn create_view(
         TachyonRequestHandler::new(
             tab,
             navigation,
-            blocklist.map(|list| AdblockResourceHandler::new(tab, list)),
+            blocklist
+                .clone()
+                .map(|list| AdblockResourceHandler::new(tab, list, blocks.clone())),
+            blocklist,
+            blocks,
         ),
         TachyonDownloadHandler::new(tab, Arc::new(Mutex::new(HashMap::new()))),
         TachyonKeyboardHandler::new(tab),
@@ -1976,6 +2011,13 @@ impl WebView {
                 frame.execute_java_script(Some(&CefString::from(script)), None, 0);
             }
         }
+    }
+
+    /// The main frame's address, or None before anything was committed there.
+    pub fn url(&self) -> Option<String> {
+        let frame = self.browser.main_frame()?;
+        let url = CefString::from(&frame.url()).to_string();
+        (!url.is_empty()).then_some(url)
     }
 
     pub fn navigate(&self, url: &str) -> bool {

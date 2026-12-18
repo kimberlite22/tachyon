@@ -1638,3 +1638,88 @@ fn approval_requests_carry_one_plain_reason_name_no_tab_and_cannot_be_batched() 
         REASON_LIMIT
     );
 }
+
+#[test]
+fn a_site_the_ad_blocker_turns_away_says_so_and_unblock_opens_it_once() {
+    const BLOCKED: &str = "Tachyon's ad blocker blocked sentry.io: sentry.io is on Tachyon's \
+        built-in list of ad and tracker sites.";
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ops = seen.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        ops.lock().unwrap().push(cmd.op.clone());
+        let unblocked = ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, Op::Unblock(url) if url == "https://sentry.io/"));
+        let page = json!({"tab":3,"mine":true,"generation":0,"url":"https://sentry.io/",
+            "loaded":true,"loading":false});
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(page),
+            Op::Unblock(_) => Ok(Value::Null),
+            Op::Cdp(method, _) if method == "Page.navigate" && !unblocked => {
+                Ok(json!({"errorText":"net::ERR_ABORTED"}))
+            }
+            Op::Cdp(method, _) if method == "Page.navigate" => Ok(json!({"loaderId":"L"})),
+            Op::Status if !unblocked => Ok(json!({"loaded":true,"loading":false,
+                "error":BLOCKED,"blocked_page":{"host":"sentry.io","list":"built-in"}})),
+            Op::Status => Ok(json!({"loaded":true,"loading":false})),
+            Op::Cdp(..) => Ok(json!({"result":{"value":{"state":"complete",
+                "url":"https://sentry.io/"}}})),
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let args = json!({"session":"s","tab":3,"url":"https://sentry.io/","snapshot":false});
+    let r = call("go", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], true);
+    assert!(r["structuredContent"].is_null());
+    let info: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info["tool_errors"][0], BLOCKED, "{r}");
+
+    let mut args = args;
+    args["unblock"] = json!(true);
+    let r = call("go", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], false, "{r}");
+    let ops = seen.lock().unwrap();
+    let unblock = ops
+        .iter()
+        .position(|op| matches!(op, Op::Unblock(_)))
+        .unwrap();
+    let navigate = ops
+        .iter()
+        .rposition(|op| matches!(op, Op::Cdp(m, _) if m == "Page.navigate"))
+        .unwrap();
+    assert!(
+        unblock < navigate,
+        "the site is allowed before the tab goes there"
+    );
+    assert!(catalog::validate("open", &json!({"url":"https://sentry.io/","unblock":true})).is_ok());
+    assert!(
+        catalog::validate("check", &json!({"url":"https://sentry.io/","unblock":true})).is_ok()
+    );
+    assert!(catalog::validate(
+        "go",
+        &json!({"tab":1,"url":"https://sentry.io/","unblock":"yes"})
+    )
+    .is_err());
+}
+
+#[test]
+fn blocked_hosts_show_with_a_new_page_and_when_they_change() {
+    let blocked = json!({"hosts":{"doubleclick.net":3}});
+    let before = json!({"tab":1,"mine":true,"url":"https://news.test/","blocked":blocked});
+    let mut read = before.clone();
+    compact_status("read", &before, &mut read);
+    assert!(
+        read.get("blocked").is_none(),
+        "an unchanged tally stays out of routine reads"
+    );
+    let mut grown = before.clone();
+    grown["blocked"]["hosts"]["clarity.ms"] = json!(1);
+    compact_status("read", &before, &mut grown);
+    assert_eq!(grown["blocked"]["hosts"]["clarity.ms"], 1);
+    let mut opened = before.clone();
+    compact_status("go", &before, &mut opened);
+    assert_eq!(opened["blocked"], blocked);
+}

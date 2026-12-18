@@ -76,7 +76,11 @@ pub enum Op {
         muted: bool,
         private: bool,
         canvas: Option<Box<Value>>,
+        /// The site of this URL opens once in the new tab even when the ad blocker blocks it.
+        unblock: Option<String>,
     },
+    /// The site of this URL opens once in the tab even when the ad blocker blocks it.
+    Unblock(String),
     Begin(String),
     /// Keep the whole batch drawable, but attribute its wake to the first step.
     BeginBatch(String),
@@ -249,6 +253,8 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
             }
             "loaded" => opening || *value == false || (!checking && before[key] != *value),
             "actor" | "action" => busy || before[key] != *value,
+            // What the ad blocker stopped on the page: with a new page, and when it grows.
+            "blocked" => !value.is_null() && (navigating || before[key] != *value),
             "popups" | "tabs_used_by_tim" => {
                 value.as_array().is_some_and(|ids| !ids.is_empty()) || before[key] != *value
             }
@@ -409,6 +415,7 @@ pub(crate) fn call_as(
                 muted: args["muted"] != false,
                 private: visitor || args["private"] == true,
                 canvas: None,
+                unblock: (args["unblock"] == true).then(|| url.to_owned()),
             })?;
             job.tab = opened["tab"].as_u64();
         }
@@ -641,6 +648,16 @@ impl Job<'_> {
             }
         }
         self.send(Op::Cdp(method.into(), params))
+    }
+
+    /// Why the ad blocker turned the tab away from `url`, when it did: a navigation it cancels
+    /// fails with only an abort code.
+    fn blocked_error(&self, url: &str) -> Option<String> {
+        let status = self.send(Op::Status).ok()?;
+        let host = crate::url_input::host_of(url)?;
+        (status["blocked_page"]["host"] == host.as_str())
+            .then(|| status["error"].as_str().map(str::to_owned))
+            .flatten()
     }
 
     fn eval(&self, expression: &str) -> ResultValue {
@@ -986,6 +1003,9 @@ impl Job<'_> {
             }
             "go" => {
                 let url = string(args, "url")?;
+                if args["unblock"] == true {
+                    self.send(Op::Unblock(url.into()))?;
+                }
                 let previous = if args.get("ready").is_some() {
                     self.cdp("Page.getFrameTree", json!({}))?["frameTree"]["frame"]["loaderId"].as_str().map(str::to_owned)
                 } else {
@@ -993,7 +1013,7 @@ impl Job<'_> {
                 };
                 let response = self.cdp("Page.navigate", json!({"url":url}))?;
                 if let Some(e) = response["errorText"].as_str() {
-                    return Err(e.into());
+                    return Err(self.blocked_error(url).unwrap_or_else(|| e.into()));
                 }
                 if args.get("ready").is_some() {
                     let old = previous.as_deref().filter(|_| response["loaderId"].is_string());
