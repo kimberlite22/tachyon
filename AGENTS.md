@@ -132,6 +132,9 @@ in its own small PR if safe; otherwise tell Tim.
     is closed.
 - **Browser bridge:** routes through `tools\tachyon-mcp-bridge.mjs`, switchable between Tachyon and
   Vivaldi with `tools\switch-agent-browser.ps1`.
+- **Crashes:** `python tools\crash_stack.py [dump]` prints a crash dump's stack with Tachyon, CEF,
+  and Windows symbols (newest dump in `%LOCALAPPDATA%\CrashDumps` by default; `--threads` for
+  hangs; `--clean` frees its cache, which holds 5.5 GB of CEF symbols once they are needed).
 
 ### Workflow and domain judgment
 
