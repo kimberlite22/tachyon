@@ -196,6 +196,20 @@ export struct SettingsData {
     log-level: int,
 }
 
+// A Chromium feature Tachyon turns off, as the settings page lists it.
+export struct ChromiumFeature {
+    // Its name in config.toml's [chromium] table; empty for one without a switch.
+    key: string,
+    name: string,
+    // Why it is off, when the section's sentence for its group does not say.
+    why: string,
+    on: bool,
+    // Turning it on breaks something, so the line is a warning.
+    warning: bool,
+    // Changed since Tachyon started: it applies after a restart.
+    pending: bool,
+}
+
 export global Theme {
     // When true, custom colors from theme.toml override the built-in palette.
     in-out property <bool> use-custom: false;
@@ -1730,6 +1744,8 @@ component SettingRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> status;
     in property <bool> warning;
+    // The line under the label is a reason, read like the label, not a state.
+    in property <bool> plain;
     padding-top: 12px;
     padding-bottom: 12px;
     spacing: 32px;
@@ -1747,7 +1763,7 @@ component SettingRow inherits HorizontalLayout {
         if root.status != "": Text {
             text: root.status;
             font-size: 12px;
-            color: root.warning ? Theme.warn : Theme.hover-text;
+            color: root.warning ? Theme.warn : root.plain ? Theme.text : Theme.hover-text;
             wrap: word-wrap;
         }
     }
@@ -2238,6 +2254,14 @@ export component AppWindow inherits Window {
 
     // The settings section on screen; kept while the window lives, so it is where it was left.
     in-out property <int> settings-section: 0;
+    // The settings page's Chromium section: features with a switch, features Tachyon has no place
+    // for, and features that stay off because they would send data to Google.
+    in property <[ChromiumFeature]> chromium-switches;
+    in property <[ChromiumFeature]> chromium-missing;
+    in property <[ChromiumFeature]> chromium-always-off;
+    // A switch there changed since Tachyon started.
+    in property <bool> chromium-restart;
+    callback set-chromium-feature(string, bool);
 
     // ---- callbacks into Rust ----
     callback content-geometry-changed();
@@ -4222,7 +4246,7 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     width: 168px;
                                     padding-bottom: 24px;
-                                    for name[i] in ["General", "Appearance", "Performance", "Agents", "Plugins", "Developer", "Data", "Updates"]: SideItem {
+                                    for name[i] in ["General", "Appearance", "Performance", "Agents", "Plugins", "Developer", "Data", "Updates", "Chromium"]: SideItem {
                                         text: name;
                                         selected: i == root.settings-section;
                                         clicked => {
@@ -4824,6 +4848,93 @@ export component AppWindow inherits Window {
                                                             root.restart-app();
                                                         }
                                                     }
+                                                }
+                                            }
+                                        }
+
+                                        // ---- Chromium ----
+                                        if root.settings-section == 8: VerticalLayout {
+                                            if root.chromium-restart: SettingRow {
+                                                label: "Restart Tachyon to apply your changes";
+                                                Button {
+                                                    text: root.restarting ? "Restarting" : "Restart";
+                                                    primary: true;
+                                                    enabled: !root.restarting;
+                                                    clicked => {
+                                                        root.restart-app();
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: "Tachyon keeps these off to save memory, unless a line says otherwise.";
+                                                font-size: 13px;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                            }
+
+                                            for f in root.chromium-switches: SettingRow {
+                                                label: f.name;
+                                                status: f.pending ? (f.on ? "On after a restart. " : "Off after a restart. ") + f.why : f.why;
+                                                warning: f.warning || f.pending;
+                                                plain: true;
+                                                Toggle {
+                                                    checked: f.on;
+                                                    toggled => {
+                                                        root.set-chromium-feature(f.key, self.checked);
+                                                    }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                padding-top: 20px;
+                                                spacing: 6px;
+                                                Heading {
+                                                    text: "Not in Tachyon";
+                                                }
+
+                                                Text {
+                                                    text: "Chromium shows these in Chrome's own window, which Tachyon does not have, so a switch would do nothing.";
+                                                    font-size: 13px;
+                                                    color: Theme.text;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            for f in root.chromium-missing: SettingRow {
+                                                label: f.name;
+                                                status: f.why;
+                                                plain: true;
+                                                Text {
+                                                    text: "Off";
+                                                    font-size: 12px;
+                                                    color: Theme.dim;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                padding-top: 20px;
+                                                spacing: 6px;
+                                                Heading {
+                                                    text: "Always off";
+                                                }
+
+                                                Text {
+                                                    text: "These would send data about you to Google or to the sites you visit, unless a line says otherwise.";
+                                                    font-size: 13px;
+                                                    color: Theme.text;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            for f in root.chromium-always-off: SettingRow {
+                                                label: f.name;
+                                                status: f.why;
+                                                plain: true;
+                                                Text {
+                                                    text: "Off";
+                                                    font-size: 12px;
+                                                    color: Theme.dim;
                                                 }
                                             }
                                         }
