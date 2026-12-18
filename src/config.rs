@@ -743,8 +743,8 @@ mod tests {
         assert_eq!(
             changed,
             [
-                "In config.toml, [chromium] has no switch named translate, so Tachyon leaves it out.",
                 "In config.toml, [chromium] has no switch named print_previw, so Tachyon leaves it out.",
+                "In config.toml, [chromium] has no switch named translate, so Tachyon leaves it out.",
             ]
         );
         assert!(config.browser_args().contains("Translate"));
