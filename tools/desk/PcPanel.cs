@@ -16,9 +16,14 @@ sealed class PcPanel : Form
     readonly Timer expiry = new() { Interval = 45000 };
     readonly Timer fade = new() { Interval = 8000 };
     readonly ForegroundChanged onFocus;
+    readonly PcCard card;
+    readonly bool automatic;
+    bool showingStop, painted;
+    IntPtr notice;
     IntPtr focusHook;
     bool input, hotkey, notifications, physicalDown, physicalClick;
     Point pressed = new(-1, -1);
+    Rectangle hovered;
     Form? marker;
     PcView? view;
     float scale;
@@ -44,7 +49,7 @@ sealed class PcPanel : Form
                 try
                 {
                     PcWindow.Prepare();
-                    using var panel = new PcPanel(grant, answer);
+                    using var panel = new PcPanel(grant, answer, PcPermissions.Always(grant.Mode));
                     Application.Run(panel);
                 }
                 finally { owner.ReleaseMutex(); }
@@ -62,15 +67,19 @@ sealed class PcPanel : Form
         catch { grant.End("PC permission was not granted."); throw; }
     }
 
-    PcPanel(PcGrant grant, TaskCompletionSource<PcPanel> answer)
+    PcPanel(PcGrant grant, TaskCompletionSource<PcPanel> answer, bool automatic)
     {
         Grant = grant;
+        this.automatic = automatic;
+        showingStop = automatic;
+        card = new PcCard(grant.Mode, grant.Label);
         decision = answer;
         onFocus = (_, _, window, _, _, _, _) =>
         {
             if (Grant.Active && window != Target.Handle) End("The shared window lost focus.");
         };
         Text = "Tachyon PC access";
+        BackColor = Color.Black;
         FormBorderStyle = FormBorderStyle.None;
         AutoScaleMode = AutoScaleMode.None;
         ShowInTaskbar = false;
@@ -92,9 +101,13 @@ sealed class PcPanel : Form
     {
         var area = Screen.PrimaryScreen!.WorkingArea;
         scale = Math.Min(DeviceDpi / 96f, (area.Width - 32f) / PcCard.Width);
-        var size = new Size((int)Math.Ceiling(PcCard.Width * scale),
-            (int)Math.Ceiling((Grant.Active ? PcCard.Bar : PcCard.Height) * scale));
+        var logical = card.Size;
+        var size = new Size((int)Math.Ceiling(logical.Width * scale), (int)Math.Ceiling(logical.Height * scale));
+        hovered = Rectangle.Empty;
+        Cursor = Cursors.Default;
         Bounds = new Rectangle(area.Right - size.Width - 16, area.Bottom - size.Height - 16, size.Width, size.Height);
+        using var outline = PcCard.Outline(size, scale);
+        Region = new Region(outline);
         Invalidate();
     }
 
@@ -112,17 +125,51 @@ sealed class PcPanel : Form
         expiry.Start();
     }
 
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (automatic && !IsDisposed && Grant.Ended == null) StartSharing();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible && Grant?.Active == true) End("PC notification hidden.");
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.ScaleTransform(scale, scale);
-        PcCard.Paint(e.Graphics, Grant.Mode, Grant.Label, Grant.Active);
+        card.Paint(e.Graphics, showingStop, hovered, hovered.Contains(pressed));
+        painted = showingStop;
     }
 
     Point Logical(MouseEventArgs e) => new((int)(e.X / scale), (int)(e.Y / scale));
 
+    void Hover(Rectangle next)
+    {
+        if (next == hovered) return;
+        hovered = next;
+        Cursor = hovered.IsEmpty ? Cursors.Default : Cursors.Hand;
+        Invalidate();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        Hover(card.ButtonAt(Logical(e), showingStop));
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        Hover(Rectangle.Empty);
+        base.OnMouseLeave(e);
+    }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         pressed = e.Button == MouseButtons.Left ? Logical(e) : new(-1, -1);
+        Invalidate();
         base.OnMouseDown(e);
     }
 
@@ -131,15 +178,21 @@ sealed class PcPanel : Form
         base.OnMouseUp(e);
         var down = pressed;
         pressed = new(-1, -1);
+        Invalidate();
         bool Clicked(Rectangle rect) => e.Button == MouseButtons.Left && rect.Contains(down) && rect.Contains(Logical(e));
-        if (Grant.Active)
+        if (showingStop)
         {
-            if (Clicked(PcCard.Stop)) End("The user stopped PC sharing.");
+            if (Clicked(card.Stop)) End("The user stopped PC sharing.");
             return;
         }
-        if (Clicked(PcCard.Deny)) { End("The user declined PC access."); return; }
-        if (!Clicked(PcCard.Allow)) return;
+        if (Clicked(card.Deny)) { End("The user declined PC access."); return; }
+        if (!Clicked(card.Allow)) return;
         if (!physicalClick) { End("Permission requires a physical click on this PC."); return; }
+        StartSharing();
+    }
+
+    void StartSharing()
+    {
         try
         {
             Target = PcWindow.Current();
@@ -150,11 +203,13 @@ sealed class PcPanel : Form
                 input = WatchInput(Handle);
                 if (!input) throw new InvalidOperationException("Cannot monitor takeover.");
             }
+            showingStop = true;
+            hovered = Rectangle.Empty;
+            notice = Handle;
+            Refresh();
             Target.Check();
-            Grant.Allow();
+            Grant.Allow(painted && NoticeVisible());
             expiry.Interval = PcGrant.Minutes * 60000;
-            Place();
-            Update();
             decision.TrySetResult(this);
         }
         catch (Exception ex) { End(ex.Message); }
@@ -165,6 +220,28 @@ sealed class PcPanel : Form
         Grant.End(reason);
         Close();
     }
+
+    // Measure against the real Stop button, including after MoveAside and
+    // across DPI scales. A hidden, minimized or covered Stop must fail closed.
+    bool NoticeVisible()
+    {
+        var stop = card.Stop;
+        var center = new Point((int)((stop.Left + stop.Width / 2) * scale),
+            (int)((stop.Top + stop.Height / 2) * scale));
+        return notice != IntPtr.Zero && IsWindowVisible(notice) && !IsIconic(notice) &&
+            ClientToScreen(notice, ref center) && WindowFromPoint(center) == notice;
+    }
+
+    internal void CheckNotice()
+    {
+        if (!NoticeVisible())
+            throw new InvalidOperationException("The PC notification is no longer visible. Sharing stopped.");
+    }
+
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
 
     internal void Stop()
     {
@@ -243,12 +320,13 @@ sealed class PcPanel : Form
         if (notifications) WTSUnRegisterSessionNotification(Handle);
         if (focusHook != IntPtr.Zero) UnhookWinEvent(focusHook);
         marker?.Dispose();
+        card.Dispose();
         expiry.Dispose();
         fade.Dispose();
         base.OnFormClosing(e);
     }
 
-    // Both halves of Allow must come from a hardware-origin message, never
+    // Both halves of a manual Allow must come from a hardware-origin message, never
     // from ordinary injected mouse input or a posted window message.
     [StructLayout(LayoutKind.Sequential)]
     struct Source { public uint Device, Origin; }
@@ -296,18 +374,24 @@ sealed class PcPanel : Form
         {
             try
             {
-                var grant = PcGrant.Request("steer", "Check dismissal");
-                var answer = new TaskCompletionSource<PcPanel>();
-                using var panel = new PcPanel(grant, answer);
-                bool ready = false;
-                panel.Shown += (_, _) =>
+                foreach (bool auto in new[] { false, true })
                 {
-                    panel.input = WatchInput(panel.Handle);
-                    ready = panel.input && panel.hotkey && panel.notifications;
-                    panel.Close();
-                };
-                Application.Run(panel);
-                result.SetResult(ready && !grant.Active && grant.Ended != null && !answer.Task.IsCompleted);
+                    var grant = PcGrant.Request("guide", "Check dismissal");
+                    var answer = new TaskCompletionSource<PcPanel>();
+                    using var panel = new PcPanel(grant, answer, auto);
+                    bool ready = false;
+                    panel.Shown += (_, _) =>
+                    {
+                        panel.Refresh();
+                        panel.input = WatchInput(panel.Handle);
+                        ready = panel.input && panel.hotkey && panel.notifications && panel.painted == auto;
+                        panel.Close();
+                    };
+                    Application.Run(panel);
+                    if (!ready || grant.Active || grant.Ended == null || answer.Task.IsCompleted)
+                        throw new InvalidOperationException("Dismissal must prevent both manual and automatic grants.");
+                }
+                result.SetResult(true);
             }
             catch (Exception e) { result.SetException(e); }
         }) { IsBackground = true };

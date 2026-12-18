@@ -11,4 +11,8 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../../assets/fonts/TachyonInter.ttf" LogicalName="TachyonInter.ttf" />
+    <EmbeddedResource Include="../../assets/fonts/OFL-Inter.txt" LogicalName="OFL-Inter.txt" />
+  </ItemGroup>
 </Project>

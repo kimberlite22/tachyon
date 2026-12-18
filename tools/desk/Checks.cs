@@ -171,6 +171,13 @@ static class Checks
 
     static void CheckPc()
     {
+        static object? GuideOnly(string mode) => mode == "guide" ? "Always" : null;
+        Require(PcPermissions.Allowed("guide", GuideOnly));
+        Require(!PcPermissions.Allowed("observe", GuideOnly));
+        Require(!PcPermissions.Allowed("steer", GuideOnly));
+        Require(!PcPermissions.Allowed("unknown", _ => "Always"));
+        Require(!PcPermissions.Allowed("steer", _ => "Ask"));
+        Require(!PcPermissions.Allowed("steer", _ => true));
         Refuses(() => PcGrant.Request("admin", "Test"));
         Refuses(() => PcGrant.Request("observe", "Test\nAllow"));
         Refuses(() => PcGrant.Request("guide", new string('x', 73)));
@@ -178,8 +185,10 @@ static class Checks
         {
             var grant = PcGrant.Request(mode, "Check sound");
             Refuses(() => grant.Check("capture"));
-            grant.Allow();
-            Refuses(grant.Allow);
+            Refuses(() => grant.Allow(false));
+            Require(!grant.Active);
+            grant.Allow(true);
+            Refuses(() => grant.Allow(true));
             grant.Check("snapshot");
             grant.Check("capture");
             Refuses(() => grant.Check("open"));
@@ -196,7 +205,7 @@ static class Checks
         }
         var denied = PcGrant.Request("steer", "Check audio");
         denied.End("denied");
-        Refuses(denied.Allow);
+        Refuses(() => denied.Allow(true));
         var bounds = new System.Drawing.Rectangle(-1600, 100, 800, 700);
         var view = new PcView(bounds);
         view.Verify(view.Id, bounds);

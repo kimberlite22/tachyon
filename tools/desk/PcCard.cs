@@ -3,95 +3,199 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace TachyonDesk;
 
-// The companion can run without the browser. Use the same dark surface and
-// agent colors as the default Tachyon theme.
-static class PcCard
+// Match the browser's default Theme and Button in ui/app.slint. Desk also runs
+// without the browser, so load its private Inter only while a panel is open.
+sealed class PcCard : IDisposable
 {
-    internal const int Width = 480, Height = 276, Bar = 80;
-    internal static readonly Color Accent = Color.FromArgb(168, 85, 247);
-    internal static readonly Rectangle Allow = new(314, 216, 144, 40);
-    internal static readonly Rectangle Deny = new(214, 216, 90, 40);
-    internal static readonly Rectangle Stop = new(382, 20, 78, 40);
+    internal const int Width = 500;
+    internal static readonly Color Accent = Color.White;
+    internal Rectangle Stop => new(Width - 90, (Height - 30) / 2, 72, 30);
+    internal Rectangle Allow => new(Width - 125, (Height - 30) / 2, 76, 30);
+    internal Rectangle Deny => new(Width - 41, (Height - 32) / 2, 32, 32);
+    const int TextLeft = 48, TextWidth = Width - 125 - TextLeft - 12;
+    readonly int headingHeight;
+    internal int Height { get; }
 
-    internal static void Paint(Graphics g, string mode, string label, bool active)
+    readonly PrivateFontCollection fonts = new();
+    readonly byte[] data;
+    readonly FontFamily family;
+    readonly Font title, body, primary;
+    readonly string task, kind;
+    readonly string heading;
+    readonly string status;
+
+    internal PcCard(string mode, string label)
+    {
+        using var font = typeof(PcCard).Assembly.GetManifestResourceStream("TachyonInter.ttf")
+            ?? throw new InvalidDataException("Missing Tachyon Inter.");
+        data = GC.AllocateUninitializedArray<byte>((int)font.Length, pinned: true);
+        font.ReadExactly(data);
+        fonts.AddMemoryFont(Marshal.UnsafeAddrOfPinnedArrayElement(data, 0), data.Length);
+        family = fonts.Families[0];
+        title = new Font(family, 14, FontStyle.Bold, GraphicsUnit.Pixel);
+        body = new Font(family, 13, FontStyle.Regular, GraphicsUnit.Pixel);
+        primary = new Font(family, 13, FontStyle.Bold, GraphicsUnit.Pixel);
+        kind = mode;
+        (heading, status) = mode switch
+        {
+            "observe" => ("Agent wants to view this window", "Agent is viewing this window"),
+            "guide" => ("Agent wants to guide you", "Agent is guiding you"),
+            _ => ("Agent requests control", "Agent is controlling this window")
+        };
+        // Keep space for the full title and task in both states. The text
+        // column must not shift between Allow and Stop.
+        using var sample = new Bitmap(1, 1);
+        using var g = Graphics.FromImage(sample);
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        int Lines(string text, Font face) => (int)Math.Ceiling(g.MeasureString(text, face, TextWidth - 4).Height);
+        task = Balance(g, label);
+        headingHeight = Math.Max(Lines(heading, title), Lines(status, title)) + 2;
+        Height = 34 + headingHeight + Lines(task, body);
+    }
+
+    // Keep a trailing word like the app name from ending up alone. Only
+    // introduce a break if both halves fit without another wrap.
+    string Balance(Graphics g, string label)
+    {
+        float WidthOf(string text) => g.MeasureString(text, body).Width;
+        const int room = TextWidth - 4;
+        if (WidthOf(label) <= room) return label;
+        int split = -1;
+        float best = float.MaxValue;
+        for (int i = 1; i < label.Length - 1; i++)
+        {
+            if (label[i] != ' ') continue;
+            float left = WidthOf(label[..i]), right = WidthOf(label[(i + 1)..]);
+            if (left > room || right > room || Math.Abs(left - right) >= best) continue;
+            best = Math.Abs(left - right);
+            split = i;
+        }
+        return split < 0 ? label : label[..split] + "\n" + label[(split + 1)..];
+    }
+
+    public void Dispose()
+    {
+        title.Dispose();
+        body.Dispose();
+        primary.Dispose();
+        family.Dispose();
+        fonts.Dispose();
+        GC.KeepAlive(data);
+    }
+
+    internal Size Size => new(Width, Height);
+    internal Rectangle ButtonAt(Point p, bool active)
+    {
+        if (active) return Stop.Contains(p) ? Stop : Rectangle.Empty;
+        if (Allow.Contains(p)) return Allow;
+        return Deny.Contains(p) ? Deny : Rectangle.Empty;
+    }
+
+    internal static GraphicsPath Outline(Size size, float scale)
+    {
+        var path = new GraphicsPath();
+        int diameter = (int)Math.Round(28 * scale);
+        path.AddRoundedRectangle(new Rectangle(Point.Empty, size), new Size(diameter, diameter));
+        return path;
+    }
+
+    void DrawIcon(Graphics g, int height)
+    {
+        var state = g.Save();
+        g.TranslateTransform(14, (height - 24) / 2f);
+        using var stroke = new Pen(Accent, 1.65f)
+        {
+            StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round
+        };
+        if (kind == "observe")
+        {
+            g.DrawBezier(stroke, 2, 12, 7, 3, 17, 3, 22, 12);
+            g.DrawBezier(stroke, 2, 12, 7, 21, 17, 21, 22, 12);
+            g.DrawEllipse(stroke, 9, 9, 6, 6);
+        }
+        else if (kind == "guide")
+        {
+            g.DrawEllipse(stroke, 3, 3, 18, 18);
+            g.DrawPolygon(stroke, new Point[] { new(16, 8), new(13, 13), new(8, 16), new(11, 11) });
+        }
+        else
+        {
+            g.DrawPolygon(stroke, new Point[] { new(4, 3), new(20, 10), new(13, 12), new(10, 19) });
+            g.DrawLine(stroke, 13, 12, 20, 20);
+        }
+        g.Restore(state);
+    }
+
+    internal void Paint(Graphics g, bool active, Rectangle hovered, bool down)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        int height = active ? Bar : Height;
-        using var surface = new SolidBrush(Color.FromArgb(23, 21, 28));
-        g.FillRectangle(surface, 0, 0, Width, height);
-        using var border = new Pen(Color.FromArgb(105, 80, 135));
-        g.DrawRectangle(border, 0, 0, Width - 1, height - 1);
-        using var white = new SolidBrush(Color.FromArgb(245, 243, 255));
-        using var muted = new SolidBrush(Color.FromArgb(196, 190, 207));
-        using var purple = new SolidBrush(Color.FromArgb(205, 166, 255));
-        using var primary = new SolidBrush(Color.FromArgb(124, 58, 237));
-        using var secondary = new SolidBrush(Color.FromArgb(54, 49, 64));
-        using var red = new SolidBrush(Color.FromArgb(177, 41, 54));
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        var size = Size;
+        using var border = new Pen(Color.FromArgb(43, 43, 43));
+        using var card = Outline(new Size(size.Width - 1, size.Height - 1), 1);
+        g.FillPath(Brushes.Black, card);
+        g.DrawPath(border, card);
 
-        void Text(string text, int size, Brush brush, Rectangle area, bool bold = false, bool centered = false)
+        DrawIcon(g, size.Height);
+        void Button(string caption, Rectangle rect)
         {
-            using var font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
-            using var format = new StringFormat { Alignment = centered ? StringAlignment.Center : StringAlignment.Near,
-                LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
-            g.DrawString(text, font, brush, area, format);
+            using var pill = new GraphicsPath();
+            pill.AddRoundedRectangle(rect, new Size(rect.Height, rect.Height));
+            bool hover = hovered == rect;
+            int shade = hover ? down ? 189 : 219 : 255;
+            using var fill = new SolidBrush(Color.FromArgb(shade, shade, shade));
+            g.FillPath(fill, pill);
+            using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            g.DrawString(caption, primary, Brushes.Black, rect, center);
         }
-        void Button(string caption, Rectangle rect, Brush color)
-        {
-            using var outline = new GraphicsPath();
-            outline.AddRoundedRectangle(rect, new Size(8, 8));
-            g.FillPath(color, outline);
-            Text(caption, 15, white, rect, true, true);
-        }
+
+        g.DrawString(active ? status : heading, title, Brushes.White, new Rectangle(TextLeft, 13, TextWidth, headingHeight + 2));
+        g.DrawString(active && hovered == Stop ? "Ctrl+Alt+F8" : task, body, Brushes.White,
+            new Rectangle(TextLeft, 18 + headingHeight, TextWidth, Height - headingHeight - 22));
         if (active)
         {
-            string status = mode switch { "observe" => "observing", "guide" => "guiding", _ => "steering" };
-            Text("Tachyon is " + status, 17, white, new(16, 10, 340, 26), true);
-            Text(mode == "steer" ? "Move the mouse or press a key to stop" : "Press Ctrl+Alt+F8 to stop",
-                15, purple, new(16, 39, 362, 26));
-            Button("Stop", Stop, red);
+            Button("Stop", Stop);
             return;
         }
 
-        string title = mode switch { "observe" => "Observe my PC", "guide" => "Guide me", _ => "Steer my PC" };
-        string ability = mode switch
+        Button("Allow", Allow);
+        if (hovered == Deny)
         {
-            "observe" => "Read controls and take screenshots. You keep control.",
-            "guide" => "Read, take screenshots and highlight. You keep control.",
-            _ => "Read, take screenshots, click, scroll and type."
-        };
-        Text("TACHYON", 13, purple, new(18, 14, 150, 21), true);
-        Text(PcGrant.Minutes + " minutes", 14, muted, new(388, 14, 88, 21));
-        Text(title, 24, white, new(17, 38, 446, 34), true);
-        Text(label, label.Length > 52 ? 13 : 16, white, new(18, 73, 444, 47));
-        Text(ability, 15, purple, new(18, 125, 450, 24));
-        Text("Bring the window you want to share to the front. Screenshots include anything covering it.",
-            15, muted, new(18, 151, 444, 48));
-        Text("Ctrl+Alt+F8 to stop", 14, muted, new(18, 216, 190, 40));
-        Button("Deny", Deny, secondary);
-        Button("Allow once", Allow, primary);
+            using var hover = new SolidBrush(Color.FromArgb(down ? 35 : 22, Accent));
+            g.FillEllipse(hover, Deny);
+        }
+        using var close = new Pen(Accent, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        int x = Deny.Left + 16, y = Deny.Top + 16;
+        g.DrawLine(close, x - 5, y - 5, x + 5, y + 5);
+        g.DrawLine(close, x - 5, y + 5, x + 5, y - 5);
     }
 
-    // Render the live drawing code on the Windows runner without opening a window.
     internal static void Preview(string folder)
     {
         Directory.CreateDirectory(folder);
-        using var image = new Bitmap(Width + 32, Height + Bar + 56);
-        using var g = Graphics.FromImage(image);
-        g.Clear(Color.FromArgb(12, 12, 14));
-        using var frame = new Pen(Color.FromArgb(100, 203, 255), 2);
-        foreach (var (mode, task) in new[] { ("observe", "Explain the microphone settings in Discord"),
-            ("guide", "Show me where to select a microphone in Discord"), ("steer", "Fix the microphone input in Discord") })
+        foreach (var (mode, task) in new[] { ("observe", "Check which microphone Discord uses during voice calls"),
+            ("guide", "Select a microphone in Discord"), ("steer", "Fix the microphone input in Discord") })
         {
+            using var card = new PcCard(mode, task);
+            if (card.task.Replace('\n', ' ') != task || card.family.Name != "Tachyon Inter" || card.Deny.IntersectsWith(card.Allow) ||
+                card.ButtonAt(card.Allow.Location, false) != card.Allow || card.ButtonAt(card.Stop.Location, true) != card.Stop)
+                throw new InvalidDataException("Check the Desk font and button layout.");
+            using var image = new Bitmap(Width + 32, card.Height * 2 + 56);
+            using var g = Graphics.FromImage(image);
+            g.Clear(Color.FromArgb(20, 20, 20));
+            using var frame = new Pen(Color.FromArgb(100, 203, 255), 2);
             foreach (bool active in new[] { false, true })
             {
-                int y = active ? Height + 40 : 16;
-                g.DrawRectangle(frame, 10, y - 6, Width + 12, (active ? Bar : Height) + 12);
-                g.TranslateTransform(16, y);
-                Paint(g, mode, task, active);
+                var size = card.Size;
+                int y = active ? card.Height + 40 : 16;
+                int x = image.Width - size.Width - 16;
+                g.DrawRectangle(frame, x - 6, y - 6, size.Width + 12, size.Height + 12);
+                g.TranslateTransform(x, y);
+                card.Paint(g, active, Rectangle.Empty, false);
                 g.ResetTransform();
             }
             image.Save(Path.Combine(folder, $"pc-{mode}.png"), System.Drawing.Imaging.ImageFormat.Png);
