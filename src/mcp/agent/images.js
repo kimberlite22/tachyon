@@ -40,6 +40,9 @@ async ({op, a, id, visible, resolve}) => {
       missing.push(row);
     }
     const report = {images: held.items.length, loaded, missing};
+    if (held.touched || held.stopped || (held.scroll && !restore)) report.interrupted_by = held.touched ? 'user' : 'tab_changed';
+    report.scroll_status = !held.requested ? 'disabled' : !held.scroll ? 'unavailable' :
+      !held.saved.size ? 'not_needed' : restore && !held.touched ? 'restored' : 'left_in_place';
     if (held.skipped) report.skipped = held.skipped;
     if (held.eager) report.started_lazy = held.eager;
     if (held.saved.size && restore && !held.touched) {
@@ -49,7 +52,8 @@ async ({op, a, id, visible, resolve}) => {
       report.left_scrolled = 'Tim used the tab during the pass, so its scroll position stays as it is';
     }
     if (missing.some(m => m.reason === 'no source')) {
-      if (!held.scroll) report.not_scrolled = 'Images are scrolled into view only in untouched tabs opened by this session';
+      if (!held.requested) report.not_scrolled = 'Scrolling disabled by scroll=false';
+      else if (!held.scroll) report.not_scrolled = 'Images are scrolled into view only in untouched tabs opened by this session';
       else if (held.stopped) report.not_scrolled = 'Scrolling stopped because Tim used the tab';
     }
     return report;
@@ -80,7 +84,7 @@ async ({op, a, id, visible, resolve}) => {
         eager++;
       }
     }
-    const held = {token: a.token, items, scroll: !!a.scroll, eager, skipped: Math.max(0, list.length - limit),
+    const held = {token: a.token, items, requested: a.scroll_requested ?? true, scroll: !!a.scroll, eager, skipped: Math.max(0, list.length - limit),
       saved: new Map(), visited: new Set()};
     if (held.scroll) {
       held.touch = event => { if (event.isTrusted) held.touched = true; };

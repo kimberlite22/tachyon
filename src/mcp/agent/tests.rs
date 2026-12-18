@@ -990,6 +990,25 @@ fn check_browser(seen: Arc<Mutex<Vec<Op>>>, load_error: Option<&'static str>) ->
 }
 
 #[test]
+fn existing_tab_check_never_opens_navigates_or_closes() {
+    for err in [None, Some("Page failed")] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = check_browser(seen.clone(), err);
+        let args = json!({"session":"s","tab":5,"selector":"#price"});
+        let reply = call("check", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(reply["isError"], err.is_some());
+        let seen = seen.lock().unwrap();
+        assert!(matches!(seen.first(),Some(Op::Begin(name)) if name=="check_existing"));
+        assert!(matches!(seen.last(), Some(Op::End)));
+        assert!(!seen
+            .iter()
+            .any(|op| matches!(op, Op::Open { .. } | Op::Close | Op::OwnedNavigate(_))));
+    }
+    assert!(catalog::validate("check", &json!({"url":"https://a.test","muted":false})).is_ok());
+    assert!(catalog::validate("read", &json!({"tab":1,"max_matches":0,"find":"a"})).is_err());
+}
+
+#[test]
 fn check_reads_a_fresh_background_tab_once_and_closes_only_that_tab() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let dispatch = check_browser(seen.clone(), None);
@@ -1019,7 +1038,9 @@ fn check_reads_a_fresh_background_tab_once_and_closes_only_that_tab() {
     for bad in [
         json!({"url":"https://a.test","tab":1}),
         json!({"url":"https://a.test","activate":true}),
-        json!({"url":"https://a.test","muted":false}),
+        json!({"tab":5,"muted":false}),
+        json!({"tab":5,"keep":false}),
+        json!({"tab":5,"visitor":true}),
         json!({"url":"https://a.test","keep":"yes"}),
         json!({"selector":"main"}),
     ] {

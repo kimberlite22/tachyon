@@ -819,6 +819,9 @@ impl App {
         match op {
             Op::CheckScroll | Op::BatchRead | Op::PageIssue(..) => return Ok(Some(Value::Null)),
             Op::Begin(action) | Op::BeginBatch(action) => {
+                if action == "check_existing" && !t.work.mine(&who) {
+                    return Err("Use a tab opened by this session".into());
+                }
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
                 }

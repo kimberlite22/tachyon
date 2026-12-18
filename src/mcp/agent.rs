@@ -204,6 +204,7 @@ pub fn page_read(action: &str) -> bool {
     matches!(
         action,
         "read"
+            | "check_existing"
             | "snapshot"
             | "page_status"
             | "evaluate"
@@ -499,6 +500,7 @@ pub(crate) fn call_as(
             answer["content"].as_array_mut().unwrap().extend(images);
             return Ok(answer);
         }
+        "check" if job.tab.is_some() => {}
         "open" | "check" => {
             let url = string(args, "url")?;
             let visitor = args["visitor"] == true;
@@ -522,7 +524,11 @@ pub(crate) fn call_as(
     {
         job.send(Op::PdfOwner)?;
     }
-    let begin = if name == "perform" {
+    let existing_check = name == "check" && args.get("tab").is_some();
+    let close_after_check = name == "check" && !existing_check && args["keep"] != true;
+    let begin = if existing_check {
+        Op::Begin("check_existing".into())
+    } else if name == "perform" {
         match first_batch_action(args) {
             Ok(action) => Op::BeginBatch(action.to_owned()),
             Err(error) => {
@@ -534,7 +540,7 @@ pub(crate) fn call_as(
         Op::Begin(name.to_owned())
     };
     let start = job.send(begin).inspect_err(|_| {
-        if name == "check" && args["keep"] != true {
+        if close_after_check {
             let _ = job.send(Op::Close);
         }
     })?;
@@ -583,7 +589,7 @@ pub(crate) fn call_as(
         .then(|| job.send(Op::Target).ok())
         .flatten()
         .filter(Value::is_string);
-    let closed = (name == "check" && args["keep"] != true).then(|| job.send(Op::Close));
+    let closed = close_after_check.then(|| job.send(Op::Close));
     let mut errors = Vec::new();
     let value = output.unwrap_or_else(|e| {
         errors.push(e);

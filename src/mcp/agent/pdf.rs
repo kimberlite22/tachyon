@@ -85,7 +85,7 @@ impl Job<'_> {
         })?;
         let options = json!({
             "page":args["page"], "end_page":args["end_page"], "offset":args["offset"],
-            "limit":args["limit"], "mask":args["mask"], "find":args["find"], "context":args["context"]
+            "limit":args["limit"], "mask":args["mask"], "find":args["find"], "context":args["context"], "max_matches":args["max_matches"]
         });
         let script = expression(&options, capture)?;
         let attached = cdp(

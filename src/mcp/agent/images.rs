@@ -14,6 +14,7 @@ impl Job<'_> {
         // refused, the same step runs again without scrolling.
         let mut scroll = args["scroll"] != false;
         start["scroll"] = json!(scroll);
+        start["scroll_requested"] = json!(scroll);
         if !scroll || self.owned_page("images_start", &start)?.is_none() {
             scroll = false;
             start["scroll"] = json!(false);

@@ -791,6 +791,18 @@ test('a panel and selection must be ready together even before load completes', 
   assert.equal(check({...args,url:'/other'}).matched, false);
 });
 
+test('search result count can be reduced or raised without losing the next match',async()=>{
+  const text='word '.repeat(32);
+  const a=await read(text,{find:'word',context:0,max_matches:2});
+  assert.equal(a.matches.length,2);
+  assert.equal(a.next,10);
+  assert.deepEqual(a.continue_with,{offset:10,revision:a.revision});
+  const b=await read(text,{find:'word',context:0,offset:a.next,max_matches:30});
+  assert.equal(b.matches.length,30);
+  assert.equal(b.matches[0].offset,10);
+  assert.equal(b.next,null);
+});
+
 async function read(text, args, section, root, window={}) {
   const document = {
     body: root ?? {innerText:text},
@@ -1259,6 +1271,8 @@ test('input from Tim stops an image pass at once and keeps his view', async () =
   const pass = await runPass([...list, later], true, {input: fire => { wheel = fire; }});
   assert.deepEqual([...pass.report.loaded].map(r => r.i), [0, 1, 2]);
   assert.deepEqual([...pass.report.missing].map(r => [r.i, r.reason]), [[3, 'failed'], [4, 'no image'], [5, 'no source']]);
+  assert.equal(pass.report.scroll_status,'left_in_place');
+  assert.equal(pass.report.interrupted_by,'user');
   assert.match(pass.report.left_scrolled, /Tim used the tab/);
   assert.match(pass.report.not_scrolled, /Tim used the tab/);
   assert.deepEqual(pass.moves, [], 'the view Tim scrolled stays where he left it');

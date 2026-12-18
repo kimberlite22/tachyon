@@ -485,7 +485,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "close_page",
-            "description": "Close an agent tab opened by this session.",
+            "description": "Close this session's tab unless the user took it over by interacting with the page or choosing Keep.",
             "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
         }),
         json!({
@@ -496,7 +496,7 @@ pub fn tool_definitions() -> Vec<Value> {
         no_args("close_agent_tabs", "Close this session's idle tabs, keeping Canvases, review tabs and tabs Tim used.", false),
         json!({
             "name": "activate_tab",
-            "description": "Bring a tab to the foreground by id.",
+            "description": "Bring the tab to the foreground.",
             "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
         }),
         json!({

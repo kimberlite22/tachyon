@@ -101,8 +101,9 @@ async (a, capture, search, load, data) => {
         if (--end === start) throw Error('Increase limit to fit a UTF-16 pair');
       }
     }
-    const result = search ? search(value,a.find,a.context ?? 100,start,limit) :
+    const result = search ? search(value,a.find,a.context ?? 100,start,limit,a.max_matches ?? 20) :
       {text:value.slice(start,end),start,end,total:value.length,next:end < value.length ? end : null};
+    if (result.next != null) result.continue_with = {page:first,end_page:last,offset:result.next};
     if (cut) result.total = null;
     const notices = [];
     if (truncated) {

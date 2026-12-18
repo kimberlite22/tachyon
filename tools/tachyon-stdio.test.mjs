@@ -113,10 +113,15 @@ test('a new bridge refuses both closes on an older browser and sends them to a c
   assert.ok((await close('close_tab')).isError);
   assert.deepEqual(calls,[]);
 
-  tools = ['open','tabs','cleanup','close_page','close_tab'];
+  tools = ['open','tabs','cleanup','close_page','close_tab','plugins','canvas'];
   endpoint = {...endpoint,token:'current-browser'};
   const current = await listed();
   assert.ok(current.includes('close_page') && !current.includes('close_tab'));
+  for (const [name,marker] of [['plugins','plugin.toml'],['canvas','data-canvas-id'],['list_pages','cdp_target']]) {
+    await handle({id:3,method:'tools/call',params:{name:'tool_info',arguments:{name}}});
+    const info = JSON.parse(messages.at(-1).result.content[0].text);
+    assert.ok(info.help.includes(marker));
+  }
   for (const name of ['open','tabs','close_tab','close_all_pages']) {
     assert.ok(!current.includes(name));
     await handle({id:4,method:'tools/call',params:{name:'tool_info',arguments:{name}}});
