@@ -26,6 +26,10 @@ const UNSAVED_IDS: u64 = 1 << 16;
 /// After Tim closes the update notice, agents wait this long before showing it again.
 const NOTICE_REST: Duration = Duration::from_secs(10 * 60);
 
+/// A run whose interface stops sooner than this closes instead of starting again, so a GPU that
+/// never works cannot start Tachyon over and over.
+const UI_RECOVERY_UPTIME: Duration = Duration::from_secs(60);
+
 /// What a restart now would interrupt or lose, by kind. Empty when nothing is at stake.
 fn restart_blockers(
     tabs: &[&Tab],
@@ -141,6 +145,13 @@ pub(super) fn relaunch(exe: &Path, args: impl IntoIterator<Item = OsString>) -> 
 /// Tachyon's own Restart, once this run has saved its session and let go of its profile.
 pub(super) fn restart(exe: &Path) -> io::Result<()> {
     relaunch(exe, [OsString::from(RESUME)])
+}
+
+/// Whether a run whose interface event loop failed starts again with its saved session. Slint
+/// ends the loop on a wgpu surface validation error, which a display or driver reset can raise
+/// and a new surface clears, so Tachyon would otherwise just disappear.
+pub(super) fn restart_after_ui_error(uptime: Duration) -> bool {
+    uptime >= UI_RECOVERY_UPTIME
 }
 
 /// The IDs the last run handed out, as its session recorded them, with room for those it
@@ -592,5 +603,15 @@ mod tests {
         // Every ID but the very last taken: a start still goes ahead.
         let all = 1..(1 << 30) - 1;
         assert!(first_id(Some(&all)) > 0);
+    }
+
+    #[test]
+    fn interface_failure_restarts_only_after_the_first_minute() {
+        assert!(!restart_after_ui_error(Duration::from_secs(5)));
+        assert!(!restart_after_ui_error(
+            UI_RECOVERY_UPTIME - Duration::from_millis(1)
+        ));
+        assert!(restart_after_ui_error(UI_RECOVERY_UPTIME));
+        assert!(restart_after_ui_error(Duration::from_secs(4 * 3600)));
     }
 }

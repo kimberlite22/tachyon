@@ -496,9 +496,13 @@ pub fn run() {
 
     // Keep every native parent alive through asynchronous CEF teardown.
     // AppWindow::run() would hide the first window before its views close.
-    if let Err(e) = ui.show().and_then(|_| slint::run_event_loop()) {
-        log!("event loop error: {e}");
-    }
+    let ui_failed = match ui.show().and_then(|_| slint::run_event_loop()) {
+        Ok(()) => false,
+        Err(e) => {
+            log!("event loop error: {e}");
+            true
+        }
+    };
 
     tick.stop();
     let mut restarting = false;
@@ -506,6 +510,17 @@ pub fn run() {
     if let Some(app) = &mut app {
         // The session it saves brings the agents' tabs back too.
         restarting = app.restart;
+        if ui_failed && !restarting {
+            restarting = restart::restart_after_ui_error(app.started.elapsed());
+            log!(
+                "the interface stopped; {}",
+                if restarting {
+                    "restarting with the saved session"
+                } else {
+                    "it stopped within its first minute, so not restarting"
+                }
+            );
+        }
         app.shutdown();
     }
     QUEUE.with(|q| q.borrow_mut().clear());
@@ -519,7 +534,7 @@ pub fn run() {
     platform::destroy_singleton_window();
     log!("Tachyon exited");
     if restarting {
-        // The new process installs the staged update. It must find the mutex free, as above.
+        // The new process installs any staged update. It must find the mutex free, as above.
         drop(instance);
         if let Err(e) = std::env::current_exe().and_then(|exe| restart::restart(&exe)) {
             log!("cannot restart: {e}");
