@@ -29,13 +29,19 @@ external services, and local models. Manually drawn graphics in code are fine : 
   browser integration in that turn's feedback with `-Category browser`.
 - **Research in Tachyon:** When Tim asks you to research anything beyond a quick fact (prices,
   plans, comparisons, which option to pick), use search only to find pages, then read the real
-  sources in Tachyon through that MCP and link the pages your answer rests on. Read only: never
-  sign in, buy, or submit forms. If the bridge fails, finish with search and fetch, say so, and log
-  it.
+  sources in Tachyon through that MCP and link the pages your answer rests on. If the bridge
+  fails, finish with search and fetch, say so, and log it.
+- **Tasks in Tachyon:** Do any web task your work needs yourself in Tachyon instead of asking Tim,
+  with the accounts he is signed in to, such as creating a missing API key or changing a project
+  setting. Before anything sensitive or that you are unsure he wants (spending money, deleting
+  data, changing security settings, posting or sending as Tim), call the browser's
+  `request_approval` with a short reason and go ahead only when it returns approved. Stop on a
+  refusal or no answer.
 - **Secrets:** Before asking Tim for a password, service token, or API key, check the shared
   Automatoes vault at `C:\Dev\Kimberlites-Macro-Menu\tools\vault.ps1`. Use existing credentials
-  only for the authorized task. If you still need a secret, ask via `request_secret`
-  (`delivery: "file"`). Never print or copy a secret.
+  only for the authorized task. If it is still missing, create it yourself in Tachyon when the
+  service allows that; otherwise ask via `request_secret` (`delivery: "file"`). Never print or copy
+  a secret.
 
 ### Git and PRs
 
@@ -77,9 +83,16 @@ external services, and local models. Manually drawn graphics in code are fine : 
   failed attempts, retries and workarounds), `-Impact` (who was affected, cost and risks),
   `-Evidence` (paths, checks, links and any gaps), `-Result` (what worked and what remains uncertain)
   and `-SuggestedFix` (specific change and how to verify it).
-- For a turn with no friction or follow-up, use `-Smooth`, describe what helped and omit
-  `-SuggestedFix`. Keep facts precise. Never invent issues or measurements. Exclude secrets, private
-  data and raw conversations. Verify the write and disclose any failure to record feedback.
+- For a turn with no friction or follow-up, use `-Smooth` and describe what helped. Disclose any
+  failure to record feedback.
+- Feel free to record an entry the moment you notice something, mid-turn. If you see it
+  differently later, add another entry instead of changing the first: both views are useful.
+
+### Tim's decisions
+
+- When Tim makes, changes or reverses a decision, record it when it happens with
+  `C:\Dev\Kimberlites-Macro-Menu\tools\decision.ps1 add`.
+- The log is history, not rules: the code, this file and Tim's latest word win.
 
 ### Talking to Tim
 
