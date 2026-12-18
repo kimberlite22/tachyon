@@ -2718,3 +2718,87 @@ fn plugins_hear_the_browser_and_run_from_the_menu_and_their_keys() {
     );
     assert!(app.notices.iter().next().is_none(), "nothing went wrong");
 }
+
+#[test]
+fn chromium_settings_list_every_feature_tachyon_turns_off() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Settings".into(),
+        url: "tachyon://settings".into(),
+        page: Page::Settings,
+        ..Default::default()
+    }])));
+    let started = Config::default().chromium;
+    let show = |rows: super::chromium::Rows| {
+        ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches)));
+        ui.set_chromium_missing(ModelRc::new(VecModel::from(rows.missing)));
+        ui.set_chromium_always_off(ModelRc::new(VecModel::from(rows.always_off)));
+        ui.set_chromium_restart(rows.restart);
+    };
+    let rows = super::chromium::rows(&Config::default(), Some(&started));
+    assert!(!rows.restart);
+    assert_eq!(
+        rows.switches.len() + rows.missing.len() + rows.always_off.len(),
+        crate::config::FEATURES.len()
+    );
+    assert!(rows
+        .switches
+        .iter()
+        .all(|f| !f.on && !f.pending && !f.key.is_empty()));
+    assert_eq!(rows.switches[0].key, "sign_in_prompt");
+    assert!(rows.switches[0].warning);
+    assert!(rows.always_off.iter().any(|f| f.name == "Usage statistics"));
+    show(rows);
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    ui.on_set_chromium_feature({
+        let changes = changes.clone();
+        move |key, on| changes.borrow_mut().push((key.to_string(), on))
+    });
+    ui.set_settings_section(8);
+    ui.set_page(Page::Settings);
+    ui.show().unwrap();
+    let size = (1100., 1900.);
+    let shot = draw(&window, 1., size);
+    shot.save(dump.as_deref(), "settings-chromium");
+    draw(&window, 1., (1100., 720.)).save(dump.as_deref(), "settings-chromium-top");
+
+    // With the sign-in prompt on, its switch is the first white one; clicking it turns it off.
+    let mut first_on = Config::default();
+    first_on.chromium.insert("sign_in_prompt".into(), true);
+    show(super::chromium::rows(&first_on, None));
+    let on = draw(&window, 1., (1100., 720.));
+    assert!(on.pixels != shot.pixels[..on.pixels.len()]);
+    let white = |p: Rgb8Pixel| p.r > 240 && p.g > 240 && p.b > 240;
+    let (y, x) = (100..600)
+        .find_map(|y| {
+            let lit: Vec<_> = (700..1080).filter(|&x| white(on.at(x, y))).collect();
+            (lit.len() > 19).then(|| (y + 6, lit[0] + 8))
+        })
+        .expect("the sign-in prompt's switch, on");
+    press(&window, x as f32, y as f32);
+    assert_eq!(&*changes.borrow(), &[("sign_in_prompt".to_string(), false)]);
+
+    // A changed switch waits for a restart, and the section says so at its top.
+    let mut changed = Config::default();
+    changed.chromium.insert("print_preview".into(), true);
+    let rows = super::chromium::rows(&changed, Some(&started));
+    assert!(rows.restart);
+    let print = rows
+        .switches
+        .iter()
+        .find(|f| f.key == "print_preview")
+        .unwrap();
+    assert!(print.on && print.pending);
+    assert_eq!(rows.switches.iter().filter(|f| f.pending).count(), 1);
+    // Before Chromium starts, nothing waits for a restart.
+    assert!(!super::chromium::rows(&changed, None).restart);
+    show(rows);
+    let pending = draw(&window, 1., (1100., 720.));
+    pending.save(dump.as_deref(), "settings-chromium-restart");
+    assert!(
+        (100..200).any(|y| (700..1080).filter(|&x| white(pending.at(x, y))).count() > 50),
+        "a white Restart button at the top"
+    );
+}

@@ -53,6 +53,7 @@ mod approval;
 mod canvas;
 #[cfg(test)]
 mod chrome_tests;
+mod chromium;
 mod desk;
 #[cfg(test)]
 mod horizon_tests;
@@ -271,6 +272,8 @@ pub enum UiEvent {
     OpenDataFolder,
     OpenLogFile,
     EditBlocklist,
+    /// A switch in the settings page's Chromium section: the feature's name and its new state.
+    SetChromiumFeature(String, bool),
     EditTheme,
     EditUserCss,
     ReloadTheme,
@@ -862,6 +865,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_open_data_folder(move || ui_post(UiEvent::OpenDataFolder));
     ui.on_open_log_file(move || ui_post(UiEvent::OpenLogFile));
     ui.on_edit_blocklist(move || ui_post(UiEvent::EditBlocklist));
+    ui.on_set_chromium_feature(move |key, on| ui_post(UiEvent::SetChromiumFeature(key.into(), on)));
     ui.on_edit_theme(move || ui_post(UiEvent::EditTheme));
     ui.on_edit_user_css(move || ui_post(UiEvent::EditUserCss));
     ui.on_reload_theme(move || ui_post(UiEvent::ReloadTheme));
@@ -1306,6 +1310,8 @@ struct App {
     theme: ThemeConfig,
     user_css_script: Option<String>,
     engine_starting: bool,
+    /// The Chromium switches the running engine started with, to tell what needs a restart.
+    engine_chromium: Option<std::collections::BTreeMap<String, bool>>,
     /// Per window: `tabs` and `suggestions`.
     models: Models,
     /// Per window.
@@ -1520,6 +1526,7 @@ impl App {
             theme,
             user_css_script,
             engine_starting: false,
+            engine_chromium: None,
             models,
             hwnd: None,
             init_attempts: 0,
@@ -2333,6 +2340,7 @@ impl App {
             return;
         }
         self.engine_starting = true;
+        self.engine_chromium = Some(self.cfg.chromium.clone());
         let args = self.cfg.browser_args();
         log!("initializing CEF Alloy engine");
         let result = webview::create_environment(
@@ -2762,6 +2770,7 @@ impl App {
             UiEvent::OpenDataFolder => win::shell_open(&self.paths.root),
             UiEvent::OpenLogFile => self.open_in_notepad(&self.paths.log()),
             UiEvent::EditBlocklist => self.open_in_notepad(&self.paths.blocklist()),
+            UiEvent::SetChromiumFeature(key, on) => self.set_chromium_feature(&key, on),
             UiEvent::EditTheme => {
                 if !self.paths.theme().exists() {
                     let _ = self.theme.save(&self.paths.theme());
@@ -3421,6 +3430,7 @@ impl App {
                 Page::Settings => {
                     let settings = self.settings_data();
                     self.each_ui(|ui| ui.set_settings(settings.clone()));
+                    self.refresh_chromium();
                     self.ui.set_default_browser(platform::is_default_browser());
                 }
                 Page::Import => {

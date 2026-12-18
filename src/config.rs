@@ -12,6 +12,286 @@ pub enum DevtoolsDock {
     Right,
 }
 
+/// How Settings shows a Chromium feature Tachyon turns off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Off {
+    /// Off by default, with a switch in Settings and in config.toml's `[chromium]` table.
+    Switch,
+    /// Tachyon has no place to show it yet, so a switch would change nothing.
+    NotInTachyon,
+    /// It would send data to Google, so it stays off.
+    Always,
+}
+
+/// A Chromium feature Tachyon turns off: what people notice, why, and what turns it off.
+#[derive(Debug)]
+pub struct Feature {
+    /// Its name in config.toml's `[chromium]` table; empty without a switch.
+    pub key: &'static str,
+    pub name: &'static str,
+    /// Why it is off, in one plain line.
+    pub why: &'static str,
+    pub off: Off,
+    /// Turning it on breaks Tachyon, so its line is a warning.
+    pub warning: bool,
+    /// Its names in `--disable-features`.
+    pub disables: &'static [&'static str],
+    /// Its own command-line switches.
+    pub switches: &'static [&'static str],
+    /// What Tachyon adds to `--enable-features` for it.
+    pub enables: &'static [&'static str],
+}
+
+const fn switch(
+    key: &'static str,
+    name: &'static str,
+    why: &'static str,
+    disables: &'static [&'static str],
+    switches: &'static [&'static str],
+) -> Feature {
+    Feature {
+        key,
+        name,
+        why,
+        off: Off::Switch,
+        warning: false,
+        disables,
+        switches,
+        enables: &[],
+    }
+}
+
+const fn listed(
+    off: Off,
+    name: &'static str,
+    why: &'static str,
+    disables: &'static [&'static str],
+    switches: &'static [&'static str],
+) -> Feature {
+    Feature {
+        key: "",
+        name,
+        why,
+        off,
+        warning: false,
+        disables,
+        switches,
+        enables: &[],
+    }
+}
+
+/// Every Chromium feature Tachyon turns off, in the order Settings lists them. Each one's
+/// switches and feature names come from here, so none is off without a line in Settings.
+pub const FEATURES: &[Feature] = &[
+    // Alloy tabs have no Chrome browser window, so CEF 158 dereferences null in
+    // IdentityDialogController::TrySetAccountView and takes down the browser process once a
+    // page's Google One Tap prompt has fetched accounts. Without it, Google's sign-in script
+    // falls back to its iframe prompt.
+    Feature {
+        warning: true,
+        ..switch(
+            "sign_in_prompt",
+            "Sign in with Google prompt",
+            "Turning it on crashes Tachyon when a site shows the prompt, in this Chromium version. Sites show their own sign-in box instead.",
+            &["FedCm"],
+            &[],
+        )
+    },
+    switch(
+        "voice_input",
+        "Voice input for websites",
+        "Chromium sends what you say to Google's servers to turn it into text.",
+        &[],
+        &["--disable-speech-api"],
+    ),
+    switch(
+        "print_preview",
+        "Print preview",
+        "Printing goes straight to the Windows print dialog, which needs less memory.",
+        &[],
+        &["--disable-print-preview"],
+    ),
+    switch(
+        "back_forward_cache",
+        "Instant Back and Forward",
+        "Pages you leave are not kept in memory, so Back and Forward load them again.",
+        &["BackForwardCache"],
+        &[],
+    ),
+    switch(
+        "prerender",
+        "Load pages before you open them",
+        "Sites cannot load pages you might open next, which would cost memory and data.",
+        &["Prerender2"],
+        &[],
+    ),
+    switch(
+        "paint_holding",
+        "Keep a page on screen until the next one shows",
+        "The old page is not kept in memory, so a blank page can show for a moment.",
+        &["PaintHolding"],
+        &[],
+    ),
+    switch(
+        "spare_page_process",
+        "Keep a page process ready",
+        "No spare process waits in memory, so opening a site takes a moment longer.",
+        &["SpareRendererForSitePerProcess"],
+        &[],
+    ),
+    switch(
+        "media_keys",
+        "Media keys control websites",
+        "Play, pause and skip keys stay with your other apps, and nothing runs to listen for them.",
+        &["HardwareMediaKeyHandling"],
+        &[],
+    ),
+    switch(
+        "frequent_site_autoplay",
+        "Sound autoplay on sites you watch often",
+        "No site starts playing sound by itself.",
+        &["MediaEngagementBypassAutoplayPolicies"],
+        &[],
+    ),
+    Feature {
+        enables: &[
+            "IntensiveWakeUpThrottling:grace_period_seconds/10",
+            "QuickIntensiveTimerThrottlingAfterLoading",
+        ],
+        ..switch(
+            "background_tab_timers",
+            "Full speed for background tabs during their first 5 minutes",
+            "Tachyon slows background tabs after 10 seconds to save power, so chats and web apps there can update late.",
+            &[],
+            &[],
+        )
+    },
+    listed(
+        Off::NotInTachyon,
+        "Translate",
+        "Tachyon has no translate bar yet. Chromium's would send the page to Google.",
+        &["Translate"],
+        &[],
+    ),
+    listed(
+        Off::NotInTachyon,
+        "Live Caption",
+        "Tachyon has no place to show captions yet. Chromium's needs a speech model from Google.",
+        &["LiveCaption"],
+        &[],
+    ),
+    listed(
+        Off::NotInTachyon,
+        "Google Lens",
+        "Tachyon has no Lens yet. It would send what you select to Google.",
+        &["LensOverlay"],
+        &[],
+    ),
+    listed(
+        Off::NotInTachyon,
+        "Casting to TVs and the media controls popup",
+        "Tachyon has no cast dialog or media popup yet.",
+        &[
+            "MediaRouter",
+            "DialMediaRouteProvider",
+            "GlobalMediaControls",
+        ],
+        &[],
+    ),
+    listed(
+        Off::Always,
+        "Chromium's own background requests",
+        "Its update checks, downloads and lookups would send data to Google.",
+        &[],
+        &["--disable-background-networking"],
+    ),
+    listed(
+        Off::Always,
+        "Network error reports",
+        "They would send failed connections to Google.",
+        &[],
+        &["--disable-domain-reliability"],
+    ),
+    listed(
+        Off::Always,
+        "Chrome sync",
+        "It would send your browsing data to Google.",
+        &[],
+        &["--disable-sync"],
+    ),
+    listed(
+        Off::Always,
+        "Usage statistics",
+        "They would send how you use the browser to Google.",
+        &[],
+        &["--metrics-recording-only"],
+    ),
+    listed(
+        Off::Always,
+        "Chromium crash reports",
+        "They would send crashes to Google. Tachyon keeps its own crash records on this PC.",
+        &[],
+        &["--disable-breakpad", "--disable-crash-reporter"],
+    ),
+    listed(
+        Off::Always,
+        "Form field lookups",
+        "They would send the forms you fill in to Google.",
+        &["AutofillServerCommunication"],
+        &[],
+    ),
+    listed(
+        Off::Always,
+        "Page hints",
+        "They would send the pages you visit to Google.",
+        &["OptimizationHints"],
+        &[],
+    ),
+    listed(
+        Off::Always,
+        "Google's article suggestions",
+        "They would send your interests to Google.",
+        &["InterestFeedContentSuggestions"],
+        &[],
+    ),
+    listed(
+        Off::Always,
+        "Background performance traces",
+        "They would send how pages run to Google.",
+        &["BackgroundTracing"],
+        &[],
+    ),
+    listed(
+        Off::Always,
+        "Chrome's built-in apps",
+        "They would add Google's web apps.",
+        &[],
+        &["--disable-default-apps"],
+    ),
+    listed(
+        Off::Always,
+        "Chromium's notifications",
+        "Their push messages would go through Google's servers.",
+        &[],
+        &["--disable-notifications"],
+    ),
+    listed(
+        Off::Always,
+        "Link tracking pings",
+        "They would tell sites and trackers which links you click.",
+        &[],
+        &["--disable-pings"],
+    ),
+];
+
+/// What Tachyon adds to `--enable-features` whatever the switches say: background tabs use
+/// Windows' efficiency mode, and their timers wake together.
+const ENABLES: &[&str] = &[
+    "UseEcoQoSForBackgroundProcess",
+    "BatterySaverModeAlignWakeUps",
+    "ThrottleUnimportantFrameTimers",
+];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -75,6 +355,9 @@ pub struct Config {
     pub log_level: String,
     /// Address bar `!bang` shortcuts (e.g. `!yt rust` -> YouTube search). `{}` is replaced by query.
     pub bangs: BTreeMap<String, String>,
+    /// Chromium features Tachyon turns off, by their names in [`FEATURES`]: true turns one back
+    /// on. Needs a restart.
+    pub chromium: BTreeMap<String, bool>,
 }
 
 pub fn default_bangs() -> BTreeMap<String, String> {
@@ -125,6 +408,12 @@ impl Default for Config {
             extra_browser_args: String::new(),
             log_level: "info".into(),
             bangs: default_bangs(),
+            // Every switch, off, so config.toml shows what can be turned on.
+            chromium: FEATURES
+                .iter()
+                .filter(|f| f.off == Off::Switch)
+                .map(|f| (f.key.to_string(), false))
+                .collect(),
         }
     }
 }
@@ -207,31 +496,46 @@ impl Config {
             ));
         }
         self.log_level = level.into();
+        self.chromium.retain(|key, _| {
+            let known = FEATURES.iter().any(|f| f.off == Off::Switch && f.key == key);
+            if !known {
+                changed.push(format!(
+                    "In config.toml, [chromium] has no switch named {key}, so Tachyon leaves it out."
+                ));
+            }
+            known
+        });
         changed
+    }
+
+    /// Whether the feature with this `[chromium]` name is turned back on.
+    pub fn feature_on(&self, key: &str) -> bool {
+        self.chromium.get(key).copied().unwrap_or(false)
+    }
+
+    fn turned_on(&self, feature: &Feature) -> bool {
+        feature.off == Off::Switch && self.feature_on(feature.key)
     }
 
     /// Stripped, low-CPU and low-RAM Chromium/CEF command-line switches.
     pub fn browser_args(&self) -> String {
         let renderer_cap = self.max_live_tabs.clamp(2, 8);
-        // Avoid retaining whole prior pages or starting unused Chromium services.
-        // FedCm: Alloy tabs have no Chrome browser window, so CEF 158 dereferences null in
-        // IdentityDialogController::TrySetAccountView and takes down the browser process once a
-        // page's Google One Tap prompt has fetched accounts. Without it, Google's sign-in script
-        // falls back to its iframe prompt.
+        // Avoid retaining whole prior pages or starting unused Chromium services; FEATURES says
+        // why for each, and Settings lists them.
+        let off: Vec<&Feature> = FEATURES.iter().filter(|f| !self.turned_on(f)).collect();
+        let disabled: Vec<&str> = off.iter().flat_map(|f| f.disables).copied().collect();
+        let enabled: Vec<&str> = off
+            .iter()
+            .flat_map(|f| f.enables)
+            .chain(ENABLES)
+            .copied()
+            .collect();
         let mut args = vec![
-            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess,LiveCaption,LensOverlay,BackgroundTracing,MediaEngagementBypassAutoplayPolicies,Prerender2,FedCm".to_string(),
-            "--enable-features=IntensiveWakeUpThrottling:grace_period_seconds/10,QuickIntensiveTimerThrottlingAfterLoading,UseEcoQoSForBackgroundProcess,BatterySaverModeAlignWakeUps,ThrottleUnimportantFrameTimers".into(),
-            "--disable-background-networking".into(),
-            "--disable-domain-reliability".into(),
-            "--disable-sync".into(),
-            "--disable-default-apps".into(),
-            "--disable-breakpad".into(),
-            "--disable-crash-reporter".into(),
-            "--disable-speech-api".into(),
-            "--disable-notifications".into(),
-            "--disable-print-preview".into(),
-            "--disable-pings".into(),
-            "--metrics-recording-only".into(),
+            format!("--disable-features={}", disabled.join(",")),
+            format!("--enable-features={}", enabled.join(",")),
+        ];
+        args.extend(off.iter().flat_map(|f| f.switches).map(|s| s.to_string()));
+        args.extend([
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
             // Share renderers per site, limit process count and caches, and favor smaller V8 heaps.
@@ -240,7 +544,7 @@ impl Config {
             "--js-flags=--optimize-for-size".into(),
             "--disk-cache-size=104857600".into(),
             "--media-cache-size=33554432".into(),
-        ];
+        ]);
         if self.disable_gpu {
             args.push("--disable-gpu".into());
         } else {
@@ -327,6 +631,123 @@ mod tests {
         let policy = crate::tabs::Policy::from_config(&config);
         assert_eq!(policy.suspend_after_ms, u64::MAX);
         assert!(Config::default().sanitize().is_empty());
+    }
+
+    #[test]
+    fn every_feature_tachyon_turns_off_has_a_line_and_its_switch_turns_it_back_on() {
+        let flags = |args: &str, prefix: &str| -> Vec<String> {
+            let mut list: Vec<String> = args
+                .split_whitespace()
+                .find_map(|a| a.strip_prefix(prefix))
+                .unwrap_or_default()
+                .split(',')
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned)
+                .collect();
+            list.sort();
+            list
+        };
+        let default = Config::default().browser_args();
+        // The same Chromium as before the list: nothing is turned on or off by default.
+        let mut before: Vec<String> = "Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess,LiveCaption,LensOverlay,BackgroundTracing,MediaEngagementBypassAutoplayPolicies,Prerender2,FedCm"
+            .split(',')
+            .map(str::to_owned)
+            .collect();
+        before.sort();
+        assert_eq!(flags(&default, "--disable-features="), before);
+        let mut enabled: Vec<String> = "IntensiveWakeUpThrottling:grace_period_seconds/10,QuickIntensiveTimerThrottlingAfterLoading,UseEcoQoSForBackgroundProcess,BatterySaverModeAlignWakeUps,ThrottleUnimportantFrameTimers"
+            .split(',')
+            .map(str::to_owned)
+            .collect();
+        enabled.sort();
+        assert_eq!(flags(&default, "--enable-features="), enabled);
+        for switch in [
+            "--disable-background-networking",
+            "--disable-domain-reliability",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--disable-breakpad",
+            "--disable-crash-reporter",
+            "--disable-speech-api",
+            "--disable-notifications",
+            "--disable-print-preview",
+            "--disable-pings",
+            "--metrics-recording-only",
+        ] {
+            assert!(default.split_whitespace().any(|a| a == switch), "{switch}");
+            assert!(
+                FEATURES.iter().any(|f| f.switches.contains(&switch)),
+                "{switch} has a line in Settings"
+            );
+        }
+        for feature in FEATURES {
+            assert!(!feature.name.is_empty() && !feature.why.is_empty());
+            assert_eq!(feature.off == Off::Switch, !feature.key.is_empty());
+            assert!(
+                !(feature.disables.is_empty()
+                    && feature.switches.is_empty()
+                    && feature.enables.is_empty()),
+                "{} turns nothing off",
+                feature.name
+            );
+        }
+        assert!(FEATURES
+            .iter()
+            .any(|f| f.key == "sign_in_prompt" && f.warning && f.disables == ["FedCm"]));
+
+        // Every switch on: only what has no switch stays off.
+        let mut all = Config::default();
+        for value in all.chromium.values_mut() {
+            *value = true;
+        }
+        let args = all.browser_args();
+        assert_eq!(
+            flags(&args, "--disable-features="),
+            [
+                "AutofillServerCommunication",
+                "BackgroundTracing",
+                "DialMediaRouteProvider",
+                "GlobalMediaControls",
+                "InterestFeedContentSuggestions",
+                "LensOverlay",
+                "LiveCaption",
+                "MediaRouter",
+                "OptimizationHints",
+                "Translate",
+            ]
+        );
+        assert!(!args.contains("--disable-speech-api"));
+        assert!(!args.contains("--disable-print-preview"));
+        assert!(!args.contains("grace_period_seconds"));
+        assert!(!args.contains("QuickIntensiveTimerThrottlingAfterLoading"));
+        assert!(args.contains("UseEcoQoSForBackgroundProcess"));
+        assert!(args.contains("--disable-background-networking"));
+        assert!(args.contains("--metrics-recording-only"));
+        assert!(args.contains("--disable-notifications"));
+    }
+
+    #[test]
+    fn chromium_switches_are_in_config_toml_and_unknown_ones_are_reported() {
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(text.contains("[chromium]"));
+        assert!(text.contains("voice_input = false"));
+        assert!(!text.contains("Translate"));
+        let mut config: Config = toml::from_str(
+            "[chromium]\nvoice_input = true\ntranslate = true\nvoice_inptu = true\n",
+        )
+        .unwrap();
+        let changed = config.sanitize();
+        assert!(config.feature_on("voice_input"));
+        assert!(!config.feature_on("print_preview"));
+        assert_eq!(
+            changed,
+            [
+                "In config.toml, [chromium] has no switch named translate, so Tachyon leaves it out.",
+                "In config.toml, [chromium] has no switch named voice_inptu, so Tachyon leaves it out.",
+            ]
+        );
+        assert!(config.browser_args().contains("Translate"));
+        assert!(!config.browser_args().contains("--disable-speech-api"));
     }
 
     #[test]
