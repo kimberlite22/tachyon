@@ -178,6 +178,7 @@ impl App {
         let group = self.agent_groups.entry(key.to_string()).or_default();
         if let Some(label) = label.map(clean_label).filter(|l| !l.is_empty()) {
             group.label = label;
+            self.session_dirty = true;
         }
         let id = self.tabs[idx].id;
         self.tabs[idx].agent = true;
@@ -208,6 +209,7 @@ impl App {
     pub(super) fn label_group(&mut self, key: &str, label: &str) -> String {
         let label = clean_label(label);
         self.agent_groups.entry(key.to_string()).or_default().label = label.clone();
+        self.session_dirty = true;
         self.for_each_window(|app| app.refresh_tabs());
         label
     }
@@ -258,6 +260,7 @@ impl App {
     fn toggle_group_key(&mut self, key: &str) {
         let group = self.agent_groups.entry(key.to_string()).or_default();
         group.folded = !group.folded;
+        self.session_dirty = true;
         self.for_each_window(|app| app.refresh_tabs());
     }
 

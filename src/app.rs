@@ -383,7 +383,7 @@ pub fn run() {
         }
     };
 
-    let handoff = restart::Handoff::receive();
+    let live_restart = restart::live_restart();
     // Swap only a verified Windows bundle before initializing CEF.
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
@@ -393,7 +393,7 @@ pub fn run() {
                 // Let go of the single-instance mutex first: if the new build got there while we
                 // still held it, it would take itself for a second launch and exit.
                 drop(instance);
-                if let Err(e) = handoff.launch(&exe, std::env::args_os().skip(1)) {
+                if let Err(e) = restart::relaunch(&exe, std::env::args_os().skip(1)) {
                     log!("could not launch updated Tachyon: {e}");
                 }
                 return;
@@ -461,7 +461,7 @@ pub fn run() {
         launch_url,
         config,
         horizon,
-        handoff,
+        live_restart,
     );
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     start_mcp_server();
@@ -494,12 +494,11 @@ pub fn run() {
     }
 
     tick.stop();
-    let mut restart = None;
+    let mut restarting = false;
     let mut app = APP.with(|cell| cell.borrow_mut().take());
     if let Some(app) = &mut app {
-        if app.restart {
-            restart = Some(app.agent_handoff());
-        }
+        // The session it saves brings the agents' tabs back too.
+        restarting = app.restart;
         app.shutdown();
     }
     QUEUE.with(|q| q.borrow_mut().clear());
@@ -512,10 +511,10 @@ pub fn run() {
     #[cfg(windows)]
     platform::destroy_singleton_window();
     log!("Tachyon exited");
-    if let Some(handoff) = restart {
+    if restarting {
         // The new process installs the staged update. It must find the mutex free, as above.
         drop(instance);
-        if let Err(e) = std::env::current_exe().and_then(|exe| handoff.launch(&exe, [])) {
+        if let Err(e) = std::env::current_exe().and_then(|exe| restart::restart(&exe)) {
             log!("cannot restart: {e}");
         }
     }
@@ -904,7 +903,8 @@ struct Tab {
     private: bool,
     /// Zero uses the ordinary profile. Other IDs select persistent, isolated CEF request contexts.
     roblox_profile: u64,
-    /// Opened by an AI agent (MCP / CDP): tinted in the tab bar and kept out of session save.
+    /// Opened by an AI agent (MCP / CDP): tinted in the tab bar, and saved with the session
+    /// together with its owner (see `restart`).
     agent: bool,
     work: agent::Activity,
     /// The agent session that opened it, which its tab group is keyed by; empty for an agent that
@@ -1192,6 +1192,9 @@ struct App {
     /// Per window.
     active: usize,
     next_id: TabId,
+    /// This run's first tab ID, and the IDs the run before it handed out (see `restart`).
+    first_id: TabId,
+    last_run: Option<std::ops::Range<TabId>>,
     sites: Rc<RefCell<pacing::Sites>>,
     pending_load: Option<(TabId, Rc<pacing::Flight>)>,
     closed: Vec<SessionTab>,
@@ -1305,7 +1308,7 @@ impl App {
         launch_url: Option<String>,
         config: Result<Config, String>,
         horizon: Horizon,
-        handoff: restart::Handoff,
+        live_restart: bool,
     ) -> Self {
         let (cfg, cfg_error) = match config {
             Ok(cfg) => (cfg, None),
@@ -1380,7 +1383,10 @@ impl App {
             env: None,
             tabs: Vec::new(),
             active: 0,
-            next_id: handoff.first_id(),
+            // Set from the saved session below, before any tab exists.
+            next_id: 0,
+            first_id: 0,
+            last_run: None,
             sites: Default::default(),
             pending_load: None,
             closed: Vec::new(),
@@ -1456,32 +1462,35 @@ impl App {
         let mut session = Session::load(&app.paths.session());
         app.window_state = session.window.take();
         app.restore_window();
-        if !app.cfg.restore_session {
-            session.tabs.clear();
-            session.windows.clear();
+        app.last_run = restart::last_run(session.ids);
+        app.first_id = restart::first_id(app.last_run.as_ref());
+        app.next_id = app.first_id;
+        let fresh = !app.cfg.restore_session;
+        if fresh {
+            // Tim starts on a new tab. Tachyon's own Restart still brings back agents' tabs.
+            session.only_agent_tabs(live_restart);
         } else if app.cfg.mcp_enabled {
             app.pending_canvases = std::mem::take(&mut session.canvases);
         }
-        for t in &session.tabs {
-            let idx = app.push_tab(t.url.clone(), t.title.clone());
-            app.tabs[idx].pinned = t.pinned;
-            app.tabs[idx].roblox_profile = t.roblox_profile;
-        }
+        let mut restored = HashMap::new();
+        app.restore_tabs(
+            std::mem::take(&mut session.tabs),
+            &mut session.groups,
+            &mut restored,
+        );
+        app.settle_tabs();
+        let mut active = session.active;
         // A URL from the command line opens in a fresh foreground tab.
         if let Some(url) = app
             .launch_url
             .take()
             .and_then(|u| url_input::to_url(&u, &app.cfg.search_url))
         {
-            let at = app.tabs.len();
-            app.insert_tab(at, url, String::new(), None);
-            session.active = at;
+            active = app.insert_tab(app.tabs.len(), url, String::new(), None);
+        } else if fresh || app.tabs.is_empty() {
+            active = app.insert_tab(0, String::new(), String::new(), None);
         }
-        if app.tabs.is_empty() {
-            app.push_tab(String::new(), String::new());
-        }
-        app.settle_tabs();
-        let active = session.active.min(app.tabs.len() - 1);
+        let active = active.min(app.tabs.len() - 1);
         app.ui.set_settings(app.settings_data());
         app.apply_theme();
         app.ui.set_window_maximized(app.ui.window().is_maximized());
@@ -1492,19 +1501,13 @@ impl App {
             if app.new_window(saved.window, None).is_none() {
                 continue;
             }
-            for t in &saved.tabs {
-                let idx = app.push_tab(t.url.clone(), t.title.clone());
-                app.tabs[idx].pinned = t.pinned;
-                app.tabs[idx].roblox_profile = t.roblox_profile;
-            }
+            app.restore_tabs(saved.tabs, &mut session.groups, &mut restored);
             app.settle_tabs();
             let active = saved.active.min(app.tabs.len() - 1);
             app.activate(active);
         }
         app.enter(FIRST_WINDOW);
-        if app.cfg.mcp_enabled {
-            app.resume_agent_tabs(handoff);
-        }
+        app.finish_restore(&restored);
         if app.cfg.auto_update {
             app.check_for_update();
         }
@@ -2266,23 +2269,17 @@ impl App {
         }
     }
 
-    /// The window in hand as the session keeps it. New tab pages come back too, like Chrome's;
-    /// private and temporary agent tabs never do.
+    /// The window in hand as the session keeps it. New tab pages come back too, like Chrome's,
+    /// and agents' tabs to their agents; private tabs never do (see `Tab::kept`).
     fn session_window(&self) -> SessionWindow {
-        let kept = |t: &&Tab| !t.private && (!t.agent || t.work.important);
         SessionWindow {
-            tabs: self
+            tabs: self.tabs.iter().filter_map(Tab::saved).collect(),
+            active: self
                 .tabs
                 .iter()
-                .filter(kept)
-                .map(|t| SessionTab {
-                    url: t.url.clone(),
-                    title: t.title.clone(),
-                    pinned: t.pinned,
-                    roblox_profile: t.roblox_profile,
-                })
-                .collect(),
-            active: self.tabs.iter().take(self.active).filter(kept).count(),
+                .take(self.active)
+                .filter(|t| t.kept())
+                .count(),
             window: self.window_state.clone(),
         }
     }
@@ -2301,6 +2298,7 @@ impl App {
         if self.forget_session {
             kept.clear();
         }
+        let groups = self.saved_groups(&kept);
         let first = if kept.is_empty() {
             SessionWindow {
                 window: first_window,
@@ -2310,6 +2308,8 @@ impl App {
             kept.remove(0)
         };
         Session {
+            groups,
+            ids: Some((self.first_id, self.next_id)),
             tabs: first.tabs,
             canvases: self
                 .all_tabs()
@@ -3293,6 +3293,7 @@ impl App {
                 title: tab.title.clone(),
                 pinned: tab.pinned,
                 roblox_profile: tab.roblox_profile,
+                agent: None,
             });
             if closed.len() > 25 {
                 closed.remove(0);
@@ -5320,6 +5321,8 @@ impl App {
             view.set_muted(muted, tab.agent)?;
         }
         tab.muted = muted;
+        // An agent's tab comes back after a restart as muted as it was.
+        self.session_dirty |= tab.agent;
         self.refresh_tabs();
         Ok(())
     }
@@ -5923,13 +5926,7 @@ impl App {
                 if let Some(win) = self.window_of_tab(id) {
                     self.enter(win);
                 }
-                self.index_of(id).ok_or_else(|| {
-                    if let Some(tab) = self.all_tabs().find(|t| t.work.previous_tab == Some(id)) {
-                        format!("Tachyon restarted. Tab {id} is now tab {}. Take a fresh snapshot before continuing.", tab.id)
-                    } else {
-                        format!("Tab {id} not found")
-                    }
-                })
+                self.index_of(id).ok_or_else(|| self.missing_tab(id))
             }
             None => (!self.tabs.is_empty())
                 .then_some(self.active)

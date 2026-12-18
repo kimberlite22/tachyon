@@ -73,6 +73,39 @@ impl Tab {
 }
 
 impl Activity {
+    /// An agent's `tab` as the session keeps it for the next run.
+    pub(super) fn saved(&self, tab: &Tab, owner: &Identity) -> storage::AgentTab {
+        storage::AgentTab {
+            id: tab.id,
+            owner: owner.clone(),
+            group: if tab.group == owner.session {
+                String::new()
+            } else {
+                tab.group.clone()
+            },
+            direct_cdp: self.direct_cdp,
+            opener: tab.opener,
+            muted: tab.muted,
+            important: self.important,
+            review: self.review.as_deref().map(str::to_owned),
+            parked: self.parked.clone().unwrap_or_default(),
+        }
+    }
+
+    /// An agent's tab back after a restart: idle, its owner's, kept for Tim if he had used it,
+    /// and remembering the ID it had.
+    pub(super) fn restored(saved: storage::AgentTab) -> Self {
+        Self {
+            owner: Some(saved.owner),
+            direct_cdp: saved.direct_cdp,
+            important: saved.important,
+            previous_tab: Some(saved.id),
+            review: saved.review.map(Into::into),
+            parked: Some(saved.parked).filter(|place| !place.is_null()),
+            ..Self::default()
+        }
+    }
+
     pub fn popup(&self) -> Self {
         Self {
             owner: self.owner.clone(),
@@ -524,7 +557,9 @@ impl App {
                             v["position"] = json!(i + 1);
                             v["unsaved_input"] = json!(t.unsaved);
                             v["review_label"] = json!(t.work.review);
-                            v["restart"] = json!(t.restart_scope(self.forget_session));
+                            v["restart"] = json!(
+                                t.restart_scope(self.forget_session, self.cfg.restore_session)
+                            );
                             if t.agent && !t.pinned {
                                 v["group_expanded"] = json!(self
                                     .agent_groups
@@ -565,9 +600,9 @@ impl App {
                     .find(|t| Some(t.id) == tab && t.agent)
                     .ok_or("Choose an existing agent tab")?;
                 t.work.set_review(&who, keep)?;
-                return Ok(Some(
-                    json!({"tab":t.id,"kept_for_review":keep,"review_label":t.work.review,"unsaved_input":t.unsaved}),
-                ));
+                let reply = json!({"tab":t.id,"kept_for_review":keep,"review_label":t.work.review,"unsaved_input":t.unsaved});
+                self.session_dirty = true;
+                return Ok(Some(reply));
             }
             Op::Downloads => {
                 return Ok(Some(json!(self
@@ -814,6 +849,7 @@ impl App {
                         view.navigate("about:blank");
                     }
                 }
+                self.session_dirty = true;
             }
             // Wait loops and media sampling only need the live page state.
             // Avoid walking every window or serializing the full tab each tick.

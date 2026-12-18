@@ -222,7 +222,7 @@ async function closeAgentTabs(sign) {
     const text = body.result?.content?.[0]?.text ?? '';
     if (!body.result?.isError) closed += 1;
     else if (text.startsWith('Tim used this tab')) kept += 1;
-    else if (!/^Tab \d+ not found$/.test(text)) throw new Error(text || 'Could not close the tab');
+    else if (!/^Tab \d+ not found\b/.test(text)) throw new Error(text || 'Could not close the tab');
     ownTabs.delete(tab_id);
   }
   const tabs = n => `${n} Tachyon tab${n === 1 ? '' : 's'}`;
