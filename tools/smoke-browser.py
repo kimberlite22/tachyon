@@ -1152,6 +1152,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         asked = first("first", "browser_status", request_restart=True)
         assert "prompt" not in status and asked["prompt"] == "no_update", asked
         assert process.poll() is None
+        if sys.platform == "win32":
+            check_approval(call, process.pid, wait_for)
 
         check_pdf(call, ids[2], root)
         a = request("first", "open", url=pages[0], label="Test A")
@@ -2007,6 +2009,146 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
     print("Busy personal page withheld PID, CPU and count from both sleeping tabs", flush=True)
     for session in ("cpu", "other"):
         agent(session, "cleanup")
+
+
+def save_window_png(hwnd, path):
+    """The window's own pixels as PNG, as tools/capture-shell.ps1 takes them."""
+    import ctypes
+    import struct
+    import zlib
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+    handle = ctypes.c_void_p
+    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.GetDC.restype, user.GetDC.argtypes = handle, [wintypes.HWND]
+    user.ReleaseDC.argtypes = [wintypes.HWND, handle]
+    user.PrintWindow.argtypes = [wintypes.HWND, handle, wintypes.UINT]
+    gdi.CreateCompatibleDC.restype, gdi.CreateCompatibleDC.argtypes = handle, [handle]
+    gdi.CreateCompatibleBitmap.restype = handle
+    gdi.CreateCompatibleBitmap.argtypes = [handle, ctypes.c_int, ctypes.c_int]
+    gdi.SelectObject.restype, gdi.SelectObject.argtypes = handle, [handle, handle]
+    gdi.GetDIBits.argtypes = [handle, handle, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                              ctypes.c_void_p, wintypes.UINT]
+    gdi.DeleteObject.argtypes = [handle]
+    gdi.DeleteDC.argtypes = [handle]
+    client = wintypes.RECT()
+    assert user.GetClientRect(hwnd, ctypes.byref(client))
+    width, height = client.right, client.bottom
+    screen = user.GetDC(None)
+    dc = gdi.CreateCompatibleDC(screen)
+    bitmap = gdi.CreateCompatibleBitmap(screen, width, height)
+    previous = gdi.SelectObject(dc, bitmap)
+    try:
+        assert user.PrintWindow(hwnd, dc, 3), "cannot print the window"
+        gdi.SelectObject(dc, previous)
+        # A top-down 32-bit BITMAPINFOHEADER, then room for the colour table GetDIBits may write.
+        header = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
+        info = ctypes.create_string_buffer(header + bytes(1024))
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        assert gdi.GetDIBits(dc, bitmap, 0, height, pixels, info, 0) == height
+    finally:
+        gdi.DeleteObject(bitmap)
+        gdi.DeleteDC(dc)
+        user.ReleaseDC(None, screen)
+    rows = []
+    for y in range(height):
+        bgra = pixels.raw[y * width * 4:(y + 1) * width * 4]
+        rgb = bytearray(width * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = bgra[2::4], bgra[1::4], bgra[0::4]
+        rows.append(b"\x00" + bytes(rgb))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+
+
+def check_approval(call, pid, wait_for):
+    """Agents asking before a sensitive task, on the runner's real desktop: each notice in the
+    corner above other windows, stacked per agent, never taking the focus, answered by its own
+    buttons."""
+    import ctypes
+    import threading
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.GetForegroundWindow.restype = wintypes.HWND
+    user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.GetDpiForWindow.argtypes = [wintypes.HWND]
+    user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+    visit = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    quiet = 0x08000000 | 0x80 | 0x8  # never activated, out of Alt+Tab, topmost
+
+    def notices():
+        found = []
+
+        def record(hwnd, _):
+            owner = wintypes.DWORD()
+            user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if (owner.value == pid and user.IsWindowVisible(hwnd)
+                    and user.GetWindowLongPtrW(hwnd, -20) & quiet == quiet):
+                found.append(hwnd)
+            return True
+        assert user.EnumWindows(visit(record), 0)
+        return found
+
+    def bounds(hwnd, client=False):
+        rect = wintypes.RECT()
+        assert (user.GetClientRect if client else user.GetWindowRect)(hwnd, ctypes.byref(rect))
+        return rect
+
+    def ask(session, reason):
+        replies = []
+        thread = threading.Thread(target=lambda: replies.append(json.loads(
+            call("request_approval", session=session, reason=reason)["text"])), daemon=True)
+        thread.start()
+        return thread, replies
+
+    def click(hwnd, from_right):
+        # Logical pixels left of the window's right edge, halfway down.
+        client = bounds(hwnd, client=True)
+        x = client.right - round(from_right * user.GetDpiForWindow(hwnd) / 96)
+        point = x | (client.bottom // 2) << 16
+        for message, buttons in [(0x200, 0), (0x201, 1), (0x202, 0)]:
+            user.SendMessageW(hwnd, message, buttons, point)
+
+    assert not notices()
+    foreground = user.GetForegroundWindow()
+    first = ask("approver", "Delete the Upload API key on create.roblox.com")
+    lower = wait_for("approval notice", lambda: next(iter(notices()), None), 8)
+    try:
+        call("request_approval", session="approver", reason="Ask twice at once")
+        raise AssertionError("one agent showed two notices")
+    except RuntimeError as err:
+        assert "earlier request" in str(err), err
+    second = ask("approver-2", "Buy the Roblox Premium 1000 monthly plan with the saved card")
+    upper = wait_for("second notice", lambda: next((h for h in notices() if h != lower), None), 8)
+    assert user.GetForegroundWindow() == foreground, "a notice took the focus"
+    work = wintypes.RECT()
+    assert user.SystemParametersInfoW(0x30, 0, ctypes.byref(work), 0)
+    edge = 16 * user.GetDpiForWindow(lower) / 96
+    low, high = bounds(lower), bounds(upper)
+    assert abs(work.right - edge - low.right) <= 4 and abs(work.bottom - edge - low.bottom) <= 4, \
+        ((work.right, work.bottom), (low.right, low.bottom))
+    assert high.bottom < low.top and abs(high.right - low.right) <= 1, ((high.top, high.bottom), low.top)
+    save_window_png(lower, Path("previews") / "approval-notice.png")
+    click(upper, 25)  # the close button
+    second[0].join(8)
+    assert second[1] and second[1][0]["approved"] is False and second[1][0]["answer"] == "declined", second[1]
+    click(lower, 82)  # Allow
+    first[0].join(8)
+    assert first[1] and first[1][0]["approved"] is True, first[1]
+    wait_for("answered notices to close", lambda: not notices(), 5)
+    assert user.GetForegroundWindow() == foreground, "answering took the focus"
+    print("Approval notices stacked in the corner, kept the focus away and answered from their buttons",
+          flush=True)
 
 
 def takeover_controls(pid, wait_for):

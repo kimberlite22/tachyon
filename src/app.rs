@@ -49,6 +49,7 @@ const TICK_MS: u64 = 2_000;
 
 mod agent;
 mod agent_groups;
+mod approval;
 mod canvas;
 #[cfg(test)]
 mod chrome_tests;
@@ -270,6 +271,8 @@ pub enum UiEvent {
     MainMenu(f32, f32),
     /// What an open menu's window heard.
     Menu(menu::MenuInput),
+    /// Tim answered an agent's request to use the browser, or it expired: its number.
+    Approval(u64, approval::Answer),
     AddressMenu,
     ToggleDevtools,
     /// A dock button on the DevTools strip.
@@ -817,6 +820,11 @@ fn dispatch_once(call: mcp::Call, resume: Option<pacing::WaitToken>) -> Result<R
             op: mcp::agent::Op::CanvasRead(_),
             ..
         }) => 70,
+        // Tim has this long to answer, and the agent then hears that he did not.
+        mcp::Call::Agent(mcp::agent::Command {
+            op: mcp::agent::Op::RequestApproval(_),
+            ..
+        }) => approval::WAIT.as_secs() + 15,
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1277,6 +1285,8 @@ struct App {
     editing_bookmark: Option<(usize, String)>,
     /// The ⋮ menu's window.
     menu: Menu,
+    /// Agents' requests to use the browser, waiting for Tim on screen.
+    approvals: approval::Approvals,
     launch_url: Option<String>,
     /// The MCP endpoint URL, when the server is running.
     mcp_url: String,
@@ -1434,6 +1444,7 @@ impl App {
             editor_window: FIRST_WINDOW,
             editing_bookmark: None,
             menu: Menu::default(),
+            approvals: approval::Approvals::default(),
             launch_url,
             mcp_url: String::new(),
             last_tick_ms: 0,
@@ -2395,6 +2406,7 @@ impl App {
             UiEvent::ToggleGroup(i) => self.toggle_group(i),
             UiEvent::GroupContextMenu(i) => self.group_context_menu(i),
             UiEvent::MainMenu(x, y) => self.main_menu(x, y),
+            UiEvent::Approval(id, answer) => self.approval_answered(id, answer),
             UiEvent::Menu(input) => match self.menu.input(input) {
                 Outcome::Picked { id, new_tab } => self.menu_picked(id, new_tab),
                 Outcome::Closed => self.ui.set_menu_open(false),
@@ -5983,6 +5995,7 @@ impl App {
                 | Op::Label
                 | Op::CanvasLibrary(_)
                 | Op::BrowserStatus { .. }
+                | Op::RequestApproval(_)
                 | Op::ClearSiteBlock(_)
                 | Op::Open { .. } => return Ok(()),
                 _ => (

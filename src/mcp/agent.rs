@@ -120,6 +120,31 @@ pub enum Op {
     /// Record where this session left its own untouched tab, checked at dispatch,
     /// and optionally replace the page with about:blank.
     Park(Value, bool),
+    /// Show Tim this reason with Allow and a close button, and answer when he picks
+    /// one or the notice expires. Grants nothing: it only asks.
+    RequestApproval(String),
+}
+
+/// Characters of a reason for [`Op::RequestApproval`]: three lines on the notice.
+pub const REASON_LIMIT: usize = 120;
+/// How long Tim has to answer a [`Op::RequestApproval`] before the agent hears he did not.
+pub const APPROVAL_SECONDS: u64 = 45;
+
+/// The reason as Tim reads it: one line of plain text, checked before anything is shown.
+pub fn approval_reason(args: &Value) -> Result<String, String> {
+    let reason = string(args, "reason")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if reason.is_empty() || reason.chars().count() > REASON_LIMIT {
+        return Err(format!(
+            "Give a reason of 1 to {REASON_LIMIT} characters saying what you will do and where"
+        ));
+    }
+    if reason.chars().any(char::is_control) {
+        return Err("Use plain text for the reason".into());
+    }
+    Ok(reason)
 }
 
 type ResultValue = Result<Value, String>;
@@ -348,6 +373,11 @@ pub(crate) fn call_as(
             let mut listing = job.tabs(args)?;
             job.targets(&mut listing);
             return Ok(result(listing));
+        }
+        "request_approval" => {
+            return job
+                .send(Op::RequestApproval(approval_reason(args)?))
+                .map(result)
         }
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
         "cleanup" => return job.send(Op::Cleanup).map(result),

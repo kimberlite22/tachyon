@@ -241,6 +241,8 @@ mod imp {
         /// Only modal dialogs inherit the current browser window as owner.
         static MAKING_UNOWNED: Cell<bool> = const { Cell::new(false) };
         static MAKING_MENU: Cell<Option<MenuMaking>> = const { Cell::new(None) };
+        /// The border of a notice window being made; see `make_notice`.
+        static MAKING_NOTICE: Cell<Option<(u8, u8, u8)>> = const { Cell::new(None) };
         /// True when Slint fell back to its software renderer (which needs explicit full repaints).
         static SOFTWARE_RENDERER: Cell<bool> = const { Cell::new(false) };
         /// Last power throttling state applied to this process, to avoid redundant syscalls.
@@ -325,6 +327,9 @@ mod imp {
                 if MAKING_UNOWNED.get() {
                     return attributes;
                 }
+                if let Some(border) = MAKING_NOTICE.get() {
+                    return menu_attributes(attributes, border).with_active(false);
+                }
                 let attributes = match MAKING_MENU.get() {
                     Some(menu) => {
                         menu_attributes(attributes, menu.border).with_active(menu.takes_focus)
@@ -375,6 +380,66 @@ mod imp {
         let made = make();
         MAKING_MENU.set(None);
         made
+    }
+
+    /// Makes a notice window with `make`, for Tim to answer while he works in another app: owned
+    /// by no browser window, so it shows while they are minimized, with no taskbar button, shown
+    /// without taking the focus and framed like a menu. `quiet_notice` finishes it once it exists.
+    pub fn make_notice<T>(border: (u8, u8, u8), make: impl FnOnce() -> T) -> T {
+        MAKING_NOTICE.set(Some(border));
+        let made = make();
+        MAKING_NOTICE.set(None);
+        made
+    }
+
+    /// Keeps a notice out of Alt+Tab, and a click on it from taking the focus from Tim's app.
+    pub fn quiet_notice(win: NativeWindow) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        let hwnd = win.as_hwnd();
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let quiet = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
+            if style & quiet != quiet {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | quiet);
+            }
+        }
+        never_activate(win);
+    }
+
+    /// Where notices go, as Tachyon Desk puts its own: the primary monitor's work area, in screen
+    /// pixels, and that monitor's scale. `_fallback` is the scale on systems that cannot tell.
+    pub fn notice_area(_fallback: f32) -> (Bounds, f32) {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        };
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (mut dpi, mut dpi_y) = (96u32, 96u32);
+        unsafe {
+            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let _ = GetMonitorInfoW(monitor, &mut info);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() {
+                dpi = 96;
+            }
+        }
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = info.rcWork;
+        let area = Bounds {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        (area, dpi.max(96) as f32 / 96.0)
     }
 
     /// Keeps a click from activating `hwnd`: a folder's menu beside the first one, which keeps the
@@ -1683,6 +1748,16 @@ mod imp {
         menu
     }
 
+    /// A notice is a menu that never takes the focus and belongs to no browser window.
+    pub fn make_notice<T>(border: (u8, u8, u8), make: impl FnOnce() -> T) -> T {
+        make_menu(border, false, make)
+    }
+
+    /// The main screen's work area. Its scale is the browser window's.
+    pub fn notice_area(fallback: f32) -> (Bounds, f32) {
+        (work_area_at((0, 0)), fallback)
+    }
+
     pub fn foreground_window() -> NativeWindow {
         unsafe extern "C" {
             fn tachyon_foreground_window() -> NativeWindow;
@@ -2014,17 +2089,20 @@ pub use imp::set_menu_owner;
 #[cfg(all(windows, test))]
 pub use imp::ui_device;
 #[cfg(windows)]
-pub use imp::{cloak_drag, cursor_and_client_rect, never_activate, set_menu_border, window_below};
+pub use imp::{
+    cloak_drag, cursor_and_client_rect, never_activate, quiet_notice, set_menu_border, window_below,
+};
 #[cfg(unix)]
 pub use imp::{our_window_at, watch_window};
 
 pub use imp::{
     bring_to_front, client_origin_and_width, cursor_pos, dialog_owner, draws_menu_frame,
     focus_main_window, foreground_window, forget_window, install_occlusion_hooks,
-    is_software_renderer, is_window_occluded, make_menu, make_unowned, own_later_windows,
-    position_child_window, prepare_main_window, primary_button_down, remove_occlusion_hooks,
-    repaint_all, reparent_child, restore_page_focus, select_backend, set_enabled,
-    set_power_throttling, shell_open, window_of, window_state, work_area_at, WindowStateSnapshot,
+    is_software_renderer, is_window_occluded, make_menu, make_notice, make_unowned, notice_area,
+    own_later_windows, position_child_window, prepare_main_window, primary_button_down,
+    remove_occlusion_hooks, repaint_all, reparent_child, restore_page_focus, select_backend,
+    set_enabled, set_power_throttling, shell_open, window_of, window_state, work_area_at,
+    WindowStateSnapshot,
 };
 
 #[cfg(test)]

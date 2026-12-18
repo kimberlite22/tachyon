@@ -508,6 +508,10 @@ impl App {
         } = cmd;
         match op {
             Op::ClearSiteBlock(host) => return self.sites.borrow_mut().clear(&host).map(Some),
+            Op::RequestApproval(reason) => {
+                self.request_approval(&who, reason, answer.clone())?;
+                return Ok(None);
+            }
             Op::Tabs { mine, details } => {
                 let mut tabs = Vec::new();
                 let listed = |t: &Tab| !mine || t.work.mine(&who);
