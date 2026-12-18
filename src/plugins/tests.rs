@@ -179,6 +179,33 @@ fn the_mcp_identity_is_signed_for_this_run_and_named_as_a_plugin() {
     assert_ne!(mcp_meta(&[8; 32], &session, "Event log"), meta);
 }
 
+/// A folder of its own for a test, removed after it. (`tempfile` is a Windows-only dependency.)
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tachyon-plugins-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn write(dir: &Path, id: &str, manifest: &str) {
     std::fs::create_dir_all(dir.join(id)).unwrap();
     std::fs::write(dir.join(id).join(MANIFEST), manifest).unwrap();
@@ -196,7 +223,7 @@ fn host(dir: &Path) -> (Host, mpsc::Receiver<(String, u64, Exit)>) {
 
 #[test]
 fn the_host_lists_folders_keeps_switches_and_reports_bad_ones() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = Scratch::new();
     let plugins = dir.path().join("plugins");
     let (mut host, _) = host(&plugins);
     // No folder: no plugins, nothing to report and nothing created.
@@ -307,7 +334,7 @@ fn wait_for_log(folder: &Path, text: &str) -> String {
 
 #[test]
 fn the_example_plugin_hears_its_events_and_commands_and_ends_with_its_host() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = Scratch::new();
     write(dir.path(), "event-log", EXAMPLE_TOML);
     let folder = dir.path().join("event-log");
     std::fs::write(folder.join("plugin.mjs"), EXAMPLE_SCRIPT).unwrap();
@@ -354,7 +381,7 @@ fn the_example_plugin_hears_its_events_and_commands_and_ends_with_its_host() {
 
 #[test]
 fn a_plugin_that_fails_is_reported_and_left_alone_until_asked() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = Scratch::new();
     write(
         dir.path(),
         "broken",
