@@ -1,5 +1,5 @@
 // Optional read projections. Never expand a control or navigate the page.
-(root, options, visible, labelOf, shadowText) => {
+(root, options, visible, labelOf, shadowText, walk) => {
   const clean = s => (s || '').replace(/\s+/g,' ').trim();
   const lines = [];
   if (options.view === 'links') {
@@ -55,20 +55,20 @@
   // text inside a div or span, with no paragraph tag to select.
   const headings = 'h1,h2,h3,h4,h5,h6,[role=heading]';
   const blocks = 'p,li,pre,blockquote';
-  const walker = document.createTreeWalker(main, 5);
   let represented;
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+  for (const node of walk(main)) {
     if (represented?.contains(node)) continue;
     represented = null;
     let content;
     if (node.nodeType === 3) {
-      const owner = node.parentElement;
+      const owner = node.parentElement ?? main.host;
       content = clean(node.nodeValue);
       if (!content || !owner || owner.closest('script,style,noscript,template,textarea,select,option') || !visible(owner)) continue;
     } else if (node.matches(headings) && visible(node)) {
       heading = clean(node.innerText);
       const id = node.id || node.closest('section[id]')?.id;
-      link = id ? location.href.split('#')[0] + '#' + encodeURIComponent(id) : '';
+      const url = node.ownerDocument?.URL ?? location.href;
+      link = id && url !== 'about:srcdoc' ? url.split('#')[0] + '#' + encodeURIComponent(id) : '';
       represented = node;
       continue;
     } else if (node.matches(blocks) && !node.querySelector(blocks + ',' + headings) && visible(node)) {

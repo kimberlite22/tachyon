@@ -117,7 +117,9 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
       } else yield node;
     }
   }
+  let renderedShadow;
   const shadowText = () => {
+    if (renderedShadow != null) return renderedShadow;
     const parts = [];
     for (const node of walk(root)) {
       if (node.nodeType !== 3 || !node.nodeValue.trim()) continue;
@@ -125,14 +127,14 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
       if (!owner.closest('script,style,noscript,template,textarea,select,option') && visible(owner))
         parts.push(node.nodeValue);
     }
-    return parts.join('\n');
+    return renderedShadow = parts.join('\n');
   };
   const offset = a.offset ?? 0;
   const limit = Math.min(50000, Math.max(1, a.limit ?? 12000));
   const mask = value => value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
     .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
   if (op === 'read') {
-    let value = view ? view(root, a, visible, fullLabel, shadowText) :
+    let value = view ? view(root, a, visible, fullLabel, shadowText, walk) :
       shadow ? shadowText() : root.innerText ?? root.textContent;
     if (a.mask) value = mask(value);
     // Fingerprint the actual masked projection, not the surrounding page. These
@@ -166,7 +168,7 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     if (offset && checked == null) result.continuity = 'unchecked';
     if (!search && end - start > limit) result.extra_utf16_units = end - start - limit;
     if (a.limit != null && a.limit !== limit) result.effective_limit = limit;
-    if (report) result.report = report(root, a.report, visible, a.mask ? mask : s => s);
+    if (report) result.report = report(root, a.report, visible, a.mask ? mask : s => s, shadowText);
     result.scope = frame ? 'same-origin frame' : shadow ? 'open shadow root' : target ? 'element' : 'document';
     result.nested = 'separate';
     return result;

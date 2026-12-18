@@ -460,7 +460,9 @@ test('shadow and iframe boundaries are scoped, masked, and stale after replaceme
     {nodeType:3,nodeValue:'Slot text',parentElement:host}
   ]});
   const shadow={host,nodeType:11,querySelector:()=>null,contains:el=>el===button,
-    querySelectorAll:()=>[button,{nodeType:3,nodeValue:'Track order',parentElement:button},slot]};
+    querySelectorAll:selector=>selector==='*' ? [button,
+      {nodeType:3,nodeValue:'Track order',parentElement:button},slot,
+      {nodeType:3,nodeValue:'Then $49',parentElement:null}] : []};
   host.shadowRoot=shadow;
   const frame=control({}, {localName:'iframe',title:'Delivery'});
   const other=control({}, {localName:'iframe',title:'Delivery',contentDocument:null});
@@ -482,7 +484,11 @@ test('shadow and iframe boundaries are scoped, masked, and stale after replaceme
   const inner=await scan({within:widget});
   assert.equal(inner.view.match(/Track order/g).length,1);
   assert.equal(inner.view.match(/Slot text/g).length,1);
-  assert.equal((await readAt({within:widget})).text,'Track order\nSlot text');
+  const text='Track order\nSlot text\nThen $49';
+  assert.equal((await readAt({within:widget})).text,text);
+  const sections=await read('',{within:widget,view:'sections',report:{}},null,doc.body,win);
+  assert.equal(sections.text,text);
+  assert.deepEqual(sections.report.currency_markers,['$']);
   assert.equal(ids((await scan({within:widget})))[0],ids(inner)[0]);
   assert.equal((await readAt({within:local,mask:true})).text,'Return by Friday [email]');
   const page=await scan({within:local});

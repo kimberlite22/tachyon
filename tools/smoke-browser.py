@@ -2715,12 +2715,12 @@ def check_fill_and_visitor(root):
         <div hidden><input id="q" aria-label="Search playlists"></div>
         <input id="q" aria-label="Search playlists"><ul id="results"></ul>
         <main id="terms">First month free. Then $49 per month.</main>
-        <order-panel></order-panel>
+        <order-panel>Annual plan</order-panel>
         <iframe title="Delivery" srcdoc="<p>Return by Friday</p>"></iframe>
         <script>
         const panel = document.querySelector('order-panel');
         panel.style.display='block';
-        panel.attachShadow({mode:'open'}).innerHTML = '<button>Track order</button>';
+        panel.attachShadow({mode:'open'}).innerHTML = '<button>Track order</button><slot></slot>Then $49';
         const names = ['Alpha one', 'Alpha two', 'Beta'];
         let timer;
         document.querySelectorAll('#q')[1].addEventListener('input', event => {
@@ -2804,6 +2804,8 @@ def check_fill_and_visitor(root):
             widget = scope("open-shadow")
             delivery = scope("same-origin-frame")
             assert "Track order" in json.loads(ok("snapshot", tab=tab, within=widget)[1]["text"])["view"]
+            terms = json.loads(ok("read", tab=tab, within=widget, view="sections")[1]["text"])["text"]
+            assert terms.splitlines() == ["Track order", "Annual plan", "Then $49"], terms
             assert "Return by Friday" in json.loads(ok("read", tab=tab, within=delivery)[1]["text"])["text"]
             part = json.loads(ok("read", tab=tab, selector="#terms", limit=8)[1]["text"])
             ok("evaluate", tab=tab, script="document.querySelector('#terms').innerText='First month free. Then $99 per month.'")
