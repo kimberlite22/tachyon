@@ -615,7 +615,7 @@ pub fn create_environment(
     browser_args: String,
     cdp_port: u16,
     dark: bool,
-    extensions_dir: &Path,
+    extensions: &[PathBuf],
     done: impl FnOnce(Result<CefEnvironment, String>) + 'static,
 ) -> Result<(), String> {
     if ENGINE_INITIALIZED.with(Cell::get) {
@@ -633,8 +633,7 @@ pub fn create_environment(
         .map_err(|e| format!("Cannot select a local debugging port: {e}"))?
         .port();
 
-    let enabled_exts = enabled_extension_paths(extensions_dir);
-    let extensions_arg = enabled_exts
+    let extensions_arg = extensions
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
@@ -724,6 +723,7 @@ pub fn shutdown_engine(root: &Path) {
             std::thread::sleep(Duration::from_millis(1));
         }
         shutdown();
+        // What fails here is tried again, and reported, at the next start.
         purge_removed_profiles(root);
         EARLY_ARGS.with(|cell| cell.borrow_mut().take());
     }
@@ -2508,12 +2508,15 @@ fn state_file(extensions_dir: &Path) -> PathBuf {
 }
 
 fn load_enabled_set(dir: &Path) -> Result<HashMap<String, bool>, String> {
-    match std::fs::read(state_file(dir)) {
-        Ok(data) => {
-            serde_json::from_slice(&data).map_err(|e| format!("Invalid extension settings: {e}"))
-        }
+    let file = state_file(dir);
+    match std::fs::read(&file) {
+        Ok(data) => serde_json::from_slice(&data)
+            .map_err(|e| format!("Invalid extension settings in {}: {e}", file.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
-        Err(e) => Err(format!("Cannot read extension settings: {e}")),
+        Err(e) => Err(format!(
+            "Cannot read extension settings {}: {e}",
+            file.display()
+        )),
     }
 }
 
@@ -2539,18 +2542,14 @@ fn extension_folders(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, String>
     Ok(folders)
 }
 
-fn enabled_extension_paths(dir: &Path) -> Vec<PathBuf> {
-    match extension_folders(dir) {
-        Ok(entries) => entries
-            .into_iter()
-            .filter(|item| item.2)
-            .map(|item| item.1)
-            .collect(),
-        Err(e) => {
-            log!("Starting without extensions: {e}");
-            Vec::new()
-        }
-    }
+/// The extensions to load: the ones Tim left on. When their switches cannot be read, none load,
+/// since any of them may be one he turned off.
+pub fn enabled_extension_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(extension_folders(dir)?
+        .into_iter()
+        .filter(|item| item.2)
+        .map(|item| item.1)
+        .collect())
 }
 
 pub fn list_extensions(
@@ -2712,14 +2711,14 @@ mod tests {
         let nested = root.join("example/1.0");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("manifest.json"), r#"{"name":"Sample"}"#).unwrap();
-        assert_eq!(enabled_extension_paths(&root), [nested]);
+        assert_eq!(enabled_extension_paths(&root).unwrap(), [nested]);
         update_extension(&root, "example".into(), ExtensionChange::Enable(false)).unwrap();
         list_extensions(&root, |result| {
             let items = result.unwrap();
             assert_eq!(items[0].id, "example");
             assert!(!items[0].enabled);
         });
-        assert!(enabled_extension_paths(&root).is_empty());
+        assert!(enabled_extension_paths(&root).unwrap().is_empty());
         assert!(update_extension(&root, "../".into(), ExtensionChange::Remove).is_err());
     }
 
@@ -2728,6 +2727,8 @@ mod tests {
         let root = crate::import::test_dir("bad-extension-settings");
         std::fs::write(state_file(&root), b"invalid").unwrap();
         assert!(extension_folders(&root).is_err());
+        let error = enabled_extension_paths(&root).unwrap_err();
+        assert!(error.contains(".tachyon-extensions.json"), "{error}");
     }
 
     #[test]

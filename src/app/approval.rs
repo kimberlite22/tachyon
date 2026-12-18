@@ -174,7 +174,10 @@ impl App {
         }
         let notice = match &self.approvals.notice {
             Some(notice) => notice.clone_strong(),
-            None => self.make_approval_notice()?,
+            None => match self.make_approval_notice() {
+                Ok(notice) => notice,
+                Err(e) => return Err(self.could_not_ask(who, &reason, e)),
+            },
         };
         let id = self.approvals.next;
         self.approvals.next += 1;
@@ -205,22 +208,33 @@ impl App {
         });
         place(&notice, self.approvals.spot.get());
         if let Err(e) = notice.show() {
-            log!("cannot show an approval notice: {e}");
             let request = self.approvals.open.pop();
             self.show_approvals();
-            drop(request);
-            return Err("Could not show the request to Tim".into());
+            let reason = request.map(|r| r.reason.clone()).unwrap_or_default();
+            return Err(self.could_not_ask(who, &reason, format!("Cannot show it: {e}")));
         }
         win::watch_desk_notice(true);
         log!("{} asks Tim before a browser task", who.name);
         Ok(())
     }
 
+    /// The request window could not come up: Tim hears that an agent asked, the agent that he
+    /// did not see it.
+    fn could_not_ask(&mut self, who: &Identity, reason: &str, error: String) -> String {
+        self.report(Problem::new(
+            notices::Topic::Approval,
+            format!(
+                "{} asked for your OK, but Tachyon could not show the request.",
+                who.name
+            ),
+            format!("Request: {reason}\n{error}"),
+        ));
+        "Could not show the request to Tim; he sees a notice that you asked".into()
+    }
+
     fn make_approval_notice(&mut self) -> Result<ApprovalNotice, String> {
-        let notice = win::make_notice(ApprovalNotice::new).map_err(|e| {
-            log!("cannot create an approval notice: {e}");
-            "Could not show the request to Tim".to_string()
-        })?;
+        let notice = win::make_notice(ApprovalNotice::new)
+            .map_err(|e| format!("Cannot create the request window: {e}"))?;
         theme_globals(&self.theme, &notice.global::<Theme>());
         notice.set_requests(ModelRc::from(self.approvals.model.clone()));
         notice.on_answer(|id, allowed| {

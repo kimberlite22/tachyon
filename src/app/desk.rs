@@ -290,11 +290,23 @@ fn stream(ui: slint::Weak<AppWindow>, number: i32) -> Viewer {
                 break;
             }
         }
-        // If the operator left mid-drag, release the pointer and leave the agent paused.
+        // If the operator left mid-drag, release the pointer and leave the agent paused. Should
+        // that fail, a button may still be held down there, so Tim hears how to let go.
         if let (Some((mode, _)), Ok(path)) = (last, pipe) {
             if mode == "human" {
                 if let Err(error) = call(&path, r#"{"viewer":"leave"}"#) {
-                    eprintln!("Could not release desktop input: {error}");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let problem = super::Problem::new(
+                            super::notices::Topic::Desk,
+                            format!(
+                                "{} may still be holding a mouse button or key down. Open it and \
+                                 press Esc to let go.",
+                                saved_name(number)
+                            ),
+                            format!("Could not release desktop input: {error}"),
+                        );
+                        super::post(super::Event::Problem(problem))
+                    });
                 }
             }
         }

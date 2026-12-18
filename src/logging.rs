@@ -49,6 +49,8 @@ struct Log {
     file: File,
     path: PathBuf,
     len: u64,
+    /// The size at which it moves aside next.
+    limit: u64,
 }
 
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
@@ -57,28 +59,43 @@ static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 /// A full log moves aside instead of being emptied: the run a user is reporting is usually the one
 /// before it filled up. Checked while running too, since trace can fill it within one session.
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// When the old copy cannot be replaced (open in an editor), the log keeps growing and tries
+/// again after this much more, rather than lose what it holds.
+const RETRY_BYTES: u64 = 1024 * 1024;
 
 fn open(path: &Path) -> Option<Log> {
     let append = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if len <= MAX_LOG_BYTES {
-        return Some(Log {
-            file: append(path).ok()?,
-            path: path.to_path_buf(),
-            len,
-        });
-    }
-    // Should the old copy be locked (open in an editor), start over rather than grow forever.
-    let file = if std::fs::rename(path, path.with_extension("old.log")).is_ok() {
-        append(path)
-    } else {
-        File::create(path)
-    };
-    Some(Log {
-        file: file.ok()?,
+    let mut log = Log {
+        file: append(path).ok()?,
         path: path.to_path_buf(),
-        len: 0,
-    })
+        len,
+        limit: MAX_LOG_BYTES,
+    };
+    if len <= MAX_LOG_BYTES {
+        return Some(log);
+    }
+    // The open handle shares delete access, so the file can move while it is open.
+    let old = path.with_extension("old.log");
+    match std::fs::rename(path, &old) {
+        Ok(()) => {
+            log.file = append(path).ok()?;
+            log.len = 0;
+        }
+        Err(e) => {
+            log.limit = len + RETRY_BYTES;
+            let note = format!(
+                "[{}] INFO  logging.rs could not move the full log to {} ({e}), so it keeps \
+                 growing and tries again after {} MB more\n",
+                timestamp(),
+                old.display(),
+                RETRY_BYTES >> 20
+            );
+            let _ = log.file.write_all(note.as_bytes());
+            log.len += note.len() as u64;
+        }
+    }
+    Some(log)
 }
 
 pub fn init(path: &Path) {
@@ -128,7 +145,7 @@ pub fn write_line(level: Level, file: &str, line: u32, msg: &str) {
     if let Some(log) = guard.as_mut() {
         let _ = log.file.write_all(text.as_bytes());
         log.len += text.len() as u64;
-        if log.len > MAX_LOG_BYTES {
+        if log.len > log.limit {
             let path = log.path.clone();
             *guard = open(&path);
         }
@@ -194,5 +211,22 @@ mod tests {
                 .len(),
             MAX_LOG_BYTES + 1
         );
+    }
+
+    #[test]
+    fn a_full_log_that_cannot_move_is_kept() {
+        let dir = std::env::temp_dir().join(format!("lb-log-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tachyon.log");
+        std::fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
+        // A folder where the old copy goes: no file can replace it.
+        std::fs::create_dir(dir.join("tachyon.old.log")).unwrap();
+        let log = open(&path).unwrap();
+        let kept = std::fs::read(&path).unwrap();
+        assert!(kept.starts_with(&vec![b'x'; MAX_LOG_BYTES as usize + 1]));
+        assert!(String::from_utf8_lossy(&kept).contains("could not move the full log"));
+        assert_eq!(log.len, kept.len() as u64);
+        assert_eq!(log.limit, MAX_LOG_BYTES + 1 + RETRY_BYTES);
     }
 }

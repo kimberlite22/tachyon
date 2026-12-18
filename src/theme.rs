@@ -135,12 +135,18 @@ impl ThemeConfig {
     }
 
     /// Loads `theme.toml`, creating a clean documented default when missing, and moving one that
-    /// still holds an old default to the current one.
+    /// still holds an old default to the current one. A file that cannot be read or used is
+    /// left as it is, and the error says why.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            let def = Self::default();
-            let _ = def.save(path);
-            return Ok(def);
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let def = Self::default();
+                def.save(path)
+                    .map_err(|e| format!("Could not create theme.toml: {e}"))?;
+                return Ok(def);
+            }
+            Err(e) => return Err(format!("Could not read theme.toml: {e}")),
         };
         let (theme, migrated) = Self::parse(&text)?;
         if migrated {
@@ -228,6 +234,17 @@ pub fn load_user_css_script(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_theme_is_left_as_it_is() {
+        let dir = crate::import::test_dir("theme-unreadable");
+        let path = dir.join("theme.toml");
+        std::fs::write(&path, b"frame = \"#000\"\n\xff").unwrap();
+        assert!(ThemeConfig::load(&path)
+            .unwrap_err()
+            .starts_with("Could not read theme.toml"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"frame = \"#000\"\n\xff");
+    }
 
     #[test]
     fn untouched_old_defaults_move_to_the_black_default() {

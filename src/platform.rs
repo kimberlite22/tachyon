@@ -17,7 +17,7 @@ pub use imp::{os_build, pc_allowed, set_pc_allowed};
 pub use imp::{
     acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_unprotect, end_process,
     is_default_browser, make_default_browser, open_csv_dialog, os_version,
-    refresh_browser_registration, set_dark_menus, system_memory,
+    refresh_browser_registration, set_dark_menus, show_error, system_memory,
 };
 
 #[cfg(windows)]
@@ -59,7 +59,8 @@ mod imp {
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
     use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SendMessageW, WM_COPYDATA,
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, MessageBoxW,
+        SendMessageTimeoutW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, SMTO_ABORTIFHUNG, WM_COPYDATA,
     };
 
     /// A hidden window class/title used to find a running instance. Also the WM_COPYDATA tag.
@@ -413,34 +414,42 @@ mod imp {
         }
     }
 
+    /// `Ok(None)` when another Tachyon runs and took `url_to_open`. One that is still starting
+    /// gets a few seconds to make its window, and one that is closing a few seconds to go; one
+    /// that does neither is an error rather than a wait without end.
     pub fn acquire_single_instance(
         _root: &std::path::Path,
         url_to_open: Option<&str>,
-    ) -> Result<SingleInstance, String> {
-        unsafe {
-            let name = HSTRING::from("Local\\Tachyon_SingleInstance");
-            let handle = match CreateMutexW(None, true, &name) {
-                Ok(h) => h,
-                Err(e) => return Err(format!("cannot lock the browser instance: {e}")),
-            };
-            let already = windows::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS;
-            if already {
+    ) -> Result<Option<SingleInstance>, String> {
+        const TRIES: u32 = 50;
+        const STEP: std::time::Duration = std::time::Duration::from_millis(100);
+        let name = HSTRING::from("Local\\Tachyon_SingleInstance");
+        for _ in 0..TRIES {
+            unsafe {
+                let handle = CreateMutexW(None, true, &name)
+                    .map_err(|e| format!("cannot lock the browser instance: {e}"))?;
+                if windows::Win32::Foundation::GetLastError() != ERROR_ALREADY_EXISTS {
+                    return Ok(Some(SingleInstance { _handle: handle }));
+                }
                 let _ = CloseHandle(handle);
-                send_to_existing(url_to_open);
-                return Err("another instance is running; requested URL forwarding".into());
+                if let Some(hwnd) = FindWindowW(SINGLETON_CLASS, PCWSTR::null())
+                    .ok()
+                    .filter(|h| !h.0.is_null())
+                {
+                    return send_to_existing(hwnd, url_to_open).map(|()| None);
+                }
             }
-            Ok(SingleInstance { _handle: handle })
+            std::thread::sleep(STEP);
         }
+        Err(format!(
+            "the running Tachyon made no window within {} s",
+            (STEP * TRIES).as_secs()
+        ))
     }
 
-    fn send_to_existing(url: Option<&str>) {
+    /// Hands `url` to the running Tachyon's window.
+    fn send_to_existing(hwnd: HWND, url: Option<&str>) -> Result<(), String> {
         unsafe {
-            let Ok(hwnd) = FindWindowW(SINGLETON_CLASS, PCWSTR::null()) else {
-                return;
-            };
-            if hwnd.0.is_null() {
-                return;
-            }
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let _ = AllowSetForegroundWindow(pid);
@@ -450,11 +459,33 @@ mod imp {
                 cbData: bytes.len() as u32,
                 lpData: bytes.as_ptr() as *mut _,
             };
-            SendMessageW(
+            let answered = SendMessageTimeoutW(
                 hwnd,
                 WM_COPYDATA,
-                Some(WPARAM(0)),
-                Some(LPARAM(&cds as *const _ as isize)),
+                WPARAM(0),
+                LPARAM(&cds as *const _ as isize),
+                SMTO_ABORTIFHUNG,
+                10_000,
+                None,
+            );
+            if answered.0 == 0 {
+                return Err(format!(
+                    "the running Tachyon did not answer: {}",
+                    windows::core::Error::from_thread()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// For a failure before or after any browser window exists, when nothing else can be seen.
+    pub fn show_error(text: &str) {
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(text),
+                windows::core::w!("Tachyon"),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
             );
         }
     }
@@ -818,11 +849,12 @@ mod imp {
 
     // Chromium's own lock only exists after a web page is opened. Protect the
     // session, profile and agent endpoint even while only the native shell runs.
+    /// `Ok(None)` when another Tachyon runs and took `url`.
     pub fn acquire_single_instance(
         root: &Path,
         url: Option<&str>,
-    ) -> Result<SingleInstance, String> {
-        fn acquire(root: &Path, url: Option<&str>) -> io::Result<SingleInstance> {
+    ) -> Result<Option<SingleInstance>, String> {
+        fn acquire(root: &Path, url: Option<&str>) -> io::Result<Option<SingleInstance>> {
             let lock = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -839,9 +871,7 @@ mod imp {
                         return Err(io::Error::other("URL too long to forward"));
                     }
                     UnixDatagram::unbound()?.send_to(bytes, &path)?;
-                    return Err(io::Error::other(
-                        "another instance is running; forwarded URL",
-                    ));
+                    return Ok(None);
                 }
                 Err(fs::TryLockError::Error(e)) => return Err(e),
             }
@@ -851,13 +881,18 @@ mod imp {
             let socket = UnixDatagram::bind(&path)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             socket.set_nonblocking(true)?;
-            Ok(SingleInstance {
+            Ok(Some(SingleInstance {
                 _lock: lock,
                 socket,
                 path,
-            })
+            }))
         }
         acquire(root, url).map_err(|e| e.to_string())
+    }
+
+    /// There is no message box here: the text goes to the terminal Tachyon was started from.
+    pub fn show_error(text: &str) {
+        eprintln!("{text}");
     }
 
     pub fn set_dark_menus(_dark: bool) {}

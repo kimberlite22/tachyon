@@ -155,21 +155,25 @@ fn purge(root: &Path, path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// Run only before CEF starts or after it stops. Keep a failed marker for retry.
-pub fn purge_removed_profiles(root: &Path) {
+/// Run only before CEF starts or after it stops. Keep a failed marker for retry. Returns what
+/// could not be removed, for Tim.
+pub fn purge_removed_profiles(root: &Path) -> Vec<String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
             log!("Cannot check for pending profile removals: {e}");
-            return;
+            return vec![format!("{}: {e}", root.display())];
         }
     };
+    let mut failed = Vec::new();
     for entry in entries {
         if let Err(e) = entry.and_then(|entry| purge(root, &entry.path())) {
             log!("Cannot remove account data, will retry on next launch: {e}");
+            failed.push(e.to_string());
         }
     }
+    failed
 }
 
 #[cfg(test)]
@@ -194,7 +198,7 @@ mod tests {
         purge_removed_profiles(&dir);
         assert!(old.is_dir());
         fs::File::create(marker(&dir, id)).unwrap();
-        purge_removed_profiles(&dir);
+        assert!(purge_removed_profiles(&dir).is_empty());
         assert!(!old.exists() && !marker(&dir, id).exists());
         assert!(other.join("fixture").exists() && default.join("fixture").exists());
         fs::remove_dir_all(dir).unwrap();
