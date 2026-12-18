@@ -3214,9 +3214,11 @@ def check_notifications(executable, root, benchmark=False):
             reply = call("evaluate", tab=agent_tab, script="""new Promise(done => {
                 const note = new Notification('For the agent', {body: 'Quiet'});
                 note.onshow = () => done('show'); note.onerror = () => done('error'); })""")
-            assert json.loads(reply[1]["text"]) == "show", reply
+            # Strings come back as they are.
+            assert reply[1]["text"].strip('"') == "show", reply
             other = json.loads(call("open", url=f"{asking}/ask.html")[0]["text"])["tab"]
-            assert json.loads(call("evaluate", tab=other, script="Notification.requestPermission()")[1]["text"]) == "default"
+            asked = call("evaluate", tab=other, script="Notification.requestPermission()")
+            assert asked[1]["text"].strip('"') == "default", asked
             listed = {t["tab"]: t for t in json.loads(call("tabs", mine=True)[0]["text"])["tabs"]}
             assert listed[agent_tab]["notifications"][0]["title"] == "For the agent", listed[agent_tab]
             assert listed[other]["notifications"][0]["asked"] == "notifications", listed[other]
