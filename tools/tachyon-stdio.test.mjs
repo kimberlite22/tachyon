@@ -30,15 +30,29 @@ test('only the bridge can supply session metadata, including for aliases and old
   }
 });
 
-test('only a browser with close_page gets either close, each under its own name', () => {
+test('one visible name per tab action, with background and activation flags kept distinct', () => {
+  const raw = ['open','tabs','cleanup','close_page','close_tab'].map(tool);
+  raw[0].inputSchema.properties = {activate:{type:'boolean'},session:{type:'string'}};
+  const shown = catalog(raw);
+  assert.deepEqual(shown.map(t=>t.name),['new_page','list_pages','cleanup','close_page','tool_info','connection_status']);
+  assert.deepEqual(shown[0].inputSchema.properties,{background:{type:'boolean',default:true}});
+  assert.ok(raw[0].inputSchema.properties.activate && raw[0].inputSchema.properties.session);
+  const call = (name,args={})=>translate({method:'tools/call',params:{name,arguments:args}},{}).params;
+  assert.equal(call('new_page').arguments.activate,false);
+  assert.equal(call('new_page',{background:false}).arguments.activate,true);
+  assert.equal(call('open',{activate:true}).arguments.activate,true);
+  assert.equal(call('list_pages').name,'tabs');
+  assert.equal(call('close_all_pages').name,'cleanup');
+});
+
+test('only a browser with close_page advertises a single close action', () => {
   // Before close_page, a browser's close_tab could close any tab, even Tim's.
   const old = catalog(['tabs','cleanup','close_tab'].map(tool)).map(t => t.name);
-  assert.ok(!old.includes('close_page') && !old.includes('close_tab') && old.includes('close_all_pages'));
+  assert.ok(!old.includes('close_page') && !old.includes('close_tab') && old.includes('cleanup'));
   const tools = catalog(['close_page','close_tab'].map(tool));
+  assert.deepEqual(tools.find(t=>t.name==='close_page').inputSchema.required,['tab']);
+  assert.ok(!tools.some(t=>t.name==='close_tab'));
   for (const name of ['close_page','close_tab']) {
-    const entries = tools.filter(t => t.name === name);
-    assert.equal(entries.length, 1);
-    assert.deepEqual(entries[0].inputSchema.required, ['tab']);
     const send = tab => translate({method:'tools/call', params:{name,arguments:{tab}}}, {}).params;
     assert.equal(send(19).name, name);
     assert.deepEqual(send(19).arguments, {tab_id:19});
@@ -85,14 +99,22 @@ test('a new bridge refuses both closes on an older browser and sends them to a c
     assert.match(refused.content[0].text,/^Update Tachyon/);
   }
   const old = await listed();
-  assert.ok(!old.includes('close_page') && !old.includes('close_tab') && old.includes('close_all_pages'));
+  assert.ok(!old.includes('close_page') && !old.includes('close_tab') && old.includes('cleanup'));
   assert.ok((await close('close_tab')).isError);
   assert.deepEqual(calls,[]);
 
-  tools = ['tabs','cleanup','close_page','close_tab'];
+  tools = ['open','tabs','cleanup','close_page','close_tab'];
   endpoint = {...endpoint,token:'current-browser'};
   const current = await listed();
-  assert.ok(current.includes('close_page') && current.includes('close_tab'));
+  assert.ok(current.includes('close_page') && !current.includes('close_tab'));
+  for (const name of ['open','tabs','close_tab','close_all_pages']) {
+    assert.ok(!current.includes(name));
+    await handle({id:4,method:'tools/call',params:{name:'tool_info',arguments:{name}}});
+    const info = JSON.parse(messages.at(-1).result.content[0].text);
+    assert.equal(info.tool.name,name);
+    if (name==='open') assert.ok(!info.tool.inputSchema.properties.background);
+  }
+  assert.deepEqual(calls,[]);
   for (const name of ['close_page','close_tab']) assert.ok(!(await close(name)).isError);
   assert.deepEqual(calls.map(c => [c.name,c.arguments]),
     [['close_page',{tab_id:3}],['close_tab',{tab_id:3}]]);
