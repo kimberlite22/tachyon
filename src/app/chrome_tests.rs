@@ -419,6 +419,55 @@ fn tab_landing_slot_and_tear_off() {
 }
 
 #[test]
+fn pc_settings_change_only_the_selected_mode() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Settings".into(),
+        url: "tachyon://settings".into(),
+        page: Page::Settings,
+        ..Default::default()
+    }])));
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    ui.on_pc_allowed(|mode| mode == "guide");
+    ui.on_set_pc_allowed({
+        let changes = changes.clone();
+        move |mode, enabled| {
+            changes.borrow_mut().push((mode.to_string(), enabled));
+            enabled
+        }
+    });
+    ui.set_pc_access_available(true);
+    ui.set_settings_section(3);
+    ui.set_page(Page::Settings);
+    ui.show().unwrap();
+    let mut shot = draw(&window, 1., (1024., 640.));
+    // Locate the only active switch, independent of the window chrome height.
+    let (y, x) = (135..365)
+        .find_map(|y| {
+            let white: Vec<_> = (840..990).filter(|&x| shot.at(x, y).r > 240).collect();
+            (white.len() > 19).then(|| (y + 6, white[0] + 8))
+        })
+        .expect("guidance enabled");
+    for row in y - 100..=y + 77 {
+        for col in 244..=987 {
+            if row <= y - 99 || row >= y + 76 || col <= 245 || col >= 986 {
+                shot.pixels[row * shot.width + col] = Rgb8Pixel {
+                    r: 100,
+                    g: 203,
+                    b: 255,
+                };
+            }
+        }
+    }
+    shot.save(dump.as_deref(), "pc-settings");
+    assert!(changes.borrow().is_empty());
+    press(&window, x as f32, y as f32);
+    assert_eq!(&*changes.borrow(), &[("guide".to_string(), false)]);
+}
+
+#[test]
 fn desktop_tab_controls_and_empty_state() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();

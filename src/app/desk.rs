@@ -303,6 +303,20 @@ fn stream(ui: slint::Weak<AppWindow>, number: i32) -> Viewer {
 }
 
 pub(super) fn connect(ui: &AppWindow) {
+    #[cfg(windows)]
+    {
+        ui.set_pc_access_available(true);
+        ui.on_pc_allowed(|mode| crate::platform::pc_allowed(mode.as_str()));
+        let weak = ui.as_weak();
+        ui.on_set_pc_allowed(move |mode, enabled| {
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            let error = crate::platform::set_pc_allowed(mode.as_str(), enabled).err();
+            ui.set_pc_access_error(error.unwrap_or_default().into());
+            crate::platform::pc_allowed(mode.as_str())
+        });
+    }
     let weak = ui.as_weak();
     let viewer = std::cell::RefCell::new(None::<Viewer>);
     ui.on_desk_action(move |verb, x, y, key| {

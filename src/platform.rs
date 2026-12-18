@@ -12,7 +12,7 @@ pub struct SystemMemory {
 }
 
 #[cfg(windows)]
-pub use imp::os_build;
+pub use imp::{os_build, pc_allowed, set_pc_allowed};
 
 pub use imp::{
     acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_unprotect,
@@ -157,6 +157,45 @@ mod imp {
         };
         err.ok()
             .map_err(|e| format!(r"HKCU\{subkey}: {}", e.message()))
+    }
+
+    // Shared only with the local Desk companion. Keep these out of imported
+    // profiles and ordinary settings saves, which must never grant PC access.
+    const PC_PERMISSIONS: &str = r"Software\Tachyon\PcPermissions";
+
+    pub fn pc_allowed(mode: &str) -> bool {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+        matches!(mode, "observe" | "guide" | "steer")
+            && reg_value(HKEY_CURRENT_USER, PC_PERMISSIONS, mode) == "Always"
+    }
+
+    pub fn set_pc_allowed(mode: &str, enabled: bool) -> Result<(), String> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        if !matches!(mode, "observe" | "guide" | "steer") {
+            return Err("Unknown PC permission".into());
+        }
+        if !enabled {
+            return set_reg_string(PC_PERMISSIONS, mode, "Ask");
+        }
+        // Never allow an agent steering the browser or a remote Desk session
+        // to use Settings to grant itself more access. Keep the handle open
+        // across the write so a new request cannot race this change.
+        if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+            return Err("Change permissions on your PC".into());
+        }
+        let name = HSTRING::from(r"Local\TachyonDesk-PC");
+        let handle = unsafe { CreateMutexW(None, false, &name) }
+            .map_err(|_| "Could not check PC access".to_string())?;
+        let result =
+            if unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_ALREADY_EXISTS {
+                Err("Stop PC sharing before allowing more access".into())
+            } else {
+                set_reg_string(PC_PERMISSIONS, mode, "Always")
+            };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        result
     }
 
     fn open_command(exe: &std::path::Path) -> String {

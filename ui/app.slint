@@ -2109,6 +2109,10 @@ export component AppWindow inherits Window {
     in property <image> desk-image;
     in property <string> desk-error: "Connecting to the desktop…";
     callback desk-action(string, float, float, string);
+    in property <bool> pc-access-available;
+    in property <string> pc-access-error;
+    callback pc-allowed(string) -> bool;
+    callback set-pc-allowed(string, bool) -> bool;
     in property <bool> suggestions-open;
     in property <[SuggestionData]> suggestions;
     in-out property <int> selected-suggestion: -1;
@@ -2203,7 +2207,7 @@ export component AppWindow inherits Window {
     in-out property <float> devtools-fraction: 0.4;
 
     // The settings section on screen; kept while the window lives, so it is where it was left.
-    property <int> settings-section: 0;
+    in-out property <int> settings-section: 0;
 
     // ---- callbacks into Rust ----
     callback content-geometry-changed();
@@ -4379,6 +4383,25 @@ export component AppWindow inherits Window {
 
                                         // ---- Agents ----
                                         if root.settings-section == 3: VerticalLayout {
+                                            if root.pc-access-available: VerticalLayout {
+                                                padding-bottom: 16px;
+                                                Heading { text: "Always allow on this PC"; }
+                                                for mode in ["observe", "guide", "steer"]: SettingRow {
+                                                    label: mode == "observe" ? "View the active window"
+                                                        : mode == "guide" ? "Guide me in the active window"
+                                                        : "Control the active window";
+                                                    Toggle {
+                                                        init => { self.checked = root.pc-allowed(mode); }
+                                                        toggled => { self.checked = root.set-pc-allowed(mode, self.checked); }
+                                                    }
+                                                }
+                                                if root.pc-access-error != "": Text {
+                                                    text: root.pc-access-error;
+                                                    color: Theme.warn;
+                                                    font-size: 13px;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
                                             SettingRow {
                                                 label: "MCP server";
                                                 Toggle {

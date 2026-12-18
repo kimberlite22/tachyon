@@ -11,12 +11,13 @@ namespace TachyonDesk;
 // without the browser, so load its private Inter only while a panel is open.
 sealed class PcCard : IDisposable
 {
-    internal const int Width = 464, BarWidth = 346, BarHeight = 54;
+    internal const int Width = 500;
     internal static readonly Color Accent = Color.White;
-    internal static readonly Rectangle Stop = new(BarWidth - 80, 12, 68, 30);
-    internal Rectangle Allow => new(Width - 151, (Height - 30) / 2, 102, 30);
+    internal Rectangle Stop => new(Width - 90, (Height - 30) / 2, 72, 30);
+    internal Rectangle Allow => new(Width - 125, (Height - 30) / 2, 76, 30);
     internal Rectangle Deny => new(Width - 41, (Height - 32) / 2, 32, 32);
-    const int TextLeft = 48, TextWidth = Width - 151 - TextLeft - 12;
+    const int TextLeft = 48, TextWidth = Width - 125 - TextLeft - 12;
+    readonly int headingHeight;
     internal int Height { get; }
 
     readonly PrivateFontCollection fonts = new();
@@ -46,11 +47,14 @@ sealed class PcCard : IDisposable
             _ => ("Agent requests control", "Agent is controlling this window")
         };
         task = label;
-        // Never ellipsize the task the user is approving.
+        // Keep space for the full title and task in both states. The text
+        // column must not shift between Allow and Stop.
         using var sample = new Bitmap(1, 1);
         using var g = Graphics.FromImage(sample);
         g.TextRenderingHint = TextRenderingHint.AntiAlias;
-        Height = 54 + (int)Math.Ceiling(g.MeasureString(task, body, TextWidth - 2).Height);
+        int Lines(string text, Font face) => (int)Math.Ceiling(g.MeasureString(text, face, TextWidth - 4).Height);
+        headingHeight = Math.Max(Lines(heading, title), Lines(status, title)) + 2;
+        Height = 34 + headingHeight + Lines(task, body);
     }
 
     public void Dispose()
@@ -63,7 +67,7 @@ sealed class PcCard : IDisposable
         GC.KeepAlive(data);
     }
 
-    internal Size SizeFor(bool active) => active ? new(BarWidth, BarHeight) : new(Width, Height);
+    internal Size Size => new(Width, Height);
     internal Rectangle ButtonAt(Point p, bool active)
     {
         if (active) return Stop.Contains(p) ? Stop : Rectangle.Empty;
@@ -110,7 +114,7 @@ sealed class PcCard : IDisposable
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.AntiAlias;
-        var size = SizeFor(active);
+        var size = Size;
         using var border = new Pen(Color.FromArgb(43, 43, 43));
         using var card = Outline(new Size(size.Width - 1, size.Height - 1), 1);
         g.FillPath(Brushes.Black, card);
@@ -129,18 +133,16 @@ sealed class PcCard : IDisposable
             g.DrawString(caption, primary, Brushes.Black, rect, center);
         }
 
+        g.DrawString(active ? status : heading, title, Brushes.White, new Rectangle(TextLeft, 13, TextWidth, headingHeight + 2));
+        g.DrawString(active && hovered == Stop ? "Ctrl+Alt+F8" : task, body, Brushes.White,
+            new Rectangle(TextLeft, 18 + headingHeight, TextWidth, Height - headingHeight - 22));
         if (active)
         {
-            using var middle = new StringFormat { LineAlignment = StringAlignment.Center };
-            g.DrawString(hovered == Stop ? "Ctrl+Alt+F8" : status, body, Brushes.White,
-                new Rectangle(TextLeft, 0, Stop.Left - TextLeft - 6, BarHeight), middle);
             Button("Stop", Stop);
             return;
         }
 
-        g.DrawString(heading, title, Brushes.White, TextLeft, 14);
-        g.DrawString(task, body, Brushes.White, new Rectangle(TextLeft, 36, TextWidth, Height - 40));
-        Button("Allow once", Allow);
+        Button("Allow", Allow);
         if (hovered == Deny)
         {
             using var hover = new SolidBrush(Color.FromArgb(down ? 35 : 22, Accent));
@@ -160,15 +162,15 @@ sealed class PcCard : IDisposable
         {
             using var card = new PcCard(mode, task);
             if (card.family.Name != "Tachyon Inter" || card.Deny.IntersectsWith(card.Allow) ||
-                card.ButtonAt(card.Allow.Location, false) != card.Allow || card.ButtonAt(Stop.Location, true) != Stop)
+                card.ButtonAt(card.Allow.Location, false) != card.Allow || card.ButtonAt(card.Stop.Location, true) != card.Stop)
                 throw new InvalidDataException("Check the Desk font and button layout.");
-            using var image = new Bitmap(Width + 32, card.Height + BarHeight + 56);
+            using var image = new Bitmap(Width + 32, card.Height * 2 + 56);
             using var g = Graphics.FromImage(image);
             g.Clear(Color.FromArgb(20, 20, 20));
             using var frame = new Pen(Color.FromArgb(100, 203, 255), 2);
             foreach (bool active in new[] { false, true })
             {
-                var size = card.SizeFor(active);
+                var size = card.Size;
                 int y = active ? card.Height + 40 : 16;
                 int x = image.Width - size.Width - 16;
                 g.DrawRectangle(frame, x - 6, y - 6, size.Width + 12, size.Height + 12);
