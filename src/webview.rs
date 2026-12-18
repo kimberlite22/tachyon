@@ -1031,6 +1031,11 @@ fn register_notify_script(host: &BrowserHost, state: &Rc<RefCell<CdpState>>) {
                     .ok()
                     .and_then(|v| v["identifier"].as_str().map(str::to_owned));
                 let Some(state) = weak.upgrade() else { return };
+                debug!(
+                    "tab {}: notification script {} registered",
+                    state.borrow().tab,
+                    identifier.as_deref().unwrap_or("without an identifier")
+                );
                 if state.borrow().notify_scripts == generation {
                     state.borrow_mut().notify_script = identifier;
                 } else if let Some(identifier) = identifier {

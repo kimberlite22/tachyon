@@ -3034,7 +3034,7 @@ def check_notifications(executable, root, benchmark=False):
         (data / "config.toml").write_text(
             "mcp_port = 0\ncdp_port = 0\nsuspend_after_secs = 5\nunload_after_mins = 1\n"
             f"discard_grace_mins = 0\nnotify_in_background = {str(keep_running).lower()}\n"
-            f"log_level = \"{'trace' if benchmark else 'info'}\"\n", encoding="utf-8")
+            f"log_level = \"{'trace' if benchmark else 'debug'}\"\n", encoding="utf-8")
         (data / "notifications.json").write_text(json.dumps({allowed: "allow"}), encoding="utf-8")
         tabs = [{"title": "", "url": ""}, {"title": "Chat", "url": f"{allowed}/chat.html"},
                 {"title": "Ask", "url": f"{asking}/ask.html"}]
@@ -3091,9 +3091,11 @@ def check_notifications(executable, root, benchmark=False):
     def show_log(data):
         log = data / "tachyon.log"
         if log.exists():
-            for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]:
-                if "mcp " not in line and not any(k in line.lower() for k in ["token", "cookie", "password"]):
-                    print(line)
+            lines = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+                     if "mcp " not in line and not any(k in line.lower() for k in ["token", "cookie", "password"])]
+            print("--- notification check log ---")
+            for line in [line for line in lines if "notification" in line.lower() or "CDP" in line] + lines[-40:]:
+                print(line)
 
     def stop(process):
         if process.poll() is None:
@@ -3150,6 +3152,20 @@ def check_notifications(executable, root, benchmark=False):
             chat_tab, ask_tab = tab_of(allowed)["tab_id"], tab_of(asking)["tab_id"]
             call("activate_tab", tab_id=chat_tab)
             wait_for("the chat page", lambda: js(chat_tab, "window.messages || 0") >= 1)
+            probe = ("[typeof __tachyonNotify, typeof window.__tachyonNotifyEvent, typeof Notification, "
+                     "location.href, document.readyState]")
+            first = js(chat_tab, probe)
+            print("The restored chat page has", first, flush=True)
+            if first[1] != "function":
+                # Tells a missed first document apart from a script that never applies.
+                js(chat_tab, "window.reloading = true; location.reload(); true")
+                def reloaded():
+                    try:
+                        return js(chat_tab, "!window.reloading && (window.messages || 0) >= 1")
+                    except RuntimeError:
+                        return False  # The old document went away mid-call.
+                wait_for("the reloaded chat page", reloaded)
+                print("After a reload it has", js(chat_tab, probe), flush=True)
             api = js(chat_tab, "[typeof Notification, Notification.permission, typeof PushManager, "
                                "Notification.maxActions]")
             assert api == ["function", "granted", "function", 0], api

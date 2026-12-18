@@ -917,7 +917,9 @@ fn a_site_asks_to_notify_over_its_own_tab() {
         "Allow, Block, and the close button"
     );
 
-    // Notices go under it, so neither hides the other.
+    // Notices go under it, so neither hides the other. The pointer leaves the close button
+    // first so the picture shows the row at rest.
+    hover(&window, 4., (height - 4) as f32);
     ui.set_notices(ModelRc::new(VecModel::from(vec![NoticeData {
         id: 1,
         text: "discord.com tried to turn on push messages. Tachyon turns them off because they \
