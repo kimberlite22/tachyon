@@ -151,6 +151,19 @@ sealed partial class Desktop(Pair pair)
         }
     }
 
+    // Read under gate so a claim reports the same ownership and mode that it acquired.
+    JsonObject State(string client) => new()
+    {
+        ["mode"] = turn.Mode,
+        ["task"] = turn.Task,
+        ["occupied"] = turn.Owner != null,
+        ["mine"] = client == turn.Owner,
+        ["width"] = 1280,
+        ["height"] = 720,
+        ["session"] = Session,
+        ["mainAccount"] = pair.SameLogin
+    };
+
     internal object Agent(JsonObject op, int caller)
     {
         string tool = op["tool"]!.ToString();
@@ -161,17 +174,7 @@ sealed partial class Desktop(Pair pair)
             int revision;
             lock (gate)
             {
-                if (tool == "status") return new
-                {
-                    mode = turn.Mode,
-                    task = turn.Task,
-                    occupied = turn.Owner != null,
-                    mine = client == turn.Owner,
-                    width = 1280,
-                    height = 720,
-                    session = Session,
-                    mainAccount = pair.SameLogin
-                };
+                if (tool == "status") return State(client);
                 lastActivity = Environment.TickCount64;
                 if (tool == "claim")
                 {
@@ -183,7 +186,9 @@ sealed partial class Desktop(Pair pair)
                         elements.Clear();
                         previous.Clear();
                     }
-                    return new { acquired, task = turn.Task };
+                    var state = State(client);
+                    state["acquired"] = acquired;
+                    return state;
                 }
                 if (tool == "release")
                 {
@@ -203,7 +208,7 @@ sealed partial class Desktop(Pair pair)
             if (tool != "perform")
             {
                 var outcome = Step(client, revision, tool, args);
-                if (tool is "open" or "click" or "fill" or "type" or "press" or "scroll" or "drag" or "wait")
+                if (Mcp.BatchTools.Contains(tool))
                     return WithChanges(client, revision, outcome);
                 return outcome;
             }
@@ -217,8 +222,10 @@ sealed partial class Desktop(Pair pair)
                 {
                     var step = item!.AsObject();
                     var key = step["tool"]!.ToString();
-                    if (key is "capture" or "snapshot" or "windows" or "files" or "focus" || clock.ElapsedMilliseconds > 15000)
-                        throw new InvalidOperationException("Read state outside batches and keep batches under 15 seconds.");
+                    if (!Mcp.BatchTools.Contains(key))
+                        throw new ArgumentException($"Unsupported batch action. Use {string.Join(", ", Mcp.BatchTools)}.");
+                    if (clock.ElapsedMilliseconds > 15000)
+                        throw new InvalidOperationException("The 15-second limit for starting another action has passed.");
                     var done = Step(client, revision, key, step);
                     completed.Add(done);
                     // Later steps would act on whatever window happens to be in front.

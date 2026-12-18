@@ -13,7 +13,7 @@ namespace TachyonDesk;
 sealed class PcPanel : Form
 {
     readonly TaskCompletionSource<PcPanel> decision;
-    readonly Timer expiry = new() { Interval = 45000 };
+    readonly Timer approvalTimeout = new() { Interval = 45000 };
     readonly Timer fade = new() { Interval = 8000 };
     readonly ForegroundChanged onFocus;
     readonly PcCard card;
@@ -86,7 +86,7 @@ sealed class PcPanel : Form
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
         DoubleBuffered = true;
-        expiry.Tick += (_, _) => End("PC permission expired.");
+        approvalTimeout.Tick += (_, _) => End("PC access was not approved within 45 seconds.");
         fade.Tick += (_, _) => { fade.Stop(); marker?.Hide(); };
         Location = Screen.PrimaryScreen!.WorkingArea.Location;
     }
@@ -122,7 +122,7 @@ sealed class PcPanel : Form
             End("PC access unavailable. Check the Ctrl+Alt+F8 shortcut and Windows session.");
             return;
         }
-        expiry.Start();
+        if (!automatic) approvalTimeout.Start();
     }
 
     protected override void OnShown(EventArgs e)
@@ -209,7 +209,7 @@ sealed class PcPanel : Form
             Refresh();
             Target.Check();
             Grant.Allow(painted && NoticeVisible());
-            expiry.Interval = PcGrant.Minutes * 60000;
+            approvalTimeout.Stop();
             decision.TrySetResult(this);
         }
         catch (Exception ex) { End(ex.Message); }
@@ -321,7 +321,7 @@ sealed class PcPanel : Form
         if (focusHook != IntPtr.Zero) UnhookWinEvent(focusHook);
         marker?.Dispose();
         card.Dispose();
-        expiry.Dispose();
+        approvalTimeout.Dispose();
         fade.Dispose();
         base.OnFormClosing(e);
     }
@@ -384,7 +384,8 @@ sealed class PcPanel : Form
                     {
                         panel.Refresh();
                         panel.input = WatchInput(panel.Handle);
-                        ready = panel.input && panel.hotkey && panel.notifications && panel.painted == auto;
+                        ready = panel.input && panel.hotkey && panel.notifications && panel.painted == auto &&
+                            panel.approvalTimeout.Enabled == !auto;
                         panel.Close();
                     };
                     Application.Run(panel);
