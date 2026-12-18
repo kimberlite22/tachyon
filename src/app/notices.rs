@@ -19,9 +19,18 @@ pub(super) enum Topic {
     UpdateFailed,
     /// The last run crashed, hung or restarted after a display error.
     LastRun,
+    /// A plugin, by a hash of its ID: each plugin's trouble has a notice of its own.
+    Plugin(u64),
 }
 
 impl Topic {
+    pub fn plugin(id: &str) -> Topic {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut hasher);
+        Topic::Plugin(hasher.finish())
+    }
+
     fn name(self) -> &'static str {
         match self {
             Topic::Config => "config",
@@ -30,6 +39,7 @@ impl Topic {
             Topic::Update => "update",
             Topic::UpdateFailed => "update_failed",
             Topic::LastRun => "last_run",
+            Topic::Plugin(_) => "plugin",
         }
     }
 }

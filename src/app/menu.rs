@@ -307,6 +307,35 @@ pub(super) fn main_menu_entries(
     ]
 }
 
+/// A plugin's line in the ⋮ menu: its name, opening its commands beside it.
+pub(super) fn plugin_line(name: &str, commands: Vec<Line>) -> Line {
+    let mut entry = line(-1, name, "", "plugin");
+    entry.submenu = true;
+    Line {
+        entry,
+        sub: commands,
+    }
+}
+
+/// The ⋮ menu's lines with the plugins' as a group of their own, above Passwords.
+pub(super) fn with_plugins(entries: Vec<MenuEntry>, plugins: Vec<Line>) -> Vec<Line> {
+    let mut lines = Line::flat(entries);
+    if plugins.is_empty() {
+        return lines;
+    }
+    let at = lines
+        .iter()
+        .position(|l| !l.entry.separator && l.entry.id == MainAction::Passwords.id())
+        .unwrap_or(lines.len());
+    let mut group = plugins;
+    group.push(Line {
+        entry: gap(),
+        sub: Vec::new(),
+    });
+    lines.splice(at..at, group);
+    lines
+}
+
 /// What a tab's right-click menu offers, for the tab it is about.
 #[derive(Default)]
 pub(super) struct TabMenu {

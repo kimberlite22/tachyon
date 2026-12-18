@@ -1,0 +1,10 @@
+name = "Event log"
+description = "Writes Tachyon's tab and download events to plugin.log, and the page title on request."
+run = "node plugin.mjs"
+start = "on_demand"
+events = ["tab_opened", "tab_closed", "page_loaded", "download_finished"]
+
+[[commands]]
+id = "page-title"
+title = "Log page title"
+shortcut = "Ctrl+Shift+Y"

@@ -2959,6 +2959,119 @@ def check_profiles(executable, root):
             runner.join()
 
 
+def check_plugins(executable, root):
+    """The example plugin in a fresh profile: its events, its command acting through MCP as
+    itself, a broken plugin's notice, and that it ends when Tachyon ends without closing."""
+    import shutil
+    (root / "config.toml").write_text('mcp_port = 0\ncdp_port = 0\nlog_level = "debug"\n', encoding="utf-8")
+    plugin = root / "plugins" / "event-log"
+    shutil.copytree(Path(__file__).with_name("plugin-example"), plugin)
+    log = plugin / "plugin.log"
+    page = root / "plugin-page.html"
+    page.write_text("<title>Plugin page</title><h1>Plugin page</h1>", encoding="utf-8")
+    process = subprocess.Popen([executable], cwd=executable.parent, env={**os.environ, "TACHYON_DATA": str(root)})
+
+    def wait_for(description, check, timeout=30):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            if process.poll() is not None:
+                raise RuntimeError(f"Exited during {description}: {process.returncode:#x}")
+            if result := check():
+                return result
+            time.sleep(.2)
+        raise RuntimeError(f"Timeout waiting for {description}")
+
+    def lines():
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("{")]
+
+    try:
+        wait_for("the MCP endpoint", (root / "mcp-url.txt").is_file)
+        endpoint = (root / "mcp-url.txt").read_text().strip()
+        session = hashlib.sha256(b"plugins").hexdigest()[:24]
+        key = (root / "mcp-session.key").read_bytes()
+        meta = {"tachyon/session": session,
+                "tachyon/sessionProof": base64.b64encode(hmac.digest(key, session.encode(), "sha256")).decode()}
+
+        def call(name, **args):
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": name, "arguments": args, "_meta": meta}}).encode()
+            with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}), timeout=12) as r:
+                reply = json.load(r)
+            result = reply["result"]
+            if result.get("isError"):
+                raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
+            text = result["content"][0]["text"]
+            return json.loads(text) if text.startswith(("{", "[")) else text
+
+        listing = wait_for("the plugins to load", lambda: (l := call("plugins")) and l["plugins"] and l)
+        row, = listing["plugins"]
+        assert row["id"] == "event-log" and row["enabled"] and not row["running"], row
+        assert row["agent_name"] == "plugin Event log" and listing["mcp"], listing
+        assert row["commands"] == [{"id": "page-title", "title": "Log page title", "shortcut": "Ctrl+Shift+Y"}], row
+        assert Path(listing["folder"]) == root / "plugins", listing
+        print("The example plugin is listed and waits for its first event", flush=True)
+
+        tab = next(t["tab_id"] for t in call("list_tabs")["tabs"] if t["active"])
+        call("navigate", tab_id=tab, url=page.as_uri())
+        loaded = wait_for("the plugin to hear the page load", lambda: next(
+            (l for l in lines() if l.get("event", {}).get("type") == "page_loaded"
+             and l["event"].get("url") == page.as_uri()), None))
+        assert loaded["event"]["tab"] == tab and loaded["event"]["title"] in ("Plugin page", ""), loaded
+        started = next(l for l in lines() if "started" in l)
+        assert started["plugin"] == "event-log" and started["protocol"] == 1 and started["mcp"], started
+        assert call("plugins")["plugins"][0]["running"]
+        print("The plugin started on demand and heard the page load", flush=True)
+
+        sent = call("plugins", action="run", plugin="event-log", command="page-title", tab=tab)
+        assert sent["done"] == {"sent": "page-title", "plugin": "event-log", "tab": tab}, sent
+        answer = wait_for("the plugin's command to read the page through MCP", lambda: next(
+            (l for l in lines() if l.get("command") == "page-title"), None))
+        assert answer == {"command": "page-title", "tab": tab, "title": "Plugin page"}, answer
+        print("Its command read the tab through MCP with the plugin's own session", flush=True)
+
+        broken = root / "plugins" / "broken"
+        broken.mkdir()
+        (broken / "plugin.toml").write_text('name = "Broken"\n', encoding="utf-8")
+        reloaded = call("plugins", action="reload", plugin="broken")
+        assert any("Plugin broken was not loaded" in p for p in reloaded["problems"]), reloaded
+        notices = call("browser_status")["notices"]
+        assert any(n["topic"] == "plugin" and "broken" in n["text"] for n in notices), notices
+        still = next(p for p in call("plugins")["plugins"] if p["id"] == "event-log")
+        assert still["running"], still
+        print("A broken plugin.toml shows Tim a notice and leaves the others running", flush=True)
+
+        pid = started["started"]
+        process.kill()
+        process.wait()
+
+        def gone():
+            if sys.platform == "win32":
+                out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                                     capture_output=True, text=True, timeout=10).stdout
+                return str(pid) not in out
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            return False
+
+        until = time.monotonic() + 15
+        while not gone():
+            assert time.monotonic() < until, f"plugin process {pid} outlived Tachyon"
+            time.sleep(.2)
+        print("The plugin ended with Tachyon after Tachyon was killed", flush=True)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if log.exists():
+            print("plugin.log:", log.read_text(encoding="utf-8", errors="replace")[-2000:], flush=True)
+
+
 if __name__ == "__main__":
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("Use the cloud build workflow to run the browser smoke check.")
@@ -2978,3 +3091,6 @@ if __name__ == "__main__":
             profiles = Path(scratch) / "profiles"
             profiles.mkdir()
             check_profiles(executable, profiles)
+            plugins = Path(scratch) / "plugins-check"
+            plugins.mkdir()
+            check_plugins(executable, plugins)

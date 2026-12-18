@@ -2424,3 +2424,297 @@ fn find_bar_sits_beside_the_omnibox() {
     assert!(!field(hidden.at(hidden.width - 250, 8)));
     full.save(dump.as_deref(), "find-bar-fullscreen");
 }
+
+#[test]
+fn plugins_show_in_settings_the_menu_and_a_notice() {
+    let (screen, dump) = setup();
+
+    // Settings: what plugins can do, the folder, and each plugin with its switch and last error.
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Settings".into(),
+        url: "tachyon://settings".into(),
+        page: Page::Settings,
+        ..Default::default()
+    }])));
+    let toggled = Rc::new(RefCell::new(Vec::new()));
+    ui.on_toggle_plugin({
+        let toggled = toggled.clone();
+        move |id, on| toggled.borrow_mut().push((id.to_string(), on))
+    });
+    let plugin = |id: &str, name: &str, enabled: bool, error: &str| PluginData {
+        id: id.into(),
+        name: name.into(),
+        enabled,
+        error: error.into(),
+    };
+    let rows = Rc::new(VecModel::from(vec![
+        plugin("event-log", "Event log", true, ""),
+        plugin(
+            "tab-counter",
+            "Tab counter",
+            true,
+            "Stopped with exit code 1",
+        ),
+        plugin("page-notes", "Page notes", false, ""),
+    ]));
+    ui.set_plugins(ModelRc::from(rows.clone()));
+    ui.set_mcp_url("http://127.0.0.1:9223/mcp/token".into());
+    ui.set_settings_section(4);
+    ui.set_page(Page::Settings);
+    ui.show().unwrap();
+    let size = (1024., 640.);
+    let shot = draw(&window, 1., size);
+    shot.save(dump.as_deref(), "plugins-settings");
+    // The switches that are on are white: the first is Event log's.
+    let switches: Vec<(usize, usize)> = (120..560)
+        .filter_map(|y| {
+            let white: Vec<_> = (840..1000).filter(|&x| shot.at(x, y).r > 240).collect();
+            (white.len() > 19).then(|| (y, white[0] + 8))
+        })
+        .collect();
+    let (y, x) = switches.first().copied().expect("a switch that is on");
+    let rows_apart = switches.iter().map(|s| s.0).filter(|&s| s > y + 30).min();
+    assert!(rows_apart.is_some(), "two switches are on: {switches:?}");
+    press(&window, x as f32, (y + 4) as f32);
+    assert_eq!(&*toggled.borrow(), &[("event-log".to_string(), false)]);
+    rows.set_vec(Vec::new());
+    let empty = draw(&window, 1., size);
+    empty.save(dump.as_deref(), "plugins-settings-empty");
+    assert!((120..560).all(|y| (840..1000).all(|x| empty.at(x, y).r <= 240)));
+
+    // The ⋮ menu: each plugin with commands is a line of its own above Passwords, its
+    // commands beside it with their shortcuts.
+    let command = menu::line(plugin_host::MENU_BASE, "Log page title", "Ctrl+Shift+Y", "");
+    let lines = menu::with_plugins(
+        main_menu_entries(true, true, false, true),
+        vec![menu::plugin_line(
+            "Event log",
+            vec![Line {
+                entry: command.clone(),
+                sub: Vec::new(),
+            }],
+        )],
+    );
+    let entries: Vec<MenuEntry> = lines.iter().map(|l| l.entry.clone()).collect();
+    let at = entries.iter().position(|e| e.label == "Event log").unwrap();
+    assert!(entries[at].submenu && entries[at].icon == "plugin");
+    assert!(entries[at - 1].separator && entries[at + 1].separator);
+    assert_eq!(entries[at + 2].id, MainAction::Passwords.id());
+    assert_eq!(lines[at].sub[0].entry.id, plugin_host::MENU_BASE);
+    assert_eq!(MainAction::from_id(plugin_host::MENU_BASE), None);
+    let plain = main_menu_entries(true, true, false, true);
+    assert_eq!(
+        menu::with_plugins(plain.clone(), Vec::new()).len(),
+        plain.len()
+    );
+    let main = open(&screen.windows, entries);
+    main.menu.set_open_row(at as i32);
+    main.hover_line(at);
+    let sub = open(&screen.windows, vec![command]);
+    sub.hover_line(0);
+    hover(&main.window, -50.0, -50.0);
+    assert_eq!(main.menu.get_highlighted(), at as i32);
+    main.draw(1.0).save(dump.as_deref(), "plugins-menu");
+    sub.draw(1.0).save(dump.as_deref(), "plugins-submenu");
+    if let Some(dir) = &dump {
+        // Where the commands' menu opens beside the plugin's line, as Menu places it.
+        let (x, y) = (main.size.0 - 2.0, row_top(&main.entries, at) - 6.0);
+        std::fs::write(dir.join("plugins-menu.txt"), format!("sub {x} {y}\n")).unwrap();
+    }
+
+    // A plugin that stopped: a notice of its own with Copy details, over the page.
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Example".into(),
+        page: Page::Web,
+        favicon: site_icon(66, 133, 244),
+        ..Default::default()
+    }])));
+    ui.set_page(Page::Web);
+    ui.set_reduced_motion(true);
+    let copied = Rc::new(Cell::new(0));
+    ui.on_copy_notice_details({
+        let copied = copied.clone();
+        move |id| copied.set(id)
+    });
+    ui.show().unwrap();
+    let (width, height) = (1100usize, 360usize);
+    let size = (width as f32, height as f32);
+    let before = draw(&window, 1., size);
+    let mut notices = notices::Notices::default();
+    let id = notices.show(
+        notices::Topic::plugin("event-log"),
+        "Plugin Event log stopped with exit code 1. Its commands and a reload start it again."
+            .into(),
+        Some("details".into()),
+    );
+    // Another plugin's notice stacks under it; the same plugin's newer one takes its place.
+    notices.show(
+        notices::Topic::plugin("tab-counter"),
+        "Plugin Tab counter could not start: python was not found".into(),
+        Some("details".into()),
+    );
+    assert_eq!(notices.iter().count(), 2);
+    notices.show(
+        notices::Topic::plugin("tab-counter"),
+        "Plugin Tab counter could not start: python was not found".into(),
+        Some("details".into()),
+    );
+    assert_eq!(notices.iter().count(), 2);
+    assert_eq!(notices.status()[0]["topic"], "plugin");
+    let first = notices.iter().next().unwrap();
+    assert_eq!(first.id, id);
+    ui.set_notices(ModelRc::new(VecModel::from(vec![NoticeData {
+        id,
+        text: first.text.as_str().into(),
+        details: true,
+        ..Default::default()
+    }])));
+    let shot = draw(&window, 1., size);
+    shot.save(dump.as_deref(), "plugin-notice");
+    let right = width - 3;
+    let covered: Vec<usize> = (0..height)
+        .filter(|&y| shot.at(right, y) != before.at(right, y))
+        .collect();
+    assert!(!covered.is_empty(), "the notice shows");
+    let middle = (covered[0] + covered.len() / 2) as f32;
+    press(&window, (width - 8 - 28 - 12 - 30) as f32, middle);
+    assert_eq!(copied.get(), id, "Copy details copies the plugin's details");
+}
+
+#[test]
+#[cfg(windows)]
+fn plugins_hear_the_browser_and_run_from_the_menu_and_their_keys() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().into(),
+    };
+    let folder = paths.plugins_dir().join("event-log");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("plugin.toml"),
+        include_str!("../../tools/plugin-example/plugin.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("plugin.mjs"),
+        include_str!("../../tools/plugin-example/plugin.mjs"),
+    )
+    .unwrap();
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        paths,
+        None,
+        (Config::default(), Vec::new()),
+        Horizon::default(),
+        false,
+    );
+    // Waits for `count` lines of the plugin's log that hold all of `fields`.
+    let log = |count: usize, fields: serde_json::Value| -> Vec<serde_json::Value> {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = std::fs::read_to_string(folder.join("plugin.log")).unwrap_or_default();
+            let lines: Vec<serde_json::Value> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect();
+            let found = lines
+                .iter()
+                .filter(|line| {
+                    let line = line.get("event").unwrap_or(line);
+                    fields
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .all(|(k, v)| line.get(k) == Some(v))
+                })
+                .count();
+            if found >= count {
+                return lines;
+            }
+            assert!(Instant::now() < until, "{fields} not in the log:\n{text}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    app.load_plugins();
+    assert!(
+        !app.plugins.plugins[0].running(),
+        "it waits for its first event"
+    );
+    assert_eq!(app.models.plugins.row_count(), 1);
+    assert!(app.models.plugins.row_data(0).unwrap().enabled);
+
+    // A new tab is told once it is settled, then its page, then its close.
+    let idx = app.push_tab("https://example.test/".into(), "Example".into());
+    let id = app.tabs[idx].id;
+    assert_eq!(app.plugin_opened, [id]);
+    app.flush_opened_tabs();
+    assert!(app.plugins.plugins[0].running());
+    log(
+        1,
+        serde_json::json!({"type":"tab_opened","tab":id,"url":"https://example.test/"}),
+    );
+    app.handle_engine(id, EngineEvent::NavigationCompleted(None, None));
+    log(
+        1,
+        serde_json::json!({"type":"page_loaded","tab":id,"title":"Example"}),
+    );
+    let private = app.push_tab("https://private.test/".into(), String::new());
+    app.tabs[private].private = true;
+    let private_id = app.tabs[private].id;
+    app.handle_engine(private_id, EngineEvent::NavigationCompleted(None, None));
+    let seen = log(
+        1,
+        serde_json::json!({"type":"page_loaded","tab":private_id,"private":true}),
+    );
+    assert!(!serde_json::json!(seen).to_string().contains("private.test"));
+
+    // Its command from the ⋮ menu and from its shortcut, with the tab in front.
+    let lines = app.plugin_menu_lines();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].entry.label, "Event log");
+    let command = &lines[0].sub[0].entry;
+    assert_eq!(
+        (command.label.as_str(), command.shortcut.as_str()),
+        ("Log page title", "Ctrl+Shift+Y")
+    );
+    app.activate(idx);
+    app.plugin_menu_picked(command.id);
+    log(1, serde_json::json!({"command":"page-title","tab":id}));
+    let keys = shortcuts::from_virtual_key(
+        u32::from(b'Y'),
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        },
+    )
+    .expect("the plugin's shortcut is in force");
+    app.run_shortcut(keys);
+    log(2, serde_json::json!({"command":"page-title","tab":id}));
+
+    app.close_tab(idx);
+    log(1, serde_json::json!({"type":"tab_closed","tab":id}));
+
+    // Switched off in Settings: it ends, leaves the menu and gives its keys back.
+    app.toggle_plugin("event-log".into(), false);
+    assert!(!app.plugins.plugins[0].running());
+    assert!(!app.models.plugins.row_data(0).unwrap().enabled);
+    assert!(app.plugin_menu_lines().is_empty());
+    assert_eq!(
+        shortcuts::from_virtual_key(
+            u32::from(b'Y'),
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            }
+        ),
+        None
+    );
+    assert!(app.notices.iter().next().is_none(), "nothing went wrong");
+}

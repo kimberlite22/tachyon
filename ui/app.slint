@@ -156,6 +156,14 @@ export struct ExtensionData {
     enabled: bool,
 }
 
+// A plugin in Settings: its folder name, its name, its switch and what went wrong last.
+export struct PluginData {
+    id: string,
+    name: string,
+    enabled: bool,
+    error: string,
+}
+
 export struct RobloxAccount {
     key: string,
     label: string,
@@ -321,6 +329,8 @@ global Icons {
     // A window with its title bar, for New window.
     out property <string> window: "M 3.5 5 L 20.5 5 L 20.5 19 L 3.5 19 Z M 3.5 9 L 20.5 9";
     out property <string> print: "M 7 9 L 7 4 L 17 4 L 17 9 M 7 17 L 4.5 17 L 4.5 9 L 19.5 9 L 19.5 17 L 17 17 M 7 14 L 17 14 L 17 20 L 7 20 Z";
+    // A plug, for a plugin's line in the ⋮ menu.
+    out property <string> plugin: "M 9 3.5 L 9 8 M 15 3.5 L 15 8 M 6.5 8 L 17.5 8 L 17.5 11.5 A 5.5 5.5 0 0 1 6.5 11.5 Z M 12 17 L 12 20.5";
 }
 
 // Icon button: a grey glyph that turns white under the pointer, over a faint circle.
@@ -1895,7 +1905,8 @@ component MenuRow inherits Rectangle {
         : root.entry.icon == "globe" ? Icons.globe
         : root.entry.icon == "window" ? Icons.window
         : root.entry.icon == "search" ? Icons.search
-        : root.entry.icon == "print" ? Icons.print : "";
+        : root.entry.icon == "print" ? Icons.print
+        : root.entry.icon == "plugin" ? Icons.plugin : "";
 
     height: 32px;
     border-radius: 6px;
@@ -2143,6 +2154,7 @@ export component AppWindow inherits Window {
     in property <[LinkData]> history-items;
     in property <[LinkData]> top-sites;
     in property <[ExtensionData]> extensions;
+    in property <[PluginData]> plugins;
     in property <string> extensions-message;
     in property <bool> extension-installing;
     in property <string> status-text;
@@ -2306,6 +2318,10 @@ export component AppWindow inherits Window {
     callback open-extensions-folder();
     callback reload-extensions();
     callback install-extension(string);
+    callback toggle-plugin(string, bool);
+    // A plugin's folder by ID; the plugins folder for "".
+    callback open-plugin-folder(string);
+    callback reload-plugins();
     callback open-data-folder();
     callback open-log-file();
     callback edit-blocklist();
@@ -4206,7 +4222,7 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     width: 168px;
                                     padding-bottom: 24px;
-                                    for name[i] in ["General", "Appearance", "Performance", "Agents", "Developer", "Data", "Updates"]: SideItem {
+                                    for name[i] in ["General", "Appearance", "Performance", "Agents", "Plugins", "Developer", "Data", "Updates"]: SideItem {
                                         text: name;
                                         selected: i == root.settings-section;
                                         clicked => {
@@ -4624,8 +4640,79 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        // ---- Developer ----
+                                        // ---- Plugins ----
                                         if root.settings-section == 4: VerticalLayout {
+                                            padding-top: 12px;
+                                            Text {
+                                                text: "Plugins are programs on this PC with the same control over Tachyon as an agent.";
+                                                font-size: 13px;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                            }
+
+                                            if root.mcp-url == "": Text {
+                                                text: "The MCP server is off, so plugins get events and commands but cannot act on Tachyon.";
+                                                font-size: 13px;
+                                                color: Theme.warn;
+                                                wrap: word-wrap;
+                                            }
+
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                spacing: 24px;
+                                                padding-top: 8px;
+                                                padding-bottom: 4px;
+                                                TextButton {
+                                                    text: "Open folder";
+                                                    clicked => {
+                                                        root.open-plugin-folder("");
+                                                    }
+                                                }
+
+                                                TextButton {
+                                                    text: "Reload";
+                                                    clicked => {
+                                                        root.reload-plugins();
+                                                    }
+                                                }
+                                            }
+
+                                            if root.plugins.length == 0: SettingRow {
+                                                label: "No plugins installed";
+                                            }
+
+                                            for plugin in root.plugins: SettingRow {
+                                                label: plugin.name;
+                                                status: plugin.error;
+                                                warning: true;
+                                                HorizontalLayout {
+                                                    spacing: 24px;
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        TextButton {
+                                                            text: "Open folder";
+                                                            clicked => {
+                                                                root.open-plugin-folder(plugin.id);
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // Last, so it lines up with the switches of other rows.
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        Toggle {
+                                                            checked: plugin.enabled;
+                                                            toggled => {
+                                                                root.toggle-plugin(plugin.id, self.checked);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // ---- Developer ----
+                                        if root.settings-section == 5: VerticalLayout {
                                             SettingRow {
                                                 label: "DevTools dock";
                                                 HorizontalLayout {
@@ -4670,7 +4757,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Data ----
-                                        if root.settings-section == 5: VerticalLayout {
+                                        if root.settings-section == 6: VerticalLayout {
                                             SettingRow {
                                                 label: "Passwords";
                                                 Button {
@@ -4703,7 +4790,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Updates ----
-                                        if root.settings-section == 6: VerticalLayout {
+                                        if root.settings-section == 7: VerticalLayout {
                                             SettingRow {
                                                 label: "Check for updates on startup";
                                                 Toggle {

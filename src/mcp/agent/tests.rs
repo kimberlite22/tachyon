@@ -152,6 +152,81 @@ fn browser_status_names_no_tab_and_asks_for_the_notice_only_when_told() {
 }
 
 #[test]
+fn plugins_asks_only_for_what_it_names_and_never_wakes_a_tab() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let dispatch: Dispatcher = {
+        let seen = seen.clone();
+        Arc::new(move |c| match c {
+            Call::Agent(Command {
+                tab,
+                op: Op::Plugins(action),
+                ..
+            }) => {
+                seen.lock().unwrap().push((action, tab));
+                Ok(json!({"plugins":[]}))
+            }
+            other => panic!("plugins touched a page: {other:?}"),
+        })
+    };
+    for args in [
+        json!({"session":"a"}),
+        json!({"session":"a","action":"enable","plugin":"log"}),
+        json!({"session":"a","action":"disable","plugin":"log"}),
+        json!({"session":"a","action":"reload"}),
+        json!({"session":"a","action":"reload","plugin":"log"}),
+        json!({"session":"a","action":"run","plugin":"log","command":"go","tab":4}),
+    ] {
+        let r = call("plugins", &args, &Value::Null, &dispatch).unwrap();
+        assert_ne!(r["isError"], true, "{args}: {r}");
+    }
+    let id = || "log".to_string();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (PluginAction::List, None),
+            (PluginAction::Enable(id(), true), None),
+            (PluginAction::Enable(id(), false), None),
+            (PluginAction::Reload(None), None),
+            (PluginAction::Reload(Some(id())), None),
+            (
+                PluginAction::Run {
+                    plugin: id(),
+                    command: "go".into()
+                },
+                Some(4)
+            ),
+        ]
+    );
+    for (args, says) in [
+        (json!({"session":"a","action":"enable"}), "plugin"),
+        (
+            json!({"session":"a","action":"run","plugin":"log"}),
+            "command",
+        ),
+        (
+            json!({"session":"a","action":"remove","plugin":"log"}),
+            "Unknown action",
+        ),
+        (json!({"session":"a","plugin":7}), "Invalid plugin"),
+        (json!({"session":"a","enabled":true}), "Unexpected enabled"),
+    ] {
+        let error = call("plugins", &args, &Value::Null, &dispatch).unwrap_err();
+        assert!(error.contains(says), "{args}: {error}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 6);
+    assert!(!catalog::batchable("plugins"));
+    let tool = catalog::tools()
+        .into_iter()
+        .find(|t| t["name"] == "plugins")
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["action"]["enum"],
+        json!(["list", "enable", "disable", "reload", "run"])
+    );
+    assert_eq!(tool["inputSchema"]["required"], json!([]));
+}
+
+#[test]
 fn video_sampling_requires_ownership_and_limits_each_frame() {
     let args =
         json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":8000});

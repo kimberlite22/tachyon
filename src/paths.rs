@@ -71,6 +71,10 @@ impl Paths {
     pub fn extensions_dir(&self) -> PathBuf {
         self.root.join("extensions")
     }
+    /// Made only when a plugin is put there or its folder is opened.
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.root.join("plugins")
+    }
     /// CEF user data / root cache folder (cookies, cache, saved passwords, DevToolsActivePort).
     pub fn webview_data(&self) -> PathBuf {
         self.root.join("cef")
