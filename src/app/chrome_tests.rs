@@ -617,6 +617,11 @@ fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
         delta_x: 0.,
         delta_y: -1000.,
     });
+    // The wheel scrolls smoothly; let it arrive.
+    screen
+        .now
+        .set(screen.now.get() + Duration::from_millis(400));
+    slint::platform::update_timers_and_animations();
     shoot("approval-notice-list-end");
     press(&window, width - 9. - 40. - 33., tall - 1. - single / 2.);
     assert_eq!(answers.borrow().last(), Some(&(3, true)));
