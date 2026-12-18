@@ -47,5 +47,7 @@ fn run(args: cef::args::Args, sandbox: *mut u8) -> i32 {
         return code;
     }
     app::run();
-    0
+    // The session is saved and the engine shut down. Ending here skips the loader-lock
+    // teardown in which a lost D3D12 device can hang tachyon.exe for good.
+    platform::end_process(0)
 }
