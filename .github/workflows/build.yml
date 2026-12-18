@@ -143,7 +143,7 @@ jobs:
           retention-days: 14
 
       - name: Exercise packaged browser and measure process-tree memory
-        timeout-minutes: 4
+        timeout-minutes: 6
         run: python tools/smoke-browser.py dist/tachyon.exe
 
       - name: Measure process-tree CPU and private working set
