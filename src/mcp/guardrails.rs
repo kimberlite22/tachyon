@@ -86,7 +86,7 @@ pub fn call(who: &Identity, args: &Value) -> Result<Value, String> {
     let on = ids(args, "on")?;
     let reason = args["reason"].as_str().unwrap_or_default().trim();
     if !off.is_empty() && reason.is_empty() {
-        return Err("Give a reason for switching a guardrail off; it is logged".into());
+        return Err("Switching a guardrail off needs a reason, which is logged.".into());
     }
     {
         let mut list = off_list();
