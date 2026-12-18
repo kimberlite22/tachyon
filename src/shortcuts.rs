@@ -5,6 +5,11 @@
 //! Like Chrome, a few shortcuts belong to the browser outright (new tab, close tab, switch tab):
 //! the page never sees them. The rest go to the page first, and run only if the page leaves them
 //! alone, so web apps keep theirs (Ctrl+D or Ctrl+H in an editor, Ctrl+= in a drawing app).
+//!
+//! Plugins add shortcuts of their own (see `plugins`). Tachyon's own keys always win: a plugin
+//! shortcut that is already taken is refused where the plugin is listed.
+
+use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortcut {
@@ -69,6 +74,8 @@ pub enum Shortcut {
     OpenMainMenu,
     /// Ctrl+Alt+R: hot-reload theme.toml and user.css.
     ReloadTheme,
+    /// A plugin command's shortcut.
+    Plugin(Chord),
 }
 
 impl Shortcut {
@@ -92,6 +99,8 @@ impl Shortcut {
                 | ToggleDevtools
                 | OpenDevtools
                 | ReloadTheme
+                // As a Chrome extension's command, a plugin's works whatever page has the focus.
+                | Plugin(_)
         )
     }
 
@@ -119,6 +128,116 @@ pub struct Modifiers {
     pub alt: bool,
 }
 
+/// A key and the modifiers held with it, as a plugin names a shortcut: "Ctrl+Shift+Y", "Alt+1",
+/// "F7". On a Mac, Ctrl also means Command, as for Tachyon's own shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Chord {
+    /// The Win32 virtual key: A to Z, 0 to 9 or F1 to F12.
+    pub key: u32,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Chord {
+    pub fn parse(text: &str) -> Result<Chord, String> {
+        let mut chord = Chord {
+            key: 0,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        };
+        let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
+        let key = parts.pop().unwrap_or_default();
+        for modifier in parts {
+            match modifier.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => chord.ctrl = true,
+                "shift" => chord.shift = true,
+                "alt" => chord.alt = true,
+                _ => {
+                    return Err(format!(
+                        "Unknown modifier \"{modifier}\" in shortcut \"{text}\""
+                    ))
+                }
+            }
+        }
+        let upper = key.to_ascii_uppercase();
+        chord.key = match upper.as_bytes() {
+            [c] if c.is_ascii_alphanumeric() => {
+                if !chord.ctrl && !chord.alt {
+                    return Err(format!(
+                        "Shortcut \"{text}\" needs Ctrl or Alt, or it would take a key from typing"
+                    ));
+                }
+                u32::from(*c)
+            }
+            [b'F', ..] => match upper[1..].parse::<u32>() {
+                Ok(n @ 1..=12) => VK_F1 + n - 1,
+                _ => return Err(format!("Unknown key \"{key}\" in shortcut \"{text}\"")),
+            },
+            _ => {
+                return Err(format!(
+                    "Unknown key \"{key}\" in shortcut \"{text}\": use A to Z, 0 to 9 or F1 to F12"
+                ))
+            }
+        };
+        Ok(chord)
+    }
+
+    fn modifiers(self) -> Modifiers {
+        Modifiers {
+            ctrl: self.ctrl,
+            shift: self.shift,
+            alt: self.alt,
+        }
+    }
+
+    /// Tachyon's own command on these keys, which keeps them.
+    pub fn taken(self) -> Option<Shortcut> {
+        builtin(self.key, self.modifiers())
+    }
+}
+
+impl std::fmt::Display for Chord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (held, name) in [
+            (self.ctrl, "Ctrl+"),
+            (self.shift, "Shift+"),
+            (self.alt, "Alt+"),
+        ] {
+            if held {
+                f.write_str(name)?;
+            }
+        }
+        match self.key {
+            k @ VK_F1..=VK_F12 => write!(f, "F{}", k - VK_F1 + 1),
+            k => write!(f, "{}", char::from_u32(k).unwrap_or('?')),
+        }
+    }
+}
+
+thread_local! {
+    /// The plugin shortcuts in force: the plugin host sets them as plugins load and change. Keys
+    /// arrive on the UI thread only, from Slint and from CEF's message pump alike.
+    static PLUGIN_KEYS: RefCell<Vec<Chord>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn set_plugin_keys(keys: Vec<Chord>) {
+    PLUGIN_KEYS.with(|held| *held.borrow_mut() = keys);
+}
+
+fn plugin_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
+    let chord = Chord {
+        key: vk,
+        ctrl: m.ctrl,
+        shift: m.shift,
+        alt: m.alt,
+    };
+    PLUGIN_KEYS
+        .with(|held| held.borrow().contains(&chord))
+        .then_some(Shortcut::Plugin(chord))
+}
+
 const VK_TAB: u32 = 0x09;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_PRIOR: u32 = 0x21;
@@ -130,10 +249,15 @@ const VK_DELETE: u32 = 0x2E;
 const VK_NUMPAD0: u32 = 0x60;
 const VK_ADD: u32 = 0x6B;
 const VK_SUBTRACT: u32 = 0x6D;
+const VK_F1: u32 = 0x70;
+const VK_F2: u32 = 0x71;
 const VK_F3: u32 = 0x72;
 const VK_F4: u32 = 0x73;
 const VK_F5: u32 = 0x74;
 const VK_F6: u32 = 0x75;
+const VK_F7: u32 = 0x76;
+const VK_F8: u32 = 0x77;
+const VK_F9: u32 = 0x78;
 const VK_F10: u32 = 0x79;
 const VK_F11: u32 = 0x7A;
 const VK_F12: u32 = 0x7B;
@@ -142,6 +266,11 @@ const VK_OEM_MINUS: u32 = 0xBD;
 
 /// The browser command for a Win32 virtual key, whichever side of the page it runs on.
 pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
+    builtin(vk, m).or_else(|| plugin_key(vk, m))
+}
+
+/// Tachyon's own command for a key.
+fn builtin(vk: u32, m: Modifiers) -> Option<Shortcut> {
     use Shortcut::*;
     let key = char::from_u32(vk).filter(|c| c.is_ascii_alphanumeric());
     // Ctrl with + or -, Shift or not: zoom, as Chrome does on every layout.
@@ -252,10 +381,15 @@ fn virtual_key_of_slint_text(text: &str) -> Option<u32> {
         (Key::LeftArrow, VK_LEFT),
         (Key::RightArrow, VK_RIGHT),
         (Key::Delete, VK_DELETE),
+        (Key::F1, VK_F1),
+        (Key::F2, VK_F2),
         (Key::F3, VK_F3),
         (Key::F4, VK_F4),
         (Key::F5, VK_F5),
         (Key::F6, VK_F6),
+        (Key::F7, VK_F7),
+        (Key::F8, VK_F8),
+        (Key::F9, VK_F9),
         (Key::F10, VK_F10),
         (Key::F11, VK_F11),
         (Key::F12, VK_F12),
@@ -596,6 +730,52 @@ mod tests {
         assert_eq!(from_app_command(3), Some(Reload));
         assert_eq!(from_app_command(7), Some(Home));
         assert_eq!(from_app_command(8), None, "volume mute is not ours");
+    }
+
+    #[test]
+    fn plugin_shortcuts_parse_print_and_never_take_tachyons_keys() {
+        let chord = Chord::parse("ctrl + shift + y").unwrap();
+        assert_eq!(chord.to_string(), "Ctrl+Shift+Y");
+        assert_eq!(chord.taken(), None);
+        assert_eq!(Chord::parse("F7").unwrap().to_string(), "F7");
+        assert_eq!(
+            Chord::parse("Alt+Shift+F12").unwrap().to_string(),
+            "Shift+Alt+F12"
+        );
+        assert_eq!(Chord::parse("Ctrl+T").unwrap().taken(), Some(NewTab));
+        assert_eq!(Chord::parse("F5").unwrap().taken(), Some(Reload));
+        for bad in [
+            "Y",
+            "Shift+Y",
+            "Ctrl+",
+            "Ctrl+Space",
+            "Hyper+Y",
+            "F13",
+            "Ctrl+YY",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad} was accepted");
+        }
+
+        // Only while a plugin holds them, and Tachyon's own keys first.
+        let mine = Chord::parse("Ctrl+Alt+7").unwrap();
+        let function = Chord::parse("F9").unwrap();
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: true,
+        };
+        assert_eq!(key('7', ctrl_alt), None);
+        set_plugin_keys(vec![mine, function, Chord::parse("Ctrl+T").unwrap()]);
+        assert_eq!(key('7', ctrl_alt), Some(Plugin(mine)));
+        assert_eq!(from_slint_key("7", ctrl_alt), Some(Plugin(mine)));
+        assert_eq!(
+            from_slint_key(&char::from(Key::F9).to_string(), NONE),
+            Some(Plugin(function))
+        );
+        assert_eq!(key('T', CTRL), Some(NewTab));
+        assert!(Plugin(mine).before_page() && !Plugin(mine).repeats());
+        set_plugin_keys(Vec::new());
+        assert_eq!(key('7', ctrl_alt), None);
     }
 
     #[test]

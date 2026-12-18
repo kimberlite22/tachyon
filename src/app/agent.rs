@@ -667,6 +667,7 @@ impl App {
                 self.close_agent_tab(i);
                 return Ok(Some(json!({"closed":true})));
             }
+            Op::Plugins(action) => return self.plugins_op(action, tab).map(Some),
             Op::Label => {
                 let label = self.label_group(&who.session, &who.label);
                 return Ok(Some(json!({"label":label,"chip":!label.is_empty()})));

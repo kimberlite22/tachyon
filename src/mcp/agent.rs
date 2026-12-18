@@ -124,6 +124,48 @@ pub enum Op {
     /// Show Tim this reason with Allow and a close button, and answer when he picks
     /// one or the notice expires. Grants nothing: it only asks.
     RequestApproval(String),
+    /// List, switch, reload or run Tachyon's plugins.
+    Plugins(PluginAction),
+}
+
+/// What the `plugins` tool asks.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PluginAction {
+    List,
+    Enable(String, bool),
+    /// One plugin by ID, or all.
+    Reload(Option<String>),
+    Run {
+        plugin: String,
+        command: String,
+    },
+}
+
+impl PluginAction {
+    fn of(args: &Value) -> Result<Self, String> {
+        let plugin = || {
+            args["plugin"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| "Provide plugin, its ID from the list".to_string())
+        };
+        Ok(match args["action"].as_str().unwrap_or("list") {
+            "list" => PluginAction::List,
+            "enable" => PluginAction::Enable(plugin()?, true),
+            "disable" => PluginAction::Enable(plugin()?, false),
+            "reload" => PluginAction::Reload(args["plugin"].as_str().map(str::to_string)),
+            "run" => PluginAction::Run {
+                plugin: plugin()?,
+                command: string(args, "command")?.to_string(),
+            },
+            other => {
+                return Err(format!(
+                    "Unknown action {other}: use list, enable, disable, reload or run"
+                ))
+            }
+        })
+    }
 }
 
 /// Characters of a reason for [`Op::RequestApproval`]: three lines on the notice.
@@ -427,6 +469,7 @@ pub(crate) fn call_as(
                 .map(result)
         }
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
+        "plugins" => return job.send(Op::Plugins(PluginAction::of(args)?)).map(result),
         "cleanup" => return job.send(Op::Cleanup).map(result),
         "label" => return job.send(Op::Label).map(result),
         "browser_status" => {

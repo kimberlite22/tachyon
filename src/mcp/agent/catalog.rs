@@ -18,6 +18,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"label",desc:"Change your tab group's label at any time, e.g. to say what Tim should do in your tabs. An empty label removes it.",fields:"label"},
     Tool{name:"request_approval",desc:"Ask Tim before something you are unsure he wants. Shows your reason with Allow and a close button for 45 seconds. Act only on approved=true; otherwise follow the returned message.",fields:"reason"},
     Tool{name:"browser_status",desc:"Read the running Tachyon version, commit and uptime, the newest release the updater already found (no new check), whether an update waits for a restart, and what a restart would interrupt now. request_restart shows Tachyon's own update notice with Restart now for Tim to click, only when an update is downloaded and nothing blocks. Never restarts, focuses or moves windows.",fields:"request_restart?"},
+    Tool{name:"plugins",desc:"Tachyon's plugins: programs in plugins/<id>/ of its data folder, each with a plugin.toml (name, run, start = startup or on_demand (default), events, [[commands]] with id, title and optional shortcut). Tachyon writes the events they ask for (tab_opened, tab_closed, page_loaded, download_finished) and their commands to their stdin as JSON lines, and gives them TACHYON_MCP_URL and TACHYON_MCP_META (put it in params._meta) to act through this server as \"plugin <name>\". Their output goes to plugin.log in their folder, which moves to plugin.old.log at 4 MB and as they start again. action list (default) returns the folder to write a new plugin into and each plugin's state, commands and last error. enable or disable switches a plugin by ID for good. reload stops a plugin and reads its folder again, or every plugin without one, to pick up a new folder, a changed plugin.toml or code. run sends a command to a plugin, starting it if needed, with tab or else the tab in front, and returns at once. Problems also show to Tim.",fields:"action? plugin? command? tab?"},
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_page explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List this session's recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
@@ -81,6 +82,7 @@ pub fn batchable(name: &str) -> bool {
                 | "watch"
                 | "video_frames"
                 | "park"
+                | "plugins"
         )
 }
 
@@ -337,6 +339,15 @@ fn describe(tool: &Tool) -> Value {
             }
             "reason" if tool.name == "request_approval" => {
                 json!({"type":"string","minLength":1,"maxLength":super::REASON_LIMIT,"description":"What you will do and where, as Tim reads it on the notice, like \"Delete the Upload API key on create.roblox.com\"."})
+            }
+            "action" if tool.name == "plugins" => {
+                json!({"type":"string","enum":["list","enable","disable","reload","run"],"default":"list"})
+            }
+            "plugin" => {
+                json!({"type":"string","description":"Plugin ID: its folder name under plugins. Optional for reload, which then reloads all."})
+            }
+            "command" => {
+                json!({"type":"string","description":"Command ID from the plugin's plugin.toml, for run."})
             }
             "label" if tool.name == "review_tab" => {
                 json!({"type":"string","description":"Short handoff label shown by tabs with details. Does not rename the site or tab group."})

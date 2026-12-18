@@ -13,6 +13,7 @@ mod memory;
 mod net;
 mod paths;
 mod platform;
+mod plugins;
 mod shortcuts;
 mod storage;
 mod tabs;

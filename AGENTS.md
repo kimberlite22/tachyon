@@ -155,11 +155,8 @@ slow down over absolute ones, and never use a hidden quota such as "20 a day". E
 person or agent who can act on them, not only `tachyon.log`, and a new message never hides an
 older one that still matters.
 
-**Customizable by code.** Users and their agents can change Tachyon with their own code, not just
-settings: `theme.toml`, `user.css`, Chrome extensions, and scripts or agents through the MCP
-server and debug port today, with plugins and mods to come. Build every feature so it can be
-extended or replaced that way: small reusable parts, shared `Theme` tokens, and hooks instead of
-hard-wired behavior.
+**Customizable by code.** Users and their agents can change Tachyon with plugins. Build every
+feature so it can be extended or replaced that way.
 
 ### Machine safety and CI
 

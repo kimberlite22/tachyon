@@ -59,6 +59,7 @@ mod horizon_tests;
 mod menu;
 mod notices;
 pub(crate) mod pacing;
+mod plugin_host;
 mod restart;
 mod roblox;
 pub(crate) mod tab_drag;
@@ -175,6 +176,12 @@ pub enum Event {
     HomePaused(NativeWindow, bool),
     /// A browser command the window itself heard: the mouse's back and forward buttons.
     WindowShortcut(NativeWindow, Shortcut),
+    /// The MCP server is up (or off): read the plugins folder.
+    LoadPlugins,
+    /// Tabs opened while handling earlier events are settled: tell the plugins.
+    PluginTabsOpened,
+    /// A plugin's process ended: its ID, which start of it, and how.
+    PluginExited(String, u64, crate::plugins::Exit),
     Tick,
 }
 
@@ -257,6 +264,10 @@ pub enum UiEvent {
     RemoveExtension(String),
     OpenExtensionsFolder,
     ReloadExtensions,
+    TogglePlugin(String, bool),
+    /// A plugin's folder by ID, or the plugins folder for an empty one.
+    OpenPluginFolder(String),
+    ReloadPlugins,
     OpenDataFolder,
     OpenLogFile,
     EditBlocklist,
@@ -493,6 +504,8 @@ pub fn run() {
     app.recall_last_run(unclosed, update_failed);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     start_mcp_server();
+    // Once the event loop runs, after the MCP server so plugins started now get its URL.
+    post(Event::LoadPlugins);
 
     let tick = slint::Timer::default();
     #[cfg(unix)]
@@ -623,6 +636,7 @@ fn start_mcp_server() {
             }
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.mcp_key = Some(key);
                     app.mcp_url = url.clone();
                     app.each_ui(|ui| ui.set_mcp_url(url.clone().into()));
                 }
@@ -842,6 +856,9 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_remove_extension(move |id| ui_post(UiEvent::RemoveExtension(id.into())));
     ui.on_open_extensions_folder(move || ui_post(UiEvent::OpenExtensionsFolder));
     ui.on_reload_extensions(move || ui_post(UiEvent::ReloadExtensions));
+    ui.on_toggle_plugin(move |id, on| ui_post(UiEvent::TogglePlugin(id.into(), on)));
+    ui.on_open_plugin_folder(move |id| ui_post(UiEvent::OpenPluginFolder(id.into())));
+    ui.on_reload_plugins(move || ui_post(UiEvent::ReloadPlugins));
     ui.on_open_data_folder(move || ui_post(UiEvent::OpenDataFolder));
     ui.on_open_log_file(move || ui_post(UiEvent::OpenLogFile));
     ui.on_edit_blocklist(move || ui_post(UiEvent::EditBlocklist));
@@ -1183,6 +1200,7 @@ struct Models {
     import_profiles: Rc<VecModel<ImportProfileData>>,
     passwords: Rc<VecModel<PasswordData>>,
     notices: Rc<VecModel<NoticeData>>,
+    plugins: Rc<VecModel<PluginData>>,
 }
 
 /// A browser window's own state while another window's is in `App` (see `App::enter`). The fields
@@ -1415,6 +1433,13 @@ struct App {
     download_history: VecDeque<agent::Download>,
     /// Where the last finished download was saved.
     last_download: Option<PathBuf>,
+    /// The MCP server's key for this run, which signs the plugins' sessions.
+    mcp_key: Option<[u8; 32]>,
+    plugins: crate::plugins::Host,
+    /// Tabs opened since the plugins last heard, by ID.
+    plugin_opened: Vec<TabId>,
+    /// The plugin commands of the open ⋮ menu: plugin ID and command ID, by line.
+    plugin_menu: Vec<(String, String)>,
 }
 
 impl App {
@@ -1439,6 +1464,7 @@ impl App {
             import_profiles: Rc::new(VecModel::default()),
             passwords: Rc::new(VecModel::default()),
             notices: Rc::new(VecModel::default()),
+            plugins: Rc::new(VecModel::default()),
         };
         ui.set_tabs(ModelRc::from(models.tabs.clone()));
         ui.set_notices(ModelRc::from(models.notices.clone()));
@@ -1459,6 +1485,7 @@ impl App {
         ui.set_history_items(links(&models.history));
         ui.set_top_sites(ModelRc::from(models.top_sites.clone()));
         ui.set_extensions(ModelRc::from(models.extensions.clone()));
+        ui.set_plugins(ModelRc::from(models.plugins.clone()));
         ui.set_import_profiles(ModelRc::from(models.import_profiles.clone()));
         ui.set_password_items(ModelRc::from(models.passwords.clone()));
         ui.set_data_dir(paths.root.display().to_string().into());
@@ -1473,6 +1500,7 @@ impl App {
             }
         };
         let user_css_script = theme::load_user_css_script(&paths.user_css());
+        let paths_for_plugins = paths.clone();
         let mut app = Self {
             roblox: roblox::Accounts::load(paths.root.join("roblox-accounts.json")),
             blocklist: Arc::new(Blocklist::load(&paths.blocklist())),
@@ -1565,6 +1593,10 @@ impl App {
             downloads_running: HashSet::new(),
             download_history: VecDeque::new(),
             last_download: None,
+            mcp_key: None,
+            plugins: plugin_host::host(&paths_for_plugins),
+            plugin_opened: Vec::new(),
+            plugin_menu: Vec::new(),
         };
         app.report_config(cfg_problems);
         log!(
@@ -1773,7 +1805,7 @@ impl App {
                 total,
             } => {
                 self.record_download(id, state, &path, tab, received, total);
-                self.on_download(id, state, path)
+                self.on_download(id, state, path, tab)
             }
             Event::Update(step) => self.on_update(step),
             Event::LastRun(last) => self.show_last_run(last),
@@ -1786,6 +1818,9 @@ impl App {
                 self.set_minimized(paused);
             }
             Event::WindowShortcut(_, s) => self.run_shortcut(s),
+            Event::LoadPlugins => self.load_plugins(),
+            Event::PluginTabsOpened => self.flush_opened_tabs(),
+            Event::PluginExited(id, generation, exit) => self.plugin_exited(id, generation, exit),
             Event::Tick => self.tick(),
         }
     }
@@ -1954,6 +1989,7 @@ impl App {
         ui.set_history_items(self.ui.get_history_items());
         ui.set_top_sites(ModelRc::from(m.top_sites.clone()));
         ui.set_extensions(ModelRc::from(m.extensions.clone()));
+        ui.set_plugins(ModelRc::from(m.plugins.clone()));
         ui.set_import_profiles(ModelRc::from(m.import_profiles.clone()));
         ui.set_password_items(ModelRc::from(m.passwords.clone()));
         let from = &self.ui;
@@ -2173,6 +2209,9 @@ impl App {
         for (at, tab) in self.tabs.iter().enumerate() {
             Self::remember_closed(&mut self.closed, tab, at);
         }
+        for idx in 0..self.tabs.len() {
+            self.plugin_tab_closing(idx);
+        }
         self.drop_window();
     }
 
@@ -2356,6 +2395,8 @@ impl App {
 
     fn shutdown(&mut self) {
         self.save_all();
+        // Plugins end before the engine: none outlives Tachyon or acts on it as it closes.
+        self.plugins.stop_all();
         let _ = std::fs::remove_file(self.paths.cdp_port());
         let _ = std::fs::remove_file(self.paths.mcp_url());
         let _ = std::fs::remove_file(self.paths.root.join("mcp-session.key"));
@@ -2710,6 +2751,9 @@ impl App {
             }
             UiEvent::RemoveExtension(id) => self.change_extension(id, ExtensionChange::Remove),
             UiEvent::OpenExtensionsFolder => win::shell_open(&self.paths.extensions_dir()),
+            UiEvent::TogglePlugin(id, on) => self.toggle_plugin(id, on),
+            UiEvent::OpenPluginFolder(id) => self.open_plugin_folder(id),
+            UiEvent::ReloadPlugins => self.reload_plugins(),
             UiEvent::ReloadExtensions => {
                 self.ui
                     .set_extensions_message("Restart Tachyon to apply extension changes.".into());
@@ -2818,6 +2862,7 @@ impl App {
             _ => {}
         }
         match shortcut {
+            Shortcut::Plugin(chord) => self.run_plugin_shortcut(chord),
             Shortcut::NewTab | Shortcut::NewPrivateTab => {
                 let private = shortcut == Shortcut::NewPrivateTab;
                 let idx = self.open_at_end(String::new());
@@ -3277,6 +3322,7 @@ impl App {
         tab.last_active_ms = self.now_ms();
         tab.favicon = self.favicons.borrow_mut().get(&tab.url).unwrap_or_default();
         let at = self.fit(at, &tab);
+        self.plugin_tab_opened(id);
         self.tabs.insert(at, tab);
         if at <= self.active && self.tabs.len() > 1 {
             self.active += 1;
@@ -3449,6 +3495,7 @@ impl App {
         }
         let selected = idx == self.active;
         let next = if selected { self.successor(idx) } else { None };
+        self.plugin_tab_closing(idx);
         let tab = self.tabs.remove(idx);
         log!("tab {}: closed ({})", tab.id, tab.site());
         Self::remember_closed(&mut self.closed, &tab, idx);
@@ -4222,6 +4269,7 @@ impl App {
                         }
                         self.hold_media_end(idx);
                         debug!("tab {id}: page loaded ({})", self.tabs[idx].site());
+                        self.plugin_page_loaded(idx);
                     }
                 }
                 self.tabs[idx].loading = false;
@@ -4453,7 +4501,7 @@ impl App {
         }
     }
 
-    fn on_download(&mut self, id: u64, state: DownloadState, path: String) {
+    fn on_download(&mut self, id: u64, state: DownloadState, path: String, tab: TabId) {
         match state {
             DownloadState::InProgress => {
                 if !self.downloads_running.insert(id) {
@@ -4468,6 +4516,7 @@ impl App {
             }
         }
         debug!("download {id}: {state:?} {path}");
+        self.plugin_download(id, state, &path, tab);
         // The button's colour and dot are easy to miss; say it in words, with the file's name.
         let path = PathBuf::from(path);
         let name = path
@@ -6255,6 +6304,7 @@ impl App {
                 | Op::BrowserStatus { .. }
                 | Op::RequestApproval(_)
                 | Op::ClearSiteBlock(..)
+                | Op::Plugins(_)
                 | Op::Open { .. } => return Ok(()),
                 _ => (
                     Some(cmd.tab.ok_or("Provide tab from tabs or open")?),
@@ -6658,6 +6708,8 @@ impl App {
             MenuKind::Main => {
                 if let Some(action) = MainAction::from_id(id) {
                     self.main_menu_picked(action);
+                } else if id >= plugin_host::MENU_BASE {
+                    self.plugin_menu_picked(id);
                 }
             }
             MenuKind::Navigation(tab) => {
@@ -6747,7 +6799,8 @@ impl App {
             button,
             right_aligned: true,
         };
-        self.open_menu(MenuKind::Main, anchor, Line::flat(entries));
+        let plugins = self.plugin_menu_lines();
+        self.open_menu(MenuKind::Main, anchor, menu::with_plugins(entries, plugins));
     }
 
     fn main_menu_picked(&mut self, action: MainAction) {
