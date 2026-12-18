@@ -219,6 +219,14 @@ export function connection(directory, readEndpoint, initial, output) {
   };
 }
 
+// Allow the requested queue or approval wait in addition to the normal transport budget.
+export function callTimeout(request) {
+  const {name,arguments:args} = request.params ?? {};
+  const wait = name === 'request_approval' ? args?.timeout_seconds * 1000 :
+    name === 'open' ? args?.queue_timeout_ms : 0;
+  return Number.isSafeInteger(wait) && wait > 0 && wait <= 2147483647 - 125000 ? 125000 + wait : 125000;
+}
+
 async function post(endpoint, message, timeout = 125000, lifetime) {
   const timeoutSignal = AbortSignal.timeout(timeout);
   const response = await fetch(endpoint.origin + '/mcp/' + endpoint.token, {
@@ -521,7 +529,7 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     }
     const request = call ? translate(message,sign(endpoint)) : message;
     let reply;
-    try { reply = await post(endpoint,request, message.method === 'initialize' ? 5000 : undefined); }
+    try { reply = await post(endpoint,request, message.method === 'initialize' ? 5000 : callTimeout(request)); }
     catch (error) {
       if (message.method === 'initialize') return initializeOffline();
       if (call && !sameEndpoint(endpoint,link.read())) {

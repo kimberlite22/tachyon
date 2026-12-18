@@ -75,6 +75,7 @@ impl Job<'_> {
             muted: true,
             private: true,
             canvas: None,
+            queue_timeout_ms: None,
         })?;
         let tab = opened["tab"]
             .as_u64()

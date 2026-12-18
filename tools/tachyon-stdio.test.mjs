@@ -7,7 +7,17 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { catalog, connection, nativeHandler, translate } from './tachyon-stdio.mjs';
+import { callTimeout, catalog, connection, nativeHandler, translate } from './tachyon-stdio.mjs';
+
+test('long waits extend only the relevant calls and keep the original page timeout', () => {
+  const request = (name,args) => ({method:'tools/call',params:{name,arguments:args}});
+  assert.equal(callTimeout(request('request_approval',{timeout_seconds:180})),305000);
+  const open = translate(request('new_page',{timeout:1400,queue_timeout_ms:180000}),{});
+  assert.equal(open.params.arguments.timeout,1400);
+  assert.equal(callTimeout(open),305000);
+  assert.equal(callTimeout(request('open',{queue_timeout_ms:0})),125000);
+  assert.equal(callTimeout(request('read',{timeout_seconds:180})),125000);
+});
 
 const bridge = fileURLToPath(new URL('./tachyon-mcp-bridge.mjs', import.meta.url));
 const tool = name => ({ name, inputSchema: { type:'object', properties:{} } });

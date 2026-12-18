@@ -625,9 +625,21 @@ impl App {
         let expand = |input: &str| {
             url_input::to_url_with_bangs(input, &self.cfg.search_url, &self.cfg.bangs)
         };
+        let mut rates = Rates::from(&self.cfg);
+        if let Call::Agent(mcp::agent::Command {
+            op:
+                Op::Open {
+                    queue_timeout_ms: Some(ms),
+                    ..
+                },
+            ..
+        }) = &*call
+        {
+            rates.wait = *ms;
+        }
         let open = |sites: &mut Sites, url: &str| match expand(url).as_deref().and_then(Site::parse)
         {
-            Some(site) if spacing => sites.admit(site, Some(self.next_id), (&self.cfg).into(), now),
+            Some(site) if spacing => sites.admit(site, Some(self.next_id), rates, now),
             _ => Decision::Allow,
         };
         let generation = match &*call {
@@ -951,9 +963,36 @@ mod tests {
     }
 
     #[test]
+    fn no_gap_by_default_but_live_loads_still_queue() {
+        let rates = Rates::from(&Config::default());
+        assert_eq!((rates.ordinary, rates.sensitive, rates.wait), (0, 0, 10000));
+        let now = Instant::now();
+        let mut sites = Sites::default();
+        for url in ["https://example.org/", "https://youtube.com/"] {
+            let Decision::Load(_, flight) = sites.admit(site(url), Some(1), rates, now) else {
+                panic!()
+            };
+            let Decision::Wait(wait) =
+                sites.admit(site(url), Some(2), Rates { wait: 0, ..rates }, now)
+            else {
+                panic!()
+            };
+            assert!(wait.budget.is_zero());
+            drop(flight);
+            assert!(matches!(
+                sites.admit(site(url), Some(2), rates, now),
+                Decision::Load(..)
+            ));
+        }
+    }
+
+    #[test]
     fn one_live_load_even_after_interval_and_no_shared_budget_across_hosts() {
         let mut sites = Sites::default();
-        let cfg = Config::default();
+        let cfg = Config {
+            agent_sensitive_interval_ms: 3000,
+            ..Config::default()
+        };
         let now = Instant::now();
         let url = "https://www.youtube.com/";
         let Decision::Load(_, flight) = sites.admit(site(url), Some(1), (&cfg).into(), now) else {
@@ -1176,7 +1215,10 @@ mod tests {
 
     #[test]
     fn refused_redirects_follow_live_destination_limits_without_extending_them() {
-        let cfg = Config::default();
+        let cfg = Config {
+            agent_interval_ms: 1000,
+            ..Config::default()
+        };
         let sites = Rc::new(RefCell::new(Sites::default()));
         let nav = Navigation::new(&sites, &cfg);
         let url = "https://destination.example/private?token=secret";
@@ -1215,7 +1257,10 @@ mod tests {
     #[test]
     fn block_wins_over_waiters_and_clearing_does_not_reset_interval() {
         let mut sites = Sites::default();
-        let cfg = Config::default();
+        let cfg = Config {
+            agent_interval_ms: 1000,
+            ..Config::default()
+        };
         let url = "https://example.org/secret?key=private";
         let now = Instant::now();
         sites.admit(site(url), None, (&cfg).into(), now);

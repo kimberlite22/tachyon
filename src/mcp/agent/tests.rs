@@ -1742,10 +1742,10 @@ fn approval_requests_carry_one_plain_reason_name_no_tab_and_cannot_be_batched() 
     let dispatch: Dispatcher = Arc::new(move |c| match c {
         Call::Agent(Command {
             tab: None,
-            op: Op::RequestApproval(reason),
+            op: Op::RequestApproval(reason, seconds),
             ..
         }) => {
-            seen.lock().unwrap().push(reason);
+            seen.lock().unwrap().push((reason, seconds));
             Ok(json!({"approved":false,"answer":"declined"}))
         }
         other => panic!("an approval request touched a page: {other:?}"),
@@ -1757,13 +1757,16 @@ fn approval_requests_carry_one_plain_reason_name_no_tab_and_cannot_be_batched() 
         .unwrap()
         .contains("declined"));
     let longest = "y".repeat(REASON_LIMIT);
-    let args = json!({"session":"a","reason":longest});
+    let args = json!({"session":"a","reason":longest,"timeout_seconds":75});
     call("request_approval", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(
         *asked.lock().unwrap(),
         [
-            "Delete the Upload key on create.roblox.com",
-            longest.as_str()
+            (
+                "Delete the Upload key on create.roblox.com".to_owned(),
+                APPROVAL_SECONDS
+            ),
+            (longest, 75)
         ]
     );
     // The tool tells agents how long Tim has, as the browser enforces it.
@@ -1771,10 +1774,15 @@ fn approval_requests_carry_one_plain_reason_name_no_tab_and_cannot_be_batched() 
         .into_iter()
         .find(|t| t["name"] == "request_approval")
         .unwrap();
-    assert!(tool["description"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("{APPROVAL_SECONDS} seconds")));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["timeout_seconds"]["default"],
+        APPROVAL_SECONDS
+    );
+    assert!(catalog::validate(
+        "request_approval",
+        &json!({"reason":"Read it","timeout_seconds":0})
+    )
+    .is_err());
     assert_eq!(
         tool["inputSchema"]["properties"]["reason"]["maxLength"],
         REASON_LIMIT
