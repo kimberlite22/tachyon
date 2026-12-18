@@ -31,9 +31,9 @@ impl BlockedSite {
     /// What an agent reads in the tab's error.
     pub fn agent_error(&self) -> String {
         format!(
-            "Tachyon's ad blocker blocked {}: {} To open it anyway, call open, go or check with \
-             unblock=true: it opens once, in that tab only. Tim can choose Always allow on the \
-             blocked page, or add @@{} to blocklist.txt.",
+            "Tachyon's ad blocker blocked {}: {} open, go and check open it with unblock=true \
+             once, in that tab only, or with always_allow=true everywhere from now on, which \
+             adds @@{} to blocklist.txt. The site's switch in the page info menu blocks it again.",
             self.host,
             self.rule.reason(),
             adblock::site_domain(&self.host)
@@ -125,14 +125,15 @@ impl App {
         let Some((idx, host, url)) = self.blocked_site() else {
             return;
         };
-        self.allow_always(self.tabs[idx].id, adblock::site_domain(&host));
+        self.allow_always(self.tabs[idx].id, adblock::site_domain(&host), "Tim");
         self.user_navigation(idx);
         self.navigate_active(url);
     }
 
-    fn allow_always(&mut self, tab: TabId, domain: &str) {
+    /// Lets `domain` through everywhere from now on, as `who` asked.
+    fn allow_always(&mut self, tab: TabId, domain: &str, who: &str) {
         match self.blocklist.allow_always(domain) {
-            Ok(_) => log!("tab {tab}: Tim always allows {domain} past the ad blocker"),
+            Ok(_) => log!("tab {tab}: {who} always allows {domain} past the ad blocker"),
             Err(e) => {
                 log!("tab {tab}: {e}");
                 let text = if self.blocklist.is_allowed(domain) {
@@ -229,17 +230,27 @@ impl App {
                 }
             }
         } else {
-            self.allow_always(tab, &host);
+            self.allow_always(tab, &host, "Tim");
         }
         self.menu.set_checked(id, !self.blocklist.is_allowed(&host));
         true
     }
 
-    /// An agent's unblock: the site of `url` opens once in this tab.
-    pub(super) fn agent_unblock(&mut self, idx: usize, url: &str, who: &mcp::agent::Identity) {
-        let Some(host) = url_input::host_of(url) else {
+    /// An agent's unblock: the site of `url` opens once in this tab, or always everywhere.
+    pub(super) fn agent_unblock(
+        &mut self,
+        idx: usize,
+        unblock: &mcp::agent::Unblock,
+        who: &mcp::agent::Identity,
+    ) {
+        let Some(host) = url_input::host_of(&unblock.url) else {
             return;
         };
+        if unblock.always && self.blocklist.rule(&host).is_some() {
+            let tab = self.tabs[idx].id;
+            self.allow_always(tab, adblock::site_domain(&host), &who.name);
+            return;
+        }
         let tab = &self.tabs[idx];
         if self.blocklist.rule(&host).is_some() {
             log!(

@@ -93,6 +93,24 @@ pub enum PauseScope {
     All,
 }
 
+/// An agent's way past the ad blocker for the site of `url`: once in its tab, or `always`
+/// everywhere from now on, as Tim's Always allow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unblock {
+    pub url: String,
+    pub always: bool,
+}
+
+impl Unblock {
+    fn asked(args: &Value, url: &str) -> Option<Unblock> {
+        let always = args["always_allow"] == true;
+        (always || args["unblock"] == true).then(|| Unblock {
+            url: url.to_owned(),
+            always,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Tabs {
@@ -116,11 +134,11 @@ pub enum Op {
         private: bool,
         canvas: Option<Box<Value>>,
         queue_timeout_ms: Option<u64>,
-        /// The site of this URL opens once in the new tab even when the ad blocker blocks it.
-        unblock: Option<String>,
+        /// The site of this URL opens in the new tab even when the ad blocker blocks it.
+        unblock: Option<Unblock>,
     },
-    /// The site of this URL opens once in the tab even when the ad blocker blocks it.
-    Unblock(String),
+    /// The site of this URL opens in the tab even when the ad blocker blocks it.
+    Unblock(Unblock),
     Begin(String),
     /// Keep the whole batch drawable, but attribute its wake to the first step.
     BeginBatch(String),
@@ -650,7 +668,7 @@ pub(crate) fn call_as(
                 private: visitor || args["private"] == true,
                 canvas: None,
                 queue_timeout_ms: args["queue_timeout_ms"].as_u64(),
-                unblock: (args["unblock"] == true).then(|| url.to_owned()),
+                unblock: Unblock::asked(args, url),
             })?;
             job.tab = opened["tab"].as_u64();
         }
@@ -1262,8 +1280,8 @@ impl Job<'_> {
             }
             "go" => {
                 let url = string(args, "url")?;
-                if args["unblock"] == true {
-                    self.send(Op::Unblock(url.into()))?;
+                if let Some(unblock) = Unblock::asked(args, url) {
+                    self.send(Op::Unblock(unblock))?;
                 }
                 let previous = if args.get("ready").is_some() {
                     self.cdp("Page.getFrameTree", json!({}))?["frameTree"]["frame"]["loaderId"].as_str().map(str::to_owned)

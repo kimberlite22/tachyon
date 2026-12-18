@@ -804,8 +804,8 @@ impl App {
                 t.work.previous_tab = canvas.as_ref().and_then(|v| v["previous_tab"].as_u64());
                 t.work.started = Some(Instant::now());
                 let id = t.id;
-                if let Some(site) = unblock {
-                    self.agent_unblock(idx, &site, &who);
+                if let Some(unblock) = unblock {
+                    self.agent_unblock(idx, &unblock, &who);
                 }
                 if activate || separate {
                     self.activate(idx);
@@ -910,8 +910,8 @@ impl App {
         let batch = matches!(op, Op::BeginBatch(_));
         match op {
             Op::CheckScroll | Op::BatchRead | Op::PageIssue(..) => return Ok(Some(Value::Null)),
-            Op::Unblock(url) => {
-                self.agent_unblock(idx, &url, &who);
+            Op::Unblock(unblock) => {
+                self.agent_unblock(idx, &unblock, &who);
                 return Ok(Some(Value::Null));
             }
             Op::Begin(action) | Op::BeginBatch(action) => {

@@ -1956,7 +1956,7 @@ fn a_site_the_ad_blocker_turns_away_says_so_and_unblock_opens_it_once() {
             .lock()
             .unwrap()
             .iter()
-            .any(|op| matches!(op, Op::Unblock(url) if url == "https://sentry.io/"));
+            .any(|op| matches!(op, Op::Unblock(u) if u.url == "https://sentry.io/"));
         let page = json!({"tab":3,"mine":true,"generation":0,"url":"https://sentry.io/",
             "loaded":true,"loading":false});
         match cmd.op {
@@ -1985,10 +1985,10 @@ fn a_site_the_ad_blocker_turns_away_says_so_and_unblock_opens_it_once() {
     args["unblock"] = json!(true);
     let r = call("go", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(r["isError"], false, "{r}");
-    let ops = seen.lock().unwrap();
+    let mut ops = seen.lock().unwrap();
     let unblock = ops
         .iter()
-        .position(|op| matches!(op, Op::Unblock(_)))
+        .position(|op| matches!(op, Op::Unblock(u) if !u.always))
         .unwrap();
     let navigate = ops
         .iter()
@@ -1998,7 +1998,21 @@ fn a_site_the_ad_blocker_turns_away_says_so_and_unblock_opens_it_once() {
         unblock < navigate,
         "the site is allowed before the tab goes there"
     );
+    // Always allow is there for agents too, and implies unblock.
+    ops.clear();
+    drop(ops);
+    args["unblock"] = json!(false);
+    args["always_allow"] = json!(true);
+    let r = call("go", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(seen.lock().unwrap().iter().any(|op| matches!(op,
+        Op::Unblock(u) if u.always && u.url == "https://sentry.io/")));
     assert!(catalog::validate("open", &json!({"url":"https://sentry.io/","unblock":true})).is_ok());
+    assert!(catalog::validate(
+        "go",
+        &json!({"tab":1,"url":"https://sentry.io/","always_allow":true})
+    )
+    .is_ok());
     assert!(
         catalog::validate("check", &json!({"url":"https://sentry.io/","unblock":true})).is_ok()
     );
