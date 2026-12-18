@@ -18,6 +18,8 @@ def notices(runtime, directory):
     shutil.copy("LICENSE", directory)
     shutil.copy("assets/CEF-LICENSE.txt", directory)
     shutil.copy("assets/fonts/OFL-Inter.txt", directory)
+    subprocess.run([sys.executable, "tools/rust_licenses.py", str(Path(directory) / "RUST-LICENSES.txt")],
+                   check=True)
     shutil.copy(runtime / "CREDITS.html", directory)
 
 

@@ -16,4 +16,5 @@ locales/en-US.pak
 CREDITS.html
 CEF-LICENSE.txt
 OFL-Inter.txt
+RUST-LICENSES.txt
 LICENSE
