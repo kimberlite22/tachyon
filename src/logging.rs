@@ -99,7 +99,7 @@ pub fn enabled(level: Level) -> bool {
 
 /// Local wall-clock time to the millisecond, so a line can be matched with what the user saw.
 #[cfg(windows)]
-fn timestamp() -> String {
+pub fn timestamp() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
@@ -108,7 +108,7 @@ fn timestamp() -> String {
 }
 
 #[cfg(not(windows))]
-fn timestamp() -> String {
+pub fn timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

@@ -61,6 +61,10 @@ impl Paths {
     pub fn cdp_port(&self) -> PathBuf {
         self.root.join("cdp-port.txt")
     }
+    /// Marks a run as open; see `crash`.
+    pub fn running(&self) -> PathBuf {
+        self.root.join("running.json")
+    }
     pub fn log(&self) -> PathBuf {
         self.root.join("tachyon.log")
     }

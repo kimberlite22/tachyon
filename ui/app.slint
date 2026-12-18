@@ -2141,6 +2141,8 @@ export component AppWindow inherits Window {
     in property <string> notice;
     // The notice is about a downloaded update, so it offers to restart into it.
     in property <bool> update-ready;
+    // The notice that offers Copy details, while it is the one shown.
+    in property <string> details-notice;
     // "Search Google or type a URL", or without the engine when it isn't a known one.
     in property <string> search-hint: "Search or type a URL";
     in property <SettingsData> settings;
@@ -2312,6 +2314,7 @@ export component AppWindow inherits Window {
     callback check-update();
     callback save-settings(SettingsData);
     callback dismiss-notice();
+    callback copy-notice-details();
     callback refresh-import();
     callback import-run(bool, bool);
     callback import-passwords-csv();
@@ -3275,6 +3278,16 @@ export component AppWindow inherits Window {
                             primary: true;
                             clicked => {
                                 root.restart-to-update();
+                            }
+                        }
+                    }
+
+                    if root.notice == root.details-notice: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Copy details";
+                            clicked => {
+                                root.copy-notice-details();
                             }
                         }
                     }
