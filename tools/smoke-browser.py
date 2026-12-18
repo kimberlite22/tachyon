@@ -1137,7 +1137,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                                  "TACHYON_SESSION": thread, "TACHYON_MCP": "native"})
             replies = {r["id"]: r["result"] for r in map(json.loads, run.stdout.splitlines())}
             names = [t["name"] for t in replies[2]["tools"]]
-            assert {"open", "tabs", "perform", "close_all_pages", "close_tab", "close_page"} <= set(names)
+            assert {"new_page", "list_pages", "perform", "cleanup", "close_page"} <= set(names), names
+            assert not {"open", "tabs", "close_all_pages", "close_tab"}.intersection(names), names
             assert len(names) == len(set(names))
             assert bool(replies[3].get("isError")) == refuse, str(replies[3])[:1000]
             return replies[3]["content"]
