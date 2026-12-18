@@ -3245,14 +3245,18 @@ export component AppWindow inherits Window {
             }
 
             // ---------------- notices ----------------
+            // Each row keeps its natural height; the page below takes the rest.
             if !root.fullscreen: VerticalLayout {
+                vertical-stretch: 0;
                 for notice[i] in root.notices: VerticalLayout {
+                    vertical-stretch: 0;
                     if i > 0: Rectangle {
                         height: 1px;
                         background: Theme.outline;
                     }
 
                     Rectangle {
+                        vertical-stretch: 0;
                         background: Theme.popup;
 
                         HorizontalLayout {
