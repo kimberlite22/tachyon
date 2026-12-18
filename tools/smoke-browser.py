@@ -2082,9 +2082,9 @@ def save_window_png(hwnd, path):
 
 
 def check_approval(call, pid, wait_for):
-    """Agents asking before a sensitive task, on the runner's real desktop: each notice in the
-    corner above other windows, stacked per agent, never taking the focus, answered by its own
-    buttons."""
+    """Agents asking before a sensitive task, on the runner's real desktop: one notice in the
+    corner above other windows that never takes the focus, requests stacked behind each other
+    and spread out by a click, clear of Tachyon Desk's notice, answered by their own buttons."""
     import ctypes
     import threading
     from ctypes import wintypes
@@ -2092,6 +2092,8 @@ def check_approval(call, pid, wait_for):
     user.GetWindowLongPtrW.restype = ctypes.c_ssize_t
     user.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
     user.GetForegroundWindow.restype = wintypes.HWND
+    user.GetWindow.restype = wintypes.HWND
+    user.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
     user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -2099,6 +2101,12 @@ def check_approval(call, pid, wait_for):
     user.GetDpiForWindow.argtypes = [wintypes.HWND]
     user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+    user.CreateWindowExW.restype = wintypes.HWND
+    user.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                     wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.DestroyWindow.argtypes = [wintypes.HWND]
     visit = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     quiet = 0x08000000 | 0x80 | 0x8  # never activated, out of Alt+Tab, topmost
 
@@ -2127,44 +2135,77 @@ def check_approval(call, pid, wait_for):
         thread.start()
         return thread, replies
 
-    def click(hwnd, from_right):
-        # Logical pixels left of the window's right edge, halfway down.
-        client = bounds(hwnd, client=True)
-        x = client.right - round(from_right * user.GetDpiForWindow(hwnd) / 96)
-        point = x | (client.bottom // 2) << 16
+    def click(hwnd, x, y):
+        point = x | y << 16
         for message, buttons in [(0x200, 0), (0x201, 1), (0x202, 0)]:
             user.SendMessageW(hwnd, message, buttons, point)
+
+    def height(hwnd):
+        rect = bounds(hwnd)
+        return rect.bottom - rect.top
 
     assert not notices()
     foreground = user.GetForegroundWindow()
     first = ask("approver", "Delete the Upload API key on create.roblox.com")
-    lower = wait_for("approval notice", lambda: next(iter(notices()), None), 8)
+    notice = wait_for("approval notice", lambda: next(iter(notices()), None), 8)
+    scale = user.GetDpiForWindow(notice) / 96
+    px = lambda v: round(v * scale)  # noqa: E731
     try:
         call("request_approval", session="approver", reason="Ask twice at once")
-        raise AssertionError("one agent showed two notices")
+        raise AssertionError("one agent showed two requests")
     except RuntimeError as err:
         assert "earlier request" in str(err), err
-    second = ask("approver-2", "Buy the Roblox Premium 1000 monthly plan with the saved card")
-    upper = wait_for("second notice", lambda: next((h for h in notices() if h != lower), None), 8)
-    assert user.GetForegroundWindow() == foreground, "a notice took the focus"
     work = wintypes.RECT()
     assert user.SystemParametersInfoW(0x30, 0, ctypes.byref(work), 0)
-    edge = 16 * user.GetDpiForWindow(lower) / 96
-    low, high = bounds(lower), bounds(upper)
-    assert abs(work.right - edge - low.right) <= 4 and abs(work.bottom - edge - low.bottom) <= 4, \
-        ((work.right, work.bottom), (low.right, low.bottom))
-    assert high.bottom < low.top and abs(high.right - low.right) <= 1, ((high.top, high.bottom), low.top)
-    save_window_png(lower, Path("previews") / "approval-notice.png")
-    click(upper, 25)  # the close button
+    one = bounds(notice)
+    single = one.bottom - one.top
+    assert abs(work.right - px(16) - one.right) <= 2 and abs(work.bottom - px(16) - one.bottom) <= 2, \
+        ((work.right, work.bottom), (one.right, one.bottom))
+    save_window_png(notice, Path("previews") / "approval-notice.png")
+
+    # A second agent's request lies behind the first, its edge peeking out above it.
+    second = ask("approver-2", "Remove the old card from the Steam account")
+    wait_for("request behind the first", lambda: abs(height(notice) - single - px(8)) <= 1, 8)
+    assert notices() == [notice] and bounds(notice).bottom == one.bottom
+    save_window_png(notice, Path("previews") / "approval-notice-stack.png")
+
+    # Tachyon Desk's PC notice in the corner pushes the stack above it, and stays on top.
+    desk = user.CreateWindowExW(0x08000088, "STATIC", "Tachyon PC access", 0x80000000,
+                                one.right - px(500), one.bottom - px(74), px(500), px(74),
+                                None, None, None, None)
+    assert desk
+    try:
+        user.ShowWindow(desk, 4)
+        wait_for("notice above Tachyon Desk",
+                 lambda: abs(bounds(notice).bottom - (one.bottom - px(74) - px(8))) <= 2, 8)
+        below, steps = desk, 0
+        while below and below != notice and steps < 200:
+            below, steps = user.GetWindow(below, 2), steps + 1
+        assert below == notice, "the notice covered Tachyon Desk's notice"
+        user.ShowWindow(desk, 0)
+        wait_for("notice back in the corner", lambda: bounds(notice).bottom == one.bottom, 8)
+    finally:
+        user.DestroyWindow(desk)
+
+    # A click on the stack spreads it into a list under a header, the oldest at the top.
+    click(notice, bounds(notice, client=True).right // 2, px(2))
+    wait_for("spread-out list", lambda: height(notice) > 2 * single, 8)
+    assert bounds(notice).bottom == one.bottom
+    save_window_png(notice, Path("previews") / "approval-notice-list.png")
+    right = bounds(notice, client=True).right
+    client = bounds(notice, client=True)
+    click(notice, right - px(25), client.bottom - px(1) - single // 2)  # the newer request's close button
     second[0].join(8)
     assert second[1] and second[1][0]["approved"] is False and second[1][0]["answer"] == "declined", second[1]
-    click(lower, 82)  # Allow
+    # One request left folds the list back into its card.
+    wait_for("single request again", lambda: height(notice) == single, 8)
+    click(notice, right - px(82), single // 2)  # Allow
     first[0].join(8)
     assert first[1] and first[1][0]["approved"] is True, first[1]
-    wait_for("answered notices to close", lambda: not notices(), 5)
-    assert user.GetForegroundWindow() == foreground, "answering took the focus"
-    print("Approval notices stacked in the corner, kept the focus away and answered from their buttons",
-          flush=True)
+    wait_for("answered notice to close", lambda: not notices(), 5)
+    assert user.GetForegroundWindow() == foreground, "a notice took the focus"
+    print("Approval requests stacked in one corner notice, spread into a list, kept clear of "
+          "Tachyon Desk and the focus, and answered from their buttons", flush=True)
 
 
 def takeover_controls(pid, wait_for):

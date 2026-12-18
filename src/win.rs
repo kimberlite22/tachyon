@@ -241,8 +241,11 @@ mod imp {
         /// Only modal dialogs inherit the current browser window as owner.
         static MAKING_UNOWNED: Cell<bool> = const { Cell::new(false) };
         static MAKING_MENU: Cell<Option<MenuMaking>> = const { Cell::new(None) };
-        /// The border of a notice window being made; see `make_notice`.
-        static MAKING_NOTICE: Cell<Option<(u8, u8, u8)>> = const { Cell::new(None) };
+        /// A notice window is being made; see `make_notice`.
+        static MAKING_NOTICE: Cell<bool> = const { Cell::new(false) };
+        /// Watches Tachyon Desk's PC notice come and go while agents' notices are open.
+        static DESK_NOTICE_HOOK: Cell<Option<windows::Win32::UI::Accessibility::HWINEVENTHOOK>> =
+            const { Cell::new(None) };
         /// True when Slint fell back to its software renderer (which needs explicit full repaints).
         static SOFTWARE_RENDERER: Cell<bool> = const { Cell::new(false) };
         /// Last power throttling state applied to this process, to avoid redundant syscalls.
@@ -327,8 +330,11 @@ mod imp {
                 if MAKING_UNOWNED.get() {
                     return attributes;
                 }
-                if let Some(border) = MAKING_NOTICE.get() {
-                    return menu_attributes(attributes, border).with_active(false);
+                if MAKING_NOTICE.get() {
+                    return attributes
+                        .with_resizable(false)
+                        .with_skip_taskbar(true)
+                        .with_active(false);
                 }
                 let attributes = match MAKING_MENU.get() {
                     Some(menu) => {
@@ -383,13 +389,155 @@ mod imp {
     }
 
     /// Makes a notice window with `make`, for Tim to answer while he works in another app: owned
-    /// by no browser window, so it shows while they are minimized, with no taskbar button, shown
-    /// without taking the focus and framed like a menu. `quiet_notice` finishes it once it exists.
-    pub fn make_notice<T>(border: (u8, u8, u8), make: impl FnOnce() -> T) -> T {
-        MAKING_NOTICE.set(Some(border));
+    /// by no browser window, so it shows while they are minimized, with no taskbar button, and
+    /// shown without taking the focus. `quiet_notice` finishes it once it exists and
+    /// `shape_notice` gives it its outline, as Tachyon Desk cuts its own.
+    pub fn make_notice<T>(make: impl FnOnce() -> T) -> T {
+        MAKING_NOTICE.set(true);
         let made = make();
-        MAKING_NOTICE.set(None);
+        MAKING_NOTICE.set(false);
         made
+    }
+
+    /// Cuts `win` to the union of `cards`, rounded rectangles in window pixels with corners of
+    /// `radius`, so the screen shows between and beside them.
+    pub fn shape_notice(win: NativeWindow, cards: &[Bounds], radius: i32) {
+        use windows::Win32::Graphics::Gdi::{
+            CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
+        };
+        let round = |b: &Bounds| unsafe {
+            CreateRoundRectRgn(
+                b.left,
+                b.top,
+                b.right + 1,
+                b.bottom + 1,
+                radius * 2,
+                radius * 2,
+            )
+        };
+        let Some((first, rest)) = cards.split_first() else {
+            return;
+        };
+        let shape = round(first);
+        for card in rest {
+            let next = round(card);
+            unsafe {
+                let _ = CombineRgn(Some(shape), Some(shape), Some(next), RGN_OR);
+                let _ = DeleteObject(next.into());
+            }
+        }
+        // The window owns the region once it is set, and frees it with the next one.
+        if unsafe { SetWindowRgn(win.as_hwnd(), Some(shape), true) } == 0 {
+            unsafe {
+                let _ = DeleteObject(shape.into());
+            }
+        }
+    }
+
+    /// The title of Tachyon Desk's PC notice (`PcPanel` in tools/desk/PcPanel.cs).
+    const DESK_NOTICE: &str = "Tachyon PC access";
+
+    fn is_desk_notice(hwnd: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+        let mut title = [0u16; 32];
+        let len = unsafe { GetWindowTextW(hwnd, &mut title) };
+        usize::try_from(len).is_ok_and(|len| String::from_utf16_lossy(&title[..len]) == DESK_NOTICE)
+    }
+
+    /// Tachyon Desk's PC notice and where it is, while it shows.
+    pub fn desk_notice() -> Option<(NativeWindow, Bounds)> {
+        use windows::core::BOOL;
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowRect};
+        unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() && is_desk_notice(hwnd) {
+                unsafe { *(found.0 as *mut Option<HWND>) = Some(hwnd) };
+                return false.into();
+            }
+            true.into()
+        }
+        let mut found: Option<HWND> = None;
+        unsafe {
+            let _ = EnumWindows(Some(visit), LPARAM(&mut found as *mut _ as isize));
+        }
+        let hwnd = found?;
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+        Some((
+            NativeWindow::from_hwnd(hwnd),
+            Bounds {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+        ))
+    }
+
+    /// Puts `win` just below `above` among the windows on top, so it can never cover it.
+    pub fn keep_below(win: NativeWindow, above: NativeWindow) {
+        let _ = unsafe {
+            SetWindowPos(
+                win.as_hwnd(),
+                Some(above.as_hwnd()),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    unsafe extern "system" fn desk_notice_event(
+        _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        // OBJID_WINDOW and the window itself, not one of its parts.
+        if id_object == 0 && id_child == 0 && is_desk_notice(hwnd) {
+            crate::app::post(crate::app::Event::Ui(
+                crate::app::ANY_WINDOW,
+                crate::app::UiEvent::PlaceApprovals,
+            ));
+        }
+    }
+
+    /// While `watch`, hears Tachyon Desk's PC notice show or hide, so agents' notices move clear
+    /// of it. Windows of other apps showing wake only the check of their title.
+    pub fn watch_desk_notice(watch: bool) {
+        use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        };
+        match (watch, DESK_NOTICE_HOOK.get()) {
+            (true, None) => {
+                let hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_SHOW,
+                        EVENT_OBJECT_HIDE,
+                        None,
+                        Some(desk_notice_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                if !hook.is_invalid() {
+                    DESK_NOTICE_HOOK.set(Some(hook));
+                }
+            }
+            (false, Some(hook)) => {
+                DESK_NOTICE_HOOK.set(None);
+                unsafe {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Keeps a notice out of Alt+Tab, and a click on it from taking the focus from Tim's app.
@@ -1749,9 +1897,21 @@ mod imp {
     }
 
     /// A notice is a menu that never takes the focus and belongs to no browser window.
-    pub fn make_notice<T>(border: (u8, u8, u8), make: impl FnOnce() -> T) -> T {
-        make_menu(border, false, make)
+    pub fn make_notice<T>(make: impl FnOnce() -> T) -> T {
+        make_menu((0, 0, 0), false, make)
     }
+
+    /// The window keeps its rectangle: the cards draw their own outline inside it.
+    pub fn shape_notice(_win: NativeWindow, _cards: &[Bounds], _radius: i32) {}
+
+    /// Tachyon Desk runs only on Windows.
+    pub fn desk_notice() -> Option<(NativeWindow, Bounds)> {
+        None
+    }
+
+    pub fn keep_below(_win: NativeWindow, _above: NativeWindow) {}
+
+    pub fn watch_desk_notice(_watch: bool) {}
 
     /// The main screen's work area. Its scale is the browser window's.
     pub fn notice_area(fallback: f32) -> (Bounds, f32) {
@@ -2096,13 +2256,13 @@ pub use imp::{
 pub use imp::{our_window_at, watch_window};
 
 pub use imp::{
-    bring_to_front, client_origin_and_width, cursor_pos, dialog_owner, draws_menu_frame,
-    focus_main_window, foreground_window, forget_window, install_occlusion_hooks,
-    is_software_renderer, is_window_occluded, make_menu, make_notice, make_unowned, notice_area,
-    own_later_windows, position_child_window, prepare_main_window, primary_button_down,
-    remove_occlusion_hooks, repaint_all, reparent_child, restore_page_focus, select_backend,
-    set_enabled, set_power_throttling, shell_open, window_of, window_state, work_area_at,
-    WindowStateSnapshot,
+    bring_to_front, client_origin_and_width, cursor_pos, desk_notice, dialog_owner,
+    draws_menu_frame, focus_main_window, foreground_window, forget_window, install_occlusion_hooks,
+    is_software_renderer, is_window_occluded, keep_below, make_menu, make_notice, make_unowned,
+    notice_area, own_later_windows, position_child_window, prepare_main_window,
+    primary_button_down, remove_occlusion_hooks, repaint_all, reparent_child, restore_page_focus,
+    select_backend, set_enabled, set_power_throttling, shape_notice, shell_open, watch_desk_notice,
+    window_of, window_state, work_area_at, WindowStateSnapshot,
 };
 
 #[cfg(test)]

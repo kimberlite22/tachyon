@@ -283,6 +283,8 @@ pub enum UiEvent {
     Menu(menu::MenuInput),
     /// Tim answered an agent's request to use the browser, or it expired: its number.
     Approval(u64, approval::Answer),
+    /// Tachyon Desk's PC notice showed or hid: agents' notices move clear of it.
+    PlaceApprovals,
     AddressMenu,
     ToggleDevtools,
     /// A dock button on the DevTools strip.
@@ -2542,6 +2544,7 @@ impl App {
             UiEvent::GroupContextMenu(i) => self.group_context_menu(i),
             UiEvent::MainMenu(x, y) => self.main_menu(x, y),
             UiEvent::Approval(id, answer) => self.approval_answered(id, answer),
+            UiEvent::PlaceApprovals => self.place_approvals(),
             UiEvent::Menu(input) => match self.menu.input(input) {
                 Outcome::Picked { id, new_tab } => self.menu_picked(id, new_tab),
                 Outcome::Closed => self.ui.set_menu_open(false),
