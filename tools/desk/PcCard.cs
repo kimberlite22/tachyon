@@ -46,15 +46,35 @@ sealed class PcCard : IDisposable
             "guide" => ("Agent wants to guide you", "Agent is guiding you"),
             _ => ("Agent requests control", "Agent is controlling this window")
         };
-        task = label;
         // Keep space for the full title and task in both states. The text
         // column must not shift between Allow and Stop.
         using var sample = new Bitmap(1, 1);
         using var g = Graphics.FromImage(sample);
         g.TextRenderingHint = TextRenderingHint.AntiAlias;
         int Lines(string text, Font face) => (int)Math.Ceiling(g.MeasureString(text, face, TextWidth - 4).Height);
+        task = Balance(g, label);
         headingHeight = Math.Max(Lines(heading, title), Lines(status, title)) + 2;
         Height = 34 + headingHeight + Lines(task, body);
+    }
+
+    // Keep a trailing word like the app name from ending up alone. Only
+    // introduce a break if both halves fit without another wrap.
+    string Balance(Graphics g, string label)
+    {
+        float WidthOf(string text) => g.MeasureString(text, body).Width;
+        const int room = TextWidth - 4;
+        if (WidthOf(label) <= room) return label;
+        int split = -1;
+        float best = float.MaxValue;
+        for (int i = 1; i < label.Length - 1; i++)
+        {
+            if (label[i] != ' ') continue;
+            float left = WidthOf(label[..i]), right = WidthOf(label[(i + 1)..]);
+            if (left > room || right > room || Math.Abs(left - right) >= best) continue;
+            best = Math.Abs(left - right);
+            split = i;
+        }
+        return split < 0 ? label : label[..split] + "\n" + label[(split + 1)..];
     }
 
     public void Dispose()
@@ -157,11 +177,11 @@ sealed class PcCard : IDisposable
     internal static void Preview(string folder)
     {
         Directory.CreateDirectory(folder);
-        foreach (var (mode, task) in new[] { ("observe", "Explain the microphone settings in Discord"),
-            ("guide", "Show me where to select a microphone in Discord"), ("steer", "Fix the microphone input in Discord") })
+        foreach (var (mode, task) in new[] { ("observe", "Check which microphone Discord uses during voice calls"),
+            ("guide", "Select a microphone in Discord"), ("steer", "Fix the microphone input in Discord") })
         {
             using var card = new PcCard(mode, task);
-            if (card.family.Name != "Tachyon Inter" || card.Deny.IntersectsWith(card.Allow) ||
+            if (card.task.Replace('\n', ' ') != task || card.family.Name != "Tachyon Inter" || card.Deny.IntersectsWith(card.Allow) ||
                 card.ButtonAt(card.Allow.Location, false) != card.Allow || card.ButtonAt(card.Stop.Location, true) != card.Stop)
                 throw new InvalidDataException("Check the Desk font and button layout.");
             using var image = new Bitmap(Width + 32, card.Height * 2 + 56);

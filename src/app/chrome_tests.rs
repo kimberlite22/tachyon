@@ -439,6 +439,11 @@ fn pc_settings_change_only_the_selected_mode() {
         }
     });
     ui.set_pc_access_available(true);
+    ui.set_settings(SettingsData {
+        mcp_host: "127.0.0.1".into(),
+        mcp_enabled: true,
+        ..Default::default()
+    });
     ui.set_settings_section(3);
     ui.set_page(Page::Settings);
     ui.show().unwrap();
