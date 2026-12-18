@@ -16,12 +16,14 @@
 //! Tachyon writes the events a plugin asked for, and its commands as they are picked, to its
 //! stdin as JSON lines. The plugin acts on the browser through the local MCP server, whose URL
 //! and the plugin's own identity it finds in its environment, so it shows as "plugin <name>"
-//! wherever agents are named. What it prints goes to `plugin.log` in its folder.
+//! wherever agents are named. What it prints goes to `plugin.log` in its folder, which moves to
+//! `plugin.old.log` at 4 MB and as the plugin starts again.
 //!
 //! With no plugin installed this costs nothing: no thread, timer, watcher or process. A running
-//! plugin has two threads that sleep until there is work: one writes to its stdin, one waits for
-//! it to exit. It ends with Tachyon, also when Tachyon crashes on Windows (a job object) and Linux
-//! (a parent-death signal); elsewhere its stdin closes and it should exit then.
+//! plugin has three threads that sleep until there is work: one writes to its stdin, one copies
+//! its output to its log, one waits for it to exit. It ends with Tachyon, also when Tachyon
+//! crashes on Windows (a job object) and Linux (a parent-death signal); elsewhere its stdin
+//! closes and it should exit then.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -36,6 +38,11 @@ use crate::shortcuts::Chord;
 
 pub const MANIFEST: &str = "plugin.toml";
 pub const LOG: &str = "plugin.log";
+/// The output before the last `MAX_LOG_BYTES`, or from the run before.
+pub const OLD_LOG: &str = "plugin.old.log";
+/// What a plugin prints is kept to this much, as `tachyon.log` is. A plugin that wants more writes
+/// a file of its own.
+const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// Which plugins are switched off, by ID, as the extensions folder keeps its own.
 const STATE: &str = ".tachyon-plugins.json";
 /// Raised when a message changes in a way an existing plugin could misread.
@@ -877,6 +884,7 @@ impl Host {
                     "running": p.running(),
                     "folder": p.folder,
                     "log": p.folder.join(LOG),
+                    "old_log": p.folder.join(OLD_LOG),
                     "error": p.error,
                     "agent_name": format!("plugin {}", p.name()),
                 });
@@ -951,6 +959,58 @@ pub fn log_tail(path: &Path) -> String {
     }
 }
 
+/// Where a plugin's output goes: `plugin.log`, which moves to `plugin.old.log` when it holds
+/// `MAX_LOG_BYTES` and as the plugin starts again, as `tachyon.log` does.
+struct Output {
+    path: PathBuf,
+    file: std::fs::File,
+    len: u64,
+}
+
+impl Output {
+    fn start(folder: &Path) -> std::io::Result<Output> {
+        let path = folder.join(LOG);
+        let _ = std::fs::rename(&path, folder.join(OLD_LOG));
+        Ok(Output {
+            file: std::fs::File::create(&path)?,
+            path,
+            len: 0,
+        })
+    }
+
+    /// Copies `from` until the plugin and everything it started have closed it.
+    fn copy(mut self, mut from: impl Read) {
+        let mut chunk = [0u8; 8 * 1024];
+        loop {
+            match from.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => self.write(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if self.len + bytes.len() as u64 > MAX_LOG_BYTES {
+            let fresh = std::fs::rename(&self.path, self.path.with_file_name(OLD_LOG))
+                .and_then(|_| std::fs::File::create(&self.path));
+            match fresh {
+                Ok(file) => self.file = file,
+                // Should the old copy be locked (open in an editor), start over rather than grow.
+                Err(_) => {
+                    let _ = self.file.set_len(0);
+                    let _ = self.file.rewind();
+                }
+            }
+            self.len = 0;
+        }
+        if self.file.write_all(bytes).is_ok() {
+            self.len += bytes.len() as u64;
+        }
+    }
+}
+
 /// A running plugin program.
 struct Process {
     input: Option<mpsc::Sender<String>>,
@@ -970,9 +1030,10 @@ impl Process {
         env: Vec<(String, String)>,
         on_exit: Box<dyn FnOnce(Exit) + Send>,
     ) -> Result<Process, String> {
-        let log = std::fs::File::create(folder.join(LOG))
-            .map_err(|e| format!("Could not write {LOG}: {e}"))?;
-        let errors = log.try_clone().map_err(|e| e.to_string())?;
+        let log = Output::start(folder).map_err(|e| format!("Could not write {LOG}: {e}"))?;
+        let (output, printed) =
+            std::io::pipe().map_err(|e| format!("Could not read its output: {e}"))?;
+        let errors = printed.try_clone().map_err(|e| e.to_string())?;
         // A program named by a path runs from the plugin's folder; a bare name from PATH.
         let program = Path::new(&run[0]);
         let program = if program.components().count() > 1 || folder.join(program).is_file() {
@@ -986,7 +1047,7 @@ impl Process {
             .current_dir(folder)
             .envs(env)
             .stdin(std::process::Stdio::piped())
-            .stdout(log)
+            .stdout(printed)
             .stderr(errors);
         #[cfg(windows)]
         {
@@ -1012,6 +1073,8 @@ impl Process {
             std::io::ErrorKind::NotFound => format!("{} was not found", run[0]),
             _ => format!("{}: {e}", run[0]),
         })?;
+        // Its copies of the output pipe close here, so the output ends when the plugin's do.
+        drop(command);
         #[cfg(windows)]
         let job = match Job::hold(&child) {
             Ok(job) => job,
@@ -1039,8 +1102,17 @@ impl Process {
             #[cfg(unix)]
             done,
         };
-        // Small stacks: one only copies lines, the other only waits. If either cannot start,
-        // dropping `process` ends the plugin.
+        // Small stacks: two only copy, the third only waits. If one cannot start, dropping
+        // `process` ends the plugin.
+        let (copied, written) = mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("plugin output".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                log.copy(output);
+                drop(copied);
+            })
+            .map_err(|e| format!("Could not read its output: {e}"))?;
         std::thread::Builder::new()
             .name("plugin input".into())
             .stack_size(64 * 1024)
@@ -1064,6 +1136,9 @@ impl Process {
                 let status = child.wait();
                 #[cfg(unix)]
                 ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Its last lines reach plugin.log before the exit is reported with them. A
+                // program it started may hold the output open, so this waits only briefly.
+                let _ = written.recv_timeout(std::time::Duration::from_millis(500));
                 on_exit(Exit::of(status));
             })
             .map_err(|e| format!("Could not watch the plugin: {e}"))?;

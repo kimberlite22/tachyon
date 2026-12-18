@@ -319,6 +319,35 @@ fn the_host_lists_folders_keeps_switches_and_reports_bad_ones() {
     crate::shortcuts::set_plugin_keys(Vec::new());
 }
 
+#[test]
+fn a_full_plugin_log_moves_aside_as_does_the_last_run() {
+    let dir = Scratch::new();
+    let folder = dir.path();
+    std::fs::write(folder.join(LOG), "last run").unwrap();
+    let mut log = Output::start(folder).unwrap();
+    let read = |name| std::fs::read_to_string(folder.join(name)).unwrap();
+    assert_eq!(read(OLD_LOG), "last run");
+    assert_eq!(read(LOG), "");
+
+    let line = format!("{}\n", "x".repeat(1023));
+    for _ in 0..MAX_LOG_BYTES / 1024 {
+        log.write(line.as_bytes());
+    }
+    assert_eq!(
+        std::fs::metadata(folder.join(LOG)).unwrap().len(),
+        MAX_LOG_BYTES
+    );
+    log.write(b"next\n");
+    assert_eq!(read(LOG), "next\n");
+    assert_eq!(
+        std::fs::metadata(folder.join(OLD_LOG)).unwrap().len(),
+        MAX_LOG_BYTES
+    );
+    // It copies a stream until the stream ends.
+    log.copy(&b"and the rest\n"[..]);
+    assert_eq!(read(LOG), "next\nand the rest\n");
+}
+
 /// Waits for `plugin.log` of `folder` to hold `text`.
 fn wait_for_log(folder: &Path, text: &str) -> String {
     let until = Instant::now() + Duration::from_secs(20);
