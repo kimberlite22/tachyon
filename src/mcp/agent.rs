@@ -362,6 +362,7 @@ pub(crate) fn call_as(
         deadline: Instant::now() + Duration::from_secs(90),
     };
     match name {
+        "guardrails" => return super::guardrails::call(&job.who, args).map(result),
         "clear_site_block" => {
             let reason = string(args, "reason")?.trim();
             if reason.is_empty() {
@@ -1095,8 +1096,10 @@ impl Job<'_> {
             "dialog" => self.cdp("Page.handleJavaScriptDialog",json!({"accept":args["accept"],"promptText":args["text"].as_str().unwrap_or_default()})),
             "devtools" => {
                 let method = string(args, "method")?;
-                if method.starts_with("Target.") || method.starts_with("Browser.") {
-                    return Err("Use a DevTools method scoped to this tab".into());
+                if (method.starts_with("Target.") || method.starts_with("Browser."))
+                    && !super::guardrails::is_off(&self.who.session, super::guardrails::DEVTOOLS_SCOPE)
+                {
+                    return Err("Target.* and Browser.* reach other tabs and the whole browser, so the devtools_scope guardrail refuses them. Use a method scoped to this tab, or switch devtools_scope off with the guardrails tool.".into());
                 }
                 self.cdp(method, args.get("params").cloned().unwrap_or(json!({})))
             }

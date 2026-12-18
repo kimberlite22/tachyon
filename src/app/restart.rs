@@ -325,6 +325,8 @@ impl App {
         }
         // What Tim sees under the toolbar, so agents never act on something he was told.
         status["notices"] = self.notices.status();
+        // Guardrails any agent switched off, with its reason, until Tachyon restarts.
+        status["guardrails_off"] = crate::mcp::guardrails::status();
         if request_restart {
             let prompt = Offer {
                 downloaded: &downloaded,

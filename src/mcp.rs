@@ -14,6 +14,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 pub(crate) mod agent;
+pub(crate) mod guardrails;
 pub(crate) mod pacing;
 pub(crate) mod restored;
 mod session;
