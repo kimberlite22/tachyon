@@ -2652,12 +2652,14 @@ def check_page_captures(root):
             assert [r["i"] for r in other["loaded"]] == [0, 1, 2], other
             assert [(r["i"], r["reason"]) for r in other["missing"]] == [
                 (3, "no source"), (4, "no source"), (5, "failed"), (6, "no image")], other
-            assert other["started_lazy"] == 3 and "untouched tabs" in other["not_scrolled"], other
+            assert other["started_lazy"] == 3 and other["scroll_status"] == "disabled", other
+            assert "scroll=false" in other["not_scrolled"] and "interrupted_by" not in other, other
             assert js(shorts, "scrollY") == 120
             own = json.loads(ok("images", tab=shorts, selector=".card", timeout=20000)[1]["text"])
             assert [r["i"] for r in own["loaded"]] == [0, 1, 2, 3, 4], own
             assert [(r["i"], r["reason"]) for r in own["missing"]] == [(5, "failed"), (6, "no image")], own
-            assert own["scrolled_and_restored"] and js(shorts, "scrollY") == 120, own
+            assert own["scrolled_and_restored"] and own["scroll_status"] == "restored", own
+            assert js(shorts, "scrollY") == 120, own
             print("Image pass loaded lazy and loader-driven thumbnails, reported missing ones and restored the view",
                   flush=True)
 
