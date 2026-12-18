@@ -483,11 +483,15 @@ class Progress(io.RawIOBase):
         return len(data)
 
 
+def cef_folder(cache, version):
+    """Where CEF's PDBs for libcef `version` ("158.0.7.0") live."""
+    return cache / "cef" / ".".join(version.split(".")[:3])
+
+
 def cef_symbols(cache, version):
-    """The folder holding CEF's PDBs for libcef `version` ("158.0.7.0"), fetched once."""
-    key = ".".join(version.split(".")[:3])
-    root = cache / "cef"
-    dest = root / key
+    """The folder holding CEF's PDBs for libcef `version`, fetched once."""
+    dest = cef_folder(cache, version)
+    root, key = dest.parent, dest.name
     if (dest / "complete").is_file():
         return dest
     with http(CEF_INDEX) as r:
@@ -634,6 +638,10 @@ def main(argv=None):
     )
     print(f"Tachyon {version or 'unknown version'} ({release.tag if release else 'no release'}, {status})")
 
+    libcef = dump.module("libcef.dll")
+    # Already fetched, CEF's symbols cost nothing and name the bootstrap's frames too.
+    if libcef and (cef_folder(cache, libcef.version) / "complete").is_file():
+        symbols.append(str(cef_folder(cache, libcef.version)))
     store = cache / "symbols"
     server = f"srv*{store}*{MS_SYMBOLS}"
     windows = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
@@ -642,7 +650,7 @@ def main(argv=None):
     text = run_cdb(cdb, dump_path, *paths(), args.threads)
     cef = stack_modules(text) & {m.split(".")[0] for m in CEF_MODULES}
     if cef and not args.no_cef:
-        libcef = dump.module("libcef.dll")
+        before = paths()
         for module in (dump.module(n) for n in CEF_MODULES):
             if not module or module.name.split(".")[0] not in cef:
                 continue
@@ -650,9 +658,10 @@ def main(argv=None):
                 images.append(str(installed))
             elif release:
                 images.append(str(release.image(module).parent))
-        if libcef:
+        if libcef and str(cef_folder(cache, libcef.version)) not in symbols:
             symbols.append(str(cef_symbols(cache, libcef.version)))
-        text = run_cdb(cdb, dump_path, *paths(), args.threads)
+        if paths() != before:
+            text = run_cdb(cdb, dump_path, *paths(), args.threads)
     print()
     print(text if args.full_names else "\n".join(map(shorten, text.splitlines())))
 
