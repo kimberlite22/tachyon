@@ -36,11 +36,10 @@ sealed class PcGrant(string mode, string label)
 {
     internal string Mode => mode;
     internal string Label => label;
-    internal const int Minutes = 5;
-    long deadline;
+    int approved;
     string? ended;
     internal string? Ended => Volatile.Read(ref ended);
-    internal bool Active => Ended == null && Environment.TickCount64 < Interlocked.Read(ref deadline);
+    internal bool Active => Volatile.Read(ref approved) != 0 && Ended == null;
 
     internal static PcGrant Request(string mode, string label)
     {
@@ -55,23 +54,32 @@ sealed class PcGrant(string mode, string label)
     internal void Allow(bool noticeVisible)
     {
         if (!noticeVisible) throw new InvalidOperationException("The PC notification must be visible.");
-        if (Interlocked.CompareExchange(ref deadline, Environment.TickCount64 + Minutes * 60000L, 0) != 0 || !Active)
-            throw new InvalidOperationException("Request expired.");
+        if (Interlocked.CompareExchange(ref approved, 1, 0) != 0 || !Active)
+            throw new InvalidOperationException(Ended ?? "This request was already approved.");
     }
 
     internal void End(string reason) => Interlocked.CompareExchange(ref ended, reason, null);
 
+    bool Allows(string tool) => tool switch
+    {
+        "snapshot" or "capture" => true,
+        "highlight" => mode is "guide" or "steer",
+        "click" or "scroll" or "type" or "press" => mode == "steer",
+        _ => false
+    };
+
+    internal JsonArray WindowTools()
+    {
+        var tools = new JsonArray();
+        if (Active)
+            foreach (var tool in Pc.Tools.Keys.Where(Allows)) tools.Add("pc_" + tool);
+        return tools;
+    }
+
     internal void Check(string tool)
     {
         if (!Active) throw new InvalidOperationException(Ended ?? "No active PC permission. Stop.");
-        bool allowed = tool switch
-        {
-            "snapshot" or "capture" => true,
-            "highlight" => mode is "guide" or "steer",
-            "click" or "scroll" or "type" or "press" => mode == "steer",
-            _ => false
-        };
-        if (!allowed) throw new InvalidOperationException("This task does not allow that action.");
+        if (!Allows(tool)) throw new InvalidOperationException($"The approved {mode} mode does not allow pc_{tool}. Check pc_status for available tools.");
     }
 }
 
@@ -79,20 +87,18 @@ sealed class Pc : IDisposable
 {
     internal static readonly Dictionary<string, (string help, string fields)> Tools = new()
     {
-        ["request"] = ("Request access to the user's PC only when explicitly asked. Have them bring the target window forward. Name the action and app (max 72 characters). " +
-            "Observe reads the window, guide also points, steer also clicks and types. " +
-            "Unless allowed in Settings > Agents, the user has 45 seconds to approve. Never approve it yourself or retry a refusal. " +
-            "Keep Stop visible. Verify the window before acting. Stop on focus change, takeover or expiry after five minutes. " +
-            "Call pc_release when done.", "mode label after?"),
-        ["status"] = ("Check this connection's permission without reading the PC.", ""),
-        ["snapshot"] = ("Read up to 240 accessible controls in the approved window. Use the view for one action.", ""),
-        ["capture"] = ("Capture the approved window as a PNG, including overlaps. Avoid sensitive data. Use this view once, with coordinates relative to the image.", ""),
-        ["highlight"] = ("Point out an element from the snapshot or outline x,y,width,height in window pixels for 8 seconds without clicking. Guide or steer only.", "view element? x? y? width? height?"),
-        ["click"] = ("Steer only. Click the center of an element or x,y in window pixels. Button defaults to left. Check the next view to verify.", "view element? x? y? button? after?"),
-        ["scroll"] = ("Steer only. Scroll at an element or x,y in window pixels. Delta is signed wheel notches, positive up.", "view element? x? y? delta after?"),
-        ["type"] = ("Steer only. Type up to 256 plain characters into the focused control. Never enter secrets.", "view text after?"),
-        ["press"] = ("Steer only. Send an app key or chord like Tab, Enter or Ctrl+F. Never approve prompts or enter secrets.", "view key after?"),
-        ["release"] = ("Immediately end this task and remove its indicator. Always call when finished.", "")
+        ["request"] = ("Request access to the user's foreground window only when explicitly asked. Describe the task in up to 72 characters. " +
+            "The user has 45 seconds to approve unless automatic permission is enabled. Never approve it yourself. " +
+            "Access ends on loss of focus, takeover or release. Call pc_release when finished.", "mode label after?"),
+        ["status"] = ("Check the access mode, available tools and why access ended. Does not read the screen.", ""),
+        ["snapshot"] = ("Inspect up to 240 accessibility elements in the approved window. Return IDs, labels up to 240 characters, positions and states.", ""),
+        ["capture"] = ("Capture the approved window as a PNG, including any overlaps. Coordinates are relative to the image. Maximum 16 million pixels.", ""),
+        ["highlight"] = ("Highlight a control by ID or outline a rectangle for 8 seconds without clicking.", "view element? x? y? width? height?"),
+        ["click"] = ("Click a control by ID or at window coordinates. Use the left button by default, or choose right or middle.", "view element? x? y? button? after?"),
+        ["scroll"] = ("Scroll at a control or window coordinates by 1 to 20 wheel steps. Positive values scroll up, negative values scroll down.", "view element? x? y? delta after?"),
+        ["type"] = ("Type up to 256 plain characters into the focused control.", "view text after?"),
+        ["press"] = ("Press a key with optional Ctrl and Shift modifiers.", "view key after?"),
+        ["release"] = ("End PC access immediately and dismiss the control indicator.", "")
     };
 
     PcPanel? panel;
@@ -134,26 +140,24 @@ sealed class Pc : IDisposable
         if (!Tools.ContainsKey(tool)) throw new ArgumentException("Unknown PC tool.");
         var after = ReadAfter(tool, args);
         JsonObject Observe(string name) => Call(name, new JsonObject());
-        if (panel != null && !panel.Grant.Active)
-        {
-            reason = panel.Grant.Ended ?? "Permission expired.";
-            Dispose();
-        }
+        if (panel != null && !panel.Grant.Active) Dispose();
         if (tool == "release")
         {
             Dispose();
             return new JsonObject { ["released"] = true };
         }
         if (tool == "status") return new JsonObject { ["active"] = panel != null, ["mode"] = panel?.Grant.Mode,
-            ["reason"] = reason };
+            ["windowTools"] = panel?.Grant.WindowTools() ?? new JsonArray(), ["reason"] = reason };
         if (tool == "request")
         {
             if (panel != null) throw new InvalidOperationException("Finish the current task first.");
             var grant = PcGrant.Request(Read("mode"), Read("label"));
             reason = null;
             PcWindow.Prepare();
-            panel = PcPanel.Ask(grant);
-            return WithView(new JsonObject { ["approved"] = true, ["mode"] = grant.Mode, ["minutes"] = PcGrant.Minutes }, after, Observe);
+            try { panel = PcPanel.Ask(grant); }
+            catch { reason = grant.Ended; throw; }
+            return WithView(new JsonObject { ["approved"] = true, ["mode"] = grant.Mode,
+                ["windowTools"] = grant.WindowTools() }, after, Observe);
         }
 
         var ui = panel ?? throw new InvalidOperationException(reason ?? "No PC permission. Stop.");
@@ -164,7 +168,7 @@ sealed class Pc : IDisposable
         {
             ui.Grant.Check(tool);
             try { window.Check(); ui.CheckNotice(); }
-            catch { Dispose(); throw; }
+            catch (Exception e) { ui.Grant.End(e.Message); Dispose(); throw; }
         }
         Check();
         var view = ui.TakeView();
@@ -243,7 +247,9 @@ sealed class Pc : IDisposable
 
     public void Dispose()
     {
-        panel?.Stop();
+        if (panel == null) return;
+        panel.Stop();
+        reason = panel.Grant.Ended;
         panel = null;
     }
 }
