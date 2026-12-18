@@ -367,9 +367,21 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
             assert search["title"] == "Regional search fixture", search
             assert request("a", "scroll", tab=search["tab"])["status"] == "scroll_refused"
             assert request("b", "open", url="http://www.google.zz/search")["status"] == "paced"
+            # An agent can switch a guardrail off for its own session; it is logged and listed.
+            reason = "Smoke test of the guardrail switch"
+            listed = request("a", "guardrails", off=["sensitive_scroll"], reason=reason)
+            assert any(g["id"] == "sensitive_scroll" and g["off"] for g in listed["guardrails"]), listed
+            scrolled = request("a", "scroll", tab=search["tab"], y=200)
+            assert scrolled.get("status") != "scroll_refused", scrolled
+            switched = request("b", "browser_status")["guardrails_off"]
+            assert any(o["guardrail"] == "sensitive_scroll" and o["reason"] == reason for o in switched), switched
+            wait_for("guardrail switch logged", lambda: f"switched the sensitive_scroll guardrail off: {reason}"
+                     in log.read_text(encoding="utf-8", errors="replace"), 5)
+            request("a", "guardrails", on=["sensitive_scroll"])
+            assert request("a", "scroll", tab=search["tab"])["status"] == "scroll_refused"
             trace = log.read_text(encoding="utf-8", errors="replace")
             assert "private-token" not in trace and "private-fragment" not in trace
-            print("Agent pacing, redirects, 403 scope, timeout exclusion, Canvas and tab takeover, regional search and redaction passed", flush=True)
+            print("Agent pacing, redirects, 403 scope, timeout exclusion, Canvas and tab takeover, regional search, guardrail switch and redaction passed", flush=True)
         finally:
             dismiss_popup.set()
             personal_response.set()

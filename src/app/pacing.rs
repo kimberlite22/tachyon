@@ -2,6 +2,7 @@
 //! Neither waits or re-enters App. Only HTTP request threads may wait.
 use super::*;
 use mcp::agent::Op;
+use mcp::guardrails::{self, CHALLENGE_PAGES, SENSITIVE_SCROLL, SITE_SPACING};
 use mcp::Call;
 use serde_json::{json, Value};
 use std::rc::Weak;
@@ -136,7 +137,17 @@ struct Site {
 }
 
 pub(super) fn prevent_scroll(t: &Tab) -> bool {
-    t.agent_page() && Site::parse(&t.url).is_some_and(|s| s.sensitive)
+    t.agent_page()
+        && Site::parse(&t.url).is_some_and(|s| s.sensitive)
+        && !owner_switched_off(t, SENSITIVE_SCROLL)
+}
+
+/// Whether the agent that owns this tab switched the guardrail off for its session.
+fn owner_switched_off(t: &Tab, id: &str) -> bool {
+    t.work
+        .owner
+        .as_ref()
+        .is_some_and(|o| guardrails::is_off(&o.session, id))
 }
 
 impl Site {
@@ -558,7 +569,11 @@ impl App {
             let _ = answer.send(Err(error));
             return;
         }
-        match self.agent_request(operation) {
+        let session = owner.map(|who| who.session.clone()).or(match &*operation {
+            Call::Agent(cmd) => Some(cmd.who.session.clone()),
+            _ => None,
+        });
+        match self.agent_request(operation, session.as_deref()) {
             Decision::Allow => self.run_mcp_call(call, answer),
             Decision::Wait(wait) => {
                 let _ = answer.sender.send(Reply::Wait(Box::new(call), wait));
@@ -593,7 +608,7 @@ impl App {
         }
     }
 
-    fn agent_request(&mut self, call: &mut Call) -> Decision {
+    fn agent_request(&mut self, call: &mut Call, session: Option<&str>) -> Decision {
         enum Request {
             Read,
             Load(String),
@@ -605,13 +620,15 @@ impl App {
             Resume,
         }
         let now = Instant::now();
+        let off = |id| session.is_some_and(|s| guardrails::is_off(s, id));
+        let spacing = !off(SITE_SPACING);
         let expand = |input: &str| {
             url_input::to_url_with_bangs(input, &self.cfg.search_url, &self.cfg.bangs)
         };
         let open = |sites: &mut Sites, url: &str| match expand(url).as_deref().and_then(Site::parse)
         {
-            Some(site) => sites.admit(site, Some(self.next_id), (&self.cfg).into(), now),
-            None => Decision::Allow,
+            Some(site) if spacing => sites.admit(site, Some(self.next_id), (&self.cfg).into(), now),
+            _ => Decision::Allow,
         };
         let generation = match &*call {
             Call::Agent(cmd) => cmd.generation,
@@ -659,6 +676,9 @@ impl App {
                             {
                                 if *reason == "http_403" {
                                     return Decision::Stop(site.forbidden(t.id));
+                                }
+                                if off(CHALLENGE_PAGES) {
+                                    return Decision::Allow;
                                 }
                                 if self.cfg.agent_cooldown_secs == 0 {
                                     return Decision::Stop(site.challenged(t.id, reason));
@@ -751,13 +771,16 @@ impl App {
             status["tab"] = json!(t.id);
             return Decision::Stop(status);
         }
-        if matches!(request, Request::Scroll) && site.sensitive {
+        if matches!(request, Request::Scroll) && site.sensitive && !off(SENSITIVE_SCROLL) {
             return Decision::Stop(json!({"status":"scroll_refused","host":site.host,
-                "message":"Automated scrolling is disabled on this site."}));
+                "message":"Automated scrolling is refused on this site by the sensitive_scroll guardrail. Switch it off with the guardrails tool if you need to scroll."}));
         }
         if matches!(request, Request::Check | Request::Scroll)
             || (matches!(request, Request::Resume) && !restore)
         {
+            return Decision::Allow;
+        }
+        if !spacing {
             return Decision::Allow;
         }
         // Explicit child navigations spend the destination interval but have
@@ -774,7 +797,7 @@ impl App {
     }
 
     pub(super) fn popup_allowed(&mut self, opener: usize, url: &str) -> bool {
-        if !self.tabs[opener].agent_page() {
+        if !self.tabs[opener].agent_page() || owner_switched_off(&self.tabs[opener], SITE_SPACING) {
             return true;
         }
         let Some(site) = Site::parse(url) else {
@@ -841,6 +864,9 @@ impl App {
         let Some(reason) = reason.filter(|_| started.elapsed() < MAX_LOAD) else {
             return;
         };
+        if reason != "http_403" && owner_switched_off(tab, CHALLENGE_PAGES) {
+            return;
+        }
         let mut sites = self.sites.borrow_mut();
         let Some(final_site) = Site::parse(&tab.url).filter(|site| sites.owns(site, &flight))
         else {
