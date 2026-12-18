@@ -75,8 +75,7 @@ external services, and local models. Manually drawn graphics in code are fine : 
   failed attempts, retries and workarounds), `-Impact` (who was affected, cost and risks),
   `-Evidence` (paths, checks, links and any gaps), `-Result` (what worked and what remains uncertain)
   and `-SuggestedFix` (specific change and how to verify it).
-- For a turn with no friction or follow-up, use `-Smooth` and describe what helped. Disclose any
-  failure to record feedback.
+- For a smooth turn, one sentence is enough. Disclose any failure to record feedback.
 - Feel free to record an entry the moment you notice something, mid-turn. If you see it
   differently later, add another entry instead of changing the first: both views are useful.
 
