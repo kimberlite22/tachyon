@@ -131,8 +131,8 @@ impl Default for Config {
 
 impl Config {
     /// Loads the config, writing a default one when the file is missing.
-    /// A broken file falls back to defaults but is left untouched so the user can fix it.
-    /// The messages say what was wrong and which values Tachyon could not use as written.
+    /// A broken or unreadable file falls back to defaults but is left untouched so the user can
+    /// fix it. The messages say what was wrong and which values Tachyon could not use as written.
     pub fn load(path: &Path) -> (Self, Vec<String>) {
         match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<Config>(&text) {
@@ -145,11 +145,22 @@ impl Config {
                     vec![format!("config.toml parse error, using defaults: {e}")],
                 ),
             },
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let cfg = Config::default();
-                let _ = cfg.save(path);
-                (cfg, Vec::new())
+                let problems = match cfg.save(path) {
+                    Ok(()) => Vec::new(),
+                    Err(e) => vec![format!(
+                        "Could not create config.toml, so changed settings may not be kept: {e}"
+                    )],
+                };
+                (cfg, problems)
             }
+            Err(e) => (
+                Config::default(),
+                vec![format!(
+                    "config.toml could not be read, using defaults: {e}"
+                )],
+            ),
         }
     }
 
@@ -275,6 +286,25 @@ fn at_least<T: PartialOrd + Copy + std::fmt::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_config_is_never_replaced_by_defaults() {
+        let dir = crate::import::test_dir("config-unreadable");
+        let path = dir.join("config.toml");
+        // Not UTF-8, so it cannot be read as text.
+        std::fs::write(&path, b"max_live_tabs = 3\n\xff\xfe").unwrap();
+        let (cfg, problems) = Config::load(&path);
+        assert_eq!(cfg, Config::default());
+        assert!(problems[0].starts_with("config.toml could not be read"));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"max_live_tabs = 3\n\xff\xfe"
+        );
+
+        let missing = dir.join("new.toml");
+        assert_eq!(Config::load(&missing).1, Vec::<String>::new());
+        assert!(missing.is_file(), "a missing config is created");
+    }
 
     #[test]
     fn browser_args_include_low_cpu_and_stripped_flags() {

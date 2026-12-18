@@ -818,6 +818,138 @@ fn notices_stack_each_with_its_own_buttons() {
     draw(&window, 1.5, size).save(dump.as_deref(), "notices-150");
 }
 
+/// Pixels in Theme.warn's amber, the color of a crashed tab's mark, in `rows` of a shot.
+fn amber(shot: &Shot, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> usize {
+    rows.flat_map(|y| cols.clone().map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            // Amber, even where antialiasing mixes it with the dark strip.
+            let p = shot.at(x, y);
+            let (r, g, b) = (i32::from(p.r), i32::from(p.g), i32::from(p.b));
+            r > 110 && g > 70 && g < r && g > b + 20 && b < r / 2
+        })
+        .count()
+}
+
+#[test]
+fn problems_show_as_notices_and_a_crashed_tab_is_marked() {
+    use super::problems::{self, crash_text, unreadable_notice};
+    use crate::storage::Unreadable;
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let tab = |title: &str, r, g, b| TabData {
+        title: title.into(),
+        page: Page::Web,
+        favicon: site_icon(r, g, b),
+        ..Default::default()
+    };
+    let crashed = TabData {
+        discarded: true,
+        crashed: true,
+        ..tab("Lo-fi radio - YouTube", 255, 0, 51)
+    };
+    let tabs = Rc::new(VecModel::from(vec![
+        tab("GitHub", 66, 133, 244),
+        crashed.clone(),
+        tab("Tachyon", 120, 120, 120),
+    ]));
+    ui.set_tabs(ModelRc::from(tabs.clone()));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_reduced_motion(true);
+    ui.show().unwrap();
+    let size = (1100., 560.);
+    // The strip is the top of the window; the crashed tab is the second.
+    let strip = |shot: &Shot| amber(shot, 0..40, 0..700);
+    let marked = draw(&window, 1., size);
+    tabs.set_row_data(
+        1,
+        TabData {
+            crashed: false,
+            ..crashed.clone()
+        },
+    );
+    let plain = draw(&window, 1., size);
+    assert!(
+        strip(&marked) > 20,
+        "the crashed tab shows the warning mark"
+    );
+    assert_eq!(strip(&plain), 0, "no mark once it loads again");
+    tabs.set_row_data(1, crashed);
+
+    let folder = PathBuf::from(r"C:\Users\Me\AppData\Local\Tachyon");
+    let broken = |what, name: &str| Unreadable {
+        what,
+        path: folder.join(name),
+        error: "EOF while parsing a list at line 812 column 0".into(),
+        moved: Ok(folder.join(format!("{name}.broken"))),
+    };
+    let (unreadable, _) = unreadable_notice(&[
+        broken("bookmarks", "bookmarks.json"),
+        broken("history", "history.json"),
+    ]);
+    let notice = |id, text: &str, details| NoticeData {
+        id,
+        text: text.into(),
+        details,
+        ..Default::default()
+    };
+    ui.set_notices(ModelRc::new(VecModel::from(vec![
+        notice(1, &unreadable, true),
+        notice(
+            2,
+            "Tachyon could not save your bookmarks and settings. It tries again with the next \
+             change.",
+            true,
+        ),
+        notice(3, problems::NO_MCP_SERVER, true),
+        notice(4, problems::NO_EXTENSIONS, true),
+        notice(5, &crash_text(Some("youtube.com"), true), false),
+    ])));
+    let shot = draw(&window, 1., size);
+    shot.save(dump.as_deref(), "problems-notices");
+    // Five rows stack under the toolbar; the page starts below them.
+    let covered = (0..560)
+        .filter(|&y| shot.at(1090, y) != marked.at(1090, y))
+        .count();
+    assert!(covered > 5 * 40, "five notices take {covered} px");
+    draw(&window, 1.5, size).save(dump.as_deref(), "problems-notices-150");
+    draw(&window, 1., (720., 640.)).save(dump.as_deref(), "problems-notices-narrow");
+}
+
+#[test]
+fn settings_say_when_the_mcp_port_was_busy() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Settings".into(),
+        url: "tachyon://settings".into(),
+        page: Page::Settings,
+        ..Default::default()
+    }])));
+    ui.set_settings(SettingsData {
+        mcp_host: "127.0.0.1".into(),
+        mcp_enabled: true,
+        mcp_port: 9340,
+        ..Default::default()
+    });
+    ui.set_mcp_url("http://127.0.0.1:51234/mcp/0123456789abcdef".into());
+    ui.set_settings_section(3);
+    ui.set_page(Page::Settings);
+    ui.show().unwrap();
+    let size = (1024., 820.);
+    let plain = draw(&window, 1., size);
+    ui.set_mcp_port_note("Port 9340 was in use, so Tachyon uses 51234 until it restarts".into());
+    let shot = draw(&window, 1., size);
+    shot.save(dump.as_deref(), "settings-mcp-port-busy");
+    let note = amber(&shot, 0..820, 0..1024);
+    assert!(
+        note > amber(&plain, 0..820, 0..1024) + 50,
+        "the note is drawn in the warning color"
+    );
+}
+
 #[test]
 fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
     let (screen, dump) = setup();
@@ -1773,11 +1905,11 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
     let paths = Paths {
         root: dir.path().into(),
     };
-    let mut saved = Bookmarks::load(&paths.bookmarks());
+    let mut saved = Bookmarks::load(&paths.bookmarks(), &mut Vec::new());
     saved.add("https://a.test/", "Nested", "Folder/Sub");
     saved.add("https://b.test/", "Bar", "");
     saved.add("https://c.test/", "Other", OTHER_FOLDER);
-    saved.save_if_dirty();
+    saved.save_if_dirty().unwrap();
     let mut app = App::new(
         AppWindow::new().unwrap(),
         paths,
@@ -2241,8 +2373,8 @@ fn address_completes_only_the_selected_suffix() {
         ..Default::default()
     }])));
     ui.set_page(Page::NewTab);
-    let bookmarks = Bookmarks::load(Path::new(""));
-    let mut history = History::load(Path::new(""));
+    let bookmarks = Bookmarks::load(Path::new(""), &mut Vec::new());
+    let mut history = History::load(Path::new(""), &mut Vec::new());
     history.record("https://x.com/home", "Home / X", 1);
     history.record("https://www.whatsapp.com/", "WhatsApp", 2);
     let edits = Rc::new(RefCell::new(Vec::new()));

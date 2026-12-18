@@ -11,6 +11,28 @@ pub(super) enum Topic {
     Config,
     /// The Chromium engine did not start.
     Engine,
+    /// A bookmarks, history, session or zoom file could not be read and was set aside.
+    Unreadable,
+    /// Bookmarks, history, open tabs, zoom levels or settings could not be saved.
+    Unsaved,
+    /// Agents cannot connect to Tachyon or find it.
+    Agents,
+    /// Extensions did not load.
+    Extensions,
+    /// theme.toml could not be used.
+    Theme,
+    /// Queued passwords did not import.
+    Passwords,
+    /// Registering Tachyon as the default browser failed.
+    DefaultBrowser,
+    /// An agent's request could not be shown to Tim.
+    Approval,
+    /// DevTools could not dock into the window.
+    DevTools,
+    /// A Desk may still hold input after Tim left it.
+    Desk,
+    /// A page stopped working and was reloaded.
+    PageCrash,
     /// A Roblox account action.
     Roblox,
     /// A downloaded update waits for a restart.
@@ -35,6 +57,17 @@ impl Topic {
         match self {
             Topic::Config => "config",
             Topic::Engine => "engine",
+            Topic::Unreadable => "unreadable",
+            Topic::Unsaved => "unsaved",
+            Topic::Agents => "agents",
+            Topic::Extensions => "extensions",
+            Topic::Theme => "theme",
+            Topic::Passwords => "passwords",
+            Topic::DefaultBrowser => "default_browser",
+            Topic::Approval => "approval",
+            Topic::DevTools => "devtools",
+            Topic::Desk => "desk",
+            Topic::PageCrash => "page_crash",
             Topic::Roblox => "roblox",
             Topic::Update => "update",
             Topic::UpdateFailed => "update_failed",
@@ -75,6 +108,29 @@ impl Notices {
             None => self.list.push(notice),
         }
         self.last_id
+    }
+
+    /// Adds `text` to the notice about `topic` when one is up, since that one still holds;
+    /// otherwise shows it like `show`.
+    pub fn add(&mut self, topic: Topic, text: String, details: Option<String>) -> i32 {
+        let Some(old) = self.list.iter_mut().find(|n| n.topic == topic) else {
+            return self.show(topic, text, details);
+        };
+        if !old.text.contains(&text) {
+            old.text = format!("{} {text}", old.text);
+        }
+        old.details = match (old.details.take(), details) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (a, b) => a.or(b),
+        };
+        old.id
+    }
+
+    /// Takes the notice about `topic` down, when it no longer holds.
+    pub fn close_topic(&mut self, topic: Topic) -> bool {
+        let before = self.list.len();
+        self.list.retain(|n| n.topic != topic);
+        self.list.len() != before
     }
 
     /// Takes the notice with `id` down, and hands it back.
@@ -147,5 +203,25 @@ mod tests {
                 {"topic": "roblox", "text": "Could not open Roblox profile."}
             ])
         );
+    }
+
+    #[test]
+    fn a_problem_that_still_holds_adds_to_its_notice() {
+        let mut notices = Notices::default();
+        let first = notices.show(Topic::Agents, "A.".into(), Some("a".into()));
+        assert_eq!(
+            notices.add(Topic::Agents, "B.".into(), Some("b".into())),
+            first
+        );
+        assert_eq!(notices.add(Topic::Agents, "B.".into(), None), first);
+        let n = notices.get(first).unwrap();
+        assert_eq!(
+            (n.text.as_str(), n.details.as_deref()),
+            ("A. B.", Some("a\nb"))
+        );
+        notices.add(Topic::Theme, "C.".into(), None);
+        assert!(notices.close_topic(Topic::Agents));
+        assert!(!notices.close_topic(Topic::Agents));
+        assert_eq!(notices.iter().count(), 1);
     }
 }

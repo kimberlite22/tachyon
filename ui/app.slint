@@ -66,6 +66,8 @@ export struct TabData {
     // Playing sound (also while muted), and muted by the user.
     audible: bool,
     muted: bool,
+    // Its page stopped working while the tab was in the background; it reloads when opened.
+    crashed: bool,
     // What the tab shows: a web page, the new tab page, or one of the internal pages.
     page: Page,
 }
@@ -781,6 +783,24 @@ component TabItem inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     height: 16px;
                     background: root.fill.with-alpha(0.55);
+                }
+                // A page that stopped working in the background shows a warning in its icon's
+                // place until it loads again.
+                if root.tab.crashed && !root.tab.loading: Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 16px;
+                    background: root.fill;
+                    Path {
+                        width: 16px;
+                        height: 16px;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: Icons.warning;
+                        stroke: Theme.warn;
+                        stroke-width: 1.7px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                    }
                 }
             }
 
@@ -2178,6 +2198,8 @@ export component AppWindow inherits Window {
     in property <bool> default-browser;
     // Empty unless the MCP endpoint is running.
     in property <string> mcp-url;
+    // Why the MCP endpoint is not on the port Settings names; empty when it is.
+    in property <string> mcp-port-note;
     in property <string> window-title: "Tachyon";
     in-out property <[ImportProfileData]> import-profiles;
     // Index of the bookmark being edited on the bookmarks page, or -1.
@@ -4614,6 +4636,8 @@ export component AppWindow inherits Window {
 
                                             SettingRow {
                                                 label: "MCP port";
+                                                warning: true;
+                                                status: root.mcp-port-note;
                                                 Stepper {
                                                     enabled: settings-page.draft.mcp-enabled;
                                                     minimum: 0;

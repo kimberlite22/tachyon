@@ -5,6 +5,7 @@ use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_secs() -> u64 {
@@ -14,16 +15,81 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// A data file that is there but could not be read. Tachyon starts without what it held and
+/// never writes over it: it is renamed to `<name>.broken`, or left alone when that fails.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unreadable {
+    /// What the file holds, in Tim's words ("bookmarks").
+    pub what: &'static str,
+    pub path: PathBuf,
+    pub error: String,
+    /// Where the file was moved, or why it could not be.
+    pub moved: Result<PathBuf, String>,
 }
 
-fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    crate::paths::write_atomic(path, &bytes)
+/// Files this run must not write: unreadable ones that could not be moved aside.
+static KEEP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn load_json<T: DeserializeOwned + Default>(
+    path: &Path,
+    what: &'static str,
+    unreadable: &mut Vec<Unreadable>,
+) -> T {
+    let error = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => return value,
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) => e.to_string(),
+    };
+    let moved = set_aside(path);
+    if moved.is_err() {
+        KEEP.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
+    }
+    unreadable.push(Unreadable {
+        what,
+        path: path.to_path_buf(),
+        error,
+        moved,
+    });
+    T::default()
+}
+
+/// Renames `path` to `<name>.broken`, or to `<name>.broken-<seconds>` when an older copy already
+/// has that name, so no damaged copy replaces another.
+fn set_aside(path: &Path) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut target = path.with_file_name(format!("{name}.broken"));
+    if target.symlink_metadata().is_ok() {
+        target = path.with_file_name(format!("{name}.broken-{}", now_secs()));
+    }
+    if target.symlink_metadata().is_ok() {
+        return Err(format!("{} already exists", target.display()));
+    }
+    std::fs::rename(path, &target)
+        .map(|()| target)
+        .map_err(|e| e.to_string())
+}
+
+/// Writes `value` to `path`, except over an unreadable file that stayed in place: Tim was told
+/// it is kept, so it is not saved over this run.
+fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if KEEP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == path)
+    {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    crate::paths::write_atomic(path, &bytes).map_err(|e| e.to_string())
 }
 
 /// Pages that are not worth remembering.
@@ -76,9 +142,9 @@ pub struct Bookmarks {
 }
 
 impl Bookmarks {
-    pub fn load(path: &Path) -> Self {
+    pub fn load(path: &Path, unreadable: &mut Vec<Unreadable>) -> Self {
         Self {
-            items: load_json(path),
+            items: load_json(path, "bookmarks", unreadable),
             path: path.to_path_buf(),
             dirty: false,
         }
@@ -234,10 +300,13 @@ impl Bookmarks {
         }
     }
 
-    pub fn save_if_dirty(&mut self) {
-        if self.dirty && save_json(&self.path, &self.items).is_ok() {
+    /// Saves when something changed. A failed save stays due, so the next one tries again.
+    pub fn save_if_dirty(&mut self) -> Result<(), String> {
+        if self.dirty {
+            save_json(&self.path, &self.items)?;
             self.dirty = false;
         }
+        Ok(())
     }
 }
 
@@ -261,8 +330,8 @@ pub struct History {
 }
 
 impl History {
-    pub fn load(path: &Path) -> Self {
-        let mut items: Vec<HistoryEntry> = load_json(path);
+    pub fn load(path: &Path, unreadable: &mut Vec<Unreadable>) -> Self {
+        let mut items: Vec<HistoryEntry> = load_json(path, "history", unreadable);
         items.sort_by_key(|e| std::cmp::Reverse(e.last_visit));
         Self {
             items,
@@ -341,10 +410,13 @@ impl History {
         all
     }
 
-    pub fn save_if_dirty(&mut self) {
-        if self.dirty && save_json(&self.path, &self.items).is_ok() {
+    /// Saves when something changed. A failed save stays due, so the next one tries again.
+    pub fn save_if_dirty(&mut self) -> Result<(), String> {
+        if self.dirty {
+            save_json(&self.path, &self.items)?;
             self.dirty = false;
         }
+        Ok(())
     }
 }
 
@@ -527,9 +599,9 @@ pub struct ZoomLevels {
 }
 
 impl ZoomLevels {
-    pub fn load(path: &Path) -> Self {
+    pub fn load(path: &Path, unreadable: &mut Vec<Unreadable>) -> Self {
         Self {
-            levels: load_json(path),
+            levels: load_json(path, "page zoom levels", unreadable),
             path: path.to_path_buf(),
             dirty: false,
         }
@@ -549,10 +621,13 @@ impl ZoomLevels {
         self.dirty |= changed;
     }
 
-    pub fn save_if_dirty(&mut self) {
-        if self.dirty && save_json(&self.path, &self.levels).is_ok() {
+    /// Saves when something changed. A failed save stays due, so the next one tries again.
+    pub fn save_if_dirty(&mut self) -> Result<(), String> {
+        if self.dirty {
+            save_json(&self.path, &self.levels)?;
             self.dirty = false;
         }
+        Ok(())
     }
 }
 
@@ -693,12 +768,12 @@ pub struct SessionWindow {
 }
 
 impl Session {
-    pub fn load(path: &Path) -> Self {
-        load_json(path)
+    pub fn load(path: &Path, unreadable: &mut Vec<Unreadable>) -> Self {
+        load_json(path, "open tabs", unreadable)
     }
 
-    pub fn save(&self, path: &Path) {
-        let _ = save_json(path, self);
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        save_json(path, self)
     }
 
     /// Tim turned session restore off: none of his tabs come back. With `keep_agents` the
@@ -741,21 +816,73 @@ mod tests {
     fn bookmarks_toggle_and_persist() {
         let dir = temp_dir("bm");
         let path = dir.join("b.json");
-        let mut b = Bookmarks::load(&path);
+        let mut b = Bookmarks::load(&path, &mut Vec::new());
         assert!(b.toggle("https://github.com", "GitHub"));
         assert!(b.contains("https://github.com"));
-        b.save_if_dirty();
-        let mut b2 = Bookmarks::load(&path);
+        b.save_if_dirty().unwrap();
+        let mut b2 = Bookmarks::load(&path, &mut Vec::new());
         assert_eq!(b2.items().len(), 1);
         assert!(!b2.toggle("https://github.com", ""));
         assert!(b2.items().is_empty());
     }
 
     #[test]
+    fn a_damaged_file_is_set_aside_and_never_saved_over() {
+        let dir = temp_dir("damaged");
+        let path = dir.join("bookmarks.json");
+        std::fs::write(&path, b"[{\"title\": \"cut off").unwrap();
+        let mut unreadable = Vec::new();
+        let mut b = Bookmarks::load(&path, &mut unreadable);
+        assert!(b.items().is_empty());
+        let kept = dir.join("bookmarks.json.broken");
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].what, "bookmarks");
+        assert_eq!(unreadable[0].moved, Ok(kept.clone()));
+        assert!(!unreadable[0].error.is_empty());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"[{\"title\": \"cut off");
+        b.add("https://a.test/", "A", "");
+        b.save_if_dirty().unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"[{\"title\": \"cut off");
+
+        // A second damaged file keeps the first copy too.
+        std::fs::write(&path, b"{").unwrap();
+        let mut again = Vec::new();
+        Session::load(&path, &mut again);
+        let second = again[0].moved.clone().unwrap();
+        assert_ne!(second, kept);
+        assert_eq!(std::fs::read(&second).unwrap(), b"{");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"[{\"title\": \"cut off");
+
+        // A missing file is no problem.
+        let mut none = Vec::new();
+        History::load(&dir.join("history.json"), &mut none);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_damaged_file_that_cannot_move_stays_as_it_is() {
+        let dir = temp_dir("damaged-kept");
+        let path = dir.join("zoom.json");
+        std::fs::write(&path, b"not json").unwrap();
+        // Every name it could move to is taken.
+        std::fs::write(dir.join("zoom.json.broken"), b"older").unwrap();
+        let now = now_secs();
+        for s in now..now + 30 {
+            std::fs::write(dir.join(format!("zoom.json.broken-{s}")), b"older").unwrap();
+        }
+        let mut unreadable = Vec::new();
+        let mut z = ZoomLevels::load(&path, &mut unreadable);
+        assert!(unreadable[0].moved.is_err());
+        z.set("a.test", 1.5);
+        z.save_if_dirty().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+    }
+
+    #[test]
     fn bookmarks_can_be_edited() {
         let dir = temp_dir("bm-edit");
         let path = dir.join("b.json");
-        let mut b = Bookmarks::load(&path);
+        let mut b = Bookmarks::load(&path, &mut Vec::new());
         b.toggle("https://a.com", "A");
         b.update(0, "  Renamed  ", " https://b.com ", " Work / Projects/ ");
         assert_eq!(b.items()[0].title, "Renamed");
@@ -778,7 +905,7 @@ mod tests {
     #[test]
     fn folders_show_where_their_first_bookmark_is() {
         let dir = temp_dir("bm-folders");
-        let mut b = Bookmarks::load(&dir.join("b.json"));
+        let mut b = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         b.add("https://a.com", "A", "");
         b.add("https://w1.com", "W1", "Work");
         b.add("https://b.com", "B", "");
@@ -818,7 +945,7 @@ mod tests {
     #[test]
     fn a_folder_moves_with_everything_in_it() {
         let dir = temp_dir("bm-reorder");
-        let mut b = Bookmarks::load(&dir.join("b.json"));
+        let mut b = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         b.add("https://a.com", "A", "");
         b.add("https://w1.com", "W1", "Work");
         b.add("https://b.com", "B", "");
@@ -860,7 +987,7 @@ mod tests {
     #[test]
     fn sorting_by_name_puts_folders_first() {
         let dir = temp_dir("bm-sort");
-        let mut b = Bookmarks::load(&dir.join("b.json"));
+        let mut b = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         b.add("https://z.com", "zeta", "");
         b.add("https://o.com", "Other", "Other Bookmarks");
         b.add("https://a.com", "Alpha", "");
@@ -875,7 +1002,7 @@ mod tests {
     #[test]
     fn history_dedupes_and_orders() {
         let dir = temp_dir("hist");
-        let mut h = History::load(&dir.join("h.json"));
+        let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         h.record("https://a.com", "A", 1);
         h.record("https://b.com", "B", 2);
         h.record("https://a.com", "", 3);
@@ -884,15 +1011,15 @@ mod tests {
         assert_eq!(h.items()[0].url, "https://a.com");
         assert_eq!(h.items()[0].visits, 2);
         assert_eq!(h.items()[0].title, "A");
-        h.save_if_dirty();
-        let h2 = History::load(&dir.join("h.json"));
+        h.save_if_dirty().unwrap();
+        let h2 = History::load(&dir.join("h.json"), &mut Vec::new());
         assert_eq!(h2.items(), h.items());
     }
 
     #[test]
     fn history_search_matches_all_words() {
         let dir = temp_dir("search");
-        let mut h = History::load(&dir.join("h.json"));
+        let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         h.record("https://github.com/slint-ui/slint", "Slint GitHub", 1);
         h.record("https://gitlab.com/x", "GitLab", 2);
         assert_eq!(h.search("git slint", 10).len(), 1);
@@ -902,8 +1029,8 @@ mod tests {
     #[test]
     fn inline_completion_ranks_hosts_across_pages_before_recency() {
         let dir = temp_dir("completion");
-        let bm = Bookmarks::load(&dir.join("b.json"));
-        let mut h = History::load(&dir.join("h.json"));
+        let bm = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
+        let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         assert_eq!(inline_suffix("x", &[], &bm, &h), None);
         h.record("https://x.com/home", "Home", 1);
         h.record("https://www.x.com/user?q=1", "Profile", 2);
@@ -922,8 +1049,8 @@ mod tests {
     #[test]
     fn inline_completion_uses_only_matching_web_hosts() {
         let dir = temp_dir("completion-sources");
-        let mut bm = Bookmarks::load(&dir.join("b.json"));
-        let mut h = History::load(&dir.join("h.json"));
+        let mut bm = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
+        let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         let tabs = [(7, "Chat", "https://web.example.org:8443/chat#recent")];
         bm.add("https://www.whatsapp.com/download", "WhatsApp", "");
         h.record("https://www.google.com/search?q=whatsapp", "WhatsApp", 1);
@@ -955,9 +1082,9 @@ mod tests {
     #[test]
     fn suggestions_put_action_first() {
         let dir = temp_dir("sugg");
-        let mut bm = Bookmarks::load(&dir.join("b.json"));
+        let mut bm = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         bm.toggle("https://app.clickup.com", "ClickUp");
-        let mut h = History::load(&dir.join("h.json"));
+        let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         h.record("https://app.clickup.com", "ClickUp", 1);
         h.record("https://clickup.com/blog", "Blog", 2);
         let s = suggestions("clickup", &[], &bm, &h, "https://s/?q={}", 6);
@@ -972,9 +1099,9 @@ mod tests {
     #[test]
     fn open_tabs_are_offered_instead_of_loading_the_page_again() {
         let dir = temp_dir("sugg-tabs");
-        let mut bm = Bookmarks::load(&dir.join("b.json"));
+        let mut bm = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         bm.toggle("https://app.clickup.com", "ClickUp");
-        let mut h = History::load(&dir.join("h.json"));
+        let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         h.record("https://app.clickup.com", "ClickUp", 1);
         h.record("https://clickup.com/pricing", "Pricing", 2);
         let tabs = [
@@ -1011,13 +1138,13 @@ mod tests {
     fn zoom_is_remembered_per_host() {
         let dir = temp_dir("zoom");
         let path = dir.join("z.json");
-        let mut z = ZoomLevels::load(&path);
+        let mut z = ZoomLevels::load(&path, &mut Vec::new());
         assert_eq!(z.get("github.com"), 1.0);
         z.set("github.com", 1.25);
         z.set("example.com", 0.9);
         z.set("example.com", 1.0); // Ctrl+0
-        z.save_if_dirty();
-        let z = ZoomLevels::load(&path);
+        z.save_if_dirty().unwrap();
+        let z = ZoomLevels::load(&path, &mut Vec::new());
         assert_eq!(z.get("github.com"), 1.25);
         assert_eq!(z.get("example.com"), 1.0);
         assert!(
@@ -1083,9 +1210,12 @@ mod tests {
             )]),
             ids: Some((40, 42)),
         };
-        s.save(&dir.join("s.json"));
-        assert_eq!(Session::load(&dir.join("s.json")), s);
-        assert_eq!(Session::load(&dir.join("missing.json")), Session::default());
+        s.save(&dir.join("s.json")).unwrap();
+        assert_eq!(Session::load(&dir.join("s.json"), &mut Vec::new()), s);
+        assert_eq!(
+            Session::load(&dir.join("missing.json"), &mut Vec::new()),
+            Session::default()
+        );
     }
 
     #[test]
@@ -1098,7 +1228,7 @@ mod tests {
                 "active":0,"ids":[1],"groups":{"k":5}}"#,
         )
         .unwrap();
-        let s = Session::load(&path);
+        let s = Session::load(&path, &mut Vec::new());
         assert_eq!(s.tabs.len(), 1);
         assert_eq!(s.tabs[0].url, "https://a.com");
         assert!(s.tabs[0].agent.is_none() && s.ids.is_none() && s.groups.is_empty());
@@ -1156,10 +1286,10 @@ mod tests {
             r#"{"tabs":[{"url":"https://a.com","title":"A"}],"active":0}"#,
         )
         .unwrap();
-        let s = Session::load(&path);
+        let s = Session::load(&path, &mut Vec::new());
         assert_eq!(s.tabs.len(), 1);
         assert!(s.windows.is_empty());
-        s.save(&path);
+        s.save(&path).unwrap();
         assert!(
             !std::fs::read_to_string(&path).unwrap().contains("windows"),
             "one window writes the old shape"

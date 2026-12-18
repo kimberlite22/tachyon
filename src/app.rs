@@ -60,6 +60,7 @@ mod menu;
 mod notices;
 pub(crate) mod pacing;
 mod plugin_host;
+mod problems;
 mod restart;
 mod roblox;
 pub(crate) mod tab_drag;
@@ -70,6 +71,7 @@ use menu::{
     Anchor, BookmarkAction, FolderAction, GroupAction, Line, MainAction, Menu, MenuKind, Outcome,
     TabAction,
 };
+use problems::Problem;
 
 /// Internal pages are tabs whose URL names the page, so they open, switch and close like any other
 /// tab (Chrome's chrome:// pages): page, URL, tab title.
@@ -171,6 +173,8 @@ pub enum Event {
     Update(UpdateStep),
     /// How the last run ended, read from Windows' records when it did not close.
     LastRun(Option<crash::LastRun>),
+    /// Something went wrong off the UI thread that Tim should hear about.
+    Problem(Problem),
     /// Windows asked to paint a part of a window that something had covered.
     RepaintAll(NativeWindow),
     HomePaused(NativeWindow, bool),
@@ -407,9 +411,17 @@ pub fn run() {
 
     // Single instance: a second launch forwards its URL to the first and exits.
     let instance = match platform::acquire_single_instance(&paths.root, launch_url.as_deref()) {
-        Ok(guard) => Rc::new(guard),
+        Ok(Some(guard)) => Rc::new(guard),
+        Ok(None) => {
+            log!("another Tachyon is running; handed it this launch");
+            return;
+        }
         Err(e) => {
             log!("single instance: {e}");
+            platform::show_error(&format!(
+                "Tachyon is already open, but it did not take this {}. Try again in a moment.\n\n{e}",
+                if launch_url.is_some() { "link" } else { "window" }
+            ));
             return;
         }
     };
@@ -428,6 +440,10 @@ pub fn run() {
                 drop(instance);
                 if let Err(e) = restart::relaunch(&exe, std::env::args_os().skip(1)) {
                     log!("could not launch updated Tachyon: {e}");
+                    platform::show_error(&format!(
+                        "Tachyon installed its update but could not start again. Open it once \
+                         more.\n\n{e}"
+                    ));
                 }
                 return;
             }
@@ -439,12 +455,19 @@ pub fn run() {
         }
     }
 
+    // What goes wrong before the window exists is shown once it does.
+    let mut early = Vec::new();
     // An earlier "Make default" picks up what this build registers (such as web file types).
     if let Ok(exe) = std::env::current_exe() {
         match platform::refresh_browser_registration(&exe) {
             Ok(true) => log!("updated the default browser registration"),
             Ok(false) => {}
-            Err(e) => log!("cannot update the default browser registration: {e}"),
+            Err(e) => early.push(Problem::new(
+                notices::Topic::DefaultBrowser,
+                "Tachyon could not update its default browser registration, so links from other \
+                 apps may not open here. Make default in Settings tries again.",
+                e,
+            )),
         }
     }
 
@@ -455,9 +478,17 @@ pub fn run() {
     }
 
     let profile_root = paths.webview_data();
-    webview::purge_removed_profiles(&profile_root);
+    let purge_errors = webview::purge_removed_profiles(&profile_root);
+    if !purge_errors.is_empty() {
+        early.push(Problem::new(
+            notices::Topic::Roblox,
+            "Tachyon could not delete the site data of a removed Roblox account. It tries again \
+             the next time it starts.",
+            purge_errors.join("\n"),
+        ));
+    }
     // Apply queued password imports before CEF locks its Login Data.
-    apply_pending_password_imports(&paths);
+    early.extend(apply_pending_password_imports(&paths));
 
     #[cfg(windows)]
     platform::create_singleton_window(|url| {
@@ -476,6 +507,7 @@ pub fn run() {
         Ok(_) => Horizon::default(),
         Err(e) => {
             log!("cannot start the UI backend: {e}");
+            platform::show_error(&format!("Tachyon could not draw its window.\n\n{e}"));
             return;
         }
     };
@@ -483,6 +515,7 @@ pub fn run() {
         Ok(ui) => ui,
         Err(e) => {
             log!("cannot create window: {e}");
+            platform::show_error(&format!("Tachyon could not open its window.\n\n{e}"));
             return;
         }
     };
@@ -502,6 +535,9 @@ pub fn run() {
         live_restart,
     );
     app.recall_last_run(unclosed, update_failed);
+    for problem in early {
+        app.report(problem);
+    }
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     start_mcp_server();
     // Once the event loop runs, after the MCP server so plugins started now get its URL.
@@ -531,10 +567,10 @@ pub fn run() {
     // Keep every native parent alive through asynchronous CEF teardown.
     // AppWindow::run() would hide the first window before its views close.
     let ui_failed = match ui.show().and_then(|_| slint::run_event_loop()) {
-        Ok(()) => false,
+        Ok(()) => None,
         Err(e) => {
             log!("event loop error: {e}");
-            true
+            Some(e)
         }
     };
 
@@ -545,7 +581,7 @@ pub fn run() {
     if let Some(app) = &mut app {
         // The session it saves brings the agents' tabs back too.
         restarting = app.restart;
-        if ui_failed && !restarting {
+        if ui_failed.is_some() && !restarting {
             restarting = restart::restart_after_ui_error(app.started.elapsed());
             display_error = restarting;
             log!(
@@ -579,11 +615,21 @@ pub fn run() {
         drop(instance);
         if let Err(e) = std::env::current_exe().and_then(|exe| restart::restart(&exe)) {
             log!("cannot restart: {e}");
+            platform::show_error(&format!(
+                "Tachyon closed to restart but could not start again. Open it once more.\n\n{e}"
+            ));
         }
+    } else if let Some(e) = ui_failed {
+        // The window stopped within its first minute: a restart would likely stop the same way.
+        platform::show_error(&format!(
+            "Tachyon's window stopped working right after it started, so Tachyon closed instead \
+             of starting again.\n\n{e}"
+        ));
     }
 }
 
 /// Starts the MCP endpoint when it is enabled, and records the URL an LLM client should use.
+/// When agents cannot reach it, Tim hears so.
 fn start_mcp_server() {
     let (enabled, host, port, paths) = APP.with(|cell| {
         let app = cell.borrow();
@@ -598,14 +644,29 @@ fn start_mcp_server() {
     if !enabled {
         return;
     }
+    let report = |problem: Problem| {
+        APP.with(|cell| {
+            if let Some(app) = cell.borrow_mut().as_mut() {
+                app.report(problem);
+            }
+        })
+    };
     // Config::sanitize only lets IP addresses through.
     let host: std::net::IpAddr = host.parse().unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
     let token = mcp::generate_token();
     let mut key = [0; 32];
-    if getrandom::getrandom(&mut key).is_err()
-        || crate::paths::write_atomic(&paths.root.join("mcp-session.key"), &key).is_err()
-    {
-        log!("Cannot start MCP without a private session key");
+    let keyed = getrandom::getrandom(&mut key)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            crate::paths::write_atomic(&paths.root.join("mcp-session.key"), &key)
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = keyed {
+        report(Problem::new(
+            notices::Topic::Agents,
+            problems::NO_MCP_SERVER,
+            format!("No private session key: {e}"),
+        ));
         return;
     }
     match mcp::serve(
@@ -615,12 +676,17 @@ fn start_mcp_server() {
         std::sync::Arc::new(mcp_dispatch),
     ) {
         Ok(mut bound) => {
-            if port != 0 && bound.port() != port {
+            // Agents find the address on their own; Settings says why the port is not the one set.
+            let busy = (port != 0 && bound.port() != port).then(|| {
                 log!(
                     "MCP port {port} was busy, using {} for this run",
                     bound.port()
                 );
-            }
+                format!(
+                    "Port {port} was in use, so Tachyon uses {} until it restarts",
+                    bound.port()
+                )
+            });
             // 0.0.0.0 cannot be dialed; a client on this machine reaches it through loopback.
             if bound.ip().is_unspecified() {
                 bound.set_ip(match bound.ip() {
@@ -630,40 +696,63 @@ fn start_mcp_server() {
             }
             let url = format!("http://{bound}/mcp/{token}");
             log!("MCP endpoint listening on {bound}");
-            // The token is new on every run, so write the current URL out for client config.
-            if let Err(e) = crate::paths::write_atomic(&paths.mcp_url(), url.as_bytes()) {
-                log!("Could not publish the MCP endpoint for agent discovery: {e}");
-            }
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.mcp_key = Some(key);
                     app.mcp_url = url.clone();
-                    app.each_ui(|ui| ui.set_mcp_url(url.clone().into()));
+                    let note = busy.unwrap_or_default();
+                    app.each_ui(|ui| {
+                        ui.set_mcp_url(url.clone().into());
+                        ui.set_mcp_port_note(note.clone().into());
+                    });
                 }
             });
+            // The token is new on every run, so write the current URL out for client config.
+            if let Err(e) = crate::paths::write_atomic(&paths.mcp_url(), url.as_bytes()) {
+                report(Problem::new(
+                    notices::Topic::Agents,
+                    problems::MCP_NOT_PUBLISHED,
+                    format!("{}: {e}", paths.mcp_url().display()),
+                ));
+            }
         }
-        Err(e) => log!("MCP endpoint failed to start: {e}"),
+        Err(e) => report(Problem::new(
+            notices::Topic::Agents,
+            problems::NO_MCP_SERVER,
+            format!("{host}:{port}: {e}"),
+        )),
     }
 }
 
 /// Writes any CSV-exported passwords queued earlier into our own CEF store, before the
-/// environment is created (CEF locks `Login Data` once it runs).
-fn apply_pending_password_imports(paths: &Paths) {
+/// environment is created (CEF locks `Login Data` once it runs). Says what did not import.
+fn apply_pending_password_imports(paths: &Paths) -> Vec<Problem> {
     let pending_path = paths.root.join("pending-import.json");
     let pending = import::PendingImport::load(&pending_path);
     if pending.password_csvs.is_empty() {
-        return;
+        return Vec::new();
     }
+    const DEFERRED: &str =
+        "Tachyon could not import your saved passwords yet. It tries again the next time it starts.";
     let login_data = login_data_path(paths);
     let Some(key) = webview_password_key(paths) else {
         log!("pending password import deferred: CEF key not available yet");
-        return;
+        return vec![Problem::new(
+            notices::Topic::Passwords,
+            DEFERRED,
+            "Tachyon's password key is not readable yet.",
+        )];
     };
+    let mut problems = Vec::new();
     let mut logins = Vec::new();
     for csv in &pending.password_csvs {
         match import::csv::read_logins_file(csv) {
             Ok(mut found) => logins.append(&mut found),
-            Err(e) => log!("password CSV {}: {e}", csv.display()),
+            Err(e) => problems.push(Problem::new(
+                notices::Topic::Passwords,
+                "Some passwords were not imported, because a file you chose could not be read.",
+                format!("{}: {e}", csv.display()),
+            )),
         }
     }
     match import::login_db::apply(&login_data, &key, &logins) {
@@ -675,8 +764,9 @@ fn apply_pending_password_imports(paths: &Paths) {
             );
             let _ = import::PendingImport::default().save(&pending_path);
         }
-        Err(e) => log!("password import deferred: {e}"),
+        Err(e) => problems.push(Problem::new(notices::Topic::Passwords, DEFERRED, e)),
     }
+    problems
 }
 
 /// CEF's own saved-passwords database.
@@ -1043,6 +1133,9 @@ struct Tab {
     sound_stopped_ms: Option<u64>,
     /// The user muted the tab; outlives its WebView, like its URL.
     muted: bool,
+    /// Its page process stopped while the tab was in the background; the strip marks it until
+    /// the page loads again.
+    crashed: bool,
     /// Find in page: what the bar looks for, while it is open over this tab.
     find: Option<String>,
     /// Matches found so far (-1 before anything was looked for) and the selected one, from 1.
@@ -1082,6 +1175,7 @@ impl Tab {
             audible: false,
             sound_stopped_ms: None,
             muted: false,
+            crashed: false,
             find: None,
             find_count: -1,
             find_active: 0,
@@ -1428,6 +1522,8 @@ struct App {
     previous_run: Option<crash::LastRun>,
     /// The notices under the toolbar, the same in every window.
     notices: notices::Notices,
+    /// What could not be saved, until it saves again.
+    unsaved: problems::Unsaved,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
     download_history: VecDeque<agent::Download>,
@@ -1492,21 +1588,19 @@ impl App {
         ui.set_app_version(update::VERSION.into());
         ui.set_search_hint(url_input::search_hint(&cfg.search_url).into());
 
-        let theme = match ThemeConfig::load(&paths.theme()) {
-            Ok(t) => t,
-            Err(e) => {
-                log!("{e}");
-                ThemeConfig::default()
-            }
+        let (theme, theme_error) = match ThemeConfig::load(&paths.theme()) {
+            Ok(t) => (t, None),
+            Err(e) => (ThemeConfig::default(), Some(e)),
         };
+        let mut unreadable = Vec::new();
         let user_css_script = theme::load_user_css_script(&paths.user_css());
         let paths_for_plugins = paths.clone();
         let mut app = Self {
             roblox: roblox::Accounts::load(paths.root.join("roblox-accounts.json")),
             blocklist: Arc::new(Blocklist::load(&paths.blocklist())),
-            bookmarks: Bookmarks::load(&paths.bookmarks()),
-            history: History::load(&paths.history()),
-            zoom: ZoomLevels::load(&paths.zoom()),
+            bookmarks: Bookmarks::load(&paths.bookmarks(), &mut unreadable),
+            history: History::load(&paths.history(), &mut unreadable),
+            zoom: ZoomLevels::load(&paths.zoom(), &mut unreadable),
             favicons,
             win: FIRST_WINDOW,
             parked: Vec::new(),
@@ -1590,6 +1684,7 @@ impl App {
             update_notice_closed: None,
             previous_run: None,
             notices: notices::Notices::default(),
+            unsaved: problems::Unsaved::default(),
             downloads_running: HashSet::new(),
             download_history: VecDeque::new(),
             last_download: None,
@@ -1599,6 +1694,9 @@ impl App {
             plugin_menu: Vec::new(),
         };
         app.report_config(cfg_problems);
+        if let Some(e) = theme_error {
+            app.report_theme(e);
+        }
         log!(
             "live tab limit {}, memory budget {} MB, default browser: {}",
             app.cfg.max_live_tabs,
@@ -1606,7 +1704,8 @@ impl App {
             platform::is_default_browser()
         );
 
-        let mut session = Session::load(&app.paths.session());
+        let mut session = Session::load(&app.paths.session(), &mut unreadable);
+        app.report_unreadable(unreadable);
         app.window_state = session.window.take();
         app.restore_window();
         app.last_run = restart::last_run(session.ids);
@@ -1676,10 +1775,12 @@ impl App {
                 self.apply_theme();
             }
             Err(e) => {
-                log!("{e}");
-                self.set_status(&e);
+                self.report_theme(e);
                 return;
             }
+        }
+        if self.notices.close_topic(notices::Topic::Theme) {
+            self.refresh_notices();
         }
         self.user_css_script = theme::load_user_css_script(&self.paths.user_css());
         let script = self
@@ -1809,6 +1910,7 @@ impl App {
             }
             Event::Update(step) => self.on_update(step),
             Event::LastRun(last) => self.show_last_run(last),
+            Event::Problem(problem) => self.report(problem),
             Event::RepaintAll(_) => self.ui.set_repaint(!self.ui.get_repaint()),
             Event::HomePaused(_, paused) => {
                 self.ui.set_home_paused(paused);
@@ -1998,6 +2100,7 @@ impl App {
         ui.set_search_hint(from.get_search_hint());
         ui.set_settings(from.get_settings());
         ui.set_mcp_url(from.get_mcp_url());
+        ui.set_mcp_port_note(from.get_mcp_port_note());
         ui.set_notices(ModelRc::from(m.notices.clone()));
         ui.set_update_status(from.get_update_status());
         ui.set_update_checking(from.get_update_checking());
@@ -2334,13 +2437,22 @@ impl App {
         }
         self.engine_starting = true;
         let args = self.cfg.browser_args();
+        let extensions = webview::enabled_extension_paths(&self.paths.extensions_dir())
+            .unwrap_or_else(|e| {
+                self.report(Problem::new(
+                    notices::Topic::Extensions,
+                    problems::NO_EXTENSIONS,
+                    e,
+                ));
+                Vec::new()
+            });
         log!("initializing CEF Alloy engine");
         let result = webview::create_environment(
             &self.paths.webview_data(),
             args,
             self.cfg.cdp_port,
             self.cfg.dark_mode,
-            &self.paths.extensions_dir(),
+            &extensions,
             |result| {
                 post(Event::EnvironmentReady(result));
             },
@@ -2361,8 +2473,15 @@ impl App {
                 let port = env.cdp_port;
                 self.env = Some(env);
                 self.memory_sampler.invalidate();
-                let _ =
-                    crate::paths::write_atomic(&self.paths.cdp_port(), port.to_string().as_bytes());
+                if let Err(e) =
+                    crate::paths::write_atomic(&self.paths.cdp_port(), port.to_string().as_bytes())
+                {
+                    self.report(Problem::new(
+                        notices::Topic::Agents,
+                        problems::CDP_NOT_PUBLISHED,
+                        format!("{}: {e}", self.paths.cdp_port().display()),
+                    ));
+                }
                 log!("CDP listening on loopback port {port}");
                 // Every window with a native window gets its page; the one the user is in last,
                 // so it keeps the focus.
@@ -2416,9 +2535,9 @@ impl App {
     }
 
     fn save_all(&mut self) {
-        self.bookmarks.save_if_dirty();
-        self.history.save_if_dirty();
-        self.zoom.save_if_dirty();
+        self.save_bookmarks();
+        self.save_history();
+        self.save_zoom();
         self.save_session();
         self.last_save_ms = self.now_ms();
     }
@@ -2504,7 +2623,7 @@ impl App {
         } else {
             kept.remove(0)
         };
-        Session {
+        let saved = Session {
             groups,
             ids: Some((self.first_id, self.next_id)),
             tabs: first.tabs,
@@ -2522,7 +2641,9 @@ impl App {
             windows: kept,
         }
         .save(&self.paths.session());
-        self.session_dirty = false;
+        // A failed save stays due, so the next tick tries again.
+        self.session_dirty = saved.is_err();
+        self.saved("open tabs", saved);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2709,7 +2830,7 @@ impl App {
             UiEvent::ShowPage(page) => self.show_page(page),
             UiEvent::RemoveBookmark(i) => {
                 self.bookmarks.remove(i);
-                self.bookmarks.save_if_dirty();
+                self.save_bookmarks();
                 self.refresh_bookmarks();
                 self.refresh_toolbar();
             }
@@ -2720,7 +2841,7 @@ impl App {
                 folder,
             } => {
                 self.bookmarks.update(index, &title, &url, &folder);
-                self.bookmarks.save_if_dirty();
+                self.save_bookmarks();
                 self.refresh_bookmarks();
                 self.refresh_toolbar();
             }
@@ -2741,7 +2862,7 @@ impl App {
             }
             UiEvent::ClearHistory => {
                 self.history.clear();
-                self.history.save_if_dirty();
+                self.save_history();
                 self.refresh_history();
                 self.refresh_top_sites();
             }
@@ -2778,11 +2899,17 @@ impl App {
                     .map_err(|e| e.to_string())
                     .and_then(|exe| platform::make_default_browser(&exe));
                 match result {
-                    Ok(()) => log!("registered as a browser; opened Windows' Default apps"),
-                    Err(e) => {
-                        log!("cannot register as a browser: {e}");
-                        self.set_status("Could not register Tachyon as a default browser");
+                    Ok(()) => {
+                        log!("registered as a browser; opened Windows' Default apps");
+                        if self.notices.close_topic(notices::Topic::DefaultBrowser) {
+                            self.refresh_notices();
+                        }
                     }
+                    Err(e) => self.report(Problem::new(
+                        notices::Topic::DefaultBrowser,
+                        "Tachyon could not make itself your default browser.",
+                        e,
+                    )),
                 }
             }
             UiEvent::SaveSettings(s) => self.save_settings(s),
@@ -2911,7 +3038,7 @@ impl App {
                 let tab = &self.tabs[self.active];
                 if storage::is_recordable(&tab.url) {
                     let added = self.bookmarks.toggle(&tab.url.clone(), &tab.title.clone());
-                    self.bookmarks.save_if_dirty();
+                    self.save_bookmarks();
                     self.set_status(if added {
                         "Bookmark added"
                     } else {
@@ -3385,6 +3512,9 @@ impl App {
         }
         self.suggestions_open = false;
         self.address_edited = false;
+        if std::mem::take(&mut self.tabs[idx].crashed) {
+            self.say_crashed(idx, true);
+        }
         let tab = &mut self.tabs[idx];
         tab.last_active_ms = now;
         tab.resume(cause);
@@ -3715,6 +3845,8 @@ impl App {
         match result {
             Ok(view) => {
                 log!("tab {id}: page view created ({})", self.tabs[idx].site());
+                // An agent reloading a crashed background tab clears its mark.
+                self.tabs[idx].crashed = false;
                 // The tab may have moved to another window while its page was being made.
                 if let Some(hwnd) = self.hwnd {
                     if let Err(e) = view.set_parent(hwnd) {
@@ -4341,8 +4473,11 @@ impl App {
                 self.tabs[idx].drop_view();
                 self.memory_sampler.invalidate();
                 if is_active {
-                    self.set_status("Page process crashed and was reloaded");
+                    self.say_crashed(idx, false);
                     self.ensure_view(idx);
+                } else {
+                    // Marked, not brought forward: Tim hears when he opens it.
+                    self.tabs[idx].crashed = true;
                 }
                 self.refresh_all();
             }
@@ -4714,7 +4849,12 @@ impl App {
         let problems = cfg.sanitize();
         self.cfg = cfg;
         self.report_config(problems);
-        let saved = self.cfg.save(&self.paths.config());
+        let saved = self
+            .cfg
+            .save(&self.paths.config())
+            .map_err(|e| e.to_string());
+        let written = saved.is_ok();
+        self.saved("settings", saved);
         let settings = self.settings_data();
         let hint = url_input::search_hint(&self.cfg.search_url);
         self.each_ui(|ui| {
@@ -4764,7 +4904,7 @@ impl App {
             || old.mcp_host != self.cfg.mcp_host
             || old.mcp_port != self.cfg.mcp_port
             || old.cdp_port != self.cfg.cdp_port;
-        self.set_status(match (saved.is_ok(), needs_restart) {
+        self.set_status(match (written, needs_restart) {
             (false, _) => "Could not write config.toml",
             (true, true) => {
                 "Settings saved (restart Tachyon for GPU, adblock, MCP, or CDP changes)"
@@ -4988,9 +5128,9 @@ impl App {
 
         let now = self.now_ms();
         if now.saturating_sub(self.last_save_ms) > 30_000 {
-            self.bookmarks.save_if_dirty();
-            self.history.save_if_dirty();
-            self.zoom.save_if_dirty();
+            self.save_bookmarks();
+            self.save_history();
+            self.save_zoom();
             if self.session_dirty {
                 self.save_session();
             }
@@ -5186,6 +5326,7 @@ impl App {
                 chip_w: slot.chip_w,
                 audible: t.audible,
                 muted: t.muted,
+                crashed: t.crashed,
                 page: page_of(&t.url),
             })
             .collect();
@@ -5668,7 +5809,7 @@ impl App {
 
     fn sort_bookmarks(&mut self, folder: &str) {
         self.bookmarks.sort_by_name(folder);
-        self.bookmarks.save_if_dirty();
+        self.save_bookmarks();
         self.refresh_bookmarks();
     }
 
@@ -5692,7 +5833,7 @@ impl App {
             })
             .collect();
         self.bookmarks.reorder("", &order);
-        self.bookmarks.save_if_dirty();
+        self.save_bookmarks();
         self.refresh_bookmarks();
     }
 
@@ -5818,7 +5959,7 @@ impl App {
             win::set_enabled(hwnd, true);
         }
         let _ = editor.hide();
-        self.bookmarks.save_if_dirty();
+        self.save_bookmarks();
         self.refresh_bookmarks();
         self.refresh_toolbar();
     }
@@ -6081,8 +6222,8 @@ impl App {
             .filter_map(url_input::host_of)
             .collect();
         self.favicons.borrow_mut().import(&icons, &hosts);
-        self.bookmarks.save_if_dirty();
-        self.history.save_if_dirty();
+        self.save_bookmarks();
+        self.save_history();
         self.refresh_bookmarks();
         self.refresh_top_sites();
         let mut msg = format!("Imported {n_bm} bookmarks and {n_hist} history entries.");
@@ -6110,14 +6251,17 @@ impl App {
                 let pending_path = self.paths.root.join("pending-import.json");
                 let mut pending = import::PendingImport::load(&pending_path);
                 pending.add_csv(path);
-                let _ = pending.save(&pending_path);
-                self.set_import_message(
-                    format!(
+                let message = match pending.save(&pending_path) {
+                    Ok(()) => format!(
                         "Queued {} passwords. Restart Tachyon to finish importing.",
                         logins.len()
-                    )
-                    .into(),
-                );
+                    ),
+                    Err(e) => {
+                        log!("cannot queue the password import: {e}");
+                        format!("Could not queue the passwords: {e}")
+                    }
+                };
+                self.set_import_message(message.into());
             }
             Err(e) => self.set_import_message(format!("Could not read CSV: {e}").into()),
         }
@@ -6656,7 +6800,11 @@ impl App {
                 self.layout_views();
             }
             Err(e) => {
-                log!("devtools attach failed: {e}");
+                self.report(Problem::new(
+                    notices::Topic::DevTools,
+                    problems::DEVTOOLS_UNDOCKED,
+                    format!("DevTools attach failed: {e}"),
+                ));
                 self.devtools_tabs.remove(&self.devtools_tab);
                 self.ui.set_devtools_open(false);
                 self.with_active_view(WebView::open_devtools_window);
@@ -6853,7 +7001,7 @@ impl App {
             return;
         }
         self.cfg.devtools_dock = dock;
-        let _ = self.cfg.save(&self.paths.config());
+        self.save_config();
         let settings = self.settings_data();
         self.each_ui(|ui| ui.set_settings(settings.clone()));
         self.layout_views();
