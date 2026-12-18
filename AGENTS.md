@@ -25,7 +25,7 @@ external services, and local models. Manually drawn graphics in code are fine : 
   which drives Tim's Tachyon browser: open pages with `new_page` (background agent tabs), never
   touch tabs you did not open, close your own with `close_page` when done, and never start Chrome
   for it. Every time you use it, log what got in your way and even the smallest idea to improve the
-  browser integration with `C:\Dev\Kimberlites-Macro-Menu\tools\feedback.ps1 add -Category browser`.
+  browser integration in that turn's feedback with `-Category browser`.
 - **Research in Tachyon:** When Tim asks you to research anything beyond a quick fact (prices,
   plans, comparisons, which option to pick), use search only to find pages, then read the real
   sources in Tachyon through that MCP and link the pages your answer rests on. Read only: never
@@ -60,8 +60,25 @@ external services, and local models. Manually drawn graphics in code are fine : 
 - **Tim owns design.** Show UI changes inline in chat. Draw a box around what changed on every
   screenshot. Wait for Tim to approve the merge in chat. If a PR needs another decision only Tim
   can make, ask him in chat and wait for his answer.
-- **Feedback:** At the end of a task, log what slowed you down with
-  `C:\Dev\Kimberlites-Macro-Menu\tools\feedback.ps1 add`, framed as `reality * x = best case`.
+
+### Feedback after every turn
+
+- Every agent, including subagents, must record feedback before each final reply or handoff, even
+  for questions, planning, research, reviews, corrections, approval waits, failures and smooth turns.
+  Do this even without a reminder. If interrupted, record the missed turn separately when resuming.
+- On Tim's PC run `C:\Dev\Kimberlites-Macro-Menu\tools\feedback.ps1 turn`. Elsewhere use the repo's
+  `tools\feedback.ps1 turn` when available. Give `-Project` (repo name), `-Agent`, `-Feature`,
+  `-ThreadId` when known and `-Pr` when applicable. Reuse the reminder's `-TurnId` across all entries
+  for this turn. Without a reminder, generate one GUID for the turn.
+- Cover the full turn. Record each distinct problem or improvement separately, including minor
+  friction and things already fixed. Give `-Task` (goal, constraints, expected behavior), `-Text`
+  (what actually happened, framed as `reality * x = best case`), `-Actions` (steps, commands,
+  failed attempts, retries and workarounds), `-Impact` (who was affected, cost and risks),
+  `-Evidence` (paths, checks, links and any gaps), `-Result` (what worked and what remains uncertain)
+  and `-SuggestedFix` (specific change and how to verify it).
+- For a turn with no friction or follow-up, use `-Smooth`, describe what helped and omit
+  `-SuggestedFix`. Keep facts precise. Never invent issues or measurements. Exclude secrets, private
+  data and raw conversations. Verify the write and disclose any failure to record feedback.
 
 ### Talking to Tim
 
