@@ -90,7 +90,7 @@ external services, and local models. Manually drawn graphics in code are fine : 
 
 - **Tim owns agent rules.** Anything you add or change that tells future agents what to do or
   limits what they can do waits for Tim's approval. Show it as a before and after diff with your
-  reason, and when Tim words a rule himself, say what you would change and why.
+  reason.
 - **Voice dictation:** Tim often prompts by voice, so occasional misheard words or odd phrasing are
   transcription slips; read for intent from context and only ask if genuinely unclear.
 - **Plain words:** Explain what changes for Tim or users, why, and what it affects (code names only
