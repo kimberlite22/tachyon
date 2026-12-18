@@ -9,7 +9,7 @@ AGENTS.md (a normal PR), then run `C:\Dev\Kimberlites-Macro-Menu\tools\rulebook.
 open the matching PRs in the other repos.
 
 Do what Tim asks unless it has a workflow or technical flaw; stop and tell him directly.
-Ship working fixes cleanly; fix root causes; never hide errors, skipped checks, or side effects.
+Never hide errors, skipped checks, or side effects.
 
 **Never use AI image generation.** This applies to every agent and covers built-in tools,
 external services, and local models. Manually drawn graphics in code are fine : ).
@@ -24,24 +24,16 @@ external services, and local models. Manually drawn graphics in code are fine : 
   command and the few local checks that are allowed.
 - **Browser:** Never the T3 integrated browser (`preview_*` tools). Use the `chrome-devtools` MCP,
   which drives Tim's Tachyon browser: open pages with `new_page` (background agent tabs), never
-  touch tabs you did not open, close your own with `close_page` when done, and never start Chrome
-  for it. Every time you use it, log what got in your way and even the smallest idea to improve the
-  browser integration in that turn's feedback with `-Category browser`.
-- **Research in Tachyon:** When Tim asks you to research anything beyond a quick fact (prices,
-  plans, comparisons, which option to pick), use search only to find pages, then read the real
-  sources in Tachyon through that MCP and link the pages your answer rests on. If the bridge
-  fails, finish with search and fetch, say so, and log it.
-- **Tasks in Tachyon:** Do any web task your work needs yourself in Tachyon instead of asking Tim,
-  with the accounts he is signed in to, such as creating a missing API key or changing a project
-  setting. Before anything sensitive or that you are unsure he wants (spending money, deleting
-  data, changing security settings, posting or sending as Tim), call the browser's
-  `request_approval` with a short reason and go ahead only when it returns approved. Stop on a
-  refusal or no answer.
+  touch tabs you did not open, and close your own with `close_page` when done. Every time you use
+  it, log what got in your way and even the smallest idea to improve the browser integration in
+  that turn's feedback with `-Category browser`.
+- **Tasks in Tachyon:** Do any web task your work needs yourself in Tachyon. Before anything you
+  are unsure Tim wants, call `request_approval`. If he does not approve, skip that step and raise
+  it in your final reply. If it is urgent, reach Tim another way.
 - **Secrets:** Before asking Tim for a password, service token, or API key, check the shared
-  Automatoes vault at `C:\Dev\Kimberlites-Macro-Menu\tools\vault.ps1`. Use existing credentials
-  only for the authorized task. If it is still missing, create it yourself in Tachyon when the
-  service allows that; otherwise ask via `request_secret` (`delivery: "file"`). Never print or copy
-  a secret.
+  Automatoes vault at `C:\Dev\Kimberlites-Macro-Menu\tools\vault.ps1`. If it is still missing,
+  create it yourself in Tachyon when the service allows that; otherwise ask via `request_secret`
+  (`delivery: "file"`).
 
 ### Git and PRs
 
@@ -107,11 +99,20 @@ external services, and local models. Manually drawn graphics in code are fine : 
 - **Separators:** Never use decorative dots, vertical bars, or em dashes.
 - **User-facing text:** English only, no emojis; say what a feature does, never how.
 
-### Model notes
+### Design taste
 
-- Gemini models, in top-level user threads only (subagents and swarm workers skip this): the
-  built-in Thinking box is heavily compressed, so write a short plain-words update before each
-  tool batch on multi-step tasks, and skip filenames and file links unless useful to Tim.
+Applies to anything visual in Tim's projects.
+
+- **Nothing may look AI-made.** No uniform rounded cards, boxes around everything, small grey
+  uppercase labels, grey help text, state shown as filled chips, or glow, gradient sheens, light
+  sweeps, blur or gloss. Also not the opposite: hard-edged bands with loud condensed uppercase
+  type, or a magazine or website look inside an app.
+- **Desktop apps look like real desktop apps:** a title bar holding the tabs, normal text sizes,
+  real controls, and panes told apart by shade instead of boxes.
+- **One grid:** fixed columns, one toolbar height.
+- **Text:** one font.
+- **No obvious text:** a label and an action are enough. Add a sentence only when it tells people
+  something they couldn't guess.
 <!-- shared-rules:end -->
 
 ## This repo
