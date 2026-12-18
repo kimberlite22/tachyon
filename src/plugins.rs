@@ -43,6 +43,8 @@ pub const OLD_LOG: &str = "plugin.old.log";
 /// What a plugin prints is kept to this much, as `tachyon.log` is. A plugin that wants more writes
 /// a file of its own.
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// When the old copy cannot be replaced, the log grows this much more before it tries again.
+const RETRY_BYTES: u64 = 1024 * 1024;
 /// Which plugins are switched off, by ID, as the extensions folder keeps its own.
 const STATE: &str = ".tachyon-plugins.json";
 /// Raised when a message changes in a way an existing plugin could misread.
@@ -965,17 +967,49 @@ struct Output {
     path: PathBuf,
     file: std::fs::File,
     len: u64,
+    /// The size at which it moves aside next.
+    limit: u64,
 }
 
 impl Output {
     fn start(folder: &Path) -> std::io::Result<Output> {
         let path = folder.join(LOG);
-        let _ = std::fs::rename(&path, folder.join(OLD_LOG));
+        let (file, len, limit) = Output::fresh(&path)?;
         Ok(Output {
-            file: std::fs::File::create(&path)?,
             path,
-            len: 0,
+            file,
+            len,
+            limit,
         })
+    }
+
+    /// `path` after moving what it holds to `plugin.old.log`, with its size and the size at which
+    /// it moves aside next. Should the old copy be locked (open in an editor), `path` is kept and
+    /// grows instead, rather than lose what it holds, and tries again after `RETRY_BYTES` more.
+    fn fresh(path: &Path) -> std::io::Result<(std::fs::File, u64, u64)> {
+        let append = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        };
+        match std::fs::rename(path, path.with_file_name(OLD_LOG)) {
+            Ok(()) => Ok((append()?, 0, MAX_LOG_BYTES)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((append()?, 0, MAX_LOG_BYTES)),
+            Err(e) => {
+                let mut file = append()?;
+                let mut len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let note = format!(
+                    "\n[Tachyon could not move this log to {OLD_LOG} ({e}), so it keeps growing and \
+                     tries again after {} MB more]\n",
+                    RETRY_BYTES >> 20
+                );
+                if file.write_all(note.as_bytes()).is_ok() {
+                    len += note.len() as u64;
+                }
+                Ok((file, len, len + RETRY_BYTES))
+            }
+        }
     }
 
     /// Copies `from` until the plugin and everything it started have closed it.
@@ -992,18 +1026,12 @@ impl Output {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        if self.len + bytes.len() as u64 > MAX_LOG_BYTES {
-            let fresh = std::fs::rename(&self.path, self.path.with_file_name(OLD_LOG))
-                .and_then(|_| std::fs::File::create(&self.path));
-            match fresh {
-                Ok(file) => self.file = file,
-                // Should the old copy be locked (open in an editor), start over rather than grow.
-                Err(_) => {
-                    let _ = self.file.set_len(0);
-                    let _ = self.file.rewind();
-                }
+        if self.len + bytes.len() as u64 > self.limit {
+            match Output::fresh(&self.path) {
+                Ok((file, len, limit)) => (self.file, self.len, self.limit) = (file, len, limit),
+                // Moved but no new file: keep the handle, which now writes the old copy.
+                Err(_) => self.limit = self.len + RETRY_BYTES,
             }
-            self.len = 0;
         }
         if self.file.write_all(bytes).is_ok() {
             self.len += bytes.len() as u64;

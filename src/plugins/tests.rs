@@ -348,6 +348,33 @@ fn a_full_plugin_log_moves_aside_as_does_the_last_run() {
     assert_eq!(read(LOG), "next\nand the rest\n");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_locked_old_plugin_log_keeps_the_log_growing_instead_of_losing_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = Scratch::new();
+    let folder = dir.path();
+    std::fs::write(folder.join(OLD_LOG), "older").unwrap();
+    std::fs::write(folder.join(LOG), "last run\n").unwrap();
+    // Open with no sharing, as an editor might hold it.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(folder.join(OLD_LOG))
+        .unwrap();
+    let mut log = Output::start(folder).unwrap();
+    log.write(b"this run\n");
+    let text = std::fs::read_to_string(folder.join(LOG)).unwrap();
+    assert!(text.starts_with("last run\n"), "{text}");
+    assert!(
+        text.contains("could not move this log to plugin.old.log"),
+        "{text}"
+    );
+    assert!(text.ends_with("this run\n"), "{text}");
+    assert!(log.limit > log.len && log.limit <= log.len + RETRY_BYTES);
+    drop(lock);
+}
+
 /// Waits for `plugin.log` of `folder` to hold `text`.
 fn wait_for_log(folder: &Path, text: &str) -> String {
     let until = Instant::now() + Duration::from_secs(20);
