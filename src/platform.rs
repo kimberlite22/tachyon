@@ -15,7 +15,7 @@ pub struct SystemMemory {
 pub use imp::{os_build, pc_allowed, set_pc_allowed};
 
 pub use imp::{
-    acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_unprotect,
+    acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_unprotect, end_process,
     is_default_browser, make_default_browser, open_csv_dialog, os_version,
     refresh_browser_registration, set_dark_menus, system_memory,
 };
@@ -662,6 +662,18 @@ mod imp {
         }
     }
 
+    /// Ends the browser process without DLL detach. ExitProcess would run the main thread's TLS
+    /// destructors under the loader lock, and releasing the UI's D3D12 device there can wait
+    /// forever in DXCore (CM_Unregister_Notification), leaving tachyon.exe and the profile locked.
+    pub fn end_process(code: u32) -> ! {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), code);
+        }
+        // TerminateProcess does not return for the calling process.
+        std::process::abort()
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -710,6 +722,10 @@ mod imp {
 
     pub fn dpapi_unprotect(_blob: &[u8]) -> Option<Vec<u8>> {
         None
+    }
+
+    pub fn end_process(code: u32) -> ! {
+        std::process::exit(code as i32)
     }
 
     /// Roblox has no Linux player. On macOS nothing checks yet, so the answer is unknown.
