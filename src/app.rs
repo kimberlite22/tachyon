@@ -2569,7 +2569,7 @@ impl App {
     fn handle_ui(&mut self, event: UiEvent) {
         self.log_ui_event(&event);
         match &event {
-            // Selecting and muting a tab count where they happen, in activate_for and toggle_mute.
+            // Selecting a tab only views it. Explicit input and navigation still take it over.
             UiEvent::MoveTab(i, _) | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
             UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
             UiEvent::AddressEdited(_) | UiEvent::Stop | UiEvent::Command(_) => {
@@ -3352,7 +3352,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
-        if matches!(cause, ResumeCause::UserInput) {
+        if matches!(cause, ResumeCause::UserInput) && !self.tabs[idx].agent {
             self.user_touch(idx);
         }
         self.ui.set_accounts_open(false);
@@ -5494,8 +5494,12 @@ impl App {
             return;
         };
         match action {
-            TabAction::KeepTab => self.user_touch(idx),
+            TabAction::KeepTab => {
+                self.tabs[idx].work.user_kept = true;
+                self.user_touch(idx);
+            }
             TabAction::StopAgent => {
+                self.tabs[idx].work.user_kept = true;
                 let busy = self.tabs[idx].work.busy();
                 self.user_touch(idx);
                 let tab = &mut self.tabs[idx];
@@ -6297,7 +6301,7 @@ impl App {
                 // refer to closed tabs and cleanup can race with manual close.
                 Op::Tabs { .. }
                 | Op::Downloads
-                | Op::Cleanup
+                | Op::Cleanup(_)
                 | Op::Close
                 | Op::Review(_)
                 | Op::Label

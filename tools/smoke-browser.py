@@ -1995,18 +1995,20 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
         key(window, vk)
     wait_for("address suggestion selection", lambda: details()[suggest]["active"], 5)
     taken = details()
-    assert taken[suggest]["important"] and not taken[suggest]["suspended"], taken[suggest]
-    protected(taken[suggest])
-    # Keep the sleeping pair for the personal-page check below. Only the
-    # two tabs Tim took over should survive cleanup without a review hold.
+    assert not taken[suggest]["important"] and not taken[suggest]["suspended"], taken[suggest]
+    # Viewing a tab is not a takeover. Hold it explicitly for the check below.
+    preview = agent("cpu", "cleanup", preview=True)
+    assert not preview["closed"] and suggest in preview["would_close"], preview
+    assert any(row["tab"] == menu and row["reason"] == "user_interacted" for row in preview["kept"]), preview
+    agent("cpu", "review_tab", tab=suggest, keep=True)
     for tab in (first, second):
         agent("cpu", "review_tab", tab=tab, keep=True)
     kept = agent("cpu", "cleanup")
     assert set(kept["kept_important_or_busy"]) == {first, second, suggest, menu}, kept
-    assert {r["tab"] for r in kept["kept_for_review"]} == {first, second}, kept
+    assert {r["tab"] for r in kept["kept_for_review"]} == {first, second, suggest}, kept
     for tab in (first, second):
         agent("cpu", "review_tab", tab=tab, keep=False)
-    print("Address suggestion hid the wake and cleanup kept both tabs", flush=True)
+    print("Viewing preserved agent ownership and the cleanup preview left tabs open", flush=True)
     call("activate_tab", session="cpu", tab_id=personal[0])
     for tab in (suggest, menu):
         close_as_tim(call, "cpu", tab, root, wait_for)

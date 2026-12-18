@@ -1839,7 +1839,7 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
 
 #[test]
 #[cfg(windows)]
-fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
+fn selecting_an_agent_tab_wakes_it_without_taking_over() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(
@@ -1860,6 +1860,10 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
         tab.muted = true;
         (i, tab.id)
     };
+    let viewed = |app: &App, i: usize| {
+        assert!(!app.tabs[i].work.important);
+        assert!(!app.tabs[i].suspended);
+    };
     let taken = |app: &App, i: usize| {
         assert!(app.tabs[i].work.important);
         assert!(!app.tabs[i].suspended);
@@ -1867,7 +1871,7 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
     let (i, id) = sleeper(&mut app);
     app.handle_ui(UiEvent::SwitchToTab(id));
     assert_eq!(app.active, i);
-    taken(&app, i);
+    viewed(&app, i);
     let (i, id) = sleeper(&mut app);
     app.tab_menu_picked(id, TabAction::Mute);
     assert!(!app.tabs[i].muted);
@@ -1877,17 +1881,17 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
     taken(&app, i);
     let (i, _) = sleeper(&mut app);
     app.handle_ui(UiEvent::SelectTab(i));
-    taken(&app, i);
+    viewed(&app, i);
     let (i, _) = sleeper(&mut app);
     app.run_shortcut(Shortcut::NextTab);
-    taken(&app, i);
+    viewed(&app, i);
     let (i, _) = sleeper(&mut app);
     app.activate_for(i, ResumeCause::Agent);
     assert!(!app.tabs[i].work.important);
     let (_, id) = sleeper(&mut app);
     app.run_shortcut(Shortcut::CloseTab);
     assert_eq!(app.tabs[app.active].id, id);
-    taken(&app, app.active);
+    viewed(&app, app.active);
     // Alt+Enter and View Source open Tim's own tab and leave the agent's tab untouched.
     let enter = |text: &str, ctrl, alt| UiEvent::NavigateWith {
         text: text.into(),
@@ -2067,10 +2071,23 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
         who: who.clone(),
         tab: None,
         generation: None,
-        op: mcp::agent::Op::Cleanup,
+        op: mcp::agent::Op::Cleanup(Default::default()),
     });
     assert_eq!(
-        run(&mut app, cleanup).unwrap()["closed"],
+        {
+            let mut preview = cleanup.clone();
+            let mcp::Call::Agent(cmd) = &mut preview else {
+                unreachable!()
+            };
+            cmd.op = mcp::agent::Op::Cleanup(mcp::agent::CleanupOptions {
+                preview: true,
+                ..Default::default()
+            });
+            let plan = run(&mut app, preview).unwrap();
+            assert_eq!(plan["would_close"], serde_json::json!([swept]));
+            assert!(app.index_of(swept).is_some());
+            run(&mut app, cleanup).unwrap()["closed"].clone()
+        },
         serde_json::json!([swept])
     );
     assert!(!app.forget_session, "cleanup must not quit Tachyon");

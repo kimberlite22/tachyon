@@ -12,14 +12,14 @@ const TOOLS:&[Tool]=&[
     Tool{name:"guardrails",desc:"List limits, reasons, defaults and current settings. Use off or on with IDs to change this session until restart.",fields:"off? on? reason?"},
     Tool{name:"clear_site_block",desc:"Clear a site pause for all agents and log the reason. Pauses are off by default.",fields:"host reason"},
     Tool{name:"canvas",desc:"Show or update a visual draft on a chosen display. A title alone opens a sketch. Reuse its tab for edits, feedback and selections. Current state and events are returned separately.",fields:"tab? title? html? patch? marks? label? activate? display? recent? restore? crop? preview? choose? after? wait_ms?"},
-    Tool{name:"tabs",desc:"List tabs and stable IDs without waking them. Set mine=true for this session or details=true for window position, review labels, unsaved input and restart status.",fields:"mine? details? cpu_seconds?"},
+    Tool{name:"tabs",desc:"List tabs and stable IDs without waking them. Set mine=true for this session or details=true for window position, review labels, unsaved input and restart status.",fields:"scope? mine? details? cpu_seconds?"},
     Tool{name:"review_tab",desc:"Keep your tab out of cleanup with keep=true. Release it with keep=false. This does not save edits, prevent manual closure or survive every restart.",fields:"tab keep label?"},
     Tool{name:"open",desc:"Open a tab. Return its ID, status and snapshot.",fields:"url label? activate? private? muted? wait? timeout? queue_timeout_ms? snapshot? ready?"},
     Tool{name:"label",desc:"Set your tab group's label, up to 32 characters. An empty label clears it.",fields:"label"},
     Tool{name:"request_approval",desc:"Ask the user to approve an action.",fields:"reason timeout_seconds?"},
     Tool{name:"browser_status",desc:"Show the running version, commit, uptime, known update and restart blockers. Set request_restart=true to offer the user a restart. This does not check for updates or restart the browser.",fields:"request_restart?"},
     Tool{name:"plugins",desc:"List plugins, commands, errors and the plugin folder by default. Enable or disable a plugin persistently. Reload one by ID or all if omitted. Run sends a command for the specified or foreground tab and returns without waiting for completion.",fields:"action? plugin? command? tab?"},
-    Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_page explicitly for a particular tab.",fields:""},
+    Tool{name:"cleanup",desc:"Close this session's idle tabs. Report which tabs stayed open and why.",fields:"keep_canvas? keep_review? keep_user_modified? idle_seconds? preview?"},
     Tool{name:"downloads",desc:"List this session's recent downloads with IDs, paths, byte counts and status. Optionally wait for one to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate an existing tab to an absolute URL. A snapshot follows by default.",fields:"tab url timeout? snapshot? ready?"},
     Tool{name:"read",desc:"Read page or element text. Continue with the same arguments plus continue_with. A changed HTML revision returns a restart position. PDF scans stop at 50,000 UTF-16 units per range.",fields:"tab selector? element? within? revision? offset? limit? find? max_matches? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
@@ -88,16 +88,17 @@ pub fn batchable(name: &str) -> bool {
 
 fn kind(field: &str) -> &'static str {
     match field {
-        "page" | "end_page" | "hold_ms" | "repeat" | "interval_ms" => "integer",
+        "idle_seconds" | "page" | "end_page" | "hold_ms" | "repeat" | "interval_ms" => "integer",
         "max_matches" | "timeout_seconds" | "queue_timeout_ms" | "seconds" | "frames" | "tab"
         | "wait_for" | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms"
         | "context" | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count"
         | "max_size" | "cpu_seconds" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
-        "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
-        | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
-        | "details" | "keep" | "collapsed" | "mask" | "summary" | "hide_popups" | "verify"
-        | "allow_blocked" | "scroll" | "request_restart" | "visitor" | "blank" => "boolean",
+        "keep_canvas" | "keep_review" | "keep_user_modified" | "recent" | "crop" | "audio"
+        | "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
+        | "accept" | "enabled" | "clear" | "structured" | "mine" | "details" | "keep"
+        | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
+        | "scroll" | "request_restart" | "visitor" | "blank" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
         | "on" => "array",
@@ -326,6 +327,19 @@ fn describe(tool: &Tool) -> Value {
             "crop" => {
                 json!({"type":"boolean","description":"Include a PNG of the currently selected area on a read. No full screenshot needed."})
             }
+            "preview" if tool.name == "cleanup" => {
+                json!({"type":"boolean","default":false,"description":"List what would close without closing any tabs."})
+            }
+            "keep_canvas" | "keep_review" => json!({"type":"boolean","default":true}),
+            "keep_user_modified" => {
+                json!({"type":"boolean","default":true,"description":"Keep tabs the user interacted with. Unsaved input and explicit Keep or Stop remain protected."})
+            }
+            "idle_seconds" => {
+                json!({"type":"integer","minimum":0,"default":0,"description":"Minimum idle time since the last action. Zero includes all idle tabs."})
+            }
+            "scope" => {
+                json!({"type":"string","enum":["all","mine","agents","user"],"default":"all"})
+            }
             "preview" => preview_schema(),
             "choose" => {
                 json!({"type":"string","minLength":1,"maxLength":200,"description":"Select one radio, checkbox, switch or tab by its data-canvas-id or exact label from health.choices. Runs the page's own handlers without recording feedback. Refused while Tim has paused the Canvas."})
@@ -504,6 +518,12 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         .find(|t| t.name == name)
         .ok_or("Unknown tool")?;
     let fields = || tool.fields.split_whitespace();
+    if name == "cleanup" && args.get("preview").is_some_and(|v| !v.is_boolean()) {
+        return Err("preview must be a boolean".into());
+    }
+    if name == "tabs" {
+        super::TabScope::parse(args)?;
+    }
     if name == "tabs"
         && args
             .get("cpu_seconds")
@@ -876,6 +896,9 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         }
         if (step && key == "tab") || !fields().any(|f| f.trim_end_matches('?') == key) {
             return Err(format!("Unexpected {key} for {name}"));
+        }
+        if name == "cleanup" && key == "preview" {
+            continue;
         }
         let valid = match kind(key) {
             "integer" => v.is_u64(),

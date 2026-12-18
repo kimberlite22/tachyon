@@ -167,6 +167,22 @@ fn pdf_arguments_are_checked_before_batch_input() {
 }
 
 #[test]
+fn scope_and_cleanup_args_are_unambiguous() {
+    assert_eq!(TabScope::parse(&json!({"mine":true})), Ok(TabScope::Mine));
+    assert_eq!(
+        TabScope::parse(&json!({"scope":"agents"})),
+        Ok(TabScope::Agents)
+    );
+    assert!(catalog::validate("tabs", &json!({"mine":true,"scope":"user"})).is_err());
+    assert!(catalog::validate(
+        "cleanup",
+        &json!({"preview":true,"idle_seconds":30,"keep_review":false})
+    )
+    .is_ok());
+    assert!(catalog::validate("cleanup", &json!({"preview":{}})).is_err());
+}
+
+#[test]
 fn catalog_matches_dispatch_and_validates_every_step_before_input() {
     let tools = tools();
     let mut names = std::collections::HashSet::new();
@@ -881,7 +897,7 @@ fn review_and_tab_inventory_do_not_wake_the_page() {
         let Call::Agent(cmd) = c else { panic!() };
         match cmd.op {
             Op::Tabs {
-                mine: true,
+                scope: TabScope::Mine,
                 details: true,
             } => Ok(json!({"tabs":[]})),
             Op::Review(true) => {

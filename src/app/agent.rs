@@ -1,6 +1,6 @@
 //! Agent activity and ownership. A session's tabs stay with that session.
 use super::*;
-use crate::mcp::agent::{Command, Identity, Op, TAKEN};
+use crate::mcp::agent::{CleanupOptions, Command, Identity, Op, TabScope, TAKEN};
 use serde_json::{json, Value};
 
 /// Bridges match this prefix to keep a tab Tim used without failing the whole close.
@@ -39,6 +39,8 @@ pub(super) struct Activity {
     /// Where the owner parked this tab, until the tab is used again.
     parked: Option<Value>,
     last_user: Option<Instant>,
+    idle_since: Option<Instant>,
+    pub user_kept: bool,
     input: Option<Instant>,
     started: Option<Instant>,
     actor: Option<Identity>,
@@ -100,6 +102,8 @@ impl Activity {
             owner: Some(saved.owner),
             direct_cdp: saved.direct_cdp,
             important: saved.important,
+            user_kept: saved.important,
+            idle_since: Some(Instant::now()),
             previous_tab: Some(saved.id),
             review: saved.review.map(Into::into),
             parked: Some(saved.parked).filter(|place| !place.is_null()),
@@ -112,6 +116,7 @@ impl Activity {
             owner: self.owner.clone(),
             direct_cdp: self.direct_cdp,
             important: self.important,
+            user_kept: self.user_kept,
             started: Some(Instant::now()),
             ..Default::default()
         }
@@ -131,6 +136,37 @@ impl Activity {
 
     pub(super) fn cleanup(&self, who: &Identity) -> bool {
         self.mine(who) && self.review.is_none() && !self.canvas && !self.important && !self.busy()
+    }
+
+    fn keep_reason(&self, options: CleanupOptions, unsaved: bool) -> Option<&'static str> {
+        if self.busy() {
+            return Some("working");
+        }
+        if self.user_kept {
+            return Some("user_kept");
+        }
+        if unsaved {
+            return Some("unsaved_input");
+        }
+        if self.important && !options.include_interacted {
+            return Some("user_interacted");
+        }
+        if self.canvas && !options.include_canvas {
+            return Some("canvas");
+        }
+        if self.review.is_some() && !options.include_review {
+            return Some("review");
+        }
+        if options.idle_seconds > 0
+            && self
+                .idle_since
+                .or(self.started)
+                .max(self.last_user)
+                .is_none_or(|t| t.elapsed().as_secs() < options.idle_seconds)
+        {
+            return Some("recent_activity");
+        }
+        None
     }
 
     pub(super) fn untouched_and_owned_by(&self, who: &Identity) -> bool {
@@ -265,6 +301,7 @@ impl Activity {
         if self.busy() {
             return false;
         }
+        self.idle_since = Some(Instant::now());
         std::mem::take(&mut self.page_work) != PageWork::Inspect
     }
 
@@ -517,9 +554,14 @@ impl App {
                 self.request_approval(&who, reason, seconds, answer.clone())?;
                 return Ok(None);
             }
-            Op::Tabs { mine, details } => {
+            Op::Tabs { scope, details } => {
                 let mut tabs = Vec::new();
-                let listed = |t: &Tab| !mine || t.work.mine(&who);
+                let listed = |t: &Tab| match scope {
+                    TabScope::All => true,
+                    TabScope::Mine => t.work.mine(&who),
+                    TabScope::Agents => t.agent,
+                    TabScope::User => !t.agent,
+                };
                 let mut renderers = RendererTabs::default();
                 if details {
                     for t in self.all_tabs() {
@@ -544,6 +586,7 @@ impl App {
                         if let Some(mut row) = t.limited_status(Some(&who)) {
                             row["tab"] = json!(t.id);
                             row["mine"] = json!(false);
+                            row["limited"] = json!("other_session");
                             tabs.push(row);
                             continue;
                         }
@@ -565,6 +608,10 @@ impl App {
                             v["visible"] = json!(shown && i == selected);
                             v["position"] = json!(i + 1);
                             v["unsaved_input"] = json!(t.unsaved);
+                            if t.work.mine(&who) {
+                                v["kept_reason"] =
+                                    json!(t.work.keep_reason(CleanupOptions::default(), t.unsaved));
+                            }
                             v["review_label"] = json!(t.work.review);
                             v["restart"] = json!(
                                 t.restart_scope(self.forget_session, self.cfg.restore_session)
@@ -620,8 +667,9 @@ impl App {
                     .filter(|d| d.owner == who.session && tab.is_none_or(|t| d.tab == t))
                     .collect::<Vec<_>>())))
             }
-            Op::Cleanup => {
+            Op::Cleanup(options) => {
                 let mut kept = Vec::new();
+                let mut reasons = Vec::new();
                 let mut reviews = Vec::new();
                 let ids: Vec<_> = self
                     .all_tabs()
@@ -629,9 +677,8 @@ impl App {
                         if !t.agent || !t.work.mine(&who) {
                             return None;
                         }
-                        if t.work.cleanup(&who) {
-                            Some(t.id)
-                        } else {
+                        if let Some(reason) = t.work.keep_reason(options, t.unsaved) {
+                            reasons.push(json!({"tab":t.id,"reason":reason}));
                             if let Some(label) = &t.work.review {
                                 reviews.push(
                                     json!({"tab":t.id,"label":label,"unsaved_input":t.unsaved}),
@@ -639,15 +686,22 @@ impl App {
                             }
                             kept.push(t.id);
                             None
+                        } else {
+                            Some(t.id)
                         }
                     })
                     .collect();
+                if options.preview {
+                    return Ok(Some(
+                        json!({"preview":true,"would_close":ids,"closed":[],"kept":reasons,"kept_important_or_busy":kept,"kept_for_review":reviews}),
+                    ));
+                }
                 for &id in &ids {
                     let i = self.mcp_tab_index(Some(id))?;
                     self.close_agent_tab(i);
                 }
                 return Ok(Some(
-                    json!({"closed":ids,"kept_important_or_busy":kept,"kept_for_review":reviews}),
+                    json!({"closed":ids,"kept":reasons,"kept_important_or_busy":kept,"kept_for_review":reviews}),
                 ));
             }
             Op::CanvasLibrary(key) => {
@@ -1241,6 +1295,45 @@ mod tests {
         tab.work.begin(who, "capture".into());
         tab.work.interrupt();
         assert!(tab.background_visibility() == PageVisibility::Background);
+    }
+
+    #[test]
+    fn cleanup_policy_keeps_active_and_explicitly_retained_tabs() {
+        let defaults = CleanupOptions::default();
+        let all = CleanupOptions {
+            include_canvas: true,
+            include_review: true,
+            include_interacted: true,
+            ..defaults
+        };
+        let mut work = Activity {
+            canvas: true,
+            ..Default::default()
+        };
+        assert_eq!(work.keep_reason(defaults, false), Some("canvas"));
+        assert_eq!(work.keep_reason(all, false), None);
+        work.canvas = false;
+        work.review = Some("later".into());
+        assert_eq!(work.keep_reason(defaults, false), Some("review"));
+        work.important = true;
+        assert_eq!(work.keep_reason(defaults, false), Some("user_interacted"));
+        assert_eq!(work.keep_reason(all, false), None);
+        assert_eq!(work.keep_reason(all, true), Some("unsaved_input"));
+        work.begin(Identity::new("one", "agent", ""), "read".into());
+        assert_eq!(work.keep_reason(all, false), Some("working"));
+        work.end();
+        assert_eq!(
+            work.keep_reason(
+                CleanupOptions {
+                    idle_seconds: 60,
+                    ..all
+                },
+                false
+            ),
+            Some("recent_activity")
+        );
+        work.user_kept = true;
+        assert_eq!(work.keep_reason(all, false), Some("user_kept"));
     }
 
     #[test]

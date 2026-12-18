@@ -55,15 +55,46 @@ pub struct Command {
     pub op: Op,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TabScope {
+    All,
+    Mine,
+    Agents,
+    User,
+}
+impl TabScope {
+    fn parse(args: &Value) -> Result<Self, String> {
+        let mine = args["mine"] == true;
+        match args.get("scope").map(|v| v.as_str().unwrap_or("")) {
+            Some("mine") => Ok(Self::Mine),
+            Some(_) if mine => Err("mine=true conflicts with this scope".into()),
+            Some("agents") => Ok(Self::Agents),
+            Some("user") => Ok(Self::User),
+            Some("all") => Ok(Self::All),
+            None => Ok(if mine { Self::Mine } else { Self::All }),
+            _ => Err("Unknown tab scope".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CleanupOptions {
+    pub include_canvas: bool,
+    pub include_review: bool,
+    pub include_interacted: bool,
+    pub idle_seconds: u64,
+    pub preview: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Tabs {
-        mine: bool,
+        scope: TabScope,
         details: bool,
     },
     Review(bool),
     Downloads,
-    Cleanup,
+    Cleanup(CleanupOptions),
     /// Host and the agent's reason.
     ClearSiteBlock(String, String),
     CheckScroll,
@@ -548,7 +579,17 @@ pub(crate) fn call_as(
         }
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
         "plugins" => return job.send(Op::Plugins(PluginAction::of(args)?)).map(result),
-        "cleanup" => return job.send(Op::Cleanup).map(result),
+        "cleanup" => {
+            return job
+                .send(Op::Cleanup(CleanupOptions {
+                    include_canvas: args["keep_canvas"] == false,
+                    include_review: args["keep_review"] == false,
+                    include_interacted: args["keep_user_modified"] == false,
+                    idle_seconds: args["idle_seconds"].as_u64().unwrap_or(0),
+                    preview: args["preview"] == true,
+                }))
+                .map(result)
+        }
         "label" => return job.send(Op::Label).map(result),
         "browser_status" => {
             return job
