@@ -2253,7 +2253,7 @@ export component AppWindow inherits Window {
     // The settings section on screen; kept while the window lives, so it is where it was left.
     in-out property <int> settings-section: 0;
     // The settings page's Chromium section: features with a switch, features Tachyon has no place
-    // for yet, and features that stay off because they would send data to Google.
+    // for, and features that stay off because they would send data to Google.
     in property <[ChromiumFeature]> chromium-switches;
     in property <[ChromiumFeature]> chromium-missing;
     in property <[ChromiumFeature]> chromium-always-off;
@@ -4879,7 +4879,7 @@ export component AppWindow inherits Window {
                                             VerticalLayout {
                                                 padding-top: 20px;
                                                 Heading {
-                                                    text: "Not in Tachyon yet";
+                                                    text: "Not in Tachyon";
                                                 }
                                             }
 

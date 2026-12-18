@@ -5,7 +5,7 @@ use super::*;
 use crate::config::{Off, FEATURES};
 use std::collections::BTreeMap;
 
-/// The section's rows: switches, features Tachyon has no place for yet, and those that stay off.
+/// The section's rows: switches, features Tachyon has no place for, and those that stay off.
 pub(super) struct Rows {
     pub switches: Vec<ChromiumFeature>,
     pub missing: Vec<ChromiumFeature>,

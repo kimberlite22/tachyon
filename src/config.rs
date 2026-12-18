@@ -17,7 +17,7 @@ pub enum DevtoolsDock {
 pub enum Off {
     /// Off by default, with a switch in Settings and in config.toml's `[chromium]` table.
     Switch,
-    /// Tachyon has no place to show it yet, so a switch would change nothing.
+    /// Tachyon has no place to show it, so a switch would change nothing.
     NotInTachyon,
     /// It would send data to Google, so it stays off.
     Always,
@@ -98,13 +98,6 @@ pub const FEATURES: &[Feature] = &[
         )
     },
     switch(
-        "voice_input",
-        "Voice input for websites",
-        "Chromium sends what you say to Google's servers to turn it into text.",
-        &[],
-        &["--disable-speech-api"],
-    ),
-    switch(
         "print_preview",
         "Print preview",
         "Printing goes straight to the Windows print dialog, which needs less memory.",
@@ -169,34 +162,41 @@ pub const FEATURES: &[Feature] = &[
     listed(
         Off::NotInTachyon,
         "Translate",
-        "Tachyon has no translate bar yet. Chromium's would send the page to Google.",
+        "Tachyon has no translate bar. Chromium's would send the page to Google.",
         &["Translate"],
         &[],
     ),
     listed(
         Off::NotInTachyon,
         "Live Caption",
-        "Tachyon has no place to show captions yet. Chromium's needs a speech model from Google.",
+        "Tachyon has no place to show captions. Chromium's needs a speech model from Google.",
         &["LiveCaption"],
         &[],
     ),
     listed(
         Off::NotInTachyon,
         "Google Lens",
-        "Tachyon has no Lens yet. It would send what you select to Google.",
+        "Tachyon has no Lens. It would send what you select to Google.",
         &["LensOverlay"],
         &[],
     ),
     listed(
         Off::NotInTachyon,
         "Casting to TVs and the media controls popup",
-        "Tachyon has no cast dialog or media popup yet.",
+        "Tachyon has no cast dialog or media popup.",
         &[
             "MediaRouter",
             "DialMediaRouteProvider",
             "GlobalMediaControls",
         ],
         &[],
+    ),
+    listed(
+        Off::Always,
+        "Voice input for websites",
+        "Chromium would send what you say to Google's servers to turn it into text.",
+        &[],
+        &["--disable-speech-api"],
     ),
     listed(
         Off::Always,
@@ -716,7 +716,7 @@ mod tests {
                 "Translate",
             ]
         );
-        assert!(!args.contains("--disable-speech-api"));
+        assert!(args.contains("--disable-speech-api"));
         assert!(!args.contains("--disable-print-preview"));
         assert!(!args.contains("grace_period_seconds"));
         assert!(!args.contains("QuickIntensiveTimerThrottlingAfterLoading"));
@@ -730,24 +730,24 @@ mod tests {
     fn chromium_switches_are_in_config_toml_and_unknown_ones_are_reported() {
         let text = toml::to_string_pretty(&Config::default()).unwrap();
         assert!(text.contains("[chromium]"));
-        assert!(text.contains("voice_input = false"));
-        assert!(!text.contains("Translate"));
+        assert!(text.contains("print_preview = false"));
+        assert!(!text.contains("Translate") && !text.contains("voice_input"));
         let mut config: Config = toml::from_str(
-            "[chromium]\nvoice_input = true\ntranslate = true\nvoice_inptu = true\n",
+            "[chromium]\nprint_preview = true\ntranslate = true\nprint_previw = true\n",
         )
         .unwrap();
         let changed = config.sanitize();
-        assert!(config.feature_on("voice_input"));
-        assert!(!config.feature_on("print_preview"));
+        assert!(config.feature_on("print_preview"));
+        assert!(!config.feature_on("prerender"));
         assert_eq!(
             changed,
             [
                 "In config.toml, [chromium] has no switch named translate, so Tachyon leaves it out.",
-                "In config.toml, [chromium] has no switch named voice_inptu, so Tachyon leaves it out.",
+                "In config.toml, [chromium] has no switch named print_previw, so Tachyon leaves it out.",
             ]
         );
         assert!(config.browser_args().contains("Translate"));
-        assert!(!config.browser_args().contains("--disable-speech-api"));
+        assert!(!config.browser_args().contains("--disable-print-preview"));
     }
 
     #[test]
