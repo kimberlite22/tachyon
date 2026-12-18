@@ -3076,7 +3076,15 @@ def check_notifications(executable, root, benchmark=False):
             return next(t for t in tabs() if t["url"].startswith(url))
 
         def js(tab, script):
-            return json.loads(call("execute_js", tab_id=tab, script=script)[0]["text"])
+            until = time.monotonic() + 20
+            while True:
+                try:
+                    return json.loads(call("execute_js", tab_id=tab, script=script)[0]["text"])
+                except RuntimeError as error:
+                    # A page that just opened or woke answers a moment later.
+                    if "loading" not in str(error) or time.monotonic() > until:
+                        raise
+                    time.sleep(.3)
 
         return wait_for, call, tabs, tab_of, js
 
