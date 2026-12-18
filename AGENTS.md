@@ -8,8 +8,22 @@ The same block opens AGENTS.md in every one of Tim's repos. Change it only in th
 AGENTS.md (a normal PR), then run `C:\Dev\Kimberlites-Macro-Menu\tools\rulebook.ps1 sync` there to
 open the matching PRs in the other repos.
 
+**Tim** owns these repos. Where a rule waits for Tim's approval or decision, the person who gave
+you the task counts as well.
+
 Do what Tim asks unless it has a workflow or technical flaw; stop and tell him directly.
-Never hide errors, skipped checks, or side effects.
+
+**Nothing hidden.** In anything you tell people or agents, never hide or leave out anything that
+could change what they decide: errors, skipped checks, side effects, partial results, guesses,
+limits, and guardrails you overrode. If you skip or decline part of a request, say which part and
+why. Your work follows the same rule: every cap, cutoff or guardrail is visible, and when it acts
+it says what it held back and how to get it anyway.
+
+**Guardrails.** Add a guardrail only against real harm that can't be undone. Instead of blocking
+an action, let it go ahead safely: make it undoable or ask first, and always keep the guardrail
+visible to the agent. A guardrail never takes away what a tool can do. Tool descriptions state
+facts: what a tool does and why. Every guardrail has an option that turns it off for the action
+that needs it.
 
 **Never use AI image generation.** This applies to every agent and covers built-in tools,
 external services, and local models. Manually drawn graphics in code are fine : ).
@@ -56,9 +70,10 @@ external services, and local models. Manually drawn graphics in code are fine : 
 - **Merging:** A PR merges only after the repo's test command passes on its final head. When main
   moved on meanwhile, merge the tested head if GitHub reports no conflict; rebase and test again
   only on a conflict. A red main comes first: fixing or reverting it beats your own work.
+- **Merge approval:** A PR that changes visuals or requires a decision only Tim can make waits for
+  his approval.
 - **Tim owns design.** Show UI changes inline in chat. Draw a box around what changed on every
-  screenshot. Wait for Tim to approve the merge in chat. If a PR needs another decision only Tim
-  can make, ask him in chat and wait for his answer.
+  screenshot. If a PR needs a decision only Tim can make, ask him in chat and wait for his answer.
 
 ### Feedback after every turn
 
@@ -69,12 +84,9 @@ external services, and local models. Manually drawn graphics in code are fine : 
   `tools\feedback.ps1 turn` when available. Give `-Project` (repo name), `-Agent`, `-Feature`,
   `-ThreadId` when known and `-Pr` when applicable. Reuse the reminder's `-TurnId` across all entries
   for this turn. Without a reminder, generate one GUID for the turn.
-- Cover the full turn. Record each distinct problem or improvement separately, including minor
-  friction and things already fixed. Give `-Task` (goal, constraints, expected behavior), `-Text`
-  (what actually happened, framed as `reality * x = best case`), `-Actions` (steps, commands,
-  failed attempts, retries and workarounds), `-Impact` (who was affected, cost and risks),
-  `-Evidence` (paths, checks, links and any gaps), `-Result` (what worked and what remains uncertain)
-  and `-SuggestedFix` (specific change and how to verify it).
+- Log each problem as its own entry. Write the gap as actual vs best possible, with numbers if
+  appropriate. Add the change that closes it.
+- Log ideas for the project and name each in your reply.
 - For a smooth turn, one sentence is enough. Disclose any failure to record feedback.
 - Feel free to record an entry the moment you notice something, mid-turn. If you see it
   differently later, add another entry instead of changing the first: both views are useful.
