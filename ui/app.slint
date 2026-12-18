@@ -140,6 +140,16 @@ export struct MenuEntry {
     separator: bool,
 }
 
+// A notice under the toolbar. Several stack, each with its own buttons.
+export struct NoticeData {
+    id: int,
+    text: string,
+    // About a downloaded update: offers Restart now.
+    restart: bool,
+    // Offers Copy details.
+    details: bool,
+}
+
 export struct ExtensionData {
     id: string,
     name: string,
@@ -2137,12 +2147,8 @@ export component AppWindow inherits Window {
     in property <string> status-text;
     in property <string> memory-text;
     in property <bool> memory-over;
-    // Error banner (e.g. CEF initialization failed). Empty = hidden.
-    in property <string> notice;
-    // The notice is about a downloaded update, so it offers to restart into it.
-    in property <bool> update-ready;
-    // The notice that offers Copy details, while it is the one shown.
-    in property <string> details-notice;
+    // The notices under the toolbar, oldest first. A new one stacks under the others.
+    in property <[NoticeData]> notices;
     // "Search Google or type a URL", or without the engine when it isn't a known one.
     in property <string> search-hint: "Search or type a URL";
     in property <SettingsData> settings;
@@ -2313,8 +2319,9 @@ export component AppWindow inherits Window {
     // The settings page's Check for Updates button.
     callback check-update();
     callback save-settings(SettingsData);
-    callback dismiss-notice();
-    callback copy-notice-details();
+    // A notice's close button and Copy details, by NoticeData.id.
+    callback dismiss-notice(int);
+    callback copy-notice-details(int);
     callback refresh-import();
     callback import-run(bool, bool);
     callback import-passwords-csv();
@@ -3237,69 +3244,82 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // ---------------- notice banner ----------------
-            if !root.fullscreen && root.notice != "": Rectangle {
-                background: Theme.popup;
-
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 8px;
-                    padding-top: 6px;
-                    padding-bottom: 6px;
-                    spacing: 12px;
-
-                    VerticalLayout {
-                        alignment: center;
-                        Path {
-                            width: 16px;
-                            height: 16px;
-                            viewbox-width: 24;
-                            viewbox-height: 24;
-                            commands: Icons.warning;
-                            stroke: Theme.warn;
-                            stroke-width: 1.7px;
-                            stroke-line-cap: round;
-                            stroke-line-join: round;
-                        }
+            // ---------------- notices ----------------
+            // Each row keeps its natural height; the page below takes the rest.
+            if !root.fullscreen: VerticalLayout {
+                vertical-stretch: 0;
+                for notice[i] in root.notices: VerticalLayout {
+                    vertical-stretch: 0;
+                    if i > 0: Rectangle {
+                        height: 1px;
+                        background: Theme.outline;
                     }
 
-                    Text {
-                        text: root.notice;
-                        wrap: word-wrap;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        color: Theme.text;
-                    }
+                    Rectangle {
+                        vertical-stretch: 0;
+                        background: Theme.popup;
 
-                    if root.update-ready: VerticalLayout {
-                        alignment: center;
-                        Button {
-                            text: "Restart now";
-                            primary: true;
-                            clicked => {
-                                root.restart-to-update();
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 8px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Path {
+                                    width: 16px;
+                                    height: 16px;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    commands: Icons.warning;
+                                    stroke: Theme.warn;
+                                    stroke-width: 1.7px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                }
                             }
-                        }
-                    }
 
-                    if root.notice == root.details-notice: VerticalLayout {
-                        alignment: center;
-                        Button {
-                            text: "Copy details";
-                            clicked => {
-                                root.copy-notice-details();
+                            Text {
+                                text: notice.text;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                color: Theme.text;
                             }
-                        }
-                    }
 
-                    VerticalLayout {
-                        alignment: center;
-                        IconButton {
-                            icon: Icons.close;
-                            size: 28px;
-                            icon-size: 16px;
-                            clicked => {
-                                root.dismiss-notice();
+                            if notice.restart: VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Restart now";
+                                    primary: true;
+                                    clicked => {
+                                        root.restart-to-update();
+                                    }
+                                }
+                            }
+
+                            if notice.details: VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Copy details";
+                                    clicked => {
+                                        root.copy-notice-details(notice.id);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    icon: Icons.close;
+                                    size: 28px;
+                                    icon-size: 16px;
+                                    clicked => {
+                                        root.dismiss-notice(notice.id);
+                                    }
+                                }
                             }
                         }
                     }

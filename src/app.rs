@@ -57,6 +57,7 @@ mod desk;
 #[cfg(test)]
 mod horizon_tests;
 mod menu;
+mod notices;
 pub(crate) mod pacing;
 mod restart;
 mod roblox;
@@ -265,9 +266,10 @@ pub enum UiEvent {
     /// The settings page's Check Now.
     CheckUpdate,
     SaveSettings(SettingsData),
-    DismissNotice,
-    /// The notice's Copy details.
-    CopyNoticeDetails,
+    /// A notice's close button, by notice ID.
+    DismissNotice(i32),
+    /// A notice's Copy details, by notice ID.
+    CopyNoticeDetails(i32),
     GeometryChanged,
     TabContextMenu(usize),
     /// The tab's speaker icon was clicked.
@@ -844,8 +846,8 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_restart_app(move || ui_post(UiEvent::RestartApp));
     ui.on_check_update(move || ui_post(UiEvent::CheckUpdate));
     ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
-    ui.on_dismiss_notice(move || ui_post(UiEvent::DismissNotice));
-    ui.on_copy_notice_details(move || ui_post(UiEvent::CopyNoticeDetails));
+    ui.on_dismiss_notice(move |id| ui_post(UiEvent::DismissNotice(id)));
+    ui.on_copy_notice_details(move |id| ui_post(UiEvent::CopyNoticeDetails(id)));
     ui.on_content_geometry_changed(move || ui_post(UiEvent::GeometryChanged));
     ui.on_toggle_devtools(move || ui_post(UiEvent::ToggleDevtools));
     ui.on_devtools_dock_to(move |side| ui_post(UiEvent::DockDevtools(side)));
@@ -1173,6 +1175,7 @@ struct Models {
     extensions: Rc<VecModel<ExtensionData>>,
     import_profiles: Rc<VecModel<ImportProfileData>>,
     passwords: Rc<VecModel<PasswordData>>,
+    notices: Rc<VecModel<NoticeData>>,
 }
 
 /// A browser window's own state while another window's is in `App` (see `App::enter`). The fields
@@ -1398,8 +1401,8 @@ struct App {
     update_notice_closed: Option<Instant>,
     /// How the last run ended, when it did not close.
     previous_run: Option<crash::LastRun>,
-    /// What the notice's Copy details copies, while that notice shows.
-    notice_details: Option<String>,
+    /// The notices under the toolbar, the same in every window.
+    notices: notices::Notices,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
     download_history: VecDeque<agent::Download>,
@@ -1431,8 +1434,10 @@ impl App {
             extensions: Rc::new(VecModel::default()),
             import_profiles: Rc::new(VecModel::default()),
             passwords: Rc::new(VecModel::default()),
+            notices: Rc::new(VecModel::default()),
         };
         ui.set_tabs(ModelRc::from(models.tabs.clone()));
+        ui.set_notices(ModelRc::from(models.notices.clone()));
         ui.set_suggestions(ModelRc::from(models.suggestions.clone()));
         // ListView requests only the rows it displays. Keep decoded icons in
         // the bounded cache, not pinned in every row of a large library.
@@ -1552,14 +1557,14 @@ impl App {
             latest_release: None,
             update_notice_closed: None,
             previous_run: None,
-            notice_details: None,
+            notices: notices::Notices::default(),
             downloads_running: HashSet::new(),
             download_history: VecDeque::new(),
             last_download: None,
         };
         if let Some(e) = cfg_error {
             log!("{e}");
-            app.ui.set_notice(e.into());
+            app.show_notice(notices::Topic::Config, e, None);
         }
         log!(
             "live tab limit {}, memory budget {} MB, default browser: {}",
@@ -1787,9 +1792,31 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Windows
 
-    shared_property!(set_notice: SharedString);
-    shared_property!(set_details_notice: SharedString);
-    shared_property!(set_update_ready: bool);
+    /// Shows a notice under the toolbar of every window; see `notices`.
+    fn show_notice(
+        &mut self,
+        topic: notices::Topic,
+        text: impl Into<String>,
+        details: Option<String>,
+    ) {
+        self.notices.show(topic, text.into(), details);
+        self.refresh_notices();
+    }
+
+    fn refresh_notices(&self) {
+        let rows: Vec<NoticeData> = self
+            .notices
+            .iter()
+            .map(|n| NoticeData {
+                id: n.id,
+                text: n.text.as_str().into(),
+                restart: n.topic == notices::Topic::Update,
+                details: n.details.is_some(),
+            })
+            .collect();
+        self.models.notices.set_vec(rows);
+    }
+
     shared_property!(set_update_checking: bool);
     shared_property!(set_restarting: bool);
     shared_property!(set_update_status: SharedString);
@@ -1925,9 +1952,7 @@ impl App {
         ui.set_search_hint(from.get_search_hint());
         ui.set_settings(from.get_settings());
         ui.set_mcp_url(from.get_mcp_url());
-        ui.set_notice(from.get_notice());
-        ui.set_details_notice(from.get_details_notice());
-        ui.set_update_ready(from.get_update_ready());
+        ui.set_notices(ModelRc::from(m.notices.clone()));
         ui.set_update_status(from.get_update_status());
         ui.set_update_checking(from.get_update_checking());
         ui.set_restarting(from.get_restarting());
@@ -2310,11 +2335,11 @@ impl App {
             }
             Err(e) => {
                 log!("CEF engine initialization failed: {e}");
-                self.each_ui(|ui| {
-                    ui.set_notice(
-                        format!("Could not start Tachyon's Chromium (CEF) engine: {e}").into(),
-                    )
-                });
+                self.show_notice(
+                    notices::Topic::Engine,
+                    format!("Could not start Tachyon's Chromium (CEF) engine: {e}"),
+                    None,
+                );
             }
         }
     }
@@ -2711,22 +2736,14 @@ impl App {
             }
             UiEvent::RestartApp => self.restart_app(),
             UiEvent::CheckUpdate => self.check_for_update(),
-            UiEvent::DismissNotice => {
-                if self.ui.get_update_ready() {
+            UiEvent::DismissNotice(id) => {
+                let closed = self.notices.close(id);
+                if closed.is_some_and(|n| n.topic == notices::Topic::Update) {
                     self.update_notice_closed = Some(Instant::now());
                 }
-                let had_details = self.showing_details();
-                self.each_ui(|ui| {
-                    ui.set_notice(SharedString::new());
-                    ui.set_update_ready(false);
-                });
-                // An update that finished downloading behind the crash notice comes up now.
-                let downloaded = self.ui.get_update_downloaded();
-                if had_details && !downloaded.is_empty() {
-                    self.offer_update_restart(&downloaded);
-                }
+                self.refresh_notices();
             }
-            UiEvent::CopyNoticeDetails => self.copy_notice_details(),
+            UiEvent::CopyNoticeDetails(id) => self.copy_notice_details(id),
             UiEvent::GeometryChanged => self.layout_views(),
             UiEvent::ToggleDevtools => self.toggle_devtools(),
             UiEvent::DockDevtools(side) => self.set_devtools_side(devtools_dock(side)),
@@ -3610,8 +3627,11 @@ impl App {
     fn show_view_error(&mut self, idx: usize, error: &str) {
         self.tabs[idx].work.navigation = None;
         if self.tabs[idx].roblox_profile != 0 {
-            self.ui
-                .set_notice(format!("Could not open Roblox profile. {error}").into());
+            self.show_notice(
+                notices::Topic::Roblox,
+                format!("Could not open Roblox profile. {error}"),
+                None,
+            );
         } else {
             self.set_status(&format!("Could not create page: {error}"));
         }
@@ -4847,10 +4867,7 @@ impl App {
                 return;
             }
             UpdateStep::Ready(version) => {
-                // The crash notice stays up; closing it brings up this one.
-                if !self.showing_details() {
-                    self.offer_update_restart(&version);
-                }
+                self.offer_update_restart(&version);
                 self.set_update_downloaded(version.clone().into());
                 format!("Downloaded {version}, restart to install")
             }
