@@ -32,7 +32,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"hover",desc:"Hover an element or viewport point without moving the system cursor.",fields:"tab selector? element? x? y? snapshot?"},
     Tool{name:"chart",desc:"Read one SVG chart by selector or element. Returns visible ticks, named series and up to 256 points in viewport CSS pixels. Values carry exact and source. Linear estimates are rounded, unsupported values stay unknown. For canvas use chart_hover.",fields:"tab selector? element? plot? x_ticks? y_ticks? points? report? ready? timeout?"},
     Tool{name:"chart_hover",desc:"Sample a visible SVG or canvas plot in your untouched tab. Choose count, positions or x_values. Returns requested positions separately from actual tooltip labels and text. Uses synthetic hover and leave without moving the cursor, focusing or scrolling. Unsupported if no fresh DOM tooltip.",fields:"tab selector? element? plot? x_ticks? count? positions? x_values? y? tooltip? tooltip_x? report? ready? timeout?"},
-    Tool{name:"fill",desc:"Replace the contents of an input, textarea or editable element. When focus fails, reports whether the target and other fields with its ID or label are visible, offscreen, covered or hidden. In an untouched tab, a hidden field can switch to one unambiguous match. Otherwise the tool reports candidates without typing. Use ready with count for result items and stable_ms longer than the site's search delay to return the visible result count once it settles.",fields:"tab selector? element? text snapshot? ready? timeout?"},
+    Tool{name:"fill",desc:"Replace the contents of an input, textarea or editable element. When focus fails, reports whether the target and other fields with its ID or label are visible, offscreen, covered or hidden. In an untouched tab, a hidden field can switch to one unambiguous match. Otherwise the tool reports candidates without typing. Use ready with count for result items and stable_ms longer than the site's search delay to return the visible result count once it settles.",fields:"tab selector? element? text snapshot? ready? timeout? verify?"},
     Tool{name:"type_text",desc:"Type at the caret, optionally focusing an element first.",fields:"tab selector? element? text snapshot?"},
     Tool{name:"press",desc:"Send a key or chord like Enter, ArrowDown or Ctrl+A.",fields:"tab key snapshot?"},
     Tool{name:"select",desc:"Choose an option by value in a select element.",fields:"tab selector? element? value snapshot?"},
@@ -93,7 +93,7 @@ fn kind(field: &str) -> &'static str {
         "x" | "y" | "seek" | "rate" => "number",
         "recent" | "crop" | "audio" | "activate" | "muted" | "wait" | "snapshot" | "private"
         | "changes" | "playing" | "accept" | "enabled" | "clear" | "structured" | "mine"
-        | "details" | "keep" | "collapsed" | "mask" | "summary" | "hide_popups"
+        | "details" | "keep" | "collapsed" | "mask" | "summary" | "hide_popups" | "verify"
         | "allow_blocked" | "scroll" | "request_restart" | "visitor" | "blank" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off" | "on" => {
@@ -273,6 +273,9 @@ fn describe(tool: &Tool) -> Value {
             "ready" => readiness(),
             "find" => {
                 json!({"type":"string","minLength":1,"maxLength":256,"description":"Case-insensitive literal text. Ignore zero-width spaces and soft hyphens. Each match has an offset and a verbatim excerpt starting at start."})
+            }
+            "verify" => {
+                json!({"type":"boolean","default":false,"description":"Report whether the field kept the edit."})
             }
             "context" => {
                 json!({"type":"integer","minimum":0,"maximum":500,"default":100,"description":"Characters on either side of each find match."})

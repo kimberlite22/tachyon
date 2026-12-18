@@ -1330,10 +1330,16 @@ fn a_hidden_fill_target_moves_to_its_visible_match_only_in_an_untouched_own_tab(
                 Op::OwnedEval(_, None) if used => Err(TAKEN.into()),
                 Op::OwnedEval(params, None) => {
                     let expr = params["expression"].as_str().unwrap();
+                    if expr.contains(r#""op":"verify_edit""#) {
+                        assert!(expr.contains(r#""element":"p-2""#));
+                        assert!(expr.contains(r#""expected":"alpha""#));
+                        assert_eq!(typed.lock().unwrap().len(), 1);
+                        return Ok(json!({"result":{"value":"matched"}}));
+                    }
                     assert!(
                         expr.contains(r#""element":"p-2""#) && expr.contains(r#""retry":false"#)
                     );
-                    Ok(json!({"result":{"value":true}}))
+                    Ok(json!({"result":{"value":{"field":"p-2"}}}))
                 }
                 Op::Cdp(method, params) if method == "Runtime.evaluate" => {
                     let expr = params["expression"].as_str().unwrap();
@@ -1355,7 +1361,7 @@ fn a_hidden_fill_target_moves_to_its_visible_match_only_in_an_untouched_own_tab(
                 _ => Ok(json!({"generation":0,"loaded":true,"mine":!used})),
             }
         });
-        let args = json!({"tab":1,"session":"a","selector":"#q","text":"alpha","snapshot":false,
+        let args = json!({"tab":1,"session":"a","selector":"#q","text":"alpha","snapshot":false,"verify":true,
             "ready":{"count":".result","stable_ms":0}});
         let r = call("fill", &args, &Value::Null, &dispatch).unwrap();
         let text = r.to_string();
@@ -1371,6 +1377,8 @@ fn a_hidden_fill_target_moves_to_its_visible_match_only_in_an_untouched_own_tab(
             let answer: Value =
                 serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
             assert_eq!(answer["retargeted"]["to"], "p-2");
+            assert_eq!(answer["verification"], "matched");
+            assert!(!text.contains("alpha"));
             assert_eq!(answer["retargeted"]["from"]["state"], "hidden");
             assert_eq!(answer["ready"]["count"], 2);
         }

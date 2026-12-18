@@ -616,6 +616,34 @@ test('hidden targets never use clipped labels, conflicting field types or the fi
   assert.equal(touched,false);
 });
 
+test('fill verifies only its own live non-sensitive control without returning either value', async () => {
+  const win={};
+  const doc={};
+  const field=control({}, {localName:'input',type:'text',value:'original draft',
+    select(){},focus(){doc.activeElement=this;}});
+  doc.querySelector=()=>field;
+  const result=await inspect('fill',doc,{selector:'input',verify:true},win);
+  assert.ok(result.field);
+  assert.ok(!JSON.stringify(result).includes('original draft'));
+  const check=expected=>inspect('verify_edit',doc,{element:result.field,expected},win);
+  field.value='revised draft';
+  assert.equal(await check('revised draft'),'matched');
+  assert.equal(await check('different draft'),'changed');
+  field.value='';
+  assert.equal(await check(''),'matched');
+  field.autocomplete='section-a one-time-code';
+  assert.equal(await check(''),'unknown');
+  field.autocomplete='';
+  field.type='password';
+  Object.defineProperty(field,'value',{get(){throw Error('sensitive value read');}});
+  assert.equal(await check(''),'unknown');
+  assert.equal((await inspect('fill',doc,{selector:'input',verify:true},win)).field,null);
+  field.type='text';
+  field.isConnected=false;
+  doc.querySelector=()=>control({}, {localName:'input',type:'text',value:'other'});
+  assert.equal(await check('other'),'unknown');
+});
+
 test('a host that delegates focus fills the field in its shadow root', async () => {
   let selected = false;
   const doc = {activeElement:null};
