@@ -323,6 +323,7 @@ impl App {
             tab.agent = true;
             tab.group = agent.group_key().to_owned();
             tab.muted = agent.muted;
+            tab.loose = agent.loose && !tab.pinned;
             // Pointed at the restored opener once every window is back.
             tab.opener = agent.opener;
             tab.work = agent::Activity::restored(agent);

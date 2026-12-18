@@ -1656,7 +1656,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
         None,
         Ok(Config::default()),
         Horizon::default(),
-        restart::Handoff::default(),
+        false,
     );
     // The new tab the window starts with, and two more of Tim's tabs; the first is on screen.
     app.push_tab("https://example.test/2".into(), String::new());
@@ -1900,6 +1900,56 @@ fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
     let agents: Vec<_> = restarted.tabs.iter().map(|t| t.agent).collect();
     assert_eq!(agents, [false, true, true, true]);
     assert_eq!(restarted.active, 0);
+}
+
+#[test]
+#[cfg(windows)]
+fn an_agent_tab_dragged_out_of_its_group_comes_back_out_of_it() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        App::new(
+            AppWindow::new().unwrap(),
+            Paths {
+                root: dir.path().into(),
+            },
+            None,
+            Ok(Config {
+                restore_session: true,
+                ..Config::default()
+            }),
+            Horizon::default(),
+            false,
+        )
+    };
+    let who = mcp::agent::Identity::new("loose-one", "Agent", "Research");
+    let mut app = start();
+    app.insert_agent_tab("https://a.test/".into(), who.clone(), None);
+    let b = app.insert_agent_tab("https://b.test/".into(), who.clone(), None);
+    // Tim drags the agent's second tab in front of his own.
+    app.handle_ui(UiEvent::MoveTab(b, 0));
+    let strip = |app: &App| {
+        app.tabs
+            .iter()
+            .map(|t| (t.url.clone(), t.agent, t.loose))
+            .collect::<Vec<_>>()
+    };
+    let before = strip(&app);
+    assert_eq!(
+        before,
+        [
+            ("https://b.test/".to_owned(), true, true),
+            (String::new(), false, false),
+            ("https://a.test/".to_owned(), true, false),
+        ]
+    );
+    app.save_session();
+    drop(app);
+
+    let app = start();
+    assert_eq!(strip(&app), before, "in place, and still out of its group");
+    assert_eq!(app.tabs[0].lane(), Lane::Free);
+    assert_eq!(app.tabs[2].lane(), Lane::Group("loose-one"));
 }
 
 #[test]
