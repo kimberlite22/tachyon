@@ -755,7 +755,7 @@ impl Job<'_> {
         // sees only its tab-local cache key, randomized on each browser run.
         static CACHE_KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
         let mut input = json!({"op":action,"args":args});
-        if action == "snapshot" {
+        if matches!(action, "snapshot" | "read") {
             let key = CACHE_KEYS.hash_one((&self.who.session, self.tab));
             input["cacheKey"] = json!(format!("{key:016x}"));
         }
@@ -1126,11 +1126,10 @@ impl Job<'_> {
             }
             "fill" | "type_text" => {
                 let mut answer = json!({});
+                let mut field = None;
                 if name == "fill" || args.get("element").is_some() || args.get("selector").is_some()
                 {
-                    if let Some(moved) = self.focus(name, args)? {
-                        answer["retargeted"] = moved;
-                    }
+                    field = self.focus(name, args, &mut answer)?;
                 }
                 let text = string(args, "text")?;
                 progress.delivery = Some("unknown");
@@ -1142,6 +1141,17 @@ impl Job<'_> {
                 progress.sent();
                 if args.get("ready").is_some() {
                     answer["ready"] = self.wait_for_view(args, None)?;
+                }
+                if args["verify"] == true {
+                    // A field can disappear during the wait. Only return the comparison
+                    // result, never page-provided exception text or either field value.
+                    match self.verify_edit(field.as_deref(), text) {
+                        Ok(status) => answer["verification"] = json!(status),
+                        Err(reason) => {
+                            answer["verification"] = json!("unknown");
+                            answer["verification_reason"] = json!(reason);
+                        }
+                    }
                 }
                 Ok(if answer == json!({}) { typed } else { answer })
             }
@@ -1186,21 +1196,44 @@ impl Job<'_> {
     }
 
     /// Recheck a unique match in this session's untouched tab before focusing it.
-    fn focus(&self, name: &str, args: &Value) -> Result<Option<Value>, String> {
-        let first = self.page(name, args)?;
+    fn focus(
+        &self,
+        name: &str,
+        args: &Value,
+        answer: &mut Value,
+    ) -> Result<Option<String>, String> {
+        let target = json!({"element":args["element"],"selector":args["selector"],
+            "verify":args["verify"]});
+        let first = self.page(name, &target)?;
         let Some(next) = first["retry"].as_str() else {
-            return Ok(None);
+            return Ok(first["field"].as_str().map(str::to_owned));
         };
         let report = json!({"target":first["target"],"matches":first["matches"],
             "match_count":first["match_count"],"omitted_matches":first["omitted_matches"]});
-        let retry = json!({"element":next,"retry":false,"retry_from":first["target"]["element"]});
+        let retry = json!({"element":next,"retry":false,"retry_from":first["target"]["element"],
+            "verify":args["verify"]});
         match self.owned_page(name, &retry)? {
-            Some(_) => Ok(Some(json!({"from":first["target"],"to":next,
-                "reason":"The requested field was hidden"}))),
+            Some(focused) => {
+                answer["retargeted"] = json!({"from":first["target"],"to":next,
+                    "reason":"The requested field was hidden"});
+                Ok(focused["field"].as_str().map(str::to_owned))
+            }
             None => Err(format!(
                 "Cannot focus element. The visible match {next} was not tried because another \
                  session opened this tab or Tim used it: {report}"
             )),
+        }
+    }
+
+    fn verify_edit(&self, field: Option<&str>, text: &str) -> Result<&'static str, &'static str> {
+        let field = field.ok_or("Field is protected or unavailable for comparison")?;
+        let check = json!({"element":field,"expected":text});
+        match self.owned_page("verify_edit", &check) {
+            Ok(Some(value)) if value == "matched" => Ok("matched"),
+            Ok(Some(value)) if value == "changed" => Ok("changed"),
+            Ok(Some(_)) => Err("The original field is no longer available for comparison"),
+            Ok(None) => Err("The tab is no longer owned and untouched"),
+            Err(_) => Err("The field comparison failed after input was sent"),
         }
     }
 

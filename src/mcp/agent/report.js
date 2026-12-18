@@ -1,11 +1,12 @@
 // Collect visible evidence in the same renderer task as the text. Do not infer a
 // buyer's region from their language, or turn an ambiguous $ into a currency code.
-(root, selectors, visible, redact) => {
+(root, selectors, visible, redact, shadowText) => {
   const result = {currency_markers:[]};
   if (visible(root)) {
     const markers = new Set();
     const prices = /(?:\b(?:EUR|USD|GBP|CAD|AUD|JPY|INR|CHF|NZD|CNY|BRL|KRW)\b|[$€£¥₹₩])/g;
-    for (const match of (root.innerText || '').matchAll(prices)) {
+    const text = root.nodeType === 11 ? shadowText() : root.innerText || '';
+    for (const match of text.matchAll(prices)) {
       markers.add(match[0]);
     }
     result.currency_markers = [...markers];

@@ -427,6 +427,84 @@ test('snapshot identifies active options, accessible counts and dialog links', a
   assert.match(result.view, /Sign in in-dialog/);
 });
 
+test('duplicate controls keep their own IDs and point to visible row context after reordering',async()=>{
+  const win={};
+  const book=title=>{
+    const row=control({}, {nodeType:1,localName:'div',matches:()=>false});
+    return [row,{nodeType:3,nodeValue:title,parentElement:row},control({}, {innerText:'Details',parentElement:row})];
+  };
+  const a=book('Book A'), b=book('Book B');
+  let nodes=[...a,...b];
+  const doc={body:control({}, {matches:()=>false,querySelectorAll:()=>nodes})};
+  const scan=()=>inspect('snapshot',doc,{},win);
+  const first=await scan();
+  const [idA,idB]=Object.keys(first.context_rows);
+  assert.notEqual(idA,idB);
+  assert.equal(first.context_rows[idA],0);
+  assert.equal(first.context_rows[idB],2);
+  nodes=[...b,...a];
+  const reversed=await scan();
+  assert.equal(reversed.context_rows[idA],2);
+  assert.equal(reversed.context_rows[idB],0);
+  b[1].nodeValue='Book A';
+  assert.equal((await scan()).context_rows[idB],null);
+  nodes=a;
+  assert.equal((await scan()).context_rows,undefined);
+});
+
+test('shadow and iframe boundaries are scoped, masked, and stale after replacement or navigation',async()=>{
+  const win={};
+  const host=control({}, {nodeType:1,localName:'order-card',matches:()=>false});
+  const button=control({}, {innerText:'Track order'});
+  const slot=control({}, {localName:'slot',assignedNodes:()=>[
+    {nodeType:3,nodeValue:'Slot text',parentElement:host}
+  ]});
+  const shadow={host,nodeType:11,querySelector:()=>null,contains:el=>el===button,
+    querySelectorAll:selector=>selector==='*' ? [button,
+      {nodeType:3,nodeValue:'Track order',parentElement:button},slot,
+      {nodeType:3,nodeValue:'Then $49',parentElement:null}] : []};
+  host.shadowRoot=shadow;
+  const frame=control({}, {localName:'iframe',title:'Delivery'});
+  const other=control({}, {localName:'iframe',title:'Delivery',contentDocument:null});
+  const child=control({}, {innerText:'Extend return deadline'});
+  const body=control({}, {localName:'body',matches:()=>false,innerText:'Return by Friday a@example.test',querySelectorAll:()=>[child]});
+  const childDoc={defaultView:{frameElement:frame},body,contains:el=>el===child};
+  frame.contentDocument=childDoc;
+  body.ownerDocument=child.ownerDocument=childDoc;
+  const doc={body:control({}, {matches:()=>false,querySelectorAll:()=>[host,frame,other]})};
+  const scan=args=>inspect('snapshot',doc,args,win);
+  const readAt=args=>inspect('read',doc,args,win);
+  const ids=result=>[...result.view.matchAll(/^\[([^\]]+)\]/gm)].map(m=>m[1]);
+  const first=await scan({});
+  const [widget,local,foreign]=ids(first);
+  assert.ok(widget && local && foreign && local!==foreign);
+  assert.match(first.view,/open-shadow/);
+  assert.match(first.view,/frame-unavailable/);
+  assert.doesNotMatch(first.view,/Track order|Friday/);
+  const inner=await scan({within:widget});
+  assert.equal(inner.view.match(/Track order/g).length,1);
+  assert.equal(inner.view.match(/Slot text/g).length,1);
+  const text='Track order\nSlot text\nThen $49';
+  assert.equal((await readAt({within:widget})).text,text);
+  const sections=await read('',{within:widget,view:'sections',report:{}},null,doc.body,win);
+  assert.equal(sections.text,text);
+  assert.deepEqual(sections.report.currency_markers,['$']);
+  assert.equal(ids((await scan({within:widget})))[0],ids(inner)[0]);
+  assert.equal((await readAt({within:local,mask:true})).text,'Return by Friday [email]');
+  const page=await scan({within:local});
+  assert.equal(page.frame.references,'read and snapshot');
+  const [ref]=ids(page);
+  await assert.rejects(readAt({within:foreign}),/same-origin/);
+  await assert.rejects(readAt({within:widget,element:ref}),/outside/);
+  await assert.rejects(inspect('point',doc,{element:ref},win),/frame/i);
+  frame.contentDocument={...childDoc};
+  await assert.rejects(readAt({within:local}),/stale/);
+  await assert.rejects(readAt({element:ref}),/stale/);
+  assert.notEqual(ids(await scan({}))[1],local);
+  host.isConnected=false;
+  await assert.rejects(scan({within:widget}),/stale/);
+});
+
 test('a late confirmation and Cancel precede background content without repeating on page two',async ()=>{
   const background = control({}, {innerText:'Background '.repeat(24)});
   const cancel = control({}, {innerText:'Cancel',closest:()=>dialog});
@@ -616,6 +694,34 @@ test('hidden targets never use clipped labels, conflicting field types or the fi
   assert.equal(touched,false);
 });
 
+test('fill verifies only its own live non-sensitive control without returning either value', async () => {
+  const win={};
+  const doc={};
+  const field=control({}, {localName:'input',type:'text',value:'original draft',
+    select(){},focus(){doc.activeElement=this;}});
+  doc.querySelector=()=>field;
+  const result=await inspect('fill',doc,{selector:'input',verify:true},win);
+  assert.ok(result.field);
+  assert.ok(!JSON.stringify(result).includes('original draft'));
+  const check=expected=>inspect('verify_edit',doc,{element:result.field,expected},win);
+  field.value='revised draft';
+  assert.equal(await check('revised draft'),'matched');
+  assert.equal(await check('different draft'),'changed');
+  field.value='';
+  assert.equal(await check(''),'matched');
+  field.autocomplete='section-a one-time-code';
+  assert.equal(await check(''),'unknown');
+  field.autocomplete='';
+  field.type='password';
+  Object.defineProperty(field,'value',{get(){throw Error('sensitive value read');}});
+  assert.equal(await check(''),'unknown');
+  assert.equal((await inspect('fill',doc,{selector:'input',verify:true},win)).field,null);
+  field.type='text';
+  field.isConnected=false;
+  doc.querySelector=()=>control({}, {localName:'input',type:'text',value:'other'});
+  assert.equal(await check('other'),'unknown');
+});
+
 test('a host that delegates focus fills the field in its shadow root', async () => {
   let selected = false;
   const doc = {activeElement:null};
@@ -685,7 +791,7 @@ test('a panel and selection must be ready together even before load completes', 
   assert.equal(check({...args,url:'/other'}).matched, false);
 });
 
-async function read(text, args, section, root) {
+async function read(text, args, section, root, window={}) {
   const document = {
     body: root ?? {innerText:text},
     createTreeWalker(main) {
@@ -702,8 +808,37 @@ async function read(text, args, section, root) {
   const input = JSON.stringify({op:'read', args, session:'test'});
   const code = '(' + page + ')(' + input + ',' + (args.find == null ? 'null' : search) + ',' +
     (args.view ? view : 'null') + ',' + (args.report ? source('report.js') : 'null') + ')';
-  return structuredClone(await runInNewContext(code, {window:{}, document, crypto:webcrypto,location:{href:'https://example.com/doc'}}));
+  return structuredClone(await runInNewContext(code, {window, document, crypto:webcrypto,location:{href:'https://example.com/doc'}}));
 }
+
+test('read continuations bind the document, scope, masked text and search query',async()=>{
+  const win={}, body={innerText:'First month free. Then $49.'};
+  const part=args=>read('',args,null,body,win);
+  const first=await part({limit:8});
+  const next={offset:first.next,revision:first.revision};
+  assert.equal((await part(next)).text,body.innerText.slice(8));
+  assert.equal((await part(next)).changed,false);
+  body.innerText=body.innerText.replace('49','99');
+  const stale=await part(next);
+  assert.equal(stale.changed,true);
+  assert.equal(stale.restart,0);
+  assert.equal(stale.text,undefined);
+  assert.equal((await part({offset:8})).continuity,'unchecked');
+  assert.equal((await read('',next,null,body,{})).changed,true);
+  body.innerText='a@example.com '+ 'price '.repeat(24);
+  const masked=await part({find:'price',mask:true});
+  const searchNext={mask:true,find:'price',offset:masked.next,revision:masked.revision};
+  body.innerText=body.innerText.replace('a@example.com','longer@example.com');
+  assert.equal((await part(searchNext)).changed,false);
+  assert.equal((await part({...searchNext,mask:false})).changed,true);
+  assert.equal((await part({...searchNext,find:'rice'})).changed,true);
+  body.innerText=body.innerText.slice(10);
+  assert.equal((await part(searchNext)).changed,true);
+  body.innerText='abc\u{1f4d6}xyz';
+  const boundary=await part({limit:4});
+  assert.equal(boundary.text,'abc');
+  assert.equal((await part({offset:3,limit:1,revision:boundary.revision})).text,'\u{1f4d6}');
+});
 
 test('links prefer descriptive labels and ignore hidden and non-web URLs', async () => {
   const href = 'https://example.com/plans?tracking=test';
@@ -838,7 +973,9 @@ test('context respects surrogate pairs and missing matches terminate', async () 
   const text = '\u{1f4d6}abc\u{1f4d6}';
   const result = await read(text, {find:'abc', context:1});
   assert.equal(result.matches[0].text, 'abc');
-  assert.deepEqual(await read(text, {find:'.*'}), {matches:[], total:text.length, next:null});
+  assert.deepEqual(await read(text, {find:'.*'}), {
+    matches:[],total:text.length,next:null,scope:'document',nested:'separate'
+  });
   await assert.rejects(read(text, {find:'\u200b'}), /Empty search/);
 });
 
