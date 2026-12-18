@@ -624,7 +624,7 @@ fn desktop_tab_controls_and_empty_state() {
 }
 
 #[test]
-fn crash_notice_offers_its_details_until_another_notice_replaces_it() {
+fn notices_stack_each_with_its_own_buttons() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();
     let window = screen.windows.borrow().last().unwrap().clone();
@@ -643,52 +643,101 @@ fn crash_notice_offers_its_details_until_another_notice_replaces_it() {
     ui.set_page(Page::Web);
     ui.set_reduced_motion(true);
     let copied = Rc::new(Cell::new(0));
+    let closed = Rc::new(Cell::new(0));
+    let restarted = Rc::new(Cell::new(false));
     ui.on_copy_notice_details({
         let copied = copied.clone();
-        move || copied.set(copied.get() + 1)
+        move |id| copied.set(id)
+    });
+    ui.on_dismiss_notice({
+        let closed = closed.clone();
+        move |id| closed.set(id)
+    });
+    ui.on_restart_to_update({
+        let restarted = restarted.clone();
+        move || restarted.set(true)
     });
     ui.show().unwrap();
     let (width, height) = (1100usize, 360usize);
     let size = (width as f32, height as f32);
     let plain = draw(&window, 1., size);
 
-    let crash = "Tachyon crashed at 01:48. Your tabs are back.";
-    ui.set_notice(crash.into());
-    ui.set_details_notice(crash.into());
-    let shot = draw(&window, 1., size);
-    shot.save(dump.as_deref(), "crash-notice");
+    let crash = NoticeData {
+        id: 1,
+        text: "Tachyon crashed at 01:48. Your tabs are back.".into(),
+        details: true,
+        ..Default::default()
+    };
+    let notices = Rc::new(VecModel::from(vec![crash.clone()]));
+    ui.set_notices(ModelRc::from(notices.clone()));
+    let one = draw(&window, 1., size);
+    one.save(dump.as_deref(), "notice-crash");
 
-    // Copy details sits just left of the close button, in the banner under the toolbar.
-    let x = width - 8 - 28 - 12 - 30;
-    let first = (0..height)
-        .find(|&y| shot.at(x, y) != plain.at(x, y))
-        .expect("the notice shows");
-    let rows: Vec<usize> = (first..first + 42)
-        .filter(|&y| shot.at(x, y) != plain.at(x, y))
-        .collect();
-    let y = (rows[0] + rows[rows.len() - 1]) / 2;
-    press(&window, x as f32, y as f32);
-    assert_eq!(copied.get(), 1, "Copy details copies");
+    // The rows a notice covers at column `x`, from the toolbar down.
+    let rows = |shot: &Shot, x: usize| -> Vec<usize> {
+        (0..height)
+            .filter(|&y| shot.at(x, y) != plain.at(x, y))
+            .collect()
+    };
+    let right = width - 3;
+    let first = rows(&one, right);
+    let (top, row) = (first[0], first.len());
+    assert!((40..=46).contains(&row), "one notice is {row} px tall");
 
-    // Another notice replaces it, without the button.
-    ui.set_notice("Could not open Roblox profile.".into());
-    let other = draw(&window, 1., size);
-    other.save(dump.as_deref(), "notice-without-details");
-    press(&window, x as f32, y as f32);
-    assert_eq!(copied.get(), 1, "no Copy details on other notices");
-    assert!(
-        (x - 60..x + 30).any(|x| other.at(x, y) != shot.at(x, y)),
-        "the button is gone"
+    // Copy details sits left of the close button, in the middle of its row.
+    let copy_x = (width - 8 - 28 - 12 - 30) as f32;
+    let middle = |n: usize| (top + n * (row + 1) + row / 2) as f32;
+    press(&window, copy_x, middle(0));
+    assert_eq!(
+        copied.get(),
+        1,
+        "Copy details copies the crash notice's details"
     );
 
-    let hang = "Tachyon stopped responding on Dec 16 at 23:17 and was closed. Your tabs are back.";
-    ui.set_notice(hang.into());
-    ui.set_details_notice(hang.into());
-    draw(&window, 1., (720., 360.)).save(dump.as_deref(), "hang-notice-narrow");
-    let display = "Tachyon restarted after a display error. Your tabs are back.";
-    ui.set_notice(display.into());
-    ui.set_details_notice(display.into());
-    draw(&window, 1.5, size).save(dump.as_deref(), "display-notice-150");
+    // Two more stack under it instead of hiding it.
+    notices.push(NoticeData {
+        id: 2,
+        text: "Downloaded Tachyon 0.1.0.320. Restart to install.".into(),
+        restart: true,
+        ..Default::default()
+    });
+    notices.push(NoticeData {
+        id: 3,
+        text: "Could not open Roblox profile. The profile folder is in use.".into(),
+        ..Default::default()
+    });
+    let three = draw(&window, 1., size);
+    three.save(dump.as_deref(), "notices-stacked");
+    let stacked = rows(&three, right);
+    assert!(
+        stacked.len() >= 3 * row,
+        "three rows: {} px for {row} px each",
+        stacked.len()
+    );
+    // The crash notice keeps its place at the top.
+    assert!((top..top + row).all(|y| three.at(right, y) == one.at(right, y)));
+
+    press(&window, copy_x, middle(0));
+    assert_eq!(copied.get(), 1);
+    let close_x = (width - 8 - 14) as f32;
+    press(&window, close_x, middle(2));
+    assert_eq!(closed.get(), 3, "each notice closes on its own");
+    // Restart now sits where Copy details sits on the first row.
+    press(&window, copy_x + 10., middle(1));
+    assert!(restarted.get(), "the update notice offers Restart now");
+
+    notices.remove(0);
+    draw(&window, 1., (720., 360.)).save(dump.as_deref(), "notices-narrow");
+    notices.set_vec(vec![
+        NoticeData {
+            text: "Tachyon restarted after a display error. Your tabs are back.".into(),
+            id: 4,
+            details: true,
+            ..Default::default()
+        },
+        crash,
+    ]);
+    draw(&window, 1.5, size).save(dump.as_deref(), "notices-150");
 }
 
 #[test]

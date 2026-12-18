@@ -1,5 +1,6 @@
 //! Same-tab account switching. The browser owns the picker and the list of profile IDs.
 //! The site can supply a display label but cannot see the list or request a switch.
+use super::notices::Topic;
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -163,7 +164,7 @@ impl App {
             return;
         }
         if let Err(e) = self.roblox.label(tab.roblox_profile, name) {
-            self.ui.set_notice(e.into());
+            self.show_notice(Topic::Roblox, e, None);
         } else if self.ui.get_accounts_open() {
             self.roblox_action(Action::Search);
         }
@@ -243,11 +244,12 @@ impl App {
                 self.closed.retain(|(t, _)| t.roblox_profile != current);
                 self.switch_roblox(0, HOME);
                 match self.roblox.save(entries) {
-                    Ok(()) => self.ui.set_notice(
-                        "Account removed. Its site data will be deleted when Tachyon closes."
-                            .into(),
+                    Ok(()) => self.show_notice(
+                        Topic::Roblox,
+                        "Account removed. Its site data will be deleted when Tachyon closes.",
+                        None,
                     ),
-                    Err(e) => self.ui.set_notice(e.into()),
+                    Err(e) => self.show_notice(Topic::Roblox, e, None),
                 }
             }
             _ => {}

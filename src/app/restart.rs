@@ -4,6 +4,7 @@
 //!
 //! Agents can read what a restart would install and interrupt, and bring back the update
 //! notice. Only Tim restarts Tachyon.
+use super::notices::Topic;
 use super::*;
 use crate::crash;
 use crate::mcp::agent::Identity;
@@ -73,7 +74,6 @@ enum Prompt {
     Restarting,
     Blocked,
     ClosedRecently,
-    OtherNotice,
     AlreadyShown,
     Shown,
 }
@@ -84,7 +84,7 @@ struct Offer<'a> {
     restarting: bool,
     blocked: bool,
     closed: Option<Duration>,
-    notice: &'a str,
+    /// The update notice is up. Other notices stack beside it, so they do not count.
     offering: bool,
 }
 
@@ -96,12 +96,10 @@ impl Offer<'_> {
             Prompt::NoUpdate
         } else if self.blocked {
             Prompt::Blocked
-        } else if self.offering && !self.notice.is_empty() {
+        } else if self.offering {
             Prompt::AlreadyShown
         } else if self.closed.is_some_and(|ago| ago < NOTICE_REST) {
             Prompt::ClosedRecently
-        } else if !self.notice.is_empty() {
-            Prompt::OtherNotice
         } else {
             Prompt::Shown
         }
@@ -115,7 +113,6 @@ impl Prompt {
             Prompt::Restarting => "restarting",
             Prompt::Blocked => "blocked",
             Prompt::ClosedRecently => "closed_recently",
-            Prompt::OtherNotice => "other_notice",
             Prompt::AlreadyShown => "already_shown",
             Prompt::Shown => "shown",
         }
@@ -127,7 +124,6 @@ impl Prompt {
             Prompt::Restarting => "Tim already asked for a restart. Tachyon restarts when its update check ends.",
             Prompt::Blocked => "A restart now would interrupt what restart.blocked_by lists. Nothing was shown. Ask Tim in chat when it is safe.",
             Prompt::ClosedRecently => "Tim closed the update notice less than 10 minutes ago. Nothing was shown. Ask him in chat instead.",
-            Prompt::OtherNotice => "Another notice is showing. Nothing was replaced. Ask Tim in chat instead.",
             Prompt::AlreadyShown | Prompt::Shown => "Tim sees the update notice with Restart now. Nothing restarts until he clicks it.",
         }
     }
@@ -238,9 +234,12 @@ impl Tab {
 
 impl App {
     /// The notice with Restart now, as the updater shows it once a download is ready.
-    pub(super) fn offer_update_restart(&self, version: &str) {
-        self.set_notice(format!("Downloaded Tachyon {version}. Restart to install.").into());
-        self.set_update_ready(true);
+    pub(super) fn offer_update_restart(&mut self, version: &str) {
+        self.show_notice(
+            Topic::Update,
+            format!("Downloaded Tachyon {version}. Restart to install."),
+            None,
+        );
     }
 
     /// Says why a staged update did not install, and reads how the last run ended when it did
@@ -256,9 +255,10 @@ impl App {
                 update::VERSION,
                 self.paths.log().display()
             );
-            self.show_notice_with_details(
+            self.show_notice(
+                Topic::UpdateFailed,
                 "Tachyon could not install the downloaded update.",
-                details,
+                Some(details),
             );
         }
         let Some(mark) = unclosed else { return };
@@ -275,27 +275,14 @@ impl App {
         };
         log!("the last run did not close: {}", last.log_line());
         let notice = last.notice(&crash::now_local(), self.cfg.restore_session);
-        // Hold back an update notice that is already up; closing this one brings it back.
-        self.set_update_ready(false);
-        self.show_notice_with_details(&notice, last.details(&self.paths.log()));
+        let details = last.details(&self.paths.log());
+        self.show_notice(Topic::LastRun, notice, Some(details));
         self.previous_run = Some(last);
     }
 
-    /// A notice with Copy details, which copies `details`.
-    fn show_notice_with_details(&mut self, notice: &str, details: String) {
-        self.set_notice(notice.into());
-        self.set_details_notice(notice.into());
-        self.notice_details = Some(details);
-    }
-
-    /// The notice up now is one with Copy details. Any other notice replaces it.
-    pub(super) fn showing_details(&self) -> bool {
-        let notice = self.ui.get_notice();
-        !notice.is_empty() && notice == self.ui.get_details_notice()
-    }
-
-    pub(super) fn copy_notice_details(&mut self) {
-        let (Some(hwnd), Some(details)) = (self.hwnd, self.notice_details.clone()) else {
+    pub(super) fn copy_notice_details(&mut self, id: i32) {
+        let details = self.notices.get(id).and_then(|n| n.details.clone());
+        let (Some(hwnd), Some(details)) = (self.hwnd, details) else {
             return;
         };
         // Kept out of clipboard history and cloud clipboard sync: the details name local paths.
@@ -336,15 +323,15 @@ impl App {
         if let Some(last) = &self.previous_run {
             status["last_run"] = last.status();
         }
+        // What Tim sees under the toolbar, so agents never act on something he was told.
+        status["notices"] = self.notices.status();
         if request_restart {
-            let notice = self.ui.get_notice();
             let prompt = Offer {
                 downloaded: &downloaded,
                 restarting: self.restart_when_checked,
                 blocked,
                 closed: self.update_notice_closed.map(|t| t.elapsed()),
-                notice: &notice,
-                offering: self.ui.get_update_ready(),
+                offering: self.notices.has(Topic::Update),
             }
             .decide();
             if prompt == Prompt::Shown {
@@ -502,7 +489,6 @@ mod tests {
             restarting: false,
             blocked: false,
             closed: None,
-            notice: "",
             offering: false,
         };
         assert_eq!(ready.decide(), Prompt::Shown);
@@ -544,14 +530,6 @@ mod tests {
             ),
             (
                 Offer {
-                    notice: "Could not open Roblox profile.",
-                    ..ready
-                },
-                Prompt::OtherNotice,
-            ),
-            (
-                Offer {
-                    notice: "Downloaded Tachyon v0.1.0.90. Restart to install.",
                     offering: true,
                     ..ready
                 },
@@ -561,7 +539,6 @@ mod tests {
             (
                 Offer {
                     blocked: true,
-                    notice: "Downloaded Tachyon v0.1.0.90. Restart to install.",
                     offering: true,
                     ..ready
                 },
