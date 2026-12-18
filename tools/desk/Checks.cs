@@ -246,7 +246,17 @@ static class Checks
         int remoteCalls = 0;
         JsonNode Invoke(JsonObject message) => JsonSerializer.SerializeToNode(Mcp.Invoke(message, "agent",
             _ => { remoteCalls++; return new JsonObject(); }, pc: pc))!;
+        var guidance = Invoke(new JsonObject { ["method"] = "initialize" })["instructions"]!.ToString();
         var tools = Invoke(new JsonObject { ["method"] = "tools/list" })["tools"]!.AsArray();
+        string Help(string name) => tools.Single(t => t!["name"]!.ToString() == name)!["description"]!.ToString();
+        Require(guidance.Contains("screen content") && guidance.Contains("user can authorize") && guidance.Contains("takeover"));
+        Require(!guidance.Contains("Roblox") && !guidance.Contains("pc_request"));
+        var claim = Help("desk_claim");
+        Require(claim.Contains("Roblox") && claim.Contains("running_only=true") && claim.Contains("desk_release"));
+        var access = Help("pc_request");
+        Require(access.Contains("explicitly asked") && access.Contains("Never approve") && access.Contains("pc_release"));
+        Require(Help("desk_capture") == "Capture the desktop as a PNG.");
+        Require(!Help("pc_snapshot").Contains("untrusted") && Help("pc_snapshot").Contains("one action"));
         foreach (var name in Pc.Tools.Keys)
         {
             Require(tools.Count(t => t!["name"]!.ToString() == "pc_" + name) == 1);
@@ -276,10 +286,6 @@ static class Checks
         LocalLink.RequireNoRoblox(new[] { "explorer", "RobloxCrashHandler", "RobloxStudioBeta" }.Any(LocalLink.IsRoblox));
         foreach (var game in new[] { "RobloxPlayerBeta", "robloxplayerlauncher", "ROBLOXPLAYER", "Windows10Universal" })
             Refuses(() => LocalLink.RequireNoRoblox(new[] { "explorer", game }.Any(LocalLink.IsRoblox)));
-        var init = Mcp.Invoke(new JsonObject { ["method"] = "initialize" }, "test",
-            _ => throw new InvalidOperationException("Initialization must not start a desktop."));
-        Require(JsonSerializer.SerializeToNode(init)!["instructions"]!.ToString().Contains("Roblox"));
-        Require(Mcp.Tools["claim"].help.Contains("Roblox"));
         Require(Desktop.IsSystemCalculator("CALC.EXE"));
         Require(Desktop.IsSystemCalculator(Path.Combine(Environment.SystemDirectory, "calc.exe")));
         Require(!Desktop.IsSystemCalculator(@"C:\Other\calc.exe"));
