@@ -38,7 +38,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    # Line tables go into a separate PDB for crash stacks (tools/crash-stack.py); tachyon.dll only
+    # Line tables go into a separate PDB for crash stacks (tools/crash_stack.py); tachyon.dll only
     # gains the PDB's name and ID. Set for the whole job so rust-cache keys on it.
     env:
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
