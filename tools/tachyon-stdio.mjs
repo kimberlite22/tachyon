@@ -41,7 +41,7 @@ const legacy = new Set(['new_tab', 'close_agent_tabs', 'list_tabs', 'get_page_te
 const usesId = new Set(['close_page','close_tab','activate_tab','go_back','go_forward','reload']);
 // A browser without close_page lets close_tab close any tab, even Tim's own.
 const closes = new Set(['close_page','close_tab']);
-const closeUpdate = 'Update Tachyon to close a single tab. This version could also close tabs Tim uses, so the bridge does not send it. close_all_pages still closes your idle tabs.';
+const closeUpdate = 'Update Tachyon to close a single tab. This version could also close tabs Tim uses, so the bridge does not send it. cleanup still closes your idle tabs.';
 const toolInfo = {
   name:'tool_info',
   description:'List current Tachyon tools or give a name to see its exact arguments after a browser update.',
@@ -66,30 +66,44 @@ function processRunning() {
 }
 
 export function catalog(tools) {
+  return discovery(tools).tools;
+}
+
+function discovery(tools) {
   const ownCloses = tools.some(tool => tool.name === 'close_page');
-  const result = tools.filter(tool => !legacy.has(tool.name) && (ownCloses || !closes.has(tool.name)));
-  for (const {name,inputSchema} of result) {
+  const result = [], compatibility = new Map();
+  for (const raw of tools) {
+    const {name} = raw;
+    if (legacy.has(name) || (!ownCloses && closes.has(name))) continue;
+    const inputSchema = {...raw.inputSchema, properties:{...raw.inputSchema.properties}};
+    const tool = {...raw,inputSchema};
     if (usesId.has(name)) {
-      inputSchema.properties = {tab:{type:'integer',description:'Tab ID from open or tabs'}};
+      inputSchema.properties = {tab:{type:'integer',description:'Tab ID from new_page or list_pages'}};
       inputSchema.required = ['tab'];
     }
     if (name==='canvas' && inputSchema.properties.recent) {
       inputSchema.properties.follow={type:'boolean',description:'Keep listening after a minute of silence while working together. False stops renewing. Selections arrive in canvas_feedback on your next tool result.'};
     }
     delete inputSchema.properties.session;
-  }
-  for (const [name,native] of Object.entries(aliases)) {
-    const tool = structuredClone(result.find(t => t.name === native));
-    if (!tool) continue;
-    tool.name = name;
-    if (name === 'new_page') {
-      delete tool.inputSchema.properties.activate;
-      tool.inputSchema.properties.background = {type:'boolean',default:true};
-    }
-    result.push(tool);
+    // Keep exact argument help for saved calls, even when the flag is inverted.
+    // Only the preferred names enter discovery and change notifications.
+    if (name === 'open') {
+      compatibility.set(name,tool);
+      const properties = {...inputSchema.properties,background:{type:'boolean',default:true}};
+      delete properties.activate;
+      result.push({...tool,name:'new_page',inputSchema:{...inputSchema,properties}});
+    } else if (name === 'tabs') {
+      compatibility.set(name,tool);
+      result.push({...tool,name:'list_pages'});
+    } else if (name === 'cleanup') {
+      compatibility.set('close_all_pages',{...tool,name:'close_all_pages'});
+      result.push(tool);
+    } else if (name === 'close_tab') {
+      compatibility.set(name,tool);
+    } else result.push(tool);
   }
   result.push(toolInfo,connectionInfo);
-  return result;
+  return {tools:result,compatibility};
 }
 
 function checkSession(args, who) {
@@ -377,8 +391,8 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     } else {
       tools = fs.existsSync(cache) ? JSON.parse(fs.readFileSync(cache,'utf8')) : [];
     }
-    const result = catalog(tools);
-    const current = signatures(result);
+    const result = discovery(tools);
+    const current = signatures(result.tools);
     if (last) notice = changes(last.signatures,current) ?? notice;
     last = {endpoint, signatures:current, verified};
     return result;
@@ -440,7 +454,7 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     };
     if (message.method === 'tools/list') {
       try {
-        const tools = await list(endpoint);
+        const {tools} = await list(endpoint);
         discoveryFailed = false;
         return respond({tools});
       }
@@ -466,9 +480,9 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
       return respond({content:[{type:'text',text:JSON.stringify(info)}]},info.state === 'session_error');
     }
     if (call && message.params?.name === toolInfo.name) {
-      const tools = await list(endpoint);
+      const {tools,compatibility} = await list(endpoint);
       const name = message.params.arguments?.name;
-      const tool = tools.find(t => t.name === name);
+      const tool = tools.find(t => t.name === name) ?? compatibility.get(name);
       const info = name === undefined ? {tools:tools.map(t => t.name)} :
         tool ? {tool} : {error:'Unknown tool',tools:tools.map(t => t.name)};
       return respond({isError:!!info.error,content:[{type:'text',
