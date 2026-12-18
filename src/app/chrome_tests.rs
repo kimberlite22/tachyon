@@ -298,10 +298,18 @@ fn tab_landing_slot_and_tear_off() {
     ui.set_tabs(ModelRc::new(VecModel::from(tabs.clone())));
     ui.set_active_tab(1);
     ui.set_pinned_count(1);
+    tab_drag::connect(&ui);
     ui.show().unwrap();
     let render = || draw(&window, 1.0, (960.0, 540.0));
     let before = render();
-    let slot = |x, y, pin| ui.invoke_tab_drop_index(x, y, pin);
+    // Where a tab from another window, held at (x, y), would land; -1 off the strip.
+    let slot = |x, y, pinned| {
+        let held = TabData {
+            pinned,
+            ..tab("Bookmarks", Page::Bookmarks)
+        };
+        tab_drag::arrival_at(&ui, x, y, &held).map_or(-1, |at| at as i32)
+    };
     assert_eq!(slot(15., 20., true), 0);
     assert_eq!(slot(600., 20., true), 1);
     assert_eq!(slot(15., 20., false), 1);
@@ -555,6 +563,7 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
     ui.set_tabs(ModelRc::new(VecModel::from(tabs)));
     ui.set_pinned_count(1);
     ui.set_active_tab(20);
+    tab_drag::connect(&ui);
     ui.show().unwrap();
     let render = || draw(&window, 1.0, (960., 540.));
     let shot = render();
@@ -638,6 +647,7 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     use agent_groups::Lane::{Free, Group, Pinned};
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();
+    tab_drag::connect(&ui);
     let window = screen.windows.borrow().last().unwrap().clone();
     let icon = site_icon(255, 0, 51);
     let label = "YouTube stats";
@@ -669,6 +679,7 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
                 },
                 agent_detail: "Muted   Opened 2 min ago   Right-click to stop".into(),
                 grouped: s.grouped,
+                group_id: if s.grouped { 1 } else { 0 },
                 group_start: s.group_start,
                 group_label: if s.group_start {
                     label.into()
@@ -691,7 +702,6 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
         ui.set_tabs(ModelRc::new(VecModel::from(rows)));
         ui.set_pinned_count(1);
         ui.set_active_tab(active);
-        ui.set_grouped_count(totals.grouped as i32);
         ui.set_folded_count(totals.folded as i32);
         ui.set_chips_width(totals.chips);
         chip
@@ -725,7 +735,7 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     let near = |x: f32| (x as usize - 2)..=(x as usize + 2);
     assert!(near(48.0 + normal_w).any(|x| folded.at(x, 19) != frame));
     assert!(near(free_end - 1.0).all(|x| folded.at(x, 19) == frame));
-    // Folded, the group's tabs take icon slots, and a tab from another window lands before it.
+    // Folded, the group's tabs take icon slots.
     let first_icon = free_end + chip + 22.0;
     assert_eq!(folded.at((first_icon + 3.0 * 44.0) as usize, 33), frame);
     // Agent tabs show their site's icon, muted or playing; the user's pinned tab, playing sound,
@@ -746,7 +756,23 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
         !site(4.0, 46.0),
         "a user's tab playing sound shows the speaker"
     );
-    assert_eq!(ui.invoke_tab_drop_index(800., 20., false), 3);
+    // A tab from another window lands before the group or after it, never inside it.
+    let arrival = |x: f32| {
+        let held = TabData {
+            title: "Held".into(),
+            ..Default::default()
+        };
+        tab_drag::arrival_at(&ui, x, 20., &held)
+    };
+    assert_eq!(arrival(free_end), Some(3));
+    assert_eq!(arrival(800.), Some(6));
+    for k in 0..3 {
+        let at = arrival(first_icon + k as f32 * 44.0);
+        assert!(
+            matches!(at, Some(3 | 6)),
+            "over icon {k} it lands at {at:?}"
+        );
+    }
 
     window.dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(first_icon, 19.),
@@ -772,8 +798,8 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     click(&window, chip_x + 10.0, 19.0, PointerEventButton::Right);
     assert_eq!((menu.take(), toggled.take()), (Some(3), None));
 
-    // A tab is dragged only among its own: the group's tabs within the group, the user's tabs
-    // up to the group.
+    // A group's tab moves within its group or out of it, to the left of the user's second tab;
+    // a user's tab passes the group whole.
     let moved = Rc::new(Cell::new(None));
     ui.on_move_tab({
         let moved = moved.clone();
@@ -798,8 +824,8 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     };
     assert_eq!(drag(first_icon, first_icon + 50.0), Some((3, 4)));
     assert_eq!(drag(first_icon, first_icon + 200.0), Some((3, 5)));
-    assert_eq!(drag(first_icon, first_icon - 200.0), None);
-    assert_eq!(drag(49.0 + normal_w / 2.0, 900.0), Some((1, 2)));
+    assert_eq!(drag(first_icon, first_icon - 200.0), Some((3, 2)));
+    assert_eq!(drag(49.0 + normal_w / 2.0, 900.0), Some((1, 5)));
 
     show(false, 4, label);
     render().save(dump.as_deref(), "agent-groups-active");
@@ -1445,6 +1471,96 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
     app.activate_for(i, ResumeCause::Agent);
     app.handle_ui(enter("example", true, false));
     taken(&app, i);
+}
+
+#[test]
+#[cfg(windows)]
+fn tabs_open_close_and_move_as_in_chrome() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        Paths {
+            root: dir.path().into(),
+        },
+        None,
+        Ok(Config::default()),
+        Horizon::default(),
+        restart::Handoff::default(),
+    );
+    // The new tab the window starts with, and two more of Tim's tabs; the first is on screen.
+    app.push_tab("https://example.test/2".into(), String::new());
+    app.push_tab("https://example.test/3".into(), String::new());
+    app.activate(0);
+    let first = app.tabs[0].id;
+
+    // Ctrl+T opens at the end; closed right away, it hands back to the tab it came from.
+    app.run_shortcut(Shortcut::NewTab);
+    assert_eq!(app.active, 3);
+    app.run_shortcut(Shortcut::CloseTab);
+    assert_eq!(app.tabs[app.active].id, first);
+    // Once Tim went to another tab, it hands over to its neighbour instead.
+    app.run_shortcut(Shortcut::NewTab);
+    app.handle_ui(UiEvent::SelectTab(1));
+    app.handle_ui(UiEvent::SelectTab(3));
+    app.run_shortcut(Shortcut::CloseTab);
+    assert_eq!(app.active, 2);
+
+    // Links opened in the background line up after their tab in the order they were opened,
+    // and closing one of them hands over to the next.
+    app.handle_ui(UiEvent::SelectTab(0));
+    for n in 1..=3 {
+        let url = format!("https://example.test/link{n}");
+        app.handle_ui(UiEvent::OpenUrlNewTab(url, true));
+    }
+    let urls: Vec<&str> = app.tabs[1..4].iter().map(|t| t.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://example.test/link1",
+            "https://example.test/link2",
+            "https://example.test/link3"
+        ]
+    );
+    app.handle_ui(UiEvent::SelectTab(2));
+    app.run_shortcut(Shortcut::CloseTab);
+    assert_eq!(app.tabs[app.active].url, "https://example.test/link3");
+
+    // An agent's group opens at the end of the strip and stays there: Tim's next tab opens
+    // after it, and the agent's next tab joins it.
+    let who = mcp::agent::Identity::new("test", "Agent", "Testing");
+    let a = app.insert_agent_tab("https://example.test/a".into(), who.clone(), None);
+    assert_eq!(a, app.tabs.len() - 1);
+    let a_id = app.tabs[a].id;
+    app.run_shortcut(Shortcut::NewTab);
+    let mine = app.tabs[app.active].id;
+    let b = app.insert_agent_tab("https://example.test/b".into(), who.clone(), None);
+    assert_eq!(b, a + 1);
+    let b_id = app.tabs[b].id;
+    assert_eq!(app.tabs.last().map(|t| t.id), Some(mine));
+
+    // Tim's tab never lands inside the group; in front of it, it does.
+    let last = app.tabs.len() - 1;
+    app.handle_ui(UiEvent::MoveTab(last, b));
+    assert_eq!(app.tabs.last().map(|t| t.id), Some(mine));
+    app.handle_ui(UiEvent::MoveTab(last, a));
+    assert_eq!(app.index_of(mine), Some(a));
+
+    // The agent's tab dragged out of its group stays the agent's, drawn as a plain tab; dragged
+    // back beside the group, it joins it again.
+    let key = app.tabs[app.index_of(b_id).unwrap()].group.clone();
+    app.handle_ui(UiEvent::MoveTab(app.index_of(b_id).unwrap(), 0));
+    assert!(app.tabs[0].agent && app.tabs[0].loose && app.tabs[0].lane() == Lane::Free);
+    let at = app.index_of(a_id).unwrap();
+    assert_eq!(app.run_of(&key), Some(at..at + 1));
+    app.handle_ui(UiEvent::MoveTab(0, at));
+    assert!(!app.tabs[app.index_of(b_id).unwrap()].loose);
+    assert_eq!(app.run_of(&key).map(|run| run.len()), Some(2));
+
+    // Closing a group's tab brings up the group's next one.
+    app.activate(app.index_of(a_id).unwrap());
+    app.run_shortcut(Shortcut::CloseTab);
+    assert_eq!(app.tabs[app.active].id, b_id);
 }
 
 #[test]
