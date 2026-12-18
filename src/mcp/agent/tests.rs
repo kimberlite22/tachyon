@@ -347,6 +347,21 @@ fn video_sampling_requires_ownership_and_limits_each_frame() {
     let args =
         json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":8000});
     assert!(catalog::validate("video_frames", &args).is_ok());
+    assert!(catalog::validate(
+        "video_frames",
+        &json!({"tab":1,"resume":{"times":[2.0],"video_id":"abcdefghijk"}})
+    )
+    .is_ok());
+    assert!(catalog::validate(
+        "video_frames",
+        &json!({"tab":1,"times":[1.0],"resume":{"times":[2.0]}})
+    )
+    .is_err());
+    assert!(catalog::validate(
+        "video_frames",
+        &json!({"tab":1,"resume":{"times":[2.0],"video_id":42}})
+    )
+    .is_err());
     assert!(!catalog::batchable("video_frames") && !catalog::batchable("park"));
     assert!(catalog::validate("park", &json!({"tab":1,"blank":true})).is_ok());
     for bad in [

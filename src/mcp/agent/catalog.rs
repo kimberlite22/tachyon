@@ -43,7 +43,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"listen",desc:"Capture playing audio as WAV. A selector limits capture to one player.",fields:"tab seconds? selector?"},
     Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector?"},
     Tool{name:"media",desc:"Inspect playback, captions, player bounds, media ID, codecs and errors. Optionally play, pause, seek in seconds, set speed or select a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
-    Tool{name:"video_frames",desc:"Pause a finite video in your tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry with resume.times as times and resume.video_id as video_id if present.",fields:"tab selector? times video_id? frame_width? frame_timeout_ms?"},
+    Tool{name:"video_frames",desc:"Pause a finite video in your tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms?"},
     Tool{name:"park",desc:"Pause playback in your tab. Record the URL, media time and YouTube ID in list_pages. Set blank=true to unload it. Resume with go, then set seek on media.",fields:"tab blank?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the result. structuredContent separates the type, metadata and result, including null.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to collect up to 150 events or false to stop. Omit enabled to read 30 rows by default, up to 150. Set summary=true to group requests by host and outcome.",fields:"tab enabled? clear? summary? host? limit? offset?"},
@@ -99,7 +99,7 @@ fn kind(field: &str) -> &'static str {
         | "accept" | "enabled" | "clear" | "structured" | "mine" | "details" | "keep"
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
         | "scroll" | "request_restart" | "visitor" | "blank" => "boolean",
-        "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
+        "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "session_tabs" | "keys" | "marks" | "actions" | "times" | "positions" | "x_values"
         | "elements" | "off" | "on" => "array",
         _ => "string",
@@ -190,8 +190,11 @@ fn describe(tool: &Tool) -> Value {
             "off" | "on" => {
                 json!({"type":"array","items":{"type":"string","enum":super::super::guardrails::ALL.iter().map(|g|g.id).collect::<Vec<_>>()},"description":"Guardrail IDs from the list."})
             }
+            "resume" => {
+                json!({"type":"object","description":"The resume object returned by video_frames. Replaces times and video_id.","required":["times"],"additionalProperties":false,"properties":{"times":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"number","minimum":0}},"video_id":{"type":"string"}}})
+            }
             "times" => {
-                json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"number","minimum":0},"description":"Requested video timestamps in seconds, up to 8 per call. To resume, send the previous result's resume.times and resume.video_id."})
+                json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"number","minimum":0},"description":"Requested video timestamps in seconds, up to 8 per call."})
             }
             "blank" => {
                 json!({"type":"boolean","default":false,"description":"Also replace the page with about:blank to free its memory. The recorded place stays listed."})
@@ -635,7 +638,18 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         }
     }
     if name == "video_frames" {
-        let times = args["times"].as_array().ok_or("Provide video times")?;
+        let source = args.get("resume").unwrap_or(args);
+        if args.get("resume").is_some()
+            && (args.get("times").is_some()
+                || args.get("video_id").is_some()
+                || source
+                    .as_object()
+                    .is_none_or(|o| o.keys().any(|k| k != "times" && k != "video_id"))
+                || source.get("video_id").is_some_and(|id| !id.is_string()))
+        {
+            return Err("Supply resume or explicit times and video_id".into());
+        }
+        let times = source["times"].as_array().ok_or("Provide video times")?;
         if !(1..=8).contains(&times.len())
             || times.iter().any(|t| t.as_f64().is_none_or(|n| n < 0.0))
         {
@@ -651,7 +665,7 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         {
             return Err("Use a width of 120 to 640 and 100 to 8000 ms per frame".into());
         }
-        if let Some(id) = args.get("video_id").and_then(Value::as_str) {
+        if let Some(id) = source.get("video_id").and_then(Value::as_str) {
             if id.len() != 11
                 || !id
                     .bytes()

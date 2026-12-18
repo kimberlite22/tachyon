@@ -302,7 +302,7 @@ function reportChanges(content, fields) {
 export function nativeHandler(link, cache, output, caller = identity(process.env, 'Agent', path.dirname(cache)),
                               running = processRunning) {
   const {who,sign} = caller;
-  let last, pending, notice, discoveryFailed = false;
+  let last, pending, notice, discoveryFailed = false, canvasRequested = false;
   let lastSuccess = null, warnedGeneration;
   function status(state, verified, explicit = false) {
     const info = {state, generation:link.generation, last_success:lastSuccess,
@@ -479,7 +479,7 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
       try {
         const {tools} = await list(endpoint);
         discoveryFailed = false;
-        return respond({tools});
+        return respond({tools:canvasRequested ? tools : tools.filter(t=>t.name!=='canvas')});
       }
       catch {
         // A stale endpoint must not hide the local recovery tool on a fresh connection.
@@ -506,6 +506,10 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
       const {tools,compatibility} = await list(endpoint);
       const name = message.params.arguments?.name;
       const tool = tools.find(t => t.name === name) ?? compatibility.get(name);
+      if (tool && name==='canvas' && !canvasRequested) {
+        canvasRequested = true;
+        output({jsonrpc:'2.0',method:'notifications/tools/list_changed'});
+      }
       const info = name === undefined ? {tools:tools.map(t => t.name)} :
         tool ? {tool,help:help.get(name)} : {error:'Unknown tool',tools:tools.map(t => t.name)};
       return respond({isError:!!info.error,content:[{type:'text',
