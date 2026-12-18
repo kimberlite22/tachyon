@@ -2499,10 +2499,12 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
 
     // The page info button at the omnibox's start hands Rust its place for the menu.
     let field = |p: Rgb8Pixel| (18..=40).contains(&p.r) && p.r == p.g && p.g == p.b;
-    // Measured across its middle, below the rounded ends of the pill.
-    let left = (0..shot.width)
-        .find(|&x| field(shot.at(x, 57)))
+    // Measured across its middle, below the rounded ends of the pill: the first run of field
+    // color, which no icon's soft edge makes.
+    let left = (0..shot.width - 10)
+        .find(|&x| (x..x + 10).all(|x| field(shot.at(x, 57))))
         .expect("the omnibox");
+    assert!((115..=125).contains(&left), "the omnibox starts at {left}");
     let glyph = (left as f32 + 22.0, 36.0 + 21.0);
     hover(&window, glyph.0, glyph.1);
     draw(&window, 1.0, size).save(dump.as_deref(), "page-info-button-hover");
