@@ -11,18 +11,19 @@ namespace TachyonDesk;
 // without the browser, so load its private Inter only while a panel is open.
 sealed class PcCard : IDisposable
 {
-    internal const int Width = 364, BarWidth = 202, BarHeight = 54;
+    internal const int Width = 464, BarWidth = 346, BarHeight = 54;
     internal static readonly Color Accent = Color.White;
-    internal static readonly Rectangle Stop = new(118, 11, 72, 32);
-    internal Rectangle Allow => new(Width - 126, Height - 50, 106, 32);
-    internal Rectangle Deny => new(Width - 210, Height - 50, 76, 32);
+    internal static readonly Rectangle Stop = new(BarWidth - 80, 12, 68, 30);
+    internal Rectangle Allow => new(Width - 151, (Height - 30) / 2, 102, 30);
+    internal Rectangle Deny => new(Width - 41, (Height - 32) / 2, 32, 32);
+    const int TextLeft = 48, TextWidth = Width - 151 - TextLeft - 12;
     internal int Height { get; }
 
     readonly PrivateFontCollection fonts = new();
     readonly byte[] data;
     readonly FontFamily family;
-    readonly Font title, body, primary, secondary;
-    readonly string task;
+    readonly Font title, body, primary;
+    readonly string task, kind;
     readonly string heading;
     readonly string status;
 
@@ -34,21 +35,22 @@ sealed class PcCard : IDisposable
         font.ReadExactly(data);
         fonts.AddMemoryFont(Marshal.UnsafeAddrOfPinnedArrayElement(data, 0), data.Length);
         family = fonts.Families[0];
-        title = new Font(family, 18, FontStyle.Bold, GraphicsUnit.Pixel);
-        body = new Font(family, 14, FontStyle.Regular, GraphicsUnit.Pixel);
+        title = new Font(family, 14, FontStyle.Bold, GraphicsUnit.Pixel);
+        body = new Font(family, 13, FontStyle.Regular, GraphicsUnit.Pixel);
         primary = new Font(family, 13, FontStyle.Bold, GraphicsUnit.Pixel);
-        secondary = new Font(family, 13, FontStyle.Regular, GraphicsUnit.Pixel);
+        kind = mode;
         (heading, status) = mode switch
         {
-            "observe" => ("Observe my PC", "Observing"),
-            "guide" => ("Guide me", "Guiding"),
-            _ => ("Steer my PC", "Steering")
+            "observe" => ("Agent wants to view this window", "Agent is viewing this window"),
+            "guide" => ("Agent wants to guide you", "Agent is guiding you"),
+            _ => ("Agent requests control", "Agent is controlling this window")
         };
         task = label;
         // Never ellipsize the task the user is approving.
         using var sample = new Bitmap(1, 1);
         using var g = Graphics.FromImage(sample);
-        Height = 122 + (int)Math.Ceiling(g.MeasureString(task, body, Width - 40).Height);
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        Height = 54 + (int)Math.Ceiling(g.MeasureString(task, body, TextWidth - 2).Height);
     }
 
     public void Dispose()
@@ -56,7 +58,6 @@ sealed class PcCard : IDisposable
         title.Dispose();
         body.Dispose();
         primary.Dispose();
-        secondary.Dispose();
         family.Dispose();
         fonts.Dispose();
         GC.KeepAlive(data);
@@ -73,9 +74,36 @@ sealed class PcCard : IDisposable
     internal static GraphicsPath Outline(Size size, float scale)
     {
         var path = new GraphicsPath();
-        int radius = (int)Math.Round(16 * scale);
-        path.AddRoundedRectangle(new Rectangle(Point.Empty, size), new Size(radius, radius));
+        int diameter = (int)Math.Round(28 * scale);
+        path.AddRoundedRectangle(new Rectangle(Point.Empty, size), new Size(diameter, diameter));
         return path;
+    }
+
+    void DrawIcon(Graphics g, int height)
+    {
+        var state = g.Save();
+        g.TranslateTransform(14, (height - 24) / 2f);
+        using var stroke = new Pen(Accent, 1.65f)
+        {
+            StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round
+        };
+        if (kind == "observe")
+        {
+            g.DrawBezier(stroke, 2, 12, 7, 3, 17, 3, 22, 12);
+            g.DrawBezier(stroke, 2, 12, 7, 21, 17, 21, 22, 12);
+            g.DrawEllipse(stroke, 9, 9, 6, 6);
+        }
+        else if (kind == "guide")
+        {
+            g.DrawEllipse(stroke, 3, 3, 18, 18);
+            g.DrawPolygon(stroke, new Point[] { new(16, 8), new(13, 13), new(8, 16), new(11, 11) });
+        }
+        else
+        {
+            g.DrawPolygon(stroke, new Point[] { new(4, 3), new(20, 10), new(13, 12), new(10, 19) });
+            g.DrawLine(stroke, 13, 12, 20, 20);
+        }
+        g.Restore(state);
     }
 
     internal void Paint(Graphics g, bool active, Rectangle hovered, bool down)
@@ -88,31 +116,40 @@ sealed class PcCard : IDisposable
         g.FillPath(Brushes.Black, card);
         g.DrawPath(border, card);
 
-        void Button(string caption, Rectangle rect, bool solid)
+        DrawIcon(g, size.Height);
+        void Button(string caption, Rectangle rect)
         {
             using var pill = new GraphicsPath();
-            pill.AddRoundedRectangle(rect, new Size(rect.Height / 2, rect.Height / 2));
+            pill.AddRoundedRectangle(rect, new Size(rect.Height, rect.Height));
             bool hover = hovered == rect;
-            int shade = solid ? (hover ? down ? 189 : 219 : 255) : (hover ? down ? 31 : 20 : 0);
+            int shade = hover ? down ? 189 : 219 : 255;
             using var fill = new SolidBrush(Color.FromArgb(shade, shade, shade));
             g.FillPath(fill, pill);
-            if (!solid) g.DrawPath(hover ? Pens.White : border, pill);
             using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            g.DrawString(caption, solid ? primary : secondary, solid ? Brushes.Black : Brushes.White, rect, center);
+            g.DrawString(caption, primary, Brushes.Black, rect, center);
         }
 
         if (active)
         {
             using var middle = new StringFormat { LineAlignment = StringAlignment.Center };
-            g.DrawString(hovered == Stop ? "Ctrl+Alt+F8" : status, body, Brushes.White, new Rectangle(16, 0, 100, BarHeight), middle);
-            Button("Stop", Stop, true);
+            g.DrawString(hovered == Stop ? "Ctrl+Alt+F8" : status, body, Brushes.White,
+                new Rectangle(TextLeft, 0, Stop.Left - TextLeft - 6, BarHeight), middle);
+            Button("Stop", Stop);
             return;
         }
 
-        g.DrawString(heading, title, Brushes.White, 17, 16);
-        g.DrawString(task, body, Brushes.White, new Rectangle(18, 48, Width - 38, Height - 102));
-        Button("Deny", Deny, false);
-        Button("Allow once", Allow, true);
+        g.DrawString(heading, title, Brushes.White, TextLeft, 14);
+        g.DrawString(task, body, Brushes.White, new Rectangle(TextLeft, 36, TextWidth, Height - 40));
+        Button("Allow once", Allow);
+        if (hovered == Deny)
+        {
+            using var hover = new SolidBrush(Color.FromArgb(down ? 35 : 22, Accent));
+            g.FillEllipse(hover, Deny);
+        }
+        using var close = new Pen(Accent, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        int x = Deny.Left + 16, y = Deny.Top + 16;
+        g.DrawLine(close, x - 5, y - 5, x + 5, y + 5);
+        g.DrawLine(close, x - 5, y + 5, x + 5, y - 5);
     }
 
     internal static void Preview(string folder)
