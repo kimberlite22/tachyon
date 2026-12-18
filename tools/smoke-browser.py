@@ -3080,7 +3080,11 @@ def check_notifications(executable, root, benchmark=False):
             until = time.monotonic() + 20
             while True:
                 try:
-                    return json.loads(call("execute_js", tab_id=tab, script=script)[0]["text"])
+                    text = call("execute_js", tab_id=tab, script=script)[0]["text"]
+                    try:
+                        return json.loads(text)
+                    except ValueError:
+                        return text  # Strings come back as they are.
                 except RuntimeError as error:
                     # A page that just opened or woke answers a moment later.
                     if "loading" not in str(error) or time.monotonic() > until:

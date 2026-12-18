@@ -536,12 +536,14 @@ mod tests {
             r#"const decided = {"http://[::1]:8080":"granted","https://mail.google.com":"granted","https://x.example":"denied"};"#
         ));
         assert!(!script.contains("__DECISIONS__"));
-        // What is not an answer never reaches a page.
+        // What is not an answer never reaches a page, and what is goes in as JSON.
         let odd = page_script(
-            r#"https://a.example=a,javascript:alert(1)=a,https://b.example"=a,=b,https://c.example=x"#,
+            r#"https://a.example=a,javascript:alert(1)=a,https://b.example/x=a,=b,https://c.example=x,https://d.example"=b"#,
         );
         assert!(
-            odd.contains(r#"const decided = {"https://a.example":"granted"};"#),
+            odd.contains(
+                r#"const decided = {"https://a.example":"granted","https://d.example\"":"denied"};"#
+            ),
             "{}",
             &odd[..200]
         );
