@@ -1,4 +1,5 @@
-Fast, lightweight, deeply customizable, AI-agent-native Windows browser, written in Rust.
+Fast, lightweight, private, secure, deeply customizable, AI-agent-native, open-source Windows
+browser, written in Rust.
 
 <!-- shared-rules:start -->
 ## Shared rules
@@ -111,6 +112,18 @@ When costs trade off, favor idle CPU and RAM, then active CPU and RAM, then disk
 correctness, security, or sites working for it, and ask Tim before removing a feature. Code PRs
 state what they add or save, measured when you can. When you spot waste outside your task, fix it
 in its own small PR if safe; otherwise tell Tim.
+
+**Private and secure, always.** Tachyon never sends anything about its user or how they use it
+to anyone: no telemetry, usage stats, crash or error reports, accounts, or server of its own to
+phone home to. It connects only where the user sends it (pages they open, extensions they install,
+an update check they turned on, which is off by default) and keeps Chromium's own background
+traffic off (the switches in `src/config.rs`). Logs, crash records, and dumps stay on the PC, where
+the user's own agents read them; debug symbols ship beside each release for those agents, and
+Tachyon itself never fetches them. Agent features stay local: the MCP server and debug port
+listen on this machine only, unless the user changes that. Any new request Tachyon would make on
+its own needs Tim's OK and a setting that is off by default. Never weaken Chromium's sandbox, site
+isolation, certificate checks, or the encrypted password store to save resources. Tachyon is open
+source (GPL-3.0): keep secrets, tokens, and personal data out of the repo, its tests, PRs, and issues.
 
 ### Machine safety and CI
 
