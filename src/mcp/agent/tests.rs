@@ -171,14 +171,17 @@ fn pdf_arguments_are_checked_before_batch_input() {
         json!({"page":-1}),
         json!({"page":1.5}),
         json!({"page":9,"end_page":4}),
-        json!({"page":2,"end_page":22}),
+        json!({"page":2,"scan_limit":0}),
         json!({"end_page":4}),
         json!({"page":1,"selector":"main"}),
     ] {
         assert!(catalog::validate_step("read", &invalid).is_err());
         assert!(catalog::validate_step("capture", &invalid).is_err());
     }
-    let range = json!({"page":21,"end_page":40});
+    let range = json!({"page":21,"end_page":70});
+    assert!(
+        catalog::validate_step("read", &json!({"page":2,"end_page":22,"scan_limit":70000})).is_ok()
+    );
     assert!(catalog::validate_step("read", &range).is_ok());
     assert!(catalog::validate_step("capture", &range).is_err());
     assert!(catalog::validate_step("capture", &json!({"page":2})).is_ok());

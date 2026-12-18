@@ -1394,6 +1394,18 @@ test('a PDF image the decoder dropped fails the request instead of a blank resul
   f.clean();
 });
 
+test('a PDF scan can resume beyond its first scan budget', async () => {
+  const f=pdfFixture();
+  const part=await f.read({page:3,limit:40,scan_limit:30});
+  assert.equal(part.continue_with.offset,30);
+  f.clean();
+  const g=pdfFixture();
+  const next=await g.read({...part.continue_with,limit:40});
+  assert.equal(next.start,30);
+  assert.equal(next.text.length,40);
+  g.clean();
+});
+
 test('PDF text stops inside a chunk without reading later pages', async () => {
   for (const limit of [9,50000]) {
     const f = pdfFixture();

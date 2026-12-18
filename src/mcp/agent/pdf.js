@@ -40,11 +40,13 @@ async (a, capture, search, load, data) => {
   async function text(pdf, first, last) {
     const limit = Math.min(50000,Math.max(1,a.limit ?? 12000));
     const offset = a.offset ?? 0;
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 50000)
-      throw Error('PDF offset must be between 0 and 50000. Choose a smaller page range.');
+    const scan = a.scan_limit ?? 50000;
+    if (!Number.isSafeInteger(scan) || scan < 1) throw Error('Invalid PDF scan_limit');
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > scan)
+      throw Error('PDF offset must be between 0 and ' + scan + '. Increase scan_limit or choose a smaller range.');
     // One lookahead unit suffices for pagination. Searching and masking need
     // context outside the requested slice, but share the same hard scan cap.
-    const cap = search || a.mask ? 50000 : Math.min(50000, offset + limit + 1);
+    const cap = search || a.mask ? scan : Math.min(scan, offset + limit + 1);
     const empty = [];
     let value = '', cut = false, n = first;
     for (; n <= last; n++) {
@@ -85,7 +87,7 @@ async (a, capture, search, load, data) => {
         break;
       }
     }
-    const truncated = cut && cap === 50000;
+    const truncated = cut && cap === scan;
     if (truncated && /[\ud800-\udbff]/.test(value.at(-1))) value = value.slice(0,-1);
     if (a.mask) {
       // A partial email or URL at the hard boundary cannot be safely matched.
@@ -109,7 +111,9 @@ async (a, capture, search, load, data) => {
     if (truncated) {
       result.truncated = true;
       result.truncated_page = n;
-      notices.push('PDF text truncated at 50000 UTF-16 units on page ' + n + '. Try a smaller page range.');
+      notices.push('PDF text truncated at ' + scan + ' UTF-16 units on page ' + n + '. Increase scan_limit or try a smaller page range.');
+      if (result.next == null && !a.mask && !search && value.length > start)
+        result.continue_with = {page:first,end_page:last,offset:value.length,scan_limit:scan + limit + 1};
     }
     if (empty.length) notices.push('no text layer on page(s) ' + empty.join(', '));
     if (notices.length) result.notice = notices.join(' ');

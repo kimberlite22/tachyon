@@ -7,7 +7,7 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     if (document.contentType === 'application/pdf' && (a.revision != null || a.within != null))
       throw Error('This scope belongs to an HTML document. PDF reads use page numbers.');
     if (document.contentType === 'application/pdf') return {pdf:true};
-    if (a.page != null) throw Error('This tab is not a PDF');
+    if (a.page != null || a.scan_limit != null) throw Error('This tab is not a PDF');
   }
   // IDs belong to one document. Never put attributes in the site's DOM or
   // resolve a stale ID to the element which happened to take its place.

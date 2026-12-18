@@ -22,7 +22,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"cleanup",desc:"Close this session's idle tabs. Report which tabs stayed open and why.",fields:"keep_canvas? keep_review? keep_user_modified? idle_seconds? preview?"},
     Tool{name:"downloads",desc:"List this session's recent downloads with IDs, paths, byte counts and status. Optionally wait for one to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate an existing tab to an absolute URL. A snapshot follows by default.",fields:"tab url timeout? snapshot? ready?"},
-    Tool{name:"read",desc:"Read page or element text. Continue with the same arguments plus continue_with. A changed HTML revision returns a restart position. PDF scans stop at 50,000 UTF-16 units per range.",fields:"tab selector? element? within? revision? offset? limit? find? max_matches? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
+    Tool{name:"read",desc:"Read page or element text. Continue with the same arguments plus continue_with. A changed HTML revision returns a restart position. PDF scan size is adjustable.",fields:"tab selector? element? within? scan_limit? revision? offset? limit? find? max_matches? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
     Tool{name:"snapshot",desc:"List visible text and controls with stable IDs. Set changes=true for differences since the last snapshot. Use within to inspect marked open components and same-origin frames.",fields:"tab selector? element? within? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible sign-in, confirmation and blocker indicators without returning page text, names or URLs. Missing or conflicting account indicators return unknown.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
     Tool{name:"check",desc:"Check a URL in a new tab or inspect a tab you opened. Return the final URL, title, available HTTP status and optional first match. Existing tabs stay open.",fields:"url? tab? selector? ready? keep? private? muted? label? timeout? visitor? sections? signed_in? signed_out? consent?"},
@@ -88,7 +88,8 @@ pub fn batchable(name: &str) -> bool {
 
 fn kind(field: &str) -> &'static str {
     match field {
-        "idle_seconds" | "page" | "end_page" | "hold_ms" | "repeat" | "interval_ms" => "integer",
+        "scan_limit" | "idle_seconds" | "page" | "end_page" | "hold_ms" | "repeat"
+        | "interval_ms" => "integer",
         "max_matches" | "timeout_seconds" | "queue_timeout_ms" | "seconds" | "frames" | "tab"
         | "wait_for" | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms"
         | "context" | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count"
@@ -211,8 +212,11 @@ fn describe(tool: &Tool) -> Value {
             "page" => {
                 json!({"type":"integer","minimum":1,"description":"One-based PDF page number in your own untouched tab. Reads default to the first 10 pages."})
             }
+            "scan_limit" => {
+                json!({"type":"integer","minimum":1,"default":50000,"description":"PDF text to scan in UTF-16 units, independent of the reply size."})
+            }
             "end_page" => {
-                json!({"type":"integer","minimum":1,"description":"Last PDF page to read, inclusive. Use with page for a range of up to 20 pages."})
+                json!({"type":"integer","minimum":1,"description":"Last PDF page to read, inclusive. Use with page."})
             }
             "view" => {
                 json!({"type":"string","enum":["article","links","tables","sections"],
@@ -675,12 +679,18 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
             }
         }
     }
+    if args
+        .get("scan_limit")
+        .is_some_and(|v| v.as_u64().unwrap_or(0) == 0)
+    {
+        return Err("Use a positive PDF scan_limit".into());
+    }
     if args.get("page").is_some() || args.get("end_page").is_some() {
         let first = args["page"].as_u64().unwrap_or(0);
         let last = args["end_page"].as_u64().unwrap_or(first);
-        if first == 0 || last < first || last - first >= 20 || last > u32::MAX as u64 {
+        if first == 0 || last < first || last > u32::MAX as u64 {
             return Err(
-                "Supply a PDF page starting at 1 and optionally end_page for up to 20 pages".into(),
+                "Supply a PDF page starting at 1 and an optional end_page at or after it".into(),
             );
         }
         if [
