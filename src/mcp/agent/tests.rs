@@ -572,6 +572,64 @@ fn a_batch_whose_later_step_would_be_refused_sends_nothing() {
 }
 
 #[test]
+fn failed_confirmation_keeps_input_delivery_and_batch_progress() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap();
+                if expr.contains(r#""op":"fill""#) {
+                    Ok(json!({"result":{"value":true}}))
+                } else if expr.contains(r#""op":"point""#) {
+                    Ok(json!({"result":{"value":{"x":2,"y":3}}}))
+                } else {
+                    Err("Observation failed".into())
+                }
+            }
+            Op::Cdp(method, params) if method == "Input.insertText" => {
+                if params["text"] == "unknown" {
+                    Err("Link lost".into())
+                } else {
+                    Ok(json!({}))
+                }
+            }
+            Op::Cdp(_, _) => Ok(json!({})),
+            _ => Ok(json!({"tab":1,"loaded":true,"mine":true,"generation":0})),
+        }
+    });
+    let failed = |tool, mut args: Value| {
+        args["session"] = json!("a");
+        args["tab"] = json!(1);
+        let response = call(tool, &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(response["isError"], true, "{response}");
+        let metadata: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(metadata["tool_errors"].is_array());
+        metadata
+    };
+    let fill = json!({"selector":"#q","text":"private draft","ready":{"selector":"#done"}});
+    let info = failed("fill", fill.clone());
+    assert_eq!(info["input"]["delivery"], "sent");
+    assert_eq!(info["input"]["failed_phase"], "confirmation");
+    assert!(!info.to_string().contains("private draft"));
+    let click = failed("click", json!({"selector":"button"}));
+    assert_eq!(click["input"]["delivery"], "sent");
+    assert_eq!(click["input"]["failed_phase"], "snapshot");
+    let lost = failed("fill", json!({"selector":"#q","text":"unknown"}));
+    assert_eq!(lost["input"]["delivery"], "unknown");
+    let mut second = fill;
+    second["action"] = json!("fill");
+    let batch = failed(
+        "perform",
+        json!({"actions":[{"action":"press","key":"Tab"},second]}),
+    );
+    assert_eq!(batch["completed_steps"], 1);
+    assert_eq!(batch["failed_step"], 2);
+    assert_eq!(batch["input"]["action"], "fill");
+    assert_eq!(batch["input"]["delivery"], "sent");
+}
+
+#[test]
 fn content_conditions_work_during_load_and_reject_invalid_batches() {
     let ready = json!({"selector":"main","min_chars":10,"absent":"Loading"});
     let args = json!({"tab":1,"session":"test","ready":ready});

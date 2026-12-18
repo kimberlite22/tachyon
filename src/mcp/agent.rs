@@ -193,6 +193,47 @@ struct Job<'a> {
     deadline: Instant,
 }
 
+// An error reading the result of an input is different from an error locating
+// the target. Keep this outside the fallible step, including through Op::End.
+#[derive(Default)]
+struct Progress {
+    completed: usize,
+    delivery: Option<&'static str>,
+    phase: &'static str,
+}
+
+impl Progress {
+    fn start(&mut self, action: &str) {
+        self.phase = "action";
+        self.delivery = matches!(
+            action,
+            "click" | "hover" | "fill" | "type_text" | "press" | "scroll" | "select"
+        )
+        .then_some("not_sent");
+    }
+
+    fn sent(&mut self) {
+        self.delivery = Some("sent");
+        self.phase = "confirmation";
+    }
+
+    fn report(&self, name: &str, args: &Value, info: &mut Value) {
+        let mut action = name;
+        if name == "perform" {
+            info["completed_steps"] = json!(self.completed);
+            if self.phase == "action" || self.phase == "confirmation" {
+                info["failed_step"] = json!(self.completed + 1);
+                action = args["actions"][self.completed]["action"]
+                    .as_str()
+                    .unwrap_or(name);
+            }
+        }
+        if let Some(delivery) = self.delivery {
+            info["input"] = json!({"action":action,"delivery":delivery,"failed_phase":self.phase});
+        }
+    }
+}
+
 fn eval_params(expression: &str) -> Value {
     json!({"expression":expression, "returnByValue":true, "awaitPromise":true,
         "userGesture":true, "timeout":10000})
@@ -446,6 +487,10 @@ pub(crate) fn call_as(
     job.agent_page = start["agent_page"] == true;
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
+    let mut progress = Progress::default();
+    if name != "perform" {
+        progress.start(name);
+    }
     let wait_for_content = matches!(
         name,
         "wait" | "page_status" | "read" | "chart" | "chart_hover"
@@ -463,10 +508,13 @@ pub(crate) fn call_as(
         && start["loading"] == true
     {
         job.ready(args)
-            .and_then(|_| job.run(name, args, &mut blocks))
+            .and_then(|_| job.run(name, args, &mut blocks, &mut progress))
     } else {
-        job.run(name, args, &mut blocks)
+        job.run(name, args, &mut blocks, &mut progress)
     };
+    if output.is_ok() {
+        progress.phase = "status";
+    }
     if output.is_ok() && name == "snapshot" && args["mask"] != true && start["own_canvas"] == true {
         let board = job.canvas(&json!({"tab":job.tab,"after":9007199254740991u64}));
         if let Ok(board) = board {
@@ -504,6 +552,7 @@ pub(crate) fn call_as(
     };
     if !errors.is_empty() {
         info["tool_errors"] = json!(errors);
+        progress.report(name, args, &mut info);
     }
     // A visitor's address can carry a consent or sign-in return URL.
     if name == "check" && args["visitor"] == true {
@@ -900,7 +949,13 @@ impl Job<'_> {
         })
     }
 
-    fn run(&self, name: &str, args: &Value, out: &mut Vec<Value>) -> Result<Option<Value>, String> {
+    fn run(
+        &self,
+        name: &str,
+        args: &Value,
+        out: &mut Vec<Value>,
+        progress: &mut Progress,
+    ) -> Result<Option<Value>, String> {
         if matches!(name, "chart" | "chart_hover") {
             return self.chart(name, args).map(Some);
         }
@@ -920,18 +975,21 @@ impl Job<'_> {
             return Ok(None);
         }
         if name == "evaluate" || (name == "read" && args["structured"] == true) {
-            return self.step(name, args).map(Some);
+            return self.step(name, args, progress).map(Some);
         }
         if name == "perform" {
             let steps = args["actions"].as_array().ok_or("Provide actions")?;
             for (i, step) in steps.iter().enumerate() {
                 let action = string(step, "action")?;
+                progress.start(action);
                 if page_read(action) {
                     self.send(Op::BatchRead)?;
                 }
                 let v = self
-                    .step(action, step)
+                    .step(action, step, progress)
                     .map_err(|e| format!("Step {} ({action}) failed: {e}", i + 1))?;
+                progress.completed = i + 1;
+                progress.delivery = None;
                 if action == "capture" {
                     out.extend(blocks(v));
                 } else {
@@ -939,7 +997,7 @@ impl Job<'_> {
                 }
             }
         } else {
-            let v = self.step(name, args)?;
+            let v = self.step(name, args, progress)?;
             if name == "capture" {
                 out.extend(blocks(v));
             } else if !v.is_null() {
@@ -960,6 +1018,7 @@ impl Job<'_> {
                 | "select"
         ) && args["snapshot"] != false
         {
+            progress.phase = "snapshot";
             if name != "open" {
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -980,7 +1039,7 @@ impl Job<'_> {
         Ok(None)
     }
 
-    fn step(&self, name: &str, args: &Value) -> ResultValue {
+    fn step(&self, name: &str, args: &Value, progress: &mut Progress) -> ResultValue {
         if name == "scroll" || (name == "images" && args["scroll"] != false) {
             self.send(Op::CheckScroll)?;
         }
@@ -1013,7 +1072,13 @@ impl Job<'_> {
                     .map_err(|_| "Requested report content did not settle")?;
                 self.page(name, args)
             }
-            "read" | "snapshot" | "select" | "scroll" | "media" => self.page(name, args),
+            "read" | "snapshot" | "media" => self.page(name, args),
+            "select" | "scroll" => {
+                progress.delivery = Some("unknown");
+                let result = self.page(name, args)?;
+                progress.sent();
+                Ok(result)
+            }
             "page_status" => self.page_markers(args),
             "wait" => self.until(args, "page condition", || {
                 let v = self.page("wait", args)?;
@@ -1035,11 +1100,15 @@ impl Job<'_> {
                 }
                 let point = self.page("point", &target)?;
                 let (x, y) = (&point["x"], &point["y"]);
+                if name == "hover" {
+                    progress.delivery = Some("unknown");
+                }
                 self.cdp(
                     "Input.dispatchMouseEvent",
                     json!({"type":"mouseMoved","x":x,"y":y}),
                 )?;
                 if name == "click" {
+                    progress.delivery = Some("unknown");
                     for kind in ["mousePressed", "mouseReleased"] {
                         self.cdp(
                             "Input.dispatchMouseEvent",
@@ -1047,6 +1116,7 @@ impl Job<'_> {
                         )?;
                     }
                 }
+                progress.sent();
                 if args.get("ready").is_some() {
                     let mut answer = point;
                     answer["ready"] = self.wait_for_view(args, None)?;
@@ -1063,17 +1133,25 @@ impl Job<'_> {
                     }
                 }
                 let text = string(args, "text")?;
+                progress.delivery = Some("unknown");
                 let typed = if name == "fill" && text.is_empty() {
                     self.press("Backspace")?
                 } else {
                     self.cdp("Input.insertText", json!({"text": text}))?
                 };
+                progress.sent();
                 if args.get("ready").is_some() {
                     answer["ready"] = self.wait_for_view(args, None)?;
                 }
                 Ok(if answer == json!({}) { typed } else { answer })
             }
-            "press" => self.press(string(args, "key")?),
+            "press" => {
+                let key = string(args, "key")?;
+                progress.delivery = Some("unknown");
+                let result = self.press(key)?;
+                progress.sent();
+                Ok(result)
+            }
             "diagnostics" => {
                 let enabled = args["enabled"].as_bool();
                 if let Some(on) = enabled {
