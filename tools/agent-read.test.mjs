@@ -385,9 +385,11 @@ test('long labels, links and fallback text have reachable tails', async()=>{
   const full=await inspect('snapshot',{body});
   assert.ok(full.view.includes(label) && full.view.endsWith(href));
   for(const scope of [body,control({}, {matches:()=>false,querySelectorAll:()=>[],innerText:label})]) {
+    // Keep the same document. New documents have different random element IDs.
+    const win={};
     let offset=0, value='';
     do {
-      const part=await inspect('snapshot',{body:scope},{limit:73,offset});
+      const part=await inspect('snapshot',{body:scope},{limit:73,offset},win);
       assert.ok(part.view.length<=73 && (part.next==null || part.next>offset));
       value+=part.view;
       offset=part.next;
