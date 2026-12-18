@@ -29,6 +29,20 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
   const byId = a.element != null;
   const target = byId ? state.refs.get(a.element)?.deref() :
     a.selector != null ? document.querySelector(a.selector) : null;
+  const comparable = el => {
+    if (!el?.isConnected || !visible(el) || el.disabled || el.readOnly ||
+        el.getAttribute('aria-hidden') === 'true' ||
+        /(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S+)(?:\s|$)/i.test(el.autocomplete || '') ||
+        (el.ownerDocument?.defaultView?.getComputedStyle(el).webkitTextSecurity || 'none') !== 'none') return false;
+    return el.localName === 'textarea' || el.isContentEditable ||
+      (el.localName === 'input' && /^(text|search|email|url|tel|number)$/.test(el.type));
+  };
+  // Internal follow-up to a successful fill, never an independent comparison tool.
+  if (op === 'verify_edit') {
+    if (!byId || !comparable(target)) return 'unknown';
+    const actual = target.isContentEditable ? target.innerText : target.value;
+    return actual === a.expected ? 'matched' : 'changed';
+  }
   if (extra) return extra({op, a, target, id, visible, labelOf, resolve: key => state.refs.get(key)?.deref()});
   if (op === 'wait') {
     const matched = (a.text == null || document.body?.innerText.includes(a.text)) &&
@@ -319,5 +333,6 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     else throw Error('Not an editable field');
   }
   if (active() !== field || !target.isConnected) throw Error('Field changed while preparing input.');
+  if (op === 'fill' && a.verify) return {field:comparable(field) ? id(field) : null};
   return true;
 }

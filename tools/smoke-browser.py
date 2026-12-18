@@ -2783,10 +2783,11 @@ def check_fill_and_visitor(root):
             # The selector finds the hidden copy first. The visible field takes the text
             # and the debounced list is counted once it holds still.
             tab = json.loads(ok("open", url=f"{origin}/search")[0]["text"])["tab"]
-            filled = ok("fill", tab=tab, selector="#q", text="alpha", snapshot=False,
+            filled = ok("fill", tab=tab, selector="#q", text="alpha", snapshot=False, verify=True,
                         ready={"count": ".result", "stable_ms": 1500}, timeout=15000)
             answer = json.loads(filled[1]["text"])
             assert answer["retargeted"]["from"]["state"] == "hidden", answer
+            assert answer["verification"] == "matched" and "alpha" not in str(answer), answer
             assert answer["ready"]["count"] == 2, answer
             assert values(tab) == ["", "alpha"], values(tab)
             # Refuse before inspecting or describing another session's field.
