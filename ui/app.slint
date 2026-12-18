@@ -201,7 +201,7 @@ export struct ChromiumFeature {
     // Its name in config.toml's [chromium] table; empty for one without a switch.
     key: string,
     name: string,
-    // Why it is off, in one line.
+    // Why it is off, when the section's sentence for its group does not say.
     why: string,
     on: bool,
     // Turning it on breaks something, so the line is a warning.
@@ -1744,6 +1744,8 @@ component SettingRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> status;
     in property <bool> warning;
+    // The line under the label is a reason, read like the label, not a state.
+    in property <bool> plain;
     padding-top: 12px;
     padding-bottom: 12px;
     spacing: 32px;
@@ -1761,7 +1763,7 @@ component SettingRow inherits HorizontalLayout {
         if root.status != "": Text {
             text: root.status;
             font-size: 12px;
-            color: root.warning ? Theme.warn : Theme.hover-text;
+            color: root.warning ? Theme.warn : root.plain ? Theme.text : Theme.hover-text;
             wrap: word-wrap;
         }
     }
@@ -4864,10 +4866,18 @@ export component AppWindow inherits Window {
                                                 }
                                             }
 
+                                            Text {
+                                                text: "Tachyon keeps these off to save memory, unless a line says otherwise.";
+                                                font-size: 13px;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                            }
+
                                             for f in root.chromium-switches: SettingRow {
                                                 label: f.name;
                                                 status: f.pending ? (f.on ? "On after a restart. " : "Off after a restart. ") + f.why : f.why;
                                                 warning: f.warning || f.pending;
+                                                plain: true;
                                                 Toggle {
                                                     checked: f.on;
                                                     toggled => {
@@ -4878,14 +4888,23 @@ export component AppWindow inherits Window {
 
                                             VerticalLayout {
                                                 padding-top: 20px;
+                                                spacing: 6px;
                                                 Heading {
                                                     text: "Not in Tachyon";
+                                                }
+
+                                                Text {
+                                                    text: "Chromium shows these in Chrome's own window, which Tachyon does not have, so a switch would do nothing.";
+                                                    font-size: 13px;
+                                                    color: Theme.text;
+                                                    wrap: word-wrap;
                                                 }
                                             }
 
                                             for f in root.chromium-missing: SettingRow {
                                                 label: f.name;
                                                 status: f.why;
+                                                plain: true;
                                                 Text {
                                                     text: "Off";
                                                     font-size: 12px;
@@ -4895,14 +4914,23 @@ export component AppWindow inherits Window {
 
                                             VerticalLayout {
                                                 padding-top: 20px;
+                                                spacing: 6px;
                                                 Heading {
                                                     text: "Always off";
+                                                }
+
+                                                Text {
+                                                    text: "These would send data about you to Google or to the sites you visit, unless a line says otherwise.";
+                                                    font-size: 13px;
+                                                    color: Theme.text;
+                                                    wrap: word-wrap;
                                                 }
                                             }
 
                                             for f in root.chromium-always-off: SettingRow {
                                                 label: f.name;
                                                 status: f.why;
+                                                plain: true;
                                                 Text {
                                                     text: "Off";
                                                     font-size: 12px;

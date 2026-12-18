@@ -29,7 +29,7 @@ pub struct Feature {
     /// Its name in config.toml's `[chromium]` table; empty without a switch.
     pub key: &'static str,
     pub name: &'static str,
-    /// Why it is off, in one plain line.
+    /// Why it is off, when its group's sentence in Settings does not say: empty otherwise.
     pub why: &'static str,
     pub off: Off,
     /// Turning it on breaks Tachyon, so its line is a warning.
@@ -100,49 +100,49 @@ pub const FEATURES: &[Feature] = &[
     switch(
         "print_preview",
         "Print preview",
-        "Printing goes straight to the Windows print dialog, which needs less memory.",
+        "",
         &[],
         &["--disable-print-preview"],
     ),
     switch(
         "back_forward_cache",
         "Instant Back and Forward",
-        "Pages you leave are not kept in memory, so Back and Forward load them again.",
+        "",
         &["BackForwardCache"],
         &[],
     ),
     switch(
         "prerender",
         "Load pages before you open them",
-        "Sites cannot load pages you might open next, which would cost memory and data.",
+        "Off to save memory and data.",
         &["Prerender2"],
         &[],
     ),
     switch(
         "paint_holding",
         "Keep a page on screen until the next one shows",
-        "The old page is not kept in memory, so a blank page can show for a moment.",
+        "",
         &["PaintHolding"],
         &[],
     ),
     switch(
         "spare_page_process",
         "Keep a page process ready",
-        "No spare process waits in memory, so opening a site takes a moment longer.",
+        "",
         &["SpareRendererForSitePerProcess"],
         &[],
     ),
     switch(
         "media_keys",
         "Media keys control websites",
-        "Play, pause and skip keys stay with your other apps, and nothing runs to listen for them.",
+        "Off so these keys stay with your other apps.",
         &["HardwareMediaKeyHandling"],
         &[],
     ),
     switch(
         "frequent_site_autoplay",
         "Sound autoplay on sites you watch often",
-        "No site starts playing sound by itself.",
+        "Off so no site starts playing sound by itself.",
         &["MediaEngagementBypassAutoplayPolicies"],
         &[],
     ),
@@ -154,7 +154,7 @@ pub const FEATURES: &[Feature] = &[
         ..switch(
             "background_tab_timers",
             "Full speed for background tabs during their first 5 minutes",
-            "Tachyon slows background tabs after 10 seconds to save power, so chats and web apps there can update late.",
+            "Off to save power: Tachyon slows background tabs after 10 seconds, so chats there can update late.",
             &[],
             &[],
         )
@@ -162,28 +162,28 @@ pub const FEATURES: &[Feature] = &[
     listed(
         Off::NotInTachyon,
         "Translate",
-        "Tachyon has no translate bar. Chromium's would send the page to Google.",
+        "",
         &["Translate"],
         &[],
     ),
     listed(
         Off::NotInTachyon,
         "Live Caption",
-        "Tachyon has no place to show captions. Chromium's needs a speech model from Google.",
+        "",
         &["LiveCaption"],
         &[],
     ),
     listed(
         Off::NotInTachyon,
         "Google Lens",
-        "Tachyon has no Lens. It would send what you select to Google.",
+        "",
         &["LensOverlay"],
         &[],
     ),
     listed(
         Off::NotInTachyon,
         "Casting to TVs and the media controls popup",
-        "Tachyon has no cast dialog or media popup.",
+        "",
         &[
             "MediaRouter",
             "DialMediaRouteProvider",
@@ -194,70 +194,70 @@ pub const FEATURES: &[Feature] = &[
     listed(
         Off::Always,
         "Voice input for websites",
-        "Chromium would send what you say to Google's servers to turn it into text.",
+        "",
         &[],
         &["--disable-speech-api"],
     ),
     listed(
         Off::Always,
         "Chromium's own background requests",
-        "Its update checks, downloads and lookups would send data to Google.",
+        "",
         &[],
         &["--disable-background-networking"],
     ),
     listed(
         Off::Always,
         "Network error reports",
-        "They would send failed connections to Google.",
+        "",
         &[],
         &["--disable-domain-reliability"],
     ),
     listed(
         Off::Always,
         "Chrome sync",
-        "It would send your browsing data to Google.",
+        "",
         &[],
         &["--disable-sync"],
     ),
     listed(
         Off::Always,
         "Usage statistics",
-        "They would send how you use the browser to Google.",
+        "",
         &[],
         &["--metrics-recording-only"],
     ),
     listed(
         Off::Always,
         "Chromium crash reports",
-        "They would send crashes to Google. Tachyon keeps its own crash records on this PC.",
+        "Tachyon keeps its own crash records on this PC.",
         &[],
         &["--disable-breakpad", "--disable-crash-reporter"],
     ),
     listed(
         Off::Always,
         "Form field lookups",
-        "They would send the forms you fill in to Google.",
+        "",
         &["AutofillServerCommunication"],
         &[],
     ),
     listed(
         Off::Always,
         "Page hints",
-        "They would send the pages you visit to Google.",
+        "",
         &["OptimizationHints"],
         &[],
     ),
     listed(
         Off::Always,
         "Google's article suggestions",
-        "They would send your interests to Google.",
+        "",
         &["InterestFeedContentSuggestions"],
         &[],
     ),
     listed(
         Off::Always,
         "Background performance traces",
-        "They would send how pages run to Google.",
+        "",
         &["BackgroundTracing"],
         &[],
     ),
@@ -271,14 +271,14 @@ pub const FEATURES: &[Feature] = &[
     listed(
         Off::Always,
         "Chromium's notifications",
-        "Their push messages would go through Google's servers.",
+        "",
         &[],
         &["--disable-notifications"],
     ),
     listed(
         Off::Always,
         "Link tracking pings",
-        "They would tell sites and trackers which links you click.",
+        "",
         &[],
         &["--disable-pings"],
     ),
@@ -681,7 +681,8 @@ mod tests {
             );
         }
         for feature in FEATURES {
-            assert!(!feature.name.is_empty() && !feature.why.is_empty());
+            // A line says why where the section's own sentence does not.
+            assert!(!feature.name.is_empty() && (!feature.warning || !feature.why.is_empty()));
             assert_eq!(feature.off == Off::Switch, !feature.key.is_empty());
             assert!(
                 !(feature.disables.is_empty()
