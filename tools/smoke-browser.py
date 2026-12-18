@@ -1329,6 +1329,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         request("first", "evaluate", tab=tab, script="console.log('example-log');true")
         entries = json.loads(request("first", "diagnostics", tab=tab, enabled=False)[1]["text"])
         assert "example-log" in json.dumps(entries)
+        # FedCM's account picker crashes Alloy's browser process, so pages must not see it.
+        fedcm = request("first", "evaluate", tab=tab,
+                        script="isSecureContext + ',' + ('IdentityCredential' in window)")
+        assert fedcm[1]["text"] == "true,false", fedcm
         steps = [{"action": "fill", "selector": "input", "text": "first only"},
                  {"action": "wait", "text": "Tachyon page 0"},
                  {"action": "evaluate", "script": "document.querySelector('input').value"}]
