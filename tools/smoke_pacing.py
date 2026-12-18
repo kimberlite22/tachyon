@@ -366,6 +366,8 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
             search = request("a", "open", url="http://www.google.zz/search?q=private-token")
             assert search["title"] == "Regional search fixture", search
             assert request("a", "scroll", tab=search["tab"])["status"] == "scroll_refused"
+            immediate = request("b", "open", url="http://www.google.zz/search", queue_timeout_ms=0)
+            assert immediate["status"] == "paced" and immediate["waited_ms"] < 1000, immediate
             assert request("b", "open", url="http://www.google.zz/search")["status"] == "paced"
             # An agent can switch a guardrail off for its own session; it is logged and listed.
             reason = "Smoke test of the guardrail switch"

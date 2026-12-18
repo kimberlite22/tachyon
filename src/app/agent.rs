@@ -513,8 +513,8 @@ impl App {
                 log!("{} lifted the agent pause on {host}: {reason}", who.name);
                 return Ok(Some(cleared));
             }
-            Op::RequestApproval(reason) => {
-                self.request_approval(&who, reason, answer.clone())?;
+            Op::RequestApproval(reason, seconds) => {
+                self.request_approval(&who, reason, seconds, answer.clone())?;
                 return Ok(None);
             }
             Op::Tabs { mine, details } => {
@@ -688,6 +688,7 @@ impl App {
                 muted,
                 private,
                 canvas,
+                ..
             } => {
                 let url = url_input::to_url_with_bangs(&url, &self.cfg.search_url, &self.cfg.bangs)
                     .ok_or("Invalid URL")?;

@@ -11,8 +11,6 @@ use serde_json::{json, Value};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{Timer, TimerMode};
 
-/// How long a request waits for Tim before the agent hears that he did not answer.
-pub(super) const WAIT: Duration = Duration::from_secs(mcp::agent::APPROVAL_SECONDS);
 /// Requests waiting at once, one per agent. The list scrolls past three.
 const WAITING: usize = 8;
 /// From the edges of the screen, and from Tachyon Desk's notice, logical pixels.
@@ -37,7 +35,7 @@ impl Answer {
     }
 
     /// What the agent hears. Without an Allow it skips only this step and keeps working.
-    pub(super) fn reply(self) -> Value {
+    pub(super) fn reply(self, seconds: u64) -> Value {
         let message = match self {
             Answer::Allowed => "Tim allowed this. Do only what your reason said.".into(),
             Answer::Declined => "Tim declined. Do not do this or anything with the same effect, \
@@ -45,13 +43,12 @@ impl Answer {
                 final reply."
                 .into(),
             Answer::Unanswered => format!(
-                "Tim did not answer within {} seconds. Do not do this now. Continue with the rest \
+                "Tim did not answer within {seconds} seconds. Do not do this now. Continue with the rest \
                 of your task or a way that does not need it, and ask him in your final reply. If \
-                it is urgent, reach him another way, such as a push notification.",
-                WAIT.as_secs()
+                it is urgent, reach him another way, such as a push notification."
             ),
         };
-        json!({"approved": self == Answer::Allowed, "answer": self.name(), "message": message})
+        json!({"approved": self == Answer::Allowed, "answer": self.name(), "timed_out":self == Answer::Unanswered, "timeout_seconds":seconds, "message": message})
     }
 }
 
@@ -61,6 +58,7 @@ struct Request {
     agent: String,
     reason: SharedString,
     answer: McpAnswer,
+    seconds: u64,
     /// Dropping it stops the countdown.
     _expiry: Timer,
 }
@@ -165,6 +163,7 @@ impl App {
         &mut self,
         who: &Identity,
         reason: String,
+        seconds: u64,
         answer: McpAnswer,
     ) -> Result<(), String> {
         if self.approvals.open.iter().any(|r| r.session == who.session) {
@@ -180,18 +179,23 @@ impl App {
         let id = self.approvals.next;
         self.approvals.next += 1;
         let expiry = Timer::default();
-        expiry.start(TimerMode::SingleShot, WAIT, move || {
-            post(Event::Ui(
-                ANY_WINDOW,
-                UiEvent::Approval(id, Answer::Unanswered),
-            ))
-        });
+        expiry.start(
+            TimerMode::SingleShot,
+            Duration::from_secs(seconds),
+            move || {
+                post(Event::Ui(
+                    ANY_WINDOW,
+                    UiEvent::Approval(id, Answer::Unanswered),
+                ))
+            },
+        );
         self.approvals.open.push(Request {
             id,
             session: who.session.clone(),
             agent: who.name.clone(),
             reason: reason.into(),
             answer,
+            seconds,
             _expiry: expiry,
         });
         self.show_approvals();
@@ -293,7 +297,7 @@ impl App {
         };
         let request = self.approvals.open.remove(i);
         log!("{} browser request {}", request.agent, answer.name());
-        let _ = request.answer.send(Ok(answer.reply()));
+        let _ = request.answer.send(Ok(answer.reply(request.seconds)));
         self.show_approvals();
         if self.approvals.open.is_empty() {
             win::watch_desk_notice(false);
@@ -363,20 +367,23 @@ mod tests {
 
     #[test]
     fn only_allow_approves_and_otherwise_the_agent_keeps_working() {
-        assert_eq!(Answer::Allowed.reply()["approved"], true);
+        let seconds = 67;
+        assert_eq!(Answer::Allowed.reply(seconds)["approved"], true);
         for answer in [Answer::Declined, Answer::Unanswered] {
-            let reply = answer.reply();
+            let reply = answer.reply(seconds);
             assert_eq!(reply["approved"], false);
             assert!(reply["message"]
                 .as_str()
                 .unwrap()
                 .contains("Continue with the rest of your task"));
         }
-        let silent = Answer::Unanswered.reply();
+        let silent = Answer::Unanswered.reply(seconds);
+        assert_eq!(silent["timed_out"], true);
+        assert_eq!(silent["timeout_seconds"], seconds);
         assert_eq!(silent["answer"], "no_answer");
         assert!(silent["message"]
             .as_str()
             .unwrap()
-            .contains(&format!("{} seconds", WAIT.as_secs())));
+            .contains(&format!("{seconds} seconds")));
     }
 }

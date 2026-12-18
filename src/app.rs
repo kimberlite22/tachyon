@@ -588,6 +588,7 @@ fn start_mcp_server() {
     let (enabled, host, port, paths) = APP.with(|cell| {
         let app = cell.borrow();
         let app = app.as_ref().expect("app exists before the event loop runs");
+        let _ = mcp::agent::QUEUE_DEFAULT.set(app.cfg.agent_max_wait_ms);
         (
             app.cfg.mcp_enabled,
             app.cfg.mcp_host.clone(),
@@ -927,9 +928,9 @@ fn dispatch_once(call: mcp::Call, resume: Option<pacing::WaitToken>) -> Result<R
         }) => 70,
         // Tim has this long to answer, and the agent then hears that he did not.
         mcp::Call::Agent(mcp::agent::Command {
-            op: mcp::agent::Op::RequestApproval(_),
+            op: mcp::agent::Op::RequestApproval(_, seconds),
             ..
-        }) => approval::WAIT.as_secs() + 15,
+        }) => seconds + 15,
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -6302,7 +6303,7 @@ impl App {
                 | Op::Label
                 | Op::CanvasLibrary(_)
                 | Op::BrowserStatus { .. }
-                | Op::RequestApproval(_)
+                | Op::RequestApproval(..)
                 | Op::ClearSiteBlock(..)
                 | Op::Plugins(_)
                 | Op::Open { .. } => return Ok(()),

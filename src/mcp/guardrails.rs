@@ -21,7 +21,7 @@ pub const DEVTOOLS_SCOPE: &str = "devtools_scope";
 pub const ALL: &[Guardrail] = &[
     Guardrail {
         id: SITE_SPACING,
-        what: "Agent page loads to one site go one at a time, at least agent_interval_ms apart (agent_sensitive_interval_ms on Google Search, YouTube and TikTok; defaults 1000 and 3000). A load that would wait longer than agent_max_wait_ms (5000) returns paced. Popups from agent pages follow the same spacing.",
+        what: "Agent loads on one site queue while a page is loading. Both agent_interval_ms and agent_sensitive_interval_ms default to 0. new_page.queue_timeout_ms overrides agent_max_wait_ms (default 10000). A busy site returns paced when the wait exceeds the budget.",
         why: "Agents share the user's internet address and logins, so bursts can make a site show captchas to the user too.",
     },
     Guardrail {

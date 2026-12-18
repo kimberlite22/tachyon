@@ -77,6 +77,7 @@ pub enum Op {
         muted: bool,
         private: bool,
         canvas: Option<Box<Value>>,
+        queue_timeout_ms: Option<u64>,
     },
     Begin(String),
     /// Keep the whole batch drawable, but attribute its wake to the first step.
@@ -123,7 +124,7 @@ pub enum Op {
     Park(Value, bool),
     /// Show Tim this reason with Allow and a close button, and answer when he picks
     /// one or the notice expires. Grants nothing: it only asks.
-    RequestApproval(String),
+    RequestApproval(String, u64),
     /// List, switch, reload or run Tachyon's plugins.
     Plugins(PluginAction),
 }
@@ -172,6 +173,10 @@ impl PluginAction {
 pub const REASON_LIMIT: usize = 120;
 /// How long Tim has to answer a [`Op::RequestApproval`] before the agent hears he did not.
 pub const APPROVAL_SECONDS: u64 = 45;
+/// The browser advertises its own configured wait, including a zero wait.
+pub(crate) static QUEUE_DEFAULT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// Maximum single timer in the stdio bridge, less the usual transport allowance.
+const MAX_WAIT_MS: u64 = i32::MAX as u64 - 125_000;
 
 /// The reason as Tim reads it: one line of plain text, checked before anything is shown.
 pub fn approval_reason(args: &Value) -> Result<String, String> {
@@ -442,7 +447,9 @@ pub(crate) fn call_as(
         who,
         tab: args["tab"].as_u64(),
         generation: None,
-        deadline: Instant::now() + Duration::from_secs(90),
+        deadline: Instant::now()
+            + Duration::from_secs(90)
+            + Duration::from_millis(args["queue_timeout_ms"].as_u64().unwrap_or(0)),
     };
     match name {
         "guardrails" => return super::guardrails::call(&job.who, args).map(result),
@@ -465,7 +472,10 @@ pub(crate) fn call_as(
         }
         "request_approval" => {
             return job
-                .send(Op::RequestApproval(approval_reason(args)?))
+                .send(Op::RequestApproval(
+                    approval_reason(args)?,
+                    args["timeout_seconds"].as_u64().unwrap_or(APPROVAL_SECONDS),
+                ))
                 .map(result)
         }
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
@@ -499,6 +509,7 @@ pub(crate) fn call_as(
                 muted: args["muted"] != false,
                 private: visitor || args["private"] == true,
                 canvas: None,
+                queue_timeout_ms: args["queue_timeout_ms"].as_u64(),
             })?;
             job.tab = opened["tab"].as_u64();
         }
