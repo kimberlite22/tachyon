@@ -11,6 +11,7 @@ mod logging;
 mod mcp;
 mod memory;
 mod net;
+mod notifications;
 mod paths;
 mod platform;
 mod plugins;

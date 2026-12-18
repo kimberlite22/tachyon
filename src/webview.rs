@@ -62,6 +62,9 @@ thread_local! {
     static ENV_READY_CB: RefCell<Option<ReadyCallback>> =
         const { RefCell::new(None) };
     static EARLY_ARGS: RefCell<Option<cef::args::Args>> = const { RefCell::new(None) };
+    /// The page script that gives pages notifications (see `notifications`), for ordinary tabs
+    /// and for private ones.
+    static NOTIFY_SCRIPTS: RefCell<[Rc<str>; 2]> = RefCell::new([Rc::from(""), Rc::from("")]);
     #[cfg(target_os = "macos")]
     static CEF_LIBRARY: RefCell<Option<cef::library_loader::LibraryLoader>> =
         const { RefCell::new(None) };
@@ -74,6 +77,15 @@ pub fn set_browser_fullscreen(on: bool) {
 pub fn blocked_requests() -> u64 {
     BLOCKED_REQUESTS.load(Ordering::Relaxed)
 }
+
+/// The notification page scripts new pages get, for ordinary and private tabs. Pages already
+/// open take them with [`WebView::refresh_notify_script`].
+pub fn set_notify_scripts(ordinary: String, private: String) {
+    NOTIFY_SCRIPTS.with_borrow_mut(|scripts| *scripts = [ordinary.into(), private.into()]);
+}
+
+/// Where pages send what they ask for and show; see `notifications`.
+const NOTIFY_BINDING: &str = "__tachyonNotify";
 
 /// Token proving CEF has been initialized.
 #[derive(Clone)]
@@ -139,6 +151,8 @@ pub enum EngineEvent {
         count: i32,
         active: i32,
     },
+    /// The page script's message about notifications (see `notifications::parse_call`).
+    Notify(String),
 }
 
 /// Send changes to residency guards before a tab switch can trigger eviction.
@@ -752,11 +766,20 @@ struct CdpState {
     page_log: bool,
     events: Option<std::collections::VecDeque<serde_json::Value>>,
     closing: bool,
+    /// A private tab's page, which gets the private notification answers.
+    private: bool,
+    /// The registered notification script's CDP identifier, to replace it when answers change,
+    /// and how many times it was registered: a reply for an older one removes that one.
+    notify_script: Option<String>,
+    notify_scripts: u64,
 }
 
 impl CdpState {
     fn new(tab: TabId, parent: NativeWindow) -> Self {
         Self {
+            private: false,
+            notify_script: None,
+            notify_scripts: 0,
             tab,
             parent,
             pending: HashMap::new(),
@@ -847,6 +870,11 @@ wrap_dev_tools_message_observer! {
                         }
                         Some("__tachyonUnsaved") => post_engine(tab, EngineEvent::UnsavedInput(on)),
                         Some("__tachyonAudible") => post_engine(tab, EngineEvent::Audible(on)),
+                        Some(NOTIFY_BINDING) => {
+                            if let Some(payload) = v["payload"].as_str() {
+                                post_engine(tab, EngineEvent::Notify(payload.to_owned()));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -970,6 +998,57 @@ fn send_cdp(
     }
 }
 
+/// Gives the page's next documents the current notification script, in place of the last one.
+fn register_notify_script(host: &BrowserHost, state: &Rc<RefCell<CdpState>>) {
+    let (old, private, generation) = {
+        let mut s = state.borrow_mut();
+        s.notify_scripts += 1;
+        (s.notify_script.take(), s.private, s.notify_scripts)
+    };
+    if let Some(identifier) = old {
+        send_cdp(
+            host,
+            state,
+            "Page.removeScriptToEvaluateOnNewDocument",
+            serde_json::json!({ "identifier": identifier }),
+            None,
+        );
+    }
+    let script = NOTIFY_SCRIPTS.with_borrow(|scripts| scripts[usize::from(private)].clone());
+    if script.is_empty() {
+        return;
+    }
+    let weak = Rc::downgrade(state);
+    let host_again = host.clone();
+    send_cdp(
+        host,
+        state,
+        "Page.addScriptToEvaluateOnNewDocument",
+        serde_json::json!({ "source": &*script }),
+        Some(Box::new(move |result| match result {
+            Ok(reply) => {
+                let identifier = serde_json::from_str::<serde_json::Value>(&reply)
+                    .ok()
+                    .and_then(|v| v["identifier"].as_str().map(str::to_owned));
+                let Some(state) = weak.upgrade() else { return };
+                if state.borrow().notify_scripts == generation {
+                    state.borrow_mut().notify_script = identifier;
+                } else if let Some(identifier) = identifier {
+                    // Newer answers were registered while this one was on its way.
+                    send_cdp(
+                        &host_again,
+                        &state,
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        serde_json::json!({ "identifier": identifier }),
+                        None,
+                    );
+                }
+            }
+            Err(e) => log!("Pages cannot show notifications: {e}"),
+        })),
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // CEF Handlers (LifeSpan, Display, Load, Request/Adblock, Download, Keyboard, Favicon)
 
@@ -1029,6 +1108,13 @@ wrap_life_span_handler! {
             if let Some(host) = browser.host() {
                 let mut observer = TachyonDevToolsObserver::new(self.cdp.clone());
                 registration = host.add_dev_tools_message_observer(Some(&mut observer));
+                // Before the first page commits, so its own scripts already find the API.
+                // DevTools panes are made for tab 0 and get none.
+                if self.tab != 0 {
+                    send_cdp(&host, &self.cdp, "Runtime.addBinding",
+                        serde_json::json!({ "name": NOTIFY_BINDING }), None);
+                    register_notify_script(&host, &self.cdp);
+                }
             }
             let view = WebView {
                 browser,
@@ -1818,6 +1904,7 @@ pub fn create_view(
     done: impl FnOnce(Result<WebView, String>) + 'static,
 ) -> Result<(), String> {
     let cdp = Rc::new(RefCell::new(CdpState::new(tab, parent)));
+    cdp.borrow_mut().private = matches!(profile, Profile::Private);
     let on_created: CreatedCb = Rc::new(RefCell::new(Some(Box::new(done))));
 
     let mut client = TachyonClient::new(
@@ -1956,6 +2043,7 @@ impl WebView {
                 "__tachyonUnsaved",
                 "__tachyonAudible",
                 "__tachyonInteraction",
+                NOTIFY_BINDING,
             ] {
                 send_cdp(
                     &host,
@@ -1975,6 +2063,21 @@ impl WebView {
             if let Some(script) = css {
                 frame.execute_java_script(Some(&CefString::from(script)), None, 0);
             }
+        }
+    }
+
+    /// Gives this page's next documents the current notification script.
+    pub fn refresh_notify_script(&self) {
+        if let Some(host) = self.browser.host() {
+            register_notify_script(&host, &self.cdp);
+        }
+    }
+
+    /// Runs one of `notifications`' page script calls in the page's top frame, without waiting
+    /// for it. A frozen page runs it when it wakes.
+    pub fn tell_page(&self, script: &str) {
+        if let Some(frame) = self.browser.main_frame() {
+            frame.execute_java_script(Some(&CefString::from(script)), None, 0);
         }
     }
 

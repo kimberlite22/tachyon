@@ -152,6 +152,13 @@ export struct NoticeData {
     details: bool,
 }
 
+// A site Tim answered about notifications: its origin, its name, and whether it may notify.
+export struct SiteData {
+    origin: string,
+    site: string,
+    allowed: bool,
+}
+
 export struct ExtensionData {
     id: string,
     name: string,
@@ -196,6 +203,8 @@ export struct SettingsData {
     dark-mode: bool,
     // 0 info, 1 debug, 2 trace.
     log-level: int,
+    // Tabs of sites that may notify keep running in the background.
+    notify-in-background: bool,
 }
 
 // A Chromium feature Tachyon turns off, as the settings page lists it.
@@ -347,6 +356,7 @@ global Icons {
     out property <string> print: "M 7 9 L 7 4 L 17 4 L 17 9 M 7 17 L 4.5 17 L 4.5 9 L 19.5 9 L 19.5 17 L 17 17 M 7 14 L 17 14 L 17 20 L 7 20 Z";
     // A plug, for a plugin's line in the ⋮ menu.
     out property <string> plugin: "M 9 3.5 L 9 8 M 15 3.5 L 15 8 M 6.5 8 L 17.5 8 L 17.5 11.5 A 5.5 5.5 0 0 1 6.5 11.5 Z M 12 17 L 12 20.5";
+    out property <string> bell: "M 6 16.5 L 6 11 A 6 6 0 0 1 18 11 L 18 16.5 L 19.5 18 L 4.5 18 Z M 10 20.5 L 14 20.5";
 }
 
 // Icon button: a grey glyph that turns white under the pointer, over a faint circle.
@@ -2198,6 +2208,10 @@ export component AppWindow inherits Window {
     in property <bool> memory-over;
     // The notices under the toolbar, oldest first. A new one stacks under the others.
     in property <[NoticeData]> notices;
+    // The site over the active tab that asks to show notifications, or "" when none asks.
+    in property <string> site-prompt;
+    // The sites Tim answered about notifications, for Settings.
+    in property <[SiteData]> notify-sites;
     // "Search Google or type a URL", or without the engine when it isn't a known one.
     in property <string> search-hint: "Search or type a URL";
     in property <SettingsData> settings;
@@ -2384,6 +2398,11 @@ export component AppWindow inherits Window {
     callback save-settings(SettingsData);
     // A notice's close button and Copy details, by NoticeData.id.
     callback dismiss-notice(int);
+    // Tim's answer to site-prompt: 1 Allow, 2 Block, 0 its close button (the site may ask again).
+    callback answer-site-prompt(int);
+    // A site's switch in Settings, and its Remove (the site asks again next time).
+    callback set-site-notifications(string, bool);
+    callback forget-site-notifications(string);
     callback copy-notice-details(int);
     callback refresh-import();
     callback import-run(bool, bool);
@@ -3311,6 +3330,84 @@ export component AppWindow inherits Window {
             // Each row keeps its natural height; the page below takes the rest.
             if !root.fullscreen: VerticalLayout {
                 vertical-stretch: 0;
+                // A site over the active tab asks to show notifications. It stays with its tab.
+                if root.site-prompt != "" && root.page == Page.web: VerticalLayout {
+                    vertical-stretch: 0;
+                    Rectangle {
+                        vertical-stretch: 0;
+                        background: Theme.popup;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 8px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Path {
+                                    width: 16px;
+                                    height: 16px;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    commands: Icons.bell;
+                                    stroke: Theme.text;
+                                    stroke-width: 1.7px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                }
+                            }
+
+                            Text {
+                                text: "Allow notifications from " + root.site-prompt + "?";
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                color: Theme.text;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Block";
+                                    clicked => {
+                                        root.answer-site-prompt(2);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Allow";
+                                    primary: true;
+                                    clicked => {
+                                        root.answer-site-prompt(1);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    icon: Icons.close;
+                                    size: 28px;
+                                    icon-size: 16px;
+                                    clicked => {
+                                        root.answer-site-prompt(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.notices.length > 0: Rectangle {
+                        height: 1px;
+                        background: Theme.outline;
+                    }
+                }
+
                 for notice[i] in root.notices: VerticalLayout {
                     vertical-stretch: 0;
                     if i > 0: Rectangle {
@@ -4412,6 +4509,49 @@ export component AppWindow inherits Window {
                                                             toggled => {
                                                                 settings-page.draft.adblock = self.checked;
                                                                 settings-page.save();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                padding-top: 24px;
+                                                Heading { text: "Notifications"; }
+                                                SettingRow {
+                                                    label: "Notify from background tabs";
+                                                    Toggle {
+                                                        checked: settings-page.draft.notify-in-background;
+                                                        toggled => {
+                                                            settings-page.draft.notify-in-background = self.checked;
+                                                            settings-page.save();
+                                                        }
+                                                    }
+                                                }
+
+                                                for site in root.notify-sites: SettingRow {
+                                                    label: site.site;
+                                                    HorizontalLayout {
+                                                        spacing: 24px;
+                                                        VerticalLayout {
+                                                            alignment: center;
+                                                            TextButton {
+                                                                text: "Remove";
+                                                                danger: true;
+                                                                clicked => {
+                                                                    root.forget-site-notifications(site.origin);
+                                                                }
+                                                            }
+                                                        }
+
+                                                        // Last, so it lines up with the switches of other rows.
+                                                        VerticalLayout {
+                                                            alignment: center;
+                                                            Toggle {
+                                                                checked: site.allowed;
+                                                                toggled => {
+                                                                    root.set-site-notifications(site.origin, self.checked);
+                                                                }
                                                             }
                                                         }
                                                     }

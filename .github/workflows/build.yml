@@ -15,6 +15,10 @@ on:
         description: 'Measure repeated agent reads and wake latency only (included in the full benchmark)'
         type: boolean
         default: false
+      notify_benchmark:
+        description: 'Measure what keeping a site that may notify running in the background costs'
+        type: boolean
+        default: false
       desktop:
         description: 'Also package and smoke-test Linux and macOS'
         type: boolean
@@ -151,6 +155,11 @@ jobs:
         if: inputs.agent_benchmark && !inputs.benchmark
         timeout-minutes: 3
         run: python tools/smoke-browser.py dist/tachyon.exe --benchmark-agent
+
+      - name: Measure keeping a notifying site running in the background
+        if: inputs.notify_benchmark
+        timeout-minutes: 8
+        run: python tools/smoke-browser.py dist/tachyon.exe --benchmark-notify
 
       - name: Capture the isolated settings and extensions pages
         run: ./tools/capture-shell.ps1

@@ -268,6 +268,8 @@ pub const FEATURES: &[Feature] = &[
         &[],
         &["--disable-default-apps"],
     ),
+    // Chromium's notifications would go through Chrome's own Windows setup and its push
+    // messages through Google's servers; `notifications` gives pages Tachyon's instead.
     listed(
         Off::Always,
         "Chromium's notifications",

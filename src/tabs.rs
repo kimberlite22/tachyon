@@ -86,6 +86,9 @@ pub struct TabSnapshot {
     /// it loaded.
     pub sound_stopped_ms: Option<u64>,
     pub agent: AgentState,
+    /// The site may show notifications and `notify_in_background` is on: it keeps running so they
+    /// arrive. Like playing sound, this keeps it from being frozen or unloaded.
+    pub notifies: bool,
     /// Last active time, including the end of work on an agent page.
     pub last_active_ms: u64,
     /// When an active tab's window became minimized or completely occluded, if currently hidden.
@@ -107,7 +110,16 @@ impl TabSnapshot {
     /// Discarding would lose something the user can't get back by reloading — a half-written
     /// comment, the music, or a live agent session — so these tabs are not auto-discarded.
     fn keep_loaded(&self, now_ms: u64) -> bool {
-        self.pinned || self.unsaved || self.agent != AgentState::None || self.playing(now_ms)
+        self.pinned
+            || self.unsaved
+            || self.agent != AgentState::None
+            || self.playing(now_ms)
+            || self.notifies
+    }
+
+    /// Freezing would stop the sound, or the notifications the site was allowed to show.
+    fn keep_running(&self, now_ms: u64) -> bool {
+        self.playing(now_ms) || self.notifies
     }
 
     fn discardable(&self, now_ms: u64) -> bool {
@@ -219,7 +231,7 @@ pub fn plan(
         if !t.keep_loaded(now_ms) && policy.unload_after_ms.is_some_and(|ms| idle(t) >= ms) {
             discard(t, &mut actions, &mut discarded);
         } else if t.residency == Residency::Live
-            && !t.playing(now_ms)
+            && !t.keep_running(now_ms)
             && match t.agent {
                 AgentState::None => idle(t) >= policy.suspend_after_ms,
                 AgentState::Idle => idle(t) >= AGENT_IDLE_MS,
@@ -237,7 +249,7 @@ pub fn plan(
         let hidden_for = now_ms.saturating_sub(hidden_since);
         if t.active
             && t.residency == Residency::Live
-            && !t.playing(now_ms)
+            && !t.keep_running(now_ms)
             && match t.agent {
                 AgentState::None => hidden_for >= policy.suspend_after_ms,
                 AgentState::Idle => hidden_for >= AGENT_IDLE_MS,
@@ -318,6 +330,7 @@ mod tests {
             audible: false,
             sound_stopped_ms: None,
             agent: AgentState::None,
+            notifies: false,
             last_active_ms,
             window_hidden_since_ms: None,
             bytes: 0,
@@ -640,6 +653,44 @@ mod tests {
             ),
             vec![Action::Suspend(2), Action::Discard(4)]
         );
+    }
+
+    #[test]
+    fn sites_allowed_to_notify_keep_running_in_the_background() {
+        // A frozen Gmail could not tell Tim about new mail, and an unloaded one not at all. The
+        // window may be minimized too.
+        let now = 100 * MIN;
+        let mail = TabSnapshot {
+            notifies: true,
+            bytes: 900 * MB,
+            ..tab(2, Live, false, now - 60 * MIN)
+        };
+        let calendar = TabSnapshot {
+            notifies: true,
+            window_hidden_since_ms: Some(now - 60 * MIN),
+            ..tab(5, Live, true, now - 60 * MIN)
+        };
+        let tabs = [
+            tab(1, Live, true, now),
+            mail,
+            tab(3, Live, false, now - 60 * MIN),
+            tab(4, Suspended, false, now - 60 * MIN),
+            calendar,
+        ];
+        let tight = Policy {
+            max_live: 1,
+            ..policy()
+        };
+        for policy in [policy(), tight] {
+            let actions = plan(&tabs, now, browser(u64::MAX), &policy);
+            assert!(
+                !actions.contains(&Action::Suspend(2))
+                    && !actions.contains(&Action::Discard(2))
+                    && !actions.contains(&Action::Suspend(5)),
+                "{actions:?}"
+            );
+            assert!(actions.contains(&Action::Discard(3)), "{actions:?}");
+        }
     }
 
     #[test]

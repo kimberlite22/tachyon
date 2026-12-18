@@ -64,6 +64,7 @@ mod plugin_host;
 mod problems;
 mod restart;
 mod roblox;
+mod site_notify;
 pub(crate) mod tab_drag;
 mod tab_order;
 
@@ -187,6 +188,8 @@ pub enum Event {
     PluginTabsOpened,
     /// A plugin's process ended: its ID, which start of it, and how.
     PluginExited(String, u64, crate::plugins::Exit),
+    /// Tim clicked or closed a site's Windows notification.
+    Toast(crate::notifications::toast::Feedback),
     Tick,
 }
 
@@ -293,6 +296,10 @@ pub enum UiEvent {
     DismissNotice(i32),
     /// A notice's Copy details, by notice ID.
     CopyNoticeDetails(i32),
+    /// Tim answered the active tab's notification question: 1 Allow, 2 Block, 0 neither.
+    SitePrompt(i32),
+    /// A site's row in Settings: allow or block its notifications, or `None` to ask again.
+    SiteNotifications(String, Option<bool>),
     GeometryChanged,
     TabContextMenu(usize),
     /// The tab's speaker icon was clicked.
@@ -966,6 +973,13 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_check_update(move || ui_post(UiEvent::CheckUpdate));
     ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
     ui.on_dismiss_notice(move |id| ui_post(UiEvent::DismissNotice(id)));
+    ui.on_answer_site_prompt(move |answer| ui_post(UiEvent::SitePrompt(answer)));
+    ui.on_set_site_notifications(move |origin, allowed| {
+        ui_post(UiEvent::SiteNotifications(origin.into(), Some(allowed)))
+    });
+    ui.on_forget_site_notifications(move |origin| {
+        ui_post(UiEvent::SiteNotifications(origin.into(), None))
+    });
     ui.on_copy_notice_details(move |id| ui_post(UiEvent::CopyNoticeDetails(id)));
     ui.on_content_geometry_changed(move || ui_post(UiEvent::GeometryChanged));
     ui.on_toggle_devtools(move || ui_post(UiEvent::ToggleDevtools));
@@ -1146,6 +1160,11 @@ struct Tab {
     /// Matches found so far (-1 before anything was looked for) and the selected one, from 1.
     find_count: i32,
     find_active: i32,
+    /// The site in this tab asked to show notifications and waits for Tim's answer: its origin.
+    notify_ask: Option<String>,
+    /// What the site in an agent's tab notified or asked for, for the agent's tool results.
+    notify_notes: VecDeque<serde_json::Value>,
+    _toasts: site_notify::TabToasts,
 }
 
 impl Tab {
@@ -1184,6 +1203,9 @@ impl Tab {
             find: None,
             find_count: -1,
             find_active: 0,
+            notify_ask: None,
+            notify_notes: VecDeque::new(),
+            _toasts: site_notify::TabToasts(id),
         }
     }
 
@@ -1300,6 +1322,7 @@ struct Models {
     passwords: Rc<VecModel<PasswordData>>,
     notices: Rc<VecModel<NoticeData>>,
     plugins: Rc<VecModel<PluginData>>,
+    notify_sites: Rc<VecModel<SiteData>>,
 }
 
 /// A browser window's own state while another window's is in `App` (see `App::enter`). The fields
@@ -1531,6 +1554,13 @@ struct App {
     notices: notices::Notices,
     /// What could not be saved, until it saves again.
     unsaved: problems::Unsaved,
+    /// Tim's answers about site notifications, and those from private tabs, kept only in memory.
+    notify: crate::notifications::Decisions,
+    notify_private: crate::notifications::Decisions,
+    /// Sites whose push messages Tim heard about this run.
+    push_told: HashSet<String>,
+    /// Why the last notification could not be shown, said once a run.
+    toast_error: Option<String>,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
     download_history: VecDeque<agent::Download>,
@@ -1568,9 +1598,11 @@ impl App {
             passwords: Rc::new(VecModel::default()),
             notices: Rc::new(VecModel::default()),
             plugins: Rc::new(VecModel::default()),
+            notify_sites: Rc::new(VecModel::default()),
         };
         ui.set_tabs(ModelRc::from(models.tabs.clone()));
         ui.set_notices(ModelRc::from(models.notices.clone()));
+        ui.set_notify_sites(ModelRc::from(models.notify_sites.clone()));
         ui.set_suggestions(ModelRc::from(models.suggestions.clone()));
         // ListView requests only the rows it displays. Keep decoded icons in
         // the bounded cache, not pinned in every row of a large library.
@@ -1602,6 +1634,7 @@ impl App {
         let mut unreadable = Vec::new();
         let user_css_script = theme::load_user_css_script(&paths.user_css());
         let paths_for_plugins = paths.clone();
+        let notify = crate::notifications::Decisions::load(&paths.root.join("notifications.json"));
         let mut app = Self {
             roblox: roblox::Accounts::load(paths.root.join("roblox-accounts.json")),
             blocklist: Arc::new(Blocklist::load(&paths.blocklist())),
@@ -1693,6 +1726,10 @@ impl App {
             previous_run: None,
             notices: notices::Notices::default(),
             unsaved: problems::Unsaved::default(),
+            notify,
+            notify_private: crate::notifications::Decisions::in_memory(),
+            push_told: HashSet::new(),
+            toast_error: None,
             downloads_running: HashSet::new(),
             download_history: VecDeque::new(),
             last_download: None,
@@ -1705,6 +1742,9 @@ impl App {
         if let Some(e) = theme_error {
             app.report_theme(e);
         }
+        // Before any page opens, so each finds its site's answer.
+        app.publish_notify_scripts();
+        app.refresh_notify_sites();
         log!(
             "live tab limit {}, memory budget {} MB, default browser: {}",
             app.cfg.max_live_tabs,
@@ -1820,6 +1860,10 @@ impl App {
             Event::Engine(tab, _) | Event::ViewCreated { tab, .. } | Event::RobloxName(tab, _) => {
                 self.window_of_tab(*tab)
             }
+            Event::Toast(
+                crate::notifications::toast::Feedback::Clicked(tab, _)
+                | crate::notifications::toast::Feedback::Closed(tab, _),
+            ) => self.window_of_tab(*tab),
             Event::InitNative => Some(FIRST_WINDOW),
             Event::WindowNative(win)
             | Event::DevtoolsTarget(win, ..)
@@ -1931,6 +1975,7 @@ impl App {
             Event::LoadPlugins => self.load_plugins(),
             Event::PluginTabsOpened => self.flush_opened_tabs(),
             Event::PluginExited(id, generation, exit) => self.plugin_exited(id, generation, exit),
+            Event::Toast(feedback) => self.on_toast(feedback),
             Event::Tick => self.tick(),
         }
     }
@@ -2110,6 +2155,7 @@ impl App {
         ui.set_mcp_url(from.get_mcp_url());
         ui.set_mcp_port_note(from.get_mcp_port_note());
         ui.set_notices(ModelRc::from(m.notices.clone()));
+        ui.set_notify_sites(ModelRc::from(m.notify_sites.clone()));
         ui.set_update_status(from.get_update_status());
         ui.set_update_checking(from.get_update_checking());
         ui.set_restarting(from.get_restarting());
@@ -2536,6 +2582,8 @@ impl App {
                 win::forget_window(hwnd);
             }
         });
+        // A click on a site's notification could no longer reach its page.
+        crate::notifications::toast::clear();
         // Release the process-wide CEF task observer before cef_shutdown.
         self.env = None;
         self.memory_sampler.clear();
@@ -2936,6 +2984,17 @@ impl App {
                 self.refresh_notices();
             }
             UiEvent::CopyNoticeDetails(id) => self.copy_notice_details(id),
+            UiEvent::SitePrompt(answer) => self.answer_site_prompt(answer),
+            UiEvent::SiteNotifications(origin, allowed) => {
+                let decision = allowed.map(|on| {
+                    if on {
+                        crate::notifications::Decision::Allow
+                    } else {
+                        crate::notifications::Decision::Block
+                    }
+                });
+                self.decide_site(&origin, false, decision);
+            }
             UiEvent::GeometryChanged => self.layout_views(),
             UiEvent::ToggleDevtools => self.toggle_devtools(),
             UiEvent::DockDevtools(side) => self.set_devtools_side(devtools_dock(side)),
@@ -4238,6 +4297,7 @@ impl App {
                 .iter()
                 .map(|s| (&s.tabs, s.active, s.hidden_since_ms)),
         );
+        let app = &*self;
         let mut snapshots: Vec<TabSnapshot> = windows
             .flat_map(|(list, active, hidden_since)| {
                 list.iter()
@@ -4249,6 +4309,7 @@ impl App {
                         active: i == active,
                         pinned: t.pinned,
                         agent: t.agent_state(),
+                        notifies: app.keeps_notifying(t),
                         unsaved: t.unsaved,
                         // Muting is how the user says the sound may go.
                         audible: t.audible && !t.muted,
@@ -4355,6 +4416,7 @@ impl App {
                 }
             }
             EngineEvent::CanvasStore(message) => self.keep_canvas(idx, message),
+            EngineEvent::Notify(payload) => self.on_notify_call(idx, &payload),
             EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(idx, n, error, kept),
             EngineEvent::HumanInput => {
                 if is_active && self.focused == self.win && !self.tabs[idx].work.injecting() {
@@ -4376,8 +4438,9 @@ impl App {
                 self.hold_media_end(idx);
                 debug!("tab {id}: navigation starting");
                 self.tabs[idx].loading = true;
-                // The new document starts without the old one's typing.
+                // The new document starts without the old one's typing, or its question.
                 self.tabs[idx].unsaved = false;
+                self.tabs[idx].notify_ask = None;
                 self.tabs[idx].audible = false;
                 self.tabs[idx].sound_stopped_ms = None;
                 self.refresh_tabs();
@@ -4848,6 +4911,7 @@ impl App {
             cdp_port: self.cfg.cdp_port as i32,
             dark_mode: self.cfg.dark_mode,
             log_level: Level::from_name(&self.cfg.log_level) as i32,
+            notify_in_background: self.cfg.notify_in_background,
         }
     }
 
@@ -4874,6 +4938,7 @@ impl App {
             mcp_port: s.mcp_port.clamp(0, u16::MAX as i32) as u16,
             cdp_port: s.cdp_port.clamp(0, u16::MAX as i32) as u16,
             dark_mode: s.dark_mode,
+            notify_in_background: s.notify_in_background,
             log_level: match s.log_level {
                 1 => Level::Debug,
                 2 => Level::Trace,
@@ -5431,6 +5496,7 @@ impl App {
         self.ui.set_find_open(web && tab.find.is_some());
         self.ui.set_find_count(tab.find_count);
         self.ui.set_find_active(tab.find_active);
+        self.refresh_site_prompt();
     }
 
     fn refresh_title(&self) {
@@ -6568,6 +6634,9 @@ impl App {
                                 "loaded": t.view.is_some(),
                                 "suspended": t.suspended,
                                 "task_bytes": t.bytes,
+                                // The site asks Tim about notifications, and waits for him.
+                                "notification_question": t.notify_ask.as_deref()
+                                    .map(crate::notifications::site_label),
                             });
                             this.sites.borrow().redact(t, &mut status);
                             status
