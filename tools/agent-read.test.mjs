@@ -967,7 +967,9 @@ test('context respects surrogate pairs and missing matches terminate', async () 
   const text = '\u{1f4d6}abc\u{1f4d6}';
   const result = await read(text, {find:'abc', context:1});
   assert.equal(result.matches[0].text, 'abc');
-  assert.deepEqual(await read(text, {find:'.*'}), {matches:[], total:text.length, next:null});
+  assert.deepEqual(await read(text, {find:'.*'}), {
+    matches:[],total:text.length,next:null,scope:'document',nested:'separate'
+  });
   await assert.rejects(read(text, {find:'\u200b'}), /Empty search/);
 });
 
