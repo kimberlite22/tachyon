@@ -845,6 +845,104 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
 }
 
 #[test]
+fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
+    use agent_groups::Lane::{Free, Group, Pinned};
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    tab_drag::connect(&ui);
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let label = "Book a table";
+    ui.set_chip_probe(label.into());
+    let chip = ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA;
+    // A pinned tab, one of Tim's tabs, an agent's group of two, and two more of Tim's tabs
+    // opened after it, the first of them on screen.
+    let lanes = [Pinned, Free, Group("a"), Group("a"), Free, Free];
+    let titles = ["", "Docs", "Table for two", "Opening hours", "Mail", "News"];
+    let colors = [
+        (255, 0, 51),
+        (66, 133, 244),
+        (52, 168, 83),
+        (251, 188, 5),
+        (234, 67, 53),
+        (16, 163, 127),
+    ];
+    let (slots, totals) = agent_groups::slots(&lanes, |_| true, |_| chip);
+    let rows: Vec<TabData> = lanes
+        .iter()
+        .zip(slots)
+        .enumerate()
+        .map(|(i, (lane, s))| TabData {
+            title: titles[i].into(),
+            page: Page::Web,
+            favicon: site_icon(colors[i].0, colors[i].1, colors[i].2),
+            pinned: *lane == Pinned,
+            agent: s.grouped,
+            grouped: s.grouped,
+            group_id: if s.grouped { 1 } else { 0 },
+            group_start: s.group_start,
+            group_label: if s.group_start {
+                label.into()
+            } else {
+                SharedString::new()
+            },
+            group_first: s.group_first as i32,
+            group_last: s.group_last as i32,
+            folded: s.folded,
+            icons_before: s.icons_before as i32,
+            lead: s.lead,
+            chip_w: s.chip_w,
+            ..Default::default()
+        })
+        .collect();
+    ui.set_tabs(ModelRc::new(VecModel::from(rows)));
+    ui.set_pinned_count(1);
+    ui.set_active_tab(4);
+    ui.set_folded_count(totals.folded as i32);
+    ui.set_chips_width(totals.chips);
+    ui.show().unwrap();
+    let render = || draw(&window, 1.0, (1280., 400.));
+    render().save(dump.as_deref(), "agent-group-among-tabs");
+
+    let moved = Rc::new(Cell::new(None));
+    ui.on_move_tab({
+        let moved = moved.clone();
+        move |i, j| moved.set(Some((i, j)))
+    });
+    // Drags tab `i` by `by`, draws it held there, and drops it.
+    let drag = |i: i32, by: f32, name: &str| {
+        let button = PointerEventButton::Left;
+        let from = LogicalPosition::new(ui.invoke_tab_slot_x(i) + 40.0, 20.);
+        let to = LogicalPosition::new(from.x + by, 20.);
+        window.dispatch_event(WindowEvent::PointerMoved { position: from });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: from,
+            button,
+        });
+        window.dispatch_event(WindowEvent::PointerMoved { position: to });
+        render().save(dump.as_deref(), name);
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: to,
+            button,
+        });
+        ui.invoke_end_tab_drag();
+        render();
+        moved.take()
+    };
+    // Tim's last tab, held over the group's first tab, goes before the group, chip and all.
+    let over_group = ui.invoke_tab_slot_x(2) - ui.invoke_tab_slot_x(5);
+    assert_eq!(drag(5, over_group, "tab-passing-group"), Some((5, 2)));
+    // Held over the group's second tab, it goes after the group, never between its tabs.
+    let into_group = ui.invoke_tab_slot_x(3) - ui.invoke_tab_slot_x(5);
+    assert!(matches!(
+        drag(5, into_group, "tab-held-over-group"),
+        Some((5, 4)) | None
+    ));
+    // The group's second tab, dragged onto Tim's first tab, leaves the group.
+    let out = ui.invoke_tab_slot_x(1) - ui.invoke_tab_slot_x(3);
+    assert_eq!(drag(3, out, "agent-tab-leaving-group"), Some((3, 1)));
+}
+
+#[test]
 fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     let (Headless { windows, now }, dump) = setup();
     let tick = |ms: u64| {
