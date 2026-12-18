@@ -159,9 +159,9 @@ impl Site {
     /// A captcha, bot check, rate limit or consent wall on this page while site pauses are off.
     fn challenged(&self, tab: TabId, reason: &str) -> Value {
         let message = match reason {
-            "http_429" => "The site says it got too many requests (HTTP 429), so Tachyon returns this instead of the page. Other agents are not paused. Wait before loading this site again, or use another site.",
-            "consent" => "This page asks for cookie consent before it shows its content, which is the user's choice, so Tachyon returns this instead of the page. Ask the user to answer it in this tab, or use another page.",
-            _ => "This page asks to prove a person is using it, so Tachyon returns this instead of the page. Other pages on this site and other agents are not affected. Ask the user to solve it in this tab, or use another page.",
+            "http_429" => "The site says it got too many requests (HTTP 429), so Tachyon returns this instead of the page. Other agents are not paused.",
+            "consent" => "This page asks for cookie consent before it shows its content, which is the user's choice, so Tachyon returns this instead of the page. The user can answer it in this tab.",
+            _ => "This page asks to prove a person is using it, so Tachyon returns this instead of the page. Other pages on this site and other agents are not affected. The user can solve it in this tab.",
         };
         json!({"status":"challenge","reason":reason,"host":self.host,"url":self.origin,"tab":tab,"message":message})
     }
@@ -854,7 +854,7 @@ impl App {
         }
         if matches!(request, Request::Scroll) && site.sensitive && !off(SENSITIVE_SCROLL) {
             return Decision::Stop(json!({"status":"scroll_refused","host":site.host,
-                "message":"Automated scrolling is refused on this site by the sensitive_scroll guardrail. Switch it off with the guardrails tool if you need to scroll."}));
+                "message":"Automated scrolling is refused on this site by the sensitive_scroll guardrail. The guardrails tool switches it off for this session."}));
         }
         if matches!(request, Request::Check | Request::Scroll)
             || (matches!(request, Request::Resume) && !restore)

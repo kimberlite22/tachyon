@@ -191,7 +191,7 @@ impl PluginAction {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .ok_or_else(|| "Provide plugin, its ID from the list".to_string())
+                .ok_or_else(|| "plugin is missing: its ID from the list.".to_string())
         };
         Ok(match args["action"].as_str().unwrap_or("list") {
             "list" => PluginAction::List,
@@ -204,7 +204,7 @@ impl PluginAction {
             },
             other => {
                 return Err(format!(
-                    "Unknown action {other}: use list, enable, disable, reload or run"
+                    "Unknown action {other}. Actions: list, enable, disable, reload, run."
                 ))
             }
         })
@@ -1390,7 +1390,7 @@ impl Job<'_> {
                 if (method.starts_with("Target.") || method.starts_with("Browser."))
                     && !super::guardrails::is_off(&self.who.session, super::guardrails::DEVTOOLS_SCOPE)
                 {
-                    return Err("Target.* and Browser.* reach other tabs and the whole browser, so the devtools_scope guardrail refuses them. Use a method scoped to this tab, or switch devtools_scope off with the guardrails tool.".into());
+                    return Err("Target.* and Browser.* reach other tabs and the whole browser, so the devtools_scope guardrail refuses them. Methods scoped to this tab work, and the guardrails tool switches devtools_scope off for this session.".into());
                 }
                 self.cdp(method, args.get("params").cloned().unwrap_or(json!({})))
             }
