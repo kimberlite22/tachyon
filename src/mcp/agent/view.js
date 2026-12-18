@@ -1,5 +1,5 @@
 // Optional read projections. Never expand a control or navigate the page.
-(root, options, visible, labelOf) => {
+(root, options, visible, labelOf, shadowText) => {
   const clean = s => (s || '').replace(/\s+/g,' ').trim();
   const lines = [];
   if (options.view === 'links') {
@@ -46,9 +46,9 @@
     }
     return lines.join('\n');
   }
-  const main = root.matches('main,article,[role=main]') ? root :
+  const main = root.matches?.('main,article,[role=main]') ? root :
     Array.from(root.querySelectorAll('main,article,[role=main]')).find(visible) ?? root;
-  if (options.view === 'article') return visible(main) ? main.innerText || '' : '';
+  if (options.view === 'article') return visible(main) ? main.nodeType === 11 ? shadowText() : main.innerText || '' : '';
   let heading = '';
   let link = '';
   // Keep the text between blocks too. Prices and conditions are often plain

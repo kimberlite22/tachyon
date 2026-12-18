@@ -1,7 +1,11 @@
 async ({op, args: a, cacheKey}, search, view, report, extra) => {
+  if (op === 'snapshot' && document.contentType === 'application/pdf' && a.within != null)
+    throw Error('This scope belongs to an HTML document.');
   if (op === 'snapshot' && document.contentType === 'application/pdf')
     return {format:'PDF',view:'PDF document. Use read for text or capture with page for a PNG.',next:null};
   if (op === 'read') {
+    if (document.contentType === 'application/pdf' && (a.revision != null || a.within != null))
+      throw Error('This scope belongs to an HTML document. PDF reads use page numbers.');
     if (document.contentType === 'application/pdf') return {pdf:true};
     if (a.page != null) throw Error('This tab is not a PDF');
   }
@@ -13,22 +17,60 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     ids: new WeakMap(), refs: new Map(), next: 1, snapshots: new Map()
   };
   function id(el) {
+    // The iframe element can outlive its document. A navigation needs a new
+    // scope ID even when the element is still at the same DOM position.
+    if (el.localName === 'iframe') {
+      state.frameDocs ??= new WeakMap();
+      const doc = el.contentDocument;
+      if (state.frameDocs.has(el) && state.frameDocs.get(el)?.deref() !== (doc ?? undefined)) {
+        state.refs.delete(state.ids.get(el));
+        state.ids.delete(el);
+      }
+      state.frameDocs.set(el, doc ? new WeakRef(doc) : null);
+    }
     if (!state.ids.has(el)) state.ids.set(el, state.prefix + '-' + state.next++);
     const value = state.ids.get(el);
     if (state.refs.size > 8000) state.refs.delete(state.refs.keys().next().value);
     state.refs.set(value, new WeakRef(el));
     return value;
   }
-  const visible = el => el?.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0;
+  const visible = el => {
+    if (el?.nodeType === 11) el = el.host;
+    return el?.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0;
+  };
+  const current = el => {
+    if (!el?.isConnected) return false;
+    for (let doc = el.ownerDocument; doc && doc !== document;) {
+      const frame = doc.defaultView?.frameElement;
+      if (!frame?.isConnected || frame.contentDocument !== doc) return false;
+      doc = frame.ownerDocument;
+    }
+    return el.localName !== 'iframe' ||
+      state.frameDocs?.get(el)?.deref() === (el.contentDocument ?? undefined);
+  };
+  const resolve = ref => {
+    const node = state.refs.get(ref)?.deref();
+    if (!current(node)) return null;
+    if (node.ownerDocument && node.ownerDocument !== document && op !== 'read' && op !== 'snapshot')
+      throw Error('Frame references are for inspection. Their coordinates are local to the frame.');
+    return node;
+  };
   const normalize = s => (s ?? '').replace(/\s+/g,' ').trim();
   const fullLabel = el => normalize(el.getAttribute('aria-label') ||
-    el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => document.getElementById(key)?.textContent).join(' ') ||
+    el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => (el.getRootNode?.() ?? document).getElementById(key)?.textContent).join(' ') ||
     el.labels?.[0]?.innerText || el.placeholder || el.innerText || el.alt || el.title ||
     el.querySelector('img')?.alt);
   const labelOf = el => fullLabel(el).slice(0,240);
+  const boundary = a.within != null ? resolve(a.within) : null;
+  if (a.within != null && !boundary) throw Error('Nested scope stale. Request a fresh parent snapshot.');
+  const scopeRoot = boundary ? boundary.shadowRoot ??
+    (boundary.localName === 'iframe' ? boundary.contentDocument : null) : document;
+  if (!scopeRoot) throw Error('No open shadow root or same-origin frame is available at that ID.');
   const byId = a.element != null;
-  const target = byId ? state.refs.get(a.element)?.deref() :
-    a.selector != null ? document.querySelector(a.selector) : null;
+  const target = byId ? resolve(a.element) :
+    a.selector != null ? scopeRoot.querySelector(a.selector) : null;
+  if (byId && boundary && target && !scopeRoot.contains(target) && target.assignedSlot?.getRootNode() !== scopeRoot)
+    throw Error('Element outside this nested scope.');
   const comparable = el => {
     if (!el?.isConnected || !visible(el) || el.disabled || el.readOnly ||
         el.getAttribute('aria-hidden') === 'true' ||
@@ -43,7 +85,7 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     const actual = target.isContentEditable ? target.innerText : target.value;
     return actual === a.expected ? 'matched' : 'changed';
   }
-  if (extra) return extra({op, a, target, id, visible, labelOf, resolve: key => state.refs.get(key)?.deref()});
+  if (extra) return extra({op, a, target, id, visible, labelOf, resolve});
   if (op === 'wait') {
     const matched = (a.text == null || document.body?.innerText.includes(a.text)) &&
       (a.url == null || location.href.includes(a.url)) &&
@@ -53,20 +95,80 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
   }
   if ((byId || a.selector != null) && !target?.isConnected)
     throw Error('Element missing or stale. Request a fresh snapshot.');
-  const root = target ?? document.body ?? document.documentElement;
+  const root = target ?? scopeRoot.body ?? scopeRoot.documentElement ?? scopeRoot;
+  const shadow = root.nodeType === 11;
+  const frame = root.ownerDocument && root.ownerDocument !== document;
+  // Follow assigned slot content only inside a requested shadow scope. Avoid
+  // traversing the page's other component trees or duplicating slot fallback.
+  function* walk(parent) {
+    const walker = document.createTreeWalker(parent,5);
+    for (let node=walker.nextNode(); node; node=walker.nextNode()) {
+      if (shadow && node.localName === 'slot') {
+        const assigned = node.assignedNodes({flatten:true});
+        for (const child of assigned) {
+          yield child;
+          if (child.nodeType === 1) yield* walk(child);
+        }
+        if (assigned.length) {
+          let last = node;
+          while (last.lastChild) last = last.lastChild;
+          walker.currentNode = last;
+        }
+      } else yield node;
+    }
+  }
+  const shadowText = () => {
+    const parts = [];
+    for (const node of walk(root)) {
+      if (node.nodeType !== 3 || !node.nodeValue.trim()) continue;
+      const owner = node.parentElement ?? root.host;
+      if (!owner.closest('script,style,noscript,template,textarea,select,option') && visible(owner))
+        parts.push(node.nodeValue);
+    }
+    return parts.join('\n');
+  };
   const offset = a.offset ?? 0;
   const limit = Math.min(50000, Math.max(1, a.limit ?? 12000));
   const mask = value => value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
     .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
   if (op === 'read') {
-    let value = view ? view(root, a, visible, fullLabel) : root.innerText ?? root.textContent;
+    let value = view ? view(root, a, visible, fullLabel, shadowText) :
+      shadow ? shadowText() : root.innerText ?? root.textContent;
     if (a.mask) value = mask(value);
+    // Fingerprint the actual masked projection, not the surrounding page. These
+    // are change markers, not authorization tokens. Never cache a page copy.
+    const revision = () => {
+      state.readScopes ??= new WeakMap();
+      if (!state.readScopes.has(root)) state.readScopes.set(root, state.next++);
+      const scope = JSON.stringify([cacheKey,state.prefix,state.readScopes.get(root),
+        a.within,a.element,a.selector,a.view,!!a.collapsed,!!a.mask,a.find,a.context,a.report]);
+      let x = 2166136261, y = 5381;
+      for (const part of [scope,value]) {
+        for (let i=0; i<part.length; i++) {
+          const c = part.charCodeAt(i);
+          x = Math.imul(x ^ c, 16777619);
+          y = Math.imul(y, 33) + c | 0;
+        }
+      }
+      return [value.length,x>>>0,y>>>0].map(n=>n.toString(36)).join('-');
+    };
+    const checked = a.revision != null ? revision() : null;
+    if (checked != null && checked !== a.revision)
+      return {changed:true,restart:0,revision:checked,next:null,total:value.length};
     const start = Math.min(offset, value.length);
-    const end = Math.min(start + limit, value.length);
+    let end = Math.min(start + limit, value.length);
+    if (end < value.length && /[\uD800-\uDBFF]/.test(value[end-1])) end += end === start + 1 ? 1 : -1;
     const result = search ? search(value, a.find, a.context ?? 100, offset, limit) :
       {text: value.slice(start, end), start, end, total: value.length,
         next: end < value.length ? end : null};
+    if (result.next != null || checked != null || offset) result.revision = checked ?? revision();
+    if (checked != null) result.changed = false;
+    if (offset && checked == null) result.continuity = 'unchecked';
+    if (!search && end - start > limit) result.extra_utf16_units = end - start - limit;
+    if (a.limit != null && a.limit !== limit) result.effective_limit = limit;
     if (report) result.report = report(root, a.report, visible, a.mask ? mask : s => s);
+    result.scope = frame ? 'same-origin frame' : shadow ? 'open shadow root' : target ? 'element' : 'document';
+    result.nested = 'separate';
     return result;
   }
   if (op === 'snapshot') {
@@ -75,6 +177,10 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     const elements = 'a[href],button,input:not([type=hidden]),textarea,select,summary,dialog,tp-yt-paper-dialog,[role],[aria-label],[tabindex],[contenteditable=true],video,audio,iframe,h1,h2,h3,h4,h5,h6,p,li,pre,td,th,label';
     let size = 0, index = 0, next = null, frames = 0, shadowRoots = 0;
     const represented = new WeakSet();
+    const textRows = new WeakMap(), controls = new Map();
+    const rememberText = (owner,row) => {
+      if (owner && owner !== root && !textRows.has(owner)) textRows.set(owner,row);
+    };
     // Keep the existing row cursor. Split exceptionally long rows at the page
     // budget so an offset can retrieve their tails, including a text-only scope.
     const append = text => {
@@ -100,11 +206,13 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
       const account = a.account_rows && el.closest(a.account_rows);
       const hide = a.account_rows && (!account || !account.matches(':checked,[aria-current=page],[aria-current=true],[aria-selected=true],[aria-checked=true]'));
       const label = hide ? '[masked]' : fullLabel(el);
-      const interactive = el.matches('a,button,input,textarea,select,summary,[role],[tabindex],[contenteditable=true],video,audio,iframe');
+      const interactive = !!el.shadowRoot || el.matches('a,button,input,textarea,select,summary,[role],[tabindex],[contenteditable=true],video,audio,iframe');
       if (!interactive && !label) return;
       if (tag === 'iframe') frames++;
       if (!a.account_rows && label && label === normalize(el.innerText)) represented.add(el);
       const flags = [];
+      if (el.shadowRoot && !hide) flags.push('open-shadow');
+      if (tag === 'iframe' && !hide) flags.push(el.contentDocument ? 'same-origin-frame' : 'frame-unavailable');
       for (const attr of ['checked','pressed','selected','expanded','current','busy','disabled']) {
         const attrValue = el.getAttribute('aria-' + attr);
         if (attrValue === 'true' || (attr === 'checked' && el.checked) ||
@@ -120,7 +228,17 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
       }
       const parts = [interactive ? '['+id(el)+']' : '', kind, label, ...flags,
         !hide && tag === 'a' && (a.mask ? el.href?.split(/[?#]/)[0] : el.href)].filter(Boolean).join(' ');
+      const before = rows.length;
       append(parts);
+      if (a.account_rows || rows.length === before) return;
+      if (!interactive && label) {
+        rememberText(el,before);
+        rememberText(el.parentElement,before);
+      } else if (interactive && label) {
+        const key = kind + '\n' + label;
+        if (!controls.has(key)) controls.set(key,[]);
+        controls.get(key).push(el);
+      }
     };
     // A confirmation can be at the end of a long page. Keep its warning and
     // controls together ahead of background rows, without focusing the page.
@@ -147,25 +265,32 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
         if (next != null) break;
       }
     }
-    if (next == null && root.matches(elements)) add(root);
+    if (next == null && (root.matches?.(elements) || root.shadowRoot)) add(root);
     if (next == null && !a.account_rows) {
       // Include visible facts in plain divs and spans, in document order.
       // A labelled control can have different visible text. Only suppress a
       // descendant when its rendered text was included by an ancestor.
-      const walker = document.createTreeWalker(root, 5); // SHOW_ELEMENT | SHOW_TEXT
       if (root.shadowRoot) shadowRoots++;
-      for (let node = walker.nextNode(); node && next == null; node = walker.nextNode()) {
+      for (const node of walk(root)) {
+        if (next != null) break;
         if (node.nodeType === 1) {
           if (node.shadowRoot && visible(node)) shadowRoots++;
-          if (!first.has(node) && node.matches(elements)) add(node);
+          if (!first.has(node) && (node.shadowRoot || node.matches(elements))) add(node);
           continue;
         }
         const value = normalize(node.nodeValue);
-        const parent = node.parentElement;
+        const parent = node.parentElement ?? root.host;
         if (!value || !parent || parent.closest('script,style,noscript,template,textarea,select,option')) continue;
         let p = parent;
         while (p && !represented.has(p) && p !== root) p = p.parentElement;
-        if (!represented.has(p) && visible(parent)) append(value);
+        if (!represented.has(p) && visible(parent)) {
+          const before = rows.length;
+          append(value);
+          if (rows.length !== before) {
+            rememberText(parent,before);
+            if (parent.matches('span,b,strong,em,small')) rememberText(parent.parentElement,before);
+          }
+        }
       }
     } else if (next == null) {
       for (const el of root.querySelectorAll(elements)) {
@@ -174,11 +299,30 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
       }
     }
     if (!index && !a.account_rows && visible(root)) append(root.innerText || '');
-    const scope = JSON.stringify([cacheKey, a.selector, a.element, offset, limit, !!a.mask, a.account_rows]);
+    const scope = JSON.stringify([cacheKey, a.within, a.selector, a.element, offset, limit, !!a.mask, a.account_rows]);
     const previous = state.snapshots.get(scope);
     const old = previous?.rows;
     const revision = state.snapshotRevision = (state.snapshotRevision ?? 0) + 1;
     const meta = {next, revision};
+    if (frame) meta.frame = {references:'read and snapshot',coordinates:'frame-local'};
+    if (a.within != null) meta.within = a.within;
+    // Point to already returned, masked rows. Never use a hint to select a
+    // control. Identical or unavailable context stays explicitly ambiguous.
+    for (const group of controls.values()) {
+      if (group.length < 2) continue;
+      const hints = group.map(el => {
+        for (let p = el.parentElement; p && p !== root; p = p.parentElement) {
+          if (textRows.has(p)) return textRows.get(p);
+        }
+      });
+      const counts = new Map();
+      for (const row of hints) counts.set(rows[row],(counts.get(rows[row]) ?? 0)+1);
+      meta.context_rows ??= {};
+      group.forEach((el,i) => {
+        const row = hints[i];
+        meta.context_rows[id(el)] = row != null && counts.get(rows[row]) === 1 ? offset + row : null;
+      });
+    }
     if (frames || shadowRoots) meta.uninspected = {frames, shadowRoots};
     if (size > limit) meta.extra_utf16_units = size - limit;
     state.snapshots.delete(scope);
@@ -203,7 +347,12 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
       throw Error('Element outside the viewport. Automated scrolling is disabled on this site.');
     const x = (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
     const y = (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
-    const hit = document.elementFromPoint(x,y);
+    let hit = document.elementFromPoint(x,y);
+    while (hit?.shadowRoot && !target.contains(hit)) {
+      const deeper = hit.shadowRoot.elementFromPoint(x,y);
+      if (!deeper || hit === deeper) break;
+      hit = deeper;
+    }
     if (!hit || r.width <= 0 || r.height <= 0) throw Error('Element hidden or outside the viewport');
     if (!target.contains(hit)) {
       const blocker = hit.closest('dialog,[role=dialog],[role=alertdialog],button,a[href],[role]') ?? hit;
@@ -259,7 +408,7 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
   function replacement(original) {
     // Report where the target and every field with its ID or label are, never their values.
     const name = el => normalize(el.getAttribute('aria-label') ||
-      el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => document.getElementById(key)?.textContent).join(' ') ||
+      el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => el.getRootNode().getElementById(key)?.textContent).join(' ') ||
       el.labels?.[0]?.innerText || el.placeholder || el.getAttribute('aria-placeholder') || el.title);
     const where = el => {
       const r = el.getBoundingClientRect();
@@ -274,8 +423,9 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     const describe = el => ({element:id(el), ...where(el),
       disabled:!!el.disabled || el.getAttribute('aria-disabled') === 'true', read_only:!!el.readOnly});
     const label = name(original);
-    const others = new Set(original.id ? document.querySelectorAll('#' + CSS.escape(original.id)) : []);
-    if (label) for (const el of document.querySelectorAll('input:not([type=hidden]),textarea,' +
+    const tree = original.getRootNode();
+    const others = new Set(original.id ? tree.querySelectorAll('#' + CSS.escape(original.id)) : []);
+    if (label) for (const el of tree.querySelectorAll('input:not([type=hidden]),textarea,' +
         '[contenteditable]:not([contenteditable=false]),[role=textbox],[role=searchbox],[role=combobox]'))
       if (name(el) === label) others.add(el);
     others.delete(original);
@@ -308,7 +458,7 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     return {choice, report};
   }
   if (a.retry_from) {
-    const original = state.refs.get(a.retry_from)?.deref();
+    const original = resolve(a.retry_from);
     if (!original?.isConnected) throw Error('Original field is stale.');
     const {choice, report} = replacement(original);
     if (choice !== target) throw Error('Field changed before focus ' + JSON.stringify(report));

@@ -21,8 +21,8 @@ const TOOLS:&[Tool]=&[
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_page explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List this session's recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate a tab to an absolute URL and return the new page.",fields:"tab url timeout? snapshot? ready?"},
-    Tool{name:"read",desc:"Read text, optionally in an element. Read PDFs in untouched tabs opened by this session. Returns numbered pages (first 10 by default). If truncated at 50000 UTF-16 units, narrow the page range. Use ready to wait for the selected tab and changed panel text. Use find for up to 20 excerpts. Reuse next as offset with the same view and page range. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? offset? limit? find? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
-    Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? changes? offset? limit? mask? account_rows?"},
+    Tool{name:"read",desc:"Read text, optionally in an element. Read PDFs in untouched tabs opened by this session. Returns numbered pages (first 10 by default). If truncated at 50000 UTF-16 units, narrow the page range. Use ready to wait for the selected tab and changed panel text. Use find for up to 20 excerpts. Reuse next as offset with the same view and page range. Positions are zero-based UTF-16 offsets in that view, with exclusive ends.",fields:"tab selector? element? within? revision? offset? limit? find? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
+    Tool{name:"snapshot",desc:"Get a compact view of headings, text, controls and stable element IDs. Optionally only changes since the last view.",fields:"tab selector? element? within? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible markers without returning page text, names or URLs. Use ready to wait for stable content before counting sections. Login links in dialogs do not establish account status. Blocker selectors describe visible evidence only.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
     Tool{name:"check",desc:"Load a URL in a new muted background tab of this session, wait, and return the final URL, hash, title, HTTP status when known and the state of one element: count, exists, visible, text, value and checked. Never touches existing tabs and closes its tab unless keep is set. Add ready, for example with the same selector, to wait for content rendered after load. Set visitor to load it as a signed-out visitor in a new temporary private profile, closed afterward: adds whether the visit was signed out, every page load from the first request with its HTTP status or page redirect and reason where known (consent, sign-in, region, https, www), and the section count once content settles. Query strings are removed.",fields:"url selector? ready? keep? private? label? timeout? visitor? sections? signed_in? signed_out? consent?"},
     Tool{name:"capture",desc:"PNG of a tab, PDF page, element or page region without selecting the tab. PDF pages require an untouched tab opened by this session. An element capture stops and reports a failed page or the dialog or fixed layer covering the target. For visible targets use stable_ms to crop the composited viewport and return CSS coordinates in image metadata.",fields:"tab selector? element? region? padding? stable_ms? timeout? hide_popups? hide? allow_blocked? page?"},
@@ -279,6 +279,12 @@ fn describe(tool: &Tool) -> Value {
             }
             "context" => {
                 json!({"type":"integer","minimum":0,"maximum":500,"default":100,"description":"Characters on either side of each find match."})
+            }
+            "revision" => {
+                json!({"type":"string","description":"Compare this read with the previous page. If the text changed, return the new starting point."})
+            }
+            "within" => {
+                json!({"type":"string","description":"Inspect an open shadow root or same-origin frame by its snapshot ID."})
             }
             "offset" => {
                 let unit = if tool.name == "snapshot" {

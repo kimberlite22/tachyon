@@ -2714,7 +2714,13 @@ def check_fill_and_visitor(root):
     search = """<!doctype html><title>Search</title>
         <div hidden><input id="q" aria-label="Search playlists"></div>
         <input id="q" aria-label="Search playlists"><ul id="results"></ul>
+        <main id="terms">First month free. Then $49 per month.</main>
+        <order-panel></order-panel>
+        <iframe title="Delivery" srcdoc="<p>Return by Friday</p>"></iframe>
         <script>
+        const panel = document.querySelector('order-panel');
+        panel.style.display='block';
+        panel.attachShadow({mode:'open'}).innerHTML = '<button>Track order</button>';
         const names = ['Alpha one', 'Alpha two', 'Beta'];
         let timer;
         document.querySelectorAll('#q')[1].addEventListener('input', event => {
@@ -2790,6 +2796,21 @@ def check_fill_and_visitor(root):
             assert answer["verification"] == "matched" and "alpha" not in str(answer), answer
             assert answer["ready"]["count"] == 2, answer
             assert values(tab) == ["", "alpha"], values(tab)
+            # Inspect real Chromium tree boundaries and a same-length edit between reads.
+            listing = json.loads(ok("snapshot", tab=tab)[1]["text"])["view"]
+            def scope(marker):
+                return next(re.match(r"\[([^\]]+)\]", row).group(1)
+                            for row in listing.splitlines() if row.startswith("[") and marker in row)
+            widget = scope("open-shadow")
+            delivery = scope("same-origin-frame")
+            assert "Track order" in json.loads(ok("snapshot", tab=tab, within=widget)[1]["text"])["view"]
+            assert "Return by Friday" in json.loads(ok("read", tab=tab, within=delivery)[1]["text"])["text"]
+            part = json.loads(ok("read", tab=tab, selector="#terms", limit=8)[1]["text"])
+            ok("evaluate", tab=tab, script="document.querySelector('#terms').innerText='First month free. Then $99 per month.'")
+            changed = json.loads(ok("read", tab=tab, selector="#terms", revision=part["revision"],
+                                    offset=part["next"])[1]["text"])
+            assert changed.get("changed") and changed.get("restart") == 0 and "text" not in changed, changed
+            print("Scoped shadow, frame, field verification and changed-read checks passed", flush=True)
             # Refuse before inspecting or describing another session's field.
             refusal = call("fill", session="other", tab=tab, selector="#q", text="beta", snapshot=False)
             assert refusal.get("isError") and refusal["content"][0]["text"] == "Use a tab opened by this session", refusal

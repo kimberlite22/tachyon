@@ -755,7 +755,7 @@ impl Job<'_> {
         // sees only its tab-local cache key, randomized on each browser run.
         static CACHE_KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
         let mut input = json!({"op":action,"args":args});
-        if action == "snapshot" {
+        if matches!(action, "snapshot" | "read") {
             let key = CACHE_KEYS.hash_one((&self.who.session, self.tab));
             input["cacheKey"] = json!(format!("{key:016x}"));
         }
