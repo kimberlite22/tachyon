@@ -5282,3 +5282,109 @@ export component MenuWindow inherits Window {
         border-color: Theme.popup-border;
     }
 }
+
+// An agent asks before a sensitive task in the browser, as Tachyon Desk asks before sharing the
+// PC: a window of its own in the corner of the screen, above other apps, that never takes the
+// focus. Allow or the close button answers; Rust closes it unanswered after a while.
+export component ApprovalNotice inherits Window {
+    // What the agent will do and where, in its own words.
+    in property <string> reason;
+    // Windows 10 draws no frame round it (see MenuWindow).
+    in property <bool> outline;
+    // Allow (true) or the close button (false).
+    callback answer(bool);
+
+    // Its size, for Rust to place it in the corner of the screen above any notice below.
+    out property <length> natural-width: 500px;
+    out property <length> natural-height: card.preferred-height;
+    callback size-changed();
+
+    changed natural-height => {
+        root.size-changed();
+    }
+
+    title: "Tachyon";
+    no-frame: true;
+    always-on-top: true;
+    width: root.natural-width;
+    height: root.natural-height;
+    background: Theme.surface;
+    default-font-family: Theme.font-family;
+    default-font-size: 13px;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    card := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 9px;
+
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 24px;
+                height: 24px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: Icons.globe;
+                stroke: Theme.strong;
+                stroke-width: 1.65px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: 10px;
+            padding-right: 12px;
+            padding-top: 13px;
+            padding-bottom: 16px;
+            spacing: 5px;
+            Text {
+                text: "Agent wants to use the browser";
+                font-size: 14px;
+                font-weight: 700;
+                color: Theme.strong;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: root.reason;
+                color: Theme.strong;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Allow";
+                primary: true;
+                clicked => {
+                    root.answer(true);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            padding-left: 8px;
+            IconButton {
+                icon: Icons.close;
+                icon-size: 16px;
+                icon-color: Theme.strong;
+                clicked => {
+                    root.answer(false);
+                }
+            }
+        }
+    }
+
+    if root.outline: Rectangle {
+        border-width: 1px;
+        border-color: Theme.popup-border;
+    }
+}

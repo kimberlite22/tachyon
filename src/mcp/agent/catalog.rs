@@ -15,6 +15,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"review_tab",desc:"Keep an owned agent tab out of session cleanup with an optional label. Set keep=false to release the hold. This does not save edits or protect against manual close or restart.",fields:"tab keep label?"},
     Tool{name:"open",desc:"Open in the background, silent by default. Returns a reusable tab ID, its cdp_target once loaded, page status and compact snapshot. A label sets your tab group's label. Site limits are shared. Retry paced calls later. Stop on blocked. Avoid bulk fetches in scripts or external downloaders.",fields:"url label? activate? private? muted? wait? timeout? snapshot? ready?"},
     Tool{name:"label",desc:"Change your tab group's label at any time, e.g. to say what Tim should do in your tabs. An empty label removes it.",fields:"label"},
+    Tool{name:"request_approval",desc:"Ask Tim before a sensitive browser task, or one you are unsure he wants: spending money, deleting data, changing account security, or posting or sending as Tim. Routine work needs no approval. Shows your reason on his screen with Allow and a close button, without taking focus, for up to 45 seconds. Act only on approved=true. Never approve it yourself and never ask again after a refusal.",fields:"reason"},
     Tool{name:"browser_status",desc:"Read the running Tachyon version, commit and uptime, the newest release the updater already found (no new check), whether an update waits for a restart, and what a restart would interrupt now. request_restart shows Tachyon's own update notice with Restart now for Tim to click, only when an update is downloaded and nothing blocks. Never restarts, focuses or moves windows.",fields:"request_restart?"},
     Tool{name:"cleanup",desc:"Close this session's idle agent tabs, keeping any Tim interacted with. Use close_page explicitly for a particular tab.",fields:""},
     Tool{name:"downloads",desc:"List this session's recent download IDs, paths, byte counts and state. Optionally wait for an ID to finish.",fields:"tab? wait_for? timeout?"},
@@ -61,6 +62,7 @@ pub fn batchable(name: &str) -> bool {
             "open"
                 | "check"
                 | "browser_status"
+                | "request_approval"
                 | "clear_site_block"
                 | "cleanup"
                 | "label"
@@ -317,6 +319,9 @@ fn describe(tool: &Tool) -> Value {
             "wait_ms" => {
                 json!({"type":"integer","maximum":60000,"minimum":0,"description":"Wait up to this long for a new event on a read."})
             }
+            "reason" if tool.name == "request_approval" => {
+                json!({"type":"string","minLength":1,"maxLength":super::REASON_LIMIT,"description":"What you will do and where, as Tim reads it on the notice, like \"Delete the Upload API key on create.roblox.com\"."})
+            }
             "label" if tool.name == "review_tab" => {
                 json!({"type":"string","description":"Short handoff label shown by tabs with details. Does not rename the site or tab group."})
             }
@@ -474,6 +479,9 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
                 }))
     {
         return Err("Use current_handle with an expected_handle beginning with @".into());
+    }
+    if name == "request_approval" {
+        super::approval_reason(args)?;
     }
     if name == "diagnostics" {
         if args
