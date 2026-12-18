@@ -949,7 +949,7 @@ fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
 
 #[test]
 fn tabs_slide_to_their_new_places_then_rest() {
-    let (screen, _dump) = setup();
+    let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();
     let window = screen.windows.borrow().last().unwrap().clone();
     let colors = [(66, 133, 244), (234, 67, 53), (52, 168, 83)];
@@ -968,7 +968,12 @@ fn tabs_slide_to_their_new_places_then_rest() {
     ui.set_tabs(ModelRc::from(model.clone()));
     ui.set_active_tab(0);
     ui.show().unwrap();
-    let render = |width: f32| draw(&window, 1.0, (width, 300.));
+    // Draws the window and saves the frame as `name`.
+    let render = |width: f32, name: &str| {
+        let shot = draw(&window, 1.0, (width, 300.));
+        shot.save(dump.as_deref(), name);
+        shot
+    };
     // Where the green tab's icon starts on the strip.
     let green = |shot: &Shot| {
         (0..shot.width)
@@ -978,18 +983,18 @@ fn tabs_slide_to_their_new_places_then_rest() {
             })
             .expect("the green tab shows") as f32
     };
-    let before = green(&render(960.));
+    let before = green(&render(960., "tab-slide-0-before"));
     let pitch = ui.invoke_tab_slot_x(2) - ui.invoke_tab_slot_x(1);
     let advance = |ms| screen.now.set(screen.now.get() + Duration::from_millis(ms));
 
     // The middle tab closes the way Rust takes it out: the green tab slides into its place.
     ui.invoke_slide_tabs();
     model.remove(1);
-    let start = green(&render(960.));
+    let start = green(&render(960., "tab-slide-1-closed"));
     advance(60);
-    let middle = green(&render(960.));
+    let middle = green(&render(960., "tab-slide-2-60ms"));
     advance(400);
-    let end = green(&render(960.));
+    let end = green(&render(960., "tab-slide-3-settled"));
     assert!((start - before).abs() < 2.0, "it starts where it was");
     assert!(end < middle && middle < start, "{start} > {middle} > {end}");
     assert!(
@@ -1000,7 +1005,7 @@ fn tabs_slide_to_their_new_places_then_rest() {
 
     // At rest nothing slides: a narrower window, with narrower tabs, puts them in place at once.
     advance(400);
-    let narrow = green(&render(560.));
+    let narrow = green(&render(560., "tab-slide-4-resized"));
     let slot = ui.invoke_tab_slot_x(1);
     assert!(slot + 1.0 < end - inset, "the tabs got narrower: {slot}");
     assert!(
