@@ -41,7 +41,7 @@ use crate::webview::{
     NewWindowRequest, WebView,
 };
 use crate::win::{self, Bounds, NativeWindow, PageVisibility};
-use crate::{crx, devtools, mcp, update};
+use crate::{crash, crx, devtools, mcp, update};
 
 slint::include_modules!();
 
@@ -162,6 +162,8 @@ pub enum Event {
     },
     /// The background update check moved on.
     Update(UpdateStep),
+    /// How the last run ended, read from Windows' records when it did not close.
+    LastRun(Option<crash::LastRun>),
     /// Windows asked to paint a part of a window that something had covered.
     RepaintAll(NativeWindow),
     HomePaused(NativeWindow, bool),
@@ -264,6 +266,8 @@ pub enum UiEvent {
     CheckUpdate,
     SaveSettings(SettingsData),
     DismissNotice,
+    /// The notice's Copy details.
+    CopyNoticeDetails,
     GeometryChanged,
     TabContextMenu(usize),
     /// The tab's speaker icon was clicked.
@@ -391,6 +395,8 @@ pub fn run() {
     };
 
     let live_restart = restart::live_restart();
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut update_failed = None;
     // Swap only a verified Windows bundle before initializing CEF.
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
@@ -405,7 +411,10 @@ pub fn run() {
                 }
                 return;
             }
-            update::Applied::Failed(e) => log!("update not installed: {e}"),
+            update::Applied::Failed(e) => {
+                log!("update not installed: {e}");
+                update_failed = Some(e);
+            }
             update::Applied::Nothing => {}
         }
     }
@@ -462,7 +471,9 @@ pub fn run() {
 
     let _ = std::fs::remove_file(paths.cdp_port());
     let _ = std::fs::remove_file(paths.mcp_url());
-    let app = App::new(
+    let running = paths.running();
+    let unclosed = crash::begin(&running);
+    let mut app = App::new(
         ui.clone_strong(),
         paths,
         launch_url,
@@ -470,6 +481,7 @@ pub fn run() {
         horizon,
         live_restart,
     );
+    app.recall_last_run(unclosed, update_failed);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     start_mcp_server();
 
@@ -506,12 +518,14 @@ pub fn run() {
 
     tick.stop();
     let mut restarting = false;
+    let mut display_error = false;
     let mut app = APP.with(|cell| cell.borrow_mut().take());
     if let Some(app) = &mut app {
         // The session it saves brings the agents' tabs back too.
         restarting = app.restart;
         if ui_failed && !restarting {
             restarting = restart::restart_after_ui_error(app.started.elapsed());
+            display_error = restarting;
             log!(
                 "the interface stopped; {}",
                 if restarting {
@@ -532,6 +546,11 @@ pub fn run() {
     }
     #[cfg(windows)]
     platform::destroy_singleton_window();
+    if display_error {
+        crash::end_because(&running, crash::Reason::DisplayError);
+    } else {
+        crash::end(&running);
+    }
     log!("Tachyon exited");
     if restarting {
         // The new process installs any staged update. It must find the mutex free, as above.
@@ -826,6 +845,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_check_update(move || ui_post(UiEvent::CheckUpdate));
     ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
     ui.on_dismiss_notice(move || ui_post(UiEvent::DismissNotice));
+    ui.on_copy_notice_details(move || ui_post(UiEvent::CopyNoticeDetails));
     ui.on_content_geometry_changed(move || ui_post(UiEvent::GeometryChanged));
     ui.on_toggle_devtools(move || ui_post(UiEvent::ToggleDevtools));
     ui.on_devtools_dock_to(move |side| ui_post(UiEvent::DockDevtools(side)));
@@ -1376,6 +1396,10 @@ struct App {
     latest_release: Option<String>,
     /// When Tim last closed the notice that offered "Restart now".
     update_notice_closed: Option<Instant>,
+    /// How the last run ended, when it did not close.
+    previous_run: Option<crash::LastRun>,
+    /// What the notice's Copy details copies, while that notice shows.
+    notice_details: Option<String>,
     /// Page downloads still running, by id.
     downloads_running: HashSet<u64>,
     download_history: VecDeque<agent::Download>,
@@ -1527,6 +1551,8 @@ impl App {
             update_seen: None,
             latest_release: None,
             update_notice_closed: None,
+            previous_run: None,
+            notice_details: None,
             downloads_running: HashSet::new(),
             download_history: VecDeque::new(),
             last_download: None,
@@ -1744,6 +1770,7 @@ impl App {
                 self.on_download(id, state, path)
             }
             Event::Update(step) => self.on_update(step),
+            Event::LastRun(last) => self.show_last_run(last),
             Event::RepaintAll(_) => self.ui.set_repaint(!self.ui.get_repaint()),
             Event::HomePaused(_, paused) => {
                 self.ui.set_home_paused(paused);
@@ -1761,6 +1788,7 @@ impl App {
     // Windows
 
     shared_property!(set_notice: SharedString);
+    shared_property!(set_details_notice: SharedString);
     shared_property!(set_update_ready: bool);
     shared_property!(set_update_checking: bool);
     shared_property!(set_restarting: bool);
@@ -1898,6 +1926,7 @@ impl App {
         ui.set_settings(from.get_settings());
         ui.set_mcp_url(from.get_mcp_url());
         ui.set_notice(from.get_notice());
+        ui.set_details_notice(from.get_details_notice());
         ui.set_update_ready(from.get_update_ready());
         ui.set_update_status(from.get_update_status());
         ui.set_update_checking(from.get_update_checking());
@@ -2686,11 +2715,18 @@ impl App {
                 if self.ui.get_update_ready() {
                     self.update_notice_closed = Some(Instant::now());
                 }
+                let had_details = self.showing_details();
                 self.each_ui(|ui| {
                     ui.set_notice(SharedString::new());
                     ui.set_update_ready(false);
                 });
+                // An update that finished downloading behind the crash notice comes up now.
+                let downloaded = self.ui.get_update_downloaded();
+                if had_details && !downloaded.is_empty() {
+                    self.offer_update_restart(&downloaded);
+                }
             }
+            UiEvent::CopyNoticeDetails => self.copy_notice_details(),
             UiEvent::GeometryChanged => self.layout_views(),
             UiEvent::ToggleDevtools => self.toggle_devtools(),
             UiEvent::DockDevtools(side) => self.set_devtools_side(devtools_dock(side)),
@@ -4811,7 +4847,10 @@ impl App {
                 return;
             }
             UpdateStep::Ready(version) => {
-                self.offer_update_restart(&version);
+                // The crash notice stays up; closing it brings up this one.
+                if !self.showing_details() {
+                    self.offer_update_restart(&version);
+                }
                 self.set_update_downloaded(version.clone().into());
                 format!("Downloaded {version}, restart to install")
             }

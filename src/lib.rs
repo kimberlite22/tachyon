@@ -1,6 +1,7 @@
 mod adblock;
 mod app;
 mod config;
+mod crash;
 mod crx;
 mod devtools;
 mod favicon;

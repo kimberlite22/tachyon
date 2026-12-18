@@ -967,6 +967,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         startup["groups"] = {session: {"label": "Research"}}
         startup["ids"] = [40, 45]
     session_file.write_text(json.dumps(startup), encoding="utf-8")
+    # The mark of a run Tachyon restarted after a display error: this start reports it.
+    planted = not benchmark and not profile_case
+    if planted:
+        (root / "running.json").write_text(json.dumps(
+            {"pid": 4242, "started": 1, "version": "0.0.1", "reason": "display_error"}), encoding="utf-8")
     process = subprocess.Popen([executable, *(["--resume-agent-tabs"] if resume else [])],
                                cwd=executable.parent, env={**os.environ, "TACHYON_DATA": str(root)})
 
@@ -1147,6 +1152,12 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         assert status["commit"] == os.environ.get("GITHUB_SHA"), status
         assert status["version"] and status["started_seconds_ago"] >= 0, status
         assert status["update"]["downloaded"] is None and not status["update"]["checks_at_start"], status
+        if planted:
+            assert status["last_run"]["ended"] == "display_error", status
+            assert status["last_run"]["pid"] == 4242, status
+            log_text = (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
+            assert "the last run did not close: Tachyon 0.0.1 restarted itself" in log_text
+            print("The last run's display error restart was reported", flush=True)
         if sys.platform != "darwin":
             assert "game_running" not in status["restart"]["blocked_by"], status
         asked = first("first", "browser_status", request_restart=True)
@@ -1819,6 +1830,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                             f"runningApplicationWithProcessIdentifier({process.pid}).terminate"],
                            check=True, timeout=5)
         assert process.wait(timeout=15) == 0
+        assert not (root / "running.json").exists(), "a run that closed leaves no mark"
         if two_windows:
             saved = json.loads(session_file.read_text(encoding="utf-8"))
             assert [t["url"] for t in saved["tabs"]] == ["", *pages], saved

@@ -5,6 +5,7 @@
 //! Agents can read what a restart would install and interrupt, and bring back the update
 //! notice. Only Tim restarts Tachyon.
 use super::*;
+use crate::crash;
 use crate::mcp::agent::Identity;
 use crate::storage::SessionGroup;
 use serde_json::{json, Map, Value};
@@ -242,6 +243,69 @@ impl App {
         self.set_update_ready(true);
     }
 
+    /// Says why a staged update did not install, and reads how the last run ended when it did
+    /// not close. Windows' records are read off the UI thread, and only after such a run.
+    pub(super) fn recall_last_run(
+        &mut self,
+        unclosed: Option<crash::Running>,
+        update_failed: Option<String>,
+    ) {
+        if let Some(e) = update_failed {
+            let details = format!(
+                "Tachyon {} could not install the downloaded update: {e}\nLog: {}",
+                update::VERSION,
+                self.paths.log().display()
+            );
+            self.show_notice_with_details(
+                "Tachyon could not install the downloaded update.",
+                details,
+            );
+        }
+        let Some(mark) = unclosed else { return };
+        std::thread::spawn(move || {
+            let last = crash::last_run(mark);
+            let _ = slint::invoke_from_event_loop(move || post(Event::LastRun(last)));
+        });
+    }
+
+    pub(super) fn show_last_run(&mut self, last: Option<crash::LastRun>) {
+        let Some(last) = last else {
+            log!("the last run did not close, and Windows has no crash record of it");
+            return;
+        };
+        log!("the last run did not close: {}", last.log_line());
+        let notice = last.notice(&crash::now_local(), self.cfg.restore_session);
+        // Hold back an update notice that is already up; closing this one brings it back.
+        self.set_update_ready(false);
+        self.show_notice_with_details(&notice, last.details(&self.paths.log()));
+        self.previous_run = Some(last);
+    }
+
+    /// A notice with Copy details, which copies `details`.
+    fn show_notice_with_details(&mut self, notice: &str, details: String) {
+        self.set_notice(notice.into());
+        self.set_details_notice(notice.into());
+        self.notice_details = Some(details);
+    }
+
+    /// The notice up now is one with Copy details. Any other notice replaces it.
+    pub(super) fn showing_details(&self) -> bool {
+        let notice = self.ui.get_notice();
+        !notice.is_empty() && notice == self.ui.get_details_notice()
+    }
+
+    pub(super) fn copy_notice_details(&mut self) {
+        let (Some(hwnd), Some(details)) = (self.hwnd, self.notice_details.clone()) else {
+            return;
+        };
+        // Kept out of clipboard history and cloud clipboard sync: the details name local paths.
+        if platform::copy_secret_to_clipboard(hwnd, &details) {
+            self.set_status("Details copied");
+        } else {
+            self.set_status("Could not access clipboard, try again");
+        }
+    }
+
     /// The running build and what the updater already found: no new check, timer or request.
     /// An agent can only bring back the update notice; Tim restarts from it himself.
     pub(super) fn browser_status(
@@ -269,6 +333,9 @@ impl App {
             },
             "restart": {"blocked": blocked, "blocked_by": blockers},
         });
+        if let Some(last) = &self.previous_run {
+            status["last_run"] = last.status();
+        }
         if request_restart {
             let notice = self.ui.get_notice();
             let prompt = Offer {

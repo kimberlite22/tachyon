@@ -624,6 +624,74 @@ fn desktop_tab_controls_and_empty_state() {
 }
 
 #[test]
+fn crash_notice_offers_its_details_until_another_notice_replaces_it() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let icon = site_icon(66, 133, 244);
+    let tabs: Vec<TabData> = ["GitHub", "Tachyon", "YouTube"]
+        .into_iter()
+        .map(|title| TabData {
+            title: title.into(),
+            page: Page::Web,
+            favicon: icon.clone(),
+            ..Default::default()
+        })
+        .collect();
+    ui.set_tabs(ModelRc::new(VecModel::from(tabs)));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_reduced_motion(true);
+    let copied = Rc::new(Cell::new(0));
+    ui.on_copy_notice_details({
+        let copied = copied.clone();
+        move || copied.set(copied.get() + 1)
+    });
+    ui.show().unwrap();
+    let (width, height) = (1100usize, 360usize);
+    let size = (width as f32, height as f32);
+    let plain = draw(&window, 1., size);
+
+    let crash = "Tachyon crashed at 01:48. Your tabs are back.";
+    ui.set_notice(crash.into());
+    ui.set_details_notice(crash.into());
+    let shot = draw(&window, 1., size);
+    shot.save(dump.as_deref(), "crash-notice");
+
+    // Copy details sits just left of the close button, in the banner under the toolbar.
+    let x = width - 8 - 28 - 12 - 30;
+    let first = (0..height)
+        .find(|&y| shot.at(x, y) != plain.at(x, y))
+        .expect("the notice shows");
+    let rows: Vec<usize> = (first..first + 42)
+        .filter(|&y| shot.at(x, y) != plain.at(x, y))
+        .collect();
+    let y = (rows[0] + rows[rows.len() - 1]) / 2;
+    press(&window, x as f32, y as f32);
+    assert_eq!(copied.get(), 1, "Copy details copies");
+
+    // Another notice replaces it, without the button.
+    ui.set_notice("Could not open Roblox profile.".into());
+    let other = draw(&window, 1., size);
+    other.save(dump.as_deref(), "notice-without-details");
+    press(&window, x as f32, y as f32);
+    assert_eq!(copied.get(), 1, "no Copy details on other notices");
+    assert!(
+        (x - 60..x + 30).any(|x| other.at(x, y) != shot.at(x, y)),
+        "the button is gone"
+    );
+
+    let hang = "Tachyon stopped responding on Dec 16 at 23:17 and was closed. Your tabs are back.";
+    ui.set_notice(hang.into());
+    ui.set_details_notice(hang.into());
+    draw(&window, 1., (720., 360.)).save(dump.as_deref(), "hang-notice-narrow");
+    let display = "Tachyon restarted after a display error. Your tabs are back.";
+    ui.set_notice(display.into());
+    ui.set_details_notice(display.into());
+    draw(&window, 1.5, size).save(dump.as_deref(), "display-notice-150");
+}
+
+#[test]
 fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();
