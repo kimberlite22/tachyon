@@ -287,9 +287,9 @@ impl App {
         };
         // Kept out of clipboard history and cloud clipboard sync: the details name local paths.
         if platform::copy_secret_to_clipboard(hwnd, &details) {
-            self.set_status("Details copied");
+            self.copied("Details copied");
         } else {
-            self.set_status("Could not access clipboard, try again");
+            self.clipboard_failed();
         }
     }
 

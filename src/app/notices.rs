@@ -43,6 +43,14 @@ pub(super) enum Topic {
     LastRun,
     /// A plugin, by a hash of its ID: each plugin's trouble has a notice of its own.
     Plugin(u64),
+    /// Downloads that did not finish.
+    Download,
+    /// A tab's page could not be made.
+    Page,
+    /// A saved password could not be decrypted.
+    Password,
+    /// Copying to the clipboard failed.
+    Clipboard,
 }
 
 impl Topic {
@@ -73,6 +81,10 @@ impl Topic {
             Topic::UpdateFailed => "update_failed",
             Topic::LastRun => "last_run",
             Topic::Plugin(_) => "plugin",
+            Topic::Download => "download",
+            Topic::Page => "page",
+            Topic::Password => "password",
+            Topic::Clipboard => "clipboard",
         }
     }
 }

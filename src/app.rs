@@ -3367,6 +3367,22 @@ impl App {
         self.ui.invoke_focus_address();
     }
 
+    /// Says a copy worked, and takes down an earlier failure's notice.
+    fn copied(&mut self, message: &str) {
+        self.set_status(message);
+        if self.notices.close_topic(notices::Topic::Clipboard) {
+            self.refresh_notices();
+        }
+    }
+
+    fn clipboard_failed(&mut self) {
+        self.show_notice(
+            notices::Topic::Clipboard,
+            "Could not copy. Another app may have the clipboard open; try again.",
+            None,
+        );
+    }
+
     fn set_status(&mut self, message: &str) {
         self.status_message = message.to_string();
         self.status_message_ms = self.now_ms();
@@ -3821,7 +3837,11 @@ impl App {
                 None,
             );
         } else {
-            self.set_status(&format!("Could not create page: {error}"));
+            self.show_notice(
+                notices::Topic::Page,
+                format!("Tachyon could not open a page: {error}"),
+                None,
+            );
         }
     }
 
@@ -4664,7 +4684,12 @@ impl App {
                 self.last_download = Some(path);
                 self.each_ui(|ui| ui.set_download_done(true));
             }
-            DownloadState::Interrupted => self.set_status(&format!("Download failed: {name}")),
+            DownloadState::Interrupted => {
+                // Added to an earlier failure's notice, so neither hides the other.
+                let text = format!("{name} did not finish downloading.");
+                self.notices.add(notices::Topic::Download, text, None);
+                self.refresh_notices();
+            }
             DownloadState::InProgress | DownloadState::Canceled => {}
         }
         let downloading = !self.downloads_running.is_empty();
@@ -6371,10 +6396,14 @@ impl App {
         let Some(hwnd) = self.hwnd else { return };
         match self.decrypt_password(id) {
             Some(password) if platform::copy_secret_to_clipboard(hwnd, &password) => {
-                self.set_status("Password copied")
+                self.copied("Password copied")
             }
-            Some(_) => self.set_status("Could not access clipboard, try again"),
-            None => self.set_status("Could not decrypt this password"),
+            Some(_) => self.clipboard_failed(),
+            None => self.show_notice(
+                notices::Topic::Password,
+                "Tachyon could not decrypt this password, so it was not copied.",
+                None,
+            ),
         }
     }
 
