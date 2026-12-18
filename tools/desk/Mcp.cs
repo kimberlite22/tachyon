@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -44,9 +45,11 @@ static class Mcp
         ["release"] = ("End agent control. Empty desktops can close after five idle minutes.", ""),
     };
 
-    internal static object Schema(string name)
+    internal static object Schema(string name) => Schema("desk_", name, Tools[name]);
+
+    static object Schema(string prefix, string name, (string help, string fields) spec)
     {
-        var (help, fields) = Tools[name];
+        var (help, fields) = spec;
         var properties = new JsonObject();
         var required = new List<string>();
         foreach (var raw in fields.Split(' ', StringSplitOptions.RemoveEmptyEntries))
@@ -58,13 +61,14 @@ static class Mcp
                 "actions" => JsonNode.Parse("""{"type":"array","maxItems":20,"items":{"type":"object","required":["tool"],"properties":{"tool":{"type":"string"}}}}"""),
                 "changes" or "running_only" or "show_viewer" => new JsonObject { ["type"] = "boolean" },
                 "desktop" => new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 4 },
-                "x" or "y" or "endX" or "endY" or "delta" or "ms" or "window" => new JsonObject { ["type"] = "integer" },
+                "mode" => JsonNode.Parse("""{"type":"string","enum":["observe","guide","steer"]}"""),
+                "x" or "y" or "endX" or "endY" or "delta" or "ms" or "window" or "width" or "height" => new JsonObject { ["type"] = "integer" },
                 _ => new JsonObject { ["type"] = "string" }
             };
         }
         return new
         {
-            name = "desk_" + name,
+            name = prefix + name,
             description = help,
             inputSchema = new { type = "object", properties, required, additionalProperties = false }
         };
@@ -170,7 +174,8 @@ static class Mcp
             ?? throw new InvalidDataException("No desktop tab ID returned.");
     }
 
-    internal static object Invoke(JsonObject message, string client, Func<object, JsonObject> send, string agent = "Agent")
+    internal static object Invoke(JsonObject message, string client, Func<object, JsonObject> send,
+        string agent = "Agent", Pc? pc = null)
     {
         var method = message["method"]?.ToString();
         var p = message["params"];
@@ -181,20 +186,24 @@ static class Mcp
             {
                 protocolVersion = version is "2024-11-05" or "2025-03-26" or "2025-06-18" or "2025-11-25" ? version : "2025-06-18",
                 capabilities = new { tools = new { } },
-                serverInfo = new { name = "tachyon-desktop", version = "0.2.0" },
-                instructions = StartupGuide + " Use desk_claim before controlling a desktop. Desktops can share the user's Windows files, settings and signed-in apps. Use a separate app profile when needed. Respect takeover. Read snapshot or capture before input. Actions return control changes, not proof of success. Use desk_release when done."
+                serverInfo = new { name = "tachyon-desktop", version = "0.3.0" },
+                instructions = "For pc_ tools on the user's actual PC, only call pc_request when explicitly asked. Never approve a request yourself. Stop on takeover or denial. Always pc_release when done. For separate desk_ sessions only: " +
+                    StartupGuide + " Use desk_claim before controlling a desktop. Desktops can share the user's Windows files, settings and signed-in apps. Use a separate app profile when needed. Respect takeover. Read snapshot or capture before input. Actions return control changes, not proof of success. Use desk_release when done."
             };
         }
         if (method == "ping") return new { };
-        if (method == "tools/list") return new { tools = System.Linq.Enumerable.Select(Tools.Keys, Schema) };
+        if (method == "tools/list") return new { tools = Tools.Keys.Select(Schema)
+            .Concat(Pc.Tools.Select(entry => Schema("pc_", entry.Key, entry.Value))) };
         if (method != "tools/call") throw new NotSupportedException("Unsupported method.");
         try
         {
             string name = p?["name"]?.ToString() ?? "";
+            var args = p?["arguments"]?.AsObject() ?? new JsonObject();
+            if (name.StartsWith("pc_", StringComparison.Ordinal) && pc != null)
+                return Content(pc.Call(name[3..], args));
             if (!name.StartsWith("desk_", StringComparison.Ordinal) || !Tools.ContainsKey(name[5..]))
                 throw new InvalidDataException("Unknown desktop tool.");
             string tool = name[5..];
-            var args = p?["arguments"]?.AsObject() ?? new JsonObject();
             bool viewer = tool == "claim" && (args["show_viewer"]?.GetValue<bool>() ?? true);
             if (tool == "claim" && args.ContainsKey("running_only"))
                 _ = args["running_only"]?.GetValue<bool>() ?? throw new ArgumentException("Expected running_only to be true or false.");
@@ -205,6 +214,15 @@ static class Mcp
                 try { response["tab"] = OpenViewer(client, args["label"]!.ToString(), agent, slot); }
                 catch (Exception e) { response["viewerError"] = e.Message; }
             }
+            return Content(response);
+        }
+        catch (Exception e)
+        {
+            return new { isError = true, content = new[] { new { type = "text", text = e.Message } } };
+        }
+
+        static object Content(JsonObject response)
+        {
             var content = new List<object>();
             if (response.Remove("wav", out var wav) && wav != null)
                 content.Add(new { type = "audio", mimeType = "audio/wav", data = wav.ToString() });
@@ -213,10 +231,6 @@ static class Mcp
             content.Add(new { type = "text", text = response.ToJsonString() });
             return new { content, isError = response.ContainsKey("failedStep") };
         }
-        catch (Exception e)
-        {
-            return new { isError = true, content = new[] { new { type = "text", text = e.Message } } };
-        }
     }
 
     internal static int Run()
@@ -224,6 +238,7 @@ static class Mcp
         string client = Guid.NewGuid().ToString("N");
         string agent = "Agent";
         var pool = new Pool();
+        using var pc = new Pc();
         try
         {
             while (Console.ReadLine() is string line)
@@ -236,7 +251,7 @@ static class Mcp
                     id = message["id"];
                     if (message["method"]?.ToString() == "initialize")
                         agent = message["params"]?["clientInfo"]?["name"]?.ToString() ?? "Agent";
-                    var result = Invoke(message, client, pool.Send, agent);
+                    var result = Invoke(message, client, pool.Send, agent, pc);
                     Console.WriteLine(JsonSerializer.Serialize(new { jsonrpc = "2.0", id, result }));
                 }
                 catch (Exception e)

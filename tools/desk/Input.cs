@@ -16,7 +16,7 @@ namespace TachyonDesk;
 
 static class Input
 {
-    // Native INPUT layout for the win-x64 worker. Only the paired remote process calls SendInput.
+    // Native INPUT layout for win-x64. The paired desktop uses fixed coordinates.
     [StructLayout(LayoutKind.Explicit, Size = 40)]
     struct Event
     {
@@ -36,6 +36,28 @@ static class Input
     {
         if (events.Length > 0 && SendInput((uint)events.Length, events, 40) != events.Length)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows rejected desktop input.");
+    }
+
+    // Foreground input is in physical pixels, including displays left of the primary.
+    // Send button pairs together and never keep a key or button held between calls.
+    internal static int Absolute(int offset, int size)
+    {
+        if (offset < 0 || offset >= size) throw new ArgumentOutOfRangeException(nameof(offset));
+        return (int)((2L * offset + 1) * 32768 / size);
+    }
+
+    internal static void Pointer(Rectangle screen, Point point, string button, int? wheel)
+    {
+        var move = new Event { mouse = 0xc001,
+            x = Absolute(point.X - screen.X, screen.Width), y = Absolute(point.Y - screen.Y, screen.Height) };
+        if (wheel is int delta)
+        {
+            if (delta is < -20 or > 20 or 0) throw new ArgumentException("Scroll by 1 to 20 notches.");
+            Send(move, new Event { wheel = 120 * delta, mouse = 0x0800 });
+            return;
+        }
+        uint down = button switch { "left" => 2u, "right" => 8u, "middle" => 32u, _ => throw new ArgumentException("Unknown button.") };
+        Send(move, new Event { mouse = down }, new Event { mouse = down * 2 });
     }
 
     static Bitmap Screen()

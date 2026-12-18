@@ -358,7 +358,7 @@ sealed partial class Desktop(Pair pair)
              Lines(actual[..^1]) == target);
     }
 
-    static bool Inside(AutomationElement c, IntPtr hwnd)
+    internal static bool Inside(AutomationElement c, IntPtr hwnd)
     {
         var root = AutomationElement.FromHandle(hwnd);
         for (int i = 0; i < 48 && c != null; i++, c = TreeWalker.ControlViewWalker.GetParent(c))
@@ -375,7 +375,7 @@ sealed partial class Desktop(Pair pair)
         return AutomationElement.FromHandle(observed);
     }
 
-    static IEnumerable<AutomationElement> Controls(AutomationElement root)
+    internal static IEnumerable<AutomationElement> Controls(AutomationElement root)
     {
         var walker = TreeWalker.ControlViewWalker;
         var pending = new Queue<AutomationElement>();
