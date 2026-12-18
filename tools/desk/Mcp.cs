@@ -62,6 +62,7 @@ static class Mcp
                 "changes" or "running_only" or "show_viewer" => new JsonObject { ["type"] = "boolean" },
                 "desktop" => new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 4 },
                 "mode" => JsonNode.Parse("""{"type":"string","enum":["observe","guide","steer"]}"""),
+                "after" => JsonNode.Parse("""{"type":"string","enum":["snapshot","capture"],"description":"Optionally return fresh controls or a screenshot of the approved window in this reply. Use the new view for the next action. Check the result yourself. If still loading, read again without repeating input."}"""),
                 "x" or "y" or "endX" or "endY" or "delta" or "ms" or "window" or "width" or "height" => new JsonObject { ["type"] = "integer" },
                 _ => new JsonObject { ["type"] = "string" }
             };

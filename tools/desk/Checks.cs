@@ -214,7 +214,24 @@ static class Checks
         Refuses(() => Pc.ValidateChord("Win+R"));
         Refuses(() => Pc.ValidateChord("Alt+Tab"));
         Refuses(() => Pc.ValidateChord("Ctrl+Esc"));
+        Refuses(() => Pc.ValidateChord("Ctrl+Alt+F8"));
+        Pc.ValidateChord("Ctrl+S");
         Pc.ValidateChord("Ctrl+F");
+
+        JsonObject after = new() { ["after"] = "capture" };
+        foreach (var tool in new[] { "request", "click", "type", "press", "scroll" })
+            Require(Pc.ReadAfter(tool, after) == "capture");
+        Refuses(() => Pc.ReadAfter("snapshot", after));
+        Refuses(() => Pc.ReadAfter("request", new JsonObject { ["after"] = "press" }));
+        var sent = new JsonObject { ["sent"] = "click", ["verified"] = false };
+        Require(Pc.WithView(sent, Pc.ReadAfter("click", new JsonObject()), _ => throw new Exception()) == sent);
+        var next = Pc.WithView(sent, "snapshot", name =>
+            new JsonObject { ["view"] = "fresh", ["read"] = name });
+        Require(next["view"]!.ToString() == "fresh" && next["sent"]!.ToString() == "click" &&
+            next["read"]!.ToString() == "snapshot" && !next["verified"]!.GetValue<bool>());
+        var closed = Pc.WithView(sent, "capture", _ => throw new InvalidOperationException("Window closed"));
+        Require(closed["sent"]!.ToString() == "click" && !closed["retryInput"]!.GetValue<bool>() &&
+            closed["observationError"]!.ToString() == "Window closed" && !closed.ContainsKey("view"));
 
         using var pc = new Pc();
         int remoteCalls = 0;
