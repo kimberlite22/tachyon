@@ -608,6 +608,9 @@ fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
     assert_eq!(notice.get_behind(), 2);
     press(&window, width / 2., 2.);
     assert!(notice.get_expanded());
+    // Its text settles its height on the first frame; the list stays at its bottom.
+    draw(&window, 1., size());
+    slint::platform::update_timers_and_animations();
     shoot("approval-notice-list");
     let tall = size().1;
     assert_eq!(tall, 36. + 1. + 203. + 2.);
