@@ -1107,7 +1107,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                  script="setTimeout(() => prompt('Private confirmation'), 100); true")
             dialog = wait_for("JavaScript prompt", lambda: row(signed)["dialog"], 8)
             assert dialog["message"] == "Private confirmation", dialog
-            assert set(row(owner)) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}
+            assert set(row(owner)) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}
+            assert row(owner)["limited"] == "other_session"
             assert "title" not in next(t for t in state(meta=owner)["tabs"] if t["tab_id"] == tab)
             call("dialog", meta=signed, tab=tab, accept=False)
             print("Only the owner saw the JavaScript prompt and page details", flush=True)
@@ -1302,7 +1303,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
             assert by_id[mine]["session"] == listing["session"], listing
             assert by_id[mine]["title"] == "Page 0" and by_id[mine]["url"] == pages[0]
-            assert set(by_id[other]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}
+            assert set(by_id[other]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}
             assert by_id[other]["owner"] == "Smoke"
             assert by_id[ids[2]]["title"] == "Page 1" and by_id[ids[2]]["url"] == pages[1]
             assert listing["connection"]["state"] == "connected" and "isolation" not in listing["connection"]
@@ -1916,7 +1917,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
 
     check_personal(rows)
     for tab in (media, batch_media, batch_go):
-        assert set(rows[tab]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended"}, rows[tab]
+        assert set(rows[tab]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}, rows[tab]
     fields = ("renderer_pid", "renderer_shared", "renderer_shared_with_tabs", "renderer_cpu_percent", "renderer_note", "cpu_note")
     print("Renderer sample (ms)", sample["cpu_sample_ms"],
           [{k: rows[t].get(k) for k in fields} for t in (busy, idle, first, second)], flush=True)
@@ -2010,8 +2011,8 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
         agent("cpu", "review_tab", tab=tab, keep=False)
     print("Viewing preserved agent ownership and the cleanup preview left tabs open", flush=True)
     call("activate_tab", session="cpu", tab_id=personal[0])
-    for tab in (suggest, menu):
-        close_as_tim(call, "cpu", tab, root, wait_for)
+    call("close_page", session="cpu", tab_id=suggest)
+    close_as_tim(call, "cpu", menu, root, wait_for)
     assert details()[first]["renderer_shared_with_tabs"] == 1
 
     # A busy personal page joins the idle agent pair. Even a full inventory
