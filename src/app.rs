@@ -99,6 +99,11 @@ fn devtools_dock(side: DockSide) -> DevtoolsDock {
     }
 }
 
+/// A config number as the Settings steppers hold it; larger values show as the largest they can.
+fn whole(value: u64) -> i32 {
+    value.min(i32::MAX as u64) as i32
+}
+
 /// What a tab with this URL shows.
 fn page_of(url: &str) -> Page {
     if url.is_empty() {
@@ -452,7 +457,7 @@ pub fn run() {
     });
 
     let config = Config::load(&paths.config());
-    let horizon = match win::select_backend(config.as_ref().is_ok_and(|cfg| cfg.disable_gpu)) {
+    let horizon = match win::select_backend(config.0.disable_gpu) {
         #[cfg(windows)]
         Ok(Some(slint::wgpu_30::WGPUConfiguration::Manual { device, queue, .. })) => {
             Horizon::gpu(device, queue)
@@ -580,7 +585,7 @@ fn start_mcp_server() {
     if !enabled {
         return;
     }
-    // Config::sanitized only lets IP addresses through.
+    // Config::sanitize only lets IP addresses through.
     let host: std::net::IpAddr = host.parse().unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
     let token = mcp::generate_token();
     let mut key = [0; 32];
@@ -1417,14 +1422,11 @@ impl App {
         ui: AppWindow,
         paths: Paths,
         launch_url: Option<String>,
-        config: Result<Config, String>,
+        config: (Config, Vec<String>),
         horizon: Horizon,
         live_restart: bool,
     ) -> Self {
-        let (cfg, cfg_error) = match config {
-            Ok(cfg) => (cfg, None),
-            Err(e) => (Config::default(), Some(e)),
-        };
+        let (cfg, cfg_problems) = config;
         logging::set_level(Level::from_name(&cfg.log_level));
         let models = Models {
             tabs: Rc::new(VecModel::default()),
@@ -1564,10 +1566,7 @@ impl App {
             download_history: VecDeque::new(),
             last_download: None,
         };
-        if let Some(e) = cfg_error {
-            log!("{e}");
-            app.show_notice(notices::Topic::Config, e, None);
-        }
+        app.report_config(cfg_problems);
         log!(
             "live tab limit {}, memory budget {} MB, default browser: {}",
             app.cfg.max_live_tabs,
@@ -1795,6 +1794,15 @@ impl App {
     // Windows
 
     /// Shows a notice under the toolbar of every window; see `notices`.
+    /// Shows what was wrong in config.toml and which values Tachyon replaced.
+    fn report_config(&mut self, problems: Vec<String>) {
+        if !problems.is_empty() {
+            let text = problems.join(" ");
+            log!("{text}");
+            self.show_notice(notices::Topic::Config, text, None);
+        }
+    }
+
     fn show_notice(
         &mut self,
         topic: notices::Topic,
@@ -4598,11 +4606,11 @@ impl App {
 
     fn settings_data(&self) -> SettingsData {
         SettingsData {
-            max_live_tabs: self.cfg.max_live_tabs as i32,
-            suspend_after_secs: self.cfg.suspend_after_secs as i32,
+            max_live_tabs: whole(self.cfg.max_live_tabs as u64),
+            suspend_after_secs: whole(self.cfg.suspend_after_secs),
             unload_idle_tabs: self.cfg.unload_idle_tabs,
-            unload_after_mins: self.cfg.unload_after_mins as i32,
-            memory_budget_mb: self.cfg.memory_budget_mb as i32,
+            unload_after_mins: whole(self.cfg.unload_after_mins),
+            memory_budget_mb: whole(self.cfg.memory_budget_mb),
             adblock: self.cfg.adblock,
             disable_gpu: self.cfg.disable_gpu,
             restore_session: self.cfg.restore_session,
@@ -4624,7 +4632,7 @@ impl App {
 
     fn save_settings(&mut self, s: SettingsData) {
         let old = self.cfg.clone();
-        self.cfg = Config {
+        let mut cfg = Config {
             max_live_tabs: s.max_live_tabs.max(1) as usize,
             suspend_after_secs: s.suspend_after_secs.max(0) as u64,
             unload_idle_tabs: s.unload_idle_tabs,
@@ -4653,8 +4661,10 @@ impl App {
             .name()
             .into(),
             ..old.clone()
-        }
-        .sanitized();
+        };
+        let problems = cfg.sanitize();
+        self.cfg = cfg;
+        self.report_config(problems);
         let saved = self.cfg.save(&self.paths.config());
         let settings = self.settings_data();
         let hint = url_input::search_hint(&self.cfg.search_url);

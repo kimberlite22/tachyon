@@ -1782,7 +1782,7 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
         AppWindow::new().unwrap(),
         paths,
         None,
-        Ok(Config::default()),
+        (Config::default(), Vec::new()),
         Horizon::default(),
         false,
     );
@@ -1848,7 +1848,7 @@ fn user_wakes_take_over_agent_tabs_but_agent_activation_does_not() {
             root: dir.path().into(),
         },
         None,
-        Ok(Config::default()),
+        (Config::default(), Vec::new()),
         Horizon::default(),
         false,
     );
@@ -1926,7 +1926,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
             root: dir.path().into(),
         },
         None,
-        Ok(Config::default()),
+        (Config::default(), Vec::new()),
         Horizon::default(),
         false,
     );
@@ -2016,7 +2016,7 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
             root: dir.path().into(),
         },
         None,
-        Ok(Config::default()),
+        (Config::default(), Vec::new()),
         Horizon::default(),
         false,
     );
@@ -2090,10 +2090,13 @@ fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
                 root: dir.path().into(),
             },
             None,
-            Ok(Config {
-                restore_session,
-                ..Config::default()
-            }),
+            (
+                Config {
+                    restore_session,
+                    ..Config::default()
+                },
+                Vec::new(),
+            ),
             Horizon::default(),
             live_restart,
         )
@@ -2186,10 +2189,13 @@ fn an_agent_tab_dragged_out_of_its_group_comes_back_out_of_it() {
                 root: dir.path().into(),
             },
             None,
-            Ok(Config {
-                restore_session: true,
-                ..Config::default()
-            }),
+            (
+                Config {
+                    restore_session: true,
+                    ..Config::default()
+                },
+                Vec::new(),
+            ),
             Horizon::default(),
             false,
         )
