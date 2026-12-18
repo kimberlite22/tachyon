@@ -99,7 +99,9 @@ fn kind(field: &str) -> &'static str {
         | "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
         | "accept" | "enabled" | "clear" | "structured" | "mine" | "details" | "keep"
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
-        | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" | "always_allow" => "boolean",
+        | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" | "always_allow" => {
+            "boolean"
+        }
         "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "session_tabs" | "keys" | "marks" | "actions" | "times" | "positions" | "x_values"
         | "elements" | "off" | "on" => "array",
