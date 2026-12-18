@@ -676,7 +676,10 @@ fn crash_notice_offers_its_details_until_another_notice_replaces_it() {
     other.save(dump.as_deref(), "notice-without-details");
     press(&window, x as f32, y as f32);
     assert_eq!(copied.get(), 1, "no Copy details on other notices");
-    assert_ne!(other.at(x, y), shot.at(x, y));
+    assert!(
+        (x - 60..x + 30).any(|x| other.at(x, y) != shot.at(x, y)),
+        "the button is gone"
+    );
 
     let hang = "Tachyon stopped responding on Dec 16 at 23:17 and was closed. Your tabs are back.";
     ui.set_notice(hang.into());

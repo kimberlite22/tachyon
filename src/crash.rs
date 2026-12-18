@@ -133,6 +133,14 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// "0000000000442c70" as "0x442c70".
+fn hex(digits: &str) -> String {
+    match digits.trim_start_matches('0') {
+        "" => "0x0".into(),
+        short => format!("0x{short}"),
+    }
+}
+
 /// "at 01:48" today, otherwise "on Dec 16 at 23:17".
 fn when(at: &Local, today: &Local) -> String {
     let time = format!("at {:02}:{:02}", at.hour, at.minute);
@@ -192,11 +200,11 @@ impl LastRun {
                         .unwrap_or_default()
                 ));
                 lines.push(format!(
-                    "Exception {} in {} {} at offset 0x{}.",
+                    "Exception {} in {} {} at offset {}.",
                     record.exception,
                     record.module,
                     record.module_version,
-                    record.offset.trim_start_matches('0')
+                    hex(&record.offset)
                 ));
                 Some(record)
             }
@@ -250,7 +258,7 @@ impl LastRun {
                 status["exception"] = json!(record.exception);
                 status["module"] = json!(record.module);
                 status["module_version"] = json!(record.module_version);
-                status["offset"] = json!(format!("0x{}", record.offset.trim_start_matches('0')));
+                status["offset"] = json!(hex(&record.offset));
                 record
             }
             Ending::Hung(record) => {
@@ -677,6 +685,7 @@ mod tests {
              Log: C:\\Tachyon\\tachyon.log"
         );
         assert!(!last.log_line().contains("Log:"));
+        assert_eq!(hex("0000000000000000"), "0x0");
         let status = last.status();
         assert_eq!(status["ended"], "crash");
         assert_eq!(status["offset"], "0x442c70");
