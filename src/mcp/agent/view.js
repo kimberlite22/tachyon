@@ -23,7 +23,7 @@
     const scope = el => el.closest('section,article,[role=tabpanel],[role=region]') ?? root;
     for (const row of root.querySelectorAll(headings ? rowSelector + ',' + headingSelector : rowSelector)) {
       if (headings && row.matches(headingSelector)) {
-        if (visible(row)) headings.set(scope(row), clean(row.innerText).slice(0,160));
+        if (visible(row)) headings.set(scope(row), clean(row.innerText));
         continue;
       }
       const hidden = !visible(row);
@@ -51,16 +51,31 @@
   if (options.view === 'article') return visible(main) ? main.innerText || '' : '';
   let heading = '';
   let link = '';
-  for (const block of main.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading],p,li,pre,blockquote')) {
-    if (!visible(block)) continue;
-    const content = clean(block.innerText);
-    if (block.matches('h1,h2,h3,h4,h5,h6,[role=heading]')) {
-      heading = content;
-      const id = block.id || block.closest('section[id]')?.id;
+  // Keep the text between blocks too. Prices and conditions are often plain
+  // text inside a div or span, with no paragraph tag to select.
+  const headings = 'h1,h2,h3,h4,h5,h6,[role=heading]';
+  const blocks = 'p,li,pre,blockquote';
+  const walker = document.createTreeWalker(main, 5);
+  let represented;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (represented?.contains(node)) continue;
+    represented = null;
+    let content;
+    if (node.nodeType === 3) {
+      const owner = node.parentElement;
+      content = clean(node.nodeValue);
+      if (!content || !owner || owner.closest('script,style,noscript,template,textarea,select,option') || !visible(owner)) continue;
+    } else if (node.matches(headings) && visible(node)) {
+      heading = clean(node.innerText);
+      const id = node.id || node.closest('section[id]')?.id;
       link = id ? location.href.split('#')[0] + '#' + encodeURIComponent(id) : '';
-    } else if (content && !block.querySelector('p,li,pre,blockquote')) {
-      lines.push([heading,link,content].filter(Boolean).join('\t'));
-    }
+      represented = node;
+      continue;
+    } else if (node.matches(blocks) && !node.querySelector(blocks + ',' + headings) && visible(node)) {
+      content = clean(node.innerText);
+      represented = node;
+    } else continue;
+    if (content) lines.push([heading,link,content].filter(Boolean).join('\t'));
   }
   return lines.join('\n');
 }

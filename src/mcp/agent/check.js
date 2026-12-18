@@ -13,10 +13,18 @@
   if (!el) return result;
   element.visible = !!el.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0;
   const text = (el.innerText ?? el.textContent ?? '').trim();
-  element.text = text.slice(0, 2000);
-  if (text.length > 2000) element.text_truncated = true;
+  const excerpt = (key, value) => {
+    let end = 2000;
+    if (value.length > end) {
+      if (/[\uD800-\uDBFF]/.test(value[end - 1])) end--;
+      element[key + '_truncated'] = true;
+      element[key + '_length'] = value.length;
+    }
+    element[key] = value.slice(0, end);
+  };
+  excerpt('text', text);
   if (el.matches('input[type=password]')) element.value_hidden = true;
-  else if (el.matches('input,textarea,select')) element.value = String(el.value).slice(0, 2000);
+  else if (el.matches('input,textarea,select')) excerpt('value', String(el.value));
   const aria = el.getAttribute('aria-checked') ?? el.getAttribute('aria-pressed');
   if (el.matches('input[type=checkbox],input[type=radio]')) element.checked = el.indeterminate ? null : el.checked;
   else if (aria === 'true' || aria === 'false') element.checked = aria === 'true';

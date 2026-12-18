@@ -45,7 +45,7 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
   const mask = value => value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
     .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
   if (op === 'read') {
-    let value = view ? view(root, a, visible, labelOf) : root.innerText ?? root.textContent;
+    let value = view ? view(root, a, visible, fullLabel) : root.innerText ?? root.textContent;
     if (a.mask) value = mask(value);
     const start = Math.min(offset, value.length);
     const end = Math.min(start + limit, value.length);

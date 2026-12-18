@@ -25,8 +25,15 @@
     const name = (refs || root.getAttribute('aria-label') || root.labels?.[0]?.innerText ||
       root.alt || root.title || content).trim();
     if (name !== label && content !== label) return {...status, reason:'label pending'};
-    status.label = name.slice(0,240);
-    status.rendered = content.slice(0,240);
+    status.matched_on = name === label && content === label ? 'both' : name === label ? 'label' : 'rendered';
+    for (const [field, value] of [['label',name],['rendered',content]]) {
+      if (value.length > 240) {
+        status[field + '_truncated'] = true;
+        status[field + '_length'] = value.length;
+      }
+      const end = value.length > 240 && /[\uD800-\uDBFF]/.test(value[239]) ? 239 : 240;
+      status[field] = value.slice(0,end);
+    }
   }
   if (count) {
     // Part of the view, so stable_ms also waits for the number to hold still.
