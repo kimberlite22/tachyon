@@ -670,6 +670,15 @@ test('a panel and selection must be ready together even before load completes', 
   assert.equal(first.language, 'de');
   assert.equal(first.rendered, '42 visits');
   assert.equal(first.label, 'Last 28 days');
+  assert.equal(first.matched_on, 'label');
+  const long = 'a'.repeat(239) + '\u{1f4d6} - final condition';
+  panel.innerText = long;
+  const evidence = check({...args,label:long});
+  assert.equal(evidence.matched_on,'rendered');
+  assert.equal(evidence.rendered_truncated,true);
+  assert.equal(evidence.rendered_length,long.length);
+  assert.equal(evidence.rendered,'a'.repeat(239));
+  assert.equal(evidence.label_truncated,undefined);
   panel.innerText = '43 visits';
   assert.notDeepEqual(first.marker, check(args).marker);
   assert.equal(check({...args,selector:'#missing'}).reason, 'element missing');
@@ -679,6 +688,15 @@ test('a panel and selection must be ready together even before load completes', 
 async function read(text, args, section, root) {
   const document = {
     body: root ?? {innerText:text},
+    createTreeWalker(main) {
+      const nodes=main.querySelectorAll('*');
+      let index=0;
+      return {nextNode() {
+        const node=nodes[index++];
+        if (node) node.contains ??= other => node===other.parentElement;
+        return node;
+      }};
+    },
     querySelector: name => name === 'main' && {innerText:section, isConnected:true},
   };
   const input = JSON.stringify({op:'read', args, session:'test'});
@@ -730,6 +748,9 @@ test('reports keep the visible heading in its own panel and read filters with th
   const report = {filters:'.filter',date_range:'.dates',region:'.market',currency:'.currency'};
   const result = await read('',{view:'tables',mask:true,report},null,root);
   assert.equal(JSON.parse(result.text).heading,'Traffic');
+  const longHeading='Traffic by channel '.repeat(11)+'final qualifier';
+  root.querySelectorAll=s=>matches[s] ?? [title(longHeading,panel),row];
+  assert.equal(JSON.parse((await read('',{view:'tables',report},null,root)).text).heading,longHeading);
   assert.deepEqual(result.report,{filters:['Shorts','[email]'],date_range:['Last 28 days'],
     region:['Germany'],currency:[],currency_markers:['€','EUR','$']});
 });
@@ -748,11 +769,24 @@ test('pricing context stays bounded even during search and never infers region',
 test('sections retain headings and article reads can mask emails before filtering', async () => {
   const main = control({}, {matches:()=>true,innerText:'Owner user@example.com',querySelectorAll:()=>[
     control({}, {matches:()=>true,id:'billing',innerText:'Billing'}),
-    control({}, {matches:()=>false,innerText:'Next payment'})
+    control({}, {matches:s=>s.startsWith('p,'),innerText:'Next payment'})
   ]});
   assert.equal((await read('',{view:'article',mask:true},null,main)).text,'Owner [email]');
   const result = await read('',{view:'sections',find:'payment'},null,main);
   assert.equal(result.matches[0].text,'Billing\thttps://example.com/doc#billing\tNext payment');
+});
+
+test('sections include plain conditions beside paragraphs exactly once', async()=>{
+  const heading=control({}, {matches:s=>s.startsWith('h1'),innerText:'Membership'});
+  const paragraph=control({}, {matches:s=>s.startsWith('p,'),innerText:'First month free'});
+  const terms=control({}, {localName:'span',matches:()=>false});
+  const plain=(parentElement,nodeValue)=>({nodeType:3,parentElement,nodeValue});
+  const nodes=[heading,plain(heading,heading.innerText),paragraph,plain(paragraph,paragraph.innerText),
+    terms,plain(terms,'Then $49 per month'),plain(terms,'Annual commitment applies.'),
+    plain(control({}, {checkVisibility:()=>false}),'Old price')];
+  const main=control({}, {matches:()=>true,querySelectorAll:()=>nodes});
+  const result=await read('',{view:'sections'},null,main);
+  assert.equal(result.text,'Membership\tFirst month free\nMembership\tThen $49 per month\nMembership\tAnnual commitment applies.');
 });
 
 test('only the document MIME type marks a PDF, including extensionless URLs', async () => {
@@ -839,12 +873,18 @@ test('check reports the final document and only the requested element', () => {
     '#agree': [fakeElement({tag: 'input', type: 'checkbox', value: 'on', checked: true, disabled: true})],
     '#toggle': [fakeElement({tag: 'button', text: 'Dark', aria: {'aria-pressed': 'false'}, shown: false})],
     '#long': [fakeElement({text: 'x'.repeat(2500)})],
+    '#value': [fakeElement({tag:'input',value:'x'.repeat(1999)+'\u{1f4d6}end'})],
   });
   assert.deepEqual({...check(null)}, {url: 'https://shop.test/item#saved', hash: '#saved', title: 'Item', status: 200});
   assert.deepEqual({...check('#price').element},
     {count: 2, exists: true, visible: true, text: '12 EUR', disabled: false});
   const pass = check('#pass').element;
   assert.equal(pass.value_hidden, true);
+  assert.equal(pass.value_length, undefined);
+  const value = check('#value').element;
+  assert.equal(value.value_truncated,true);
+  assert.equal(value.value_length,2004);
+  assert.equal(value.value.length,1999);
   assert.ok(!JSON.stringify(pass).includes('secret'));
   assert.deepEqual({...check('#agree').element},
     {count: 1, exists: true, visible: true, text: '', value: 'on', checked: true, disabled: true});
