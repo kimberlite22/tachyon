@@ -533,7 +533,7 @@ function searchPage(hiddenTarget) {
   const doc = {activeElement:null};
   const field = (attrs, top, fields = {}) => {
     const el = control(attrs, {
-      localName:'input', id:'find', value:'private text', focus:()=>{},
+      localName:'input',type:'text', id:'find', value:'private text', focus:()=>{},
       getBoundingClientRect:()=>({left:10,right:60,top,bottom:top+20,width:50,height:20}),
       getRootNode:()=>doc, ...fields});
     el.contains = node => node === el;
@@ -542,7 +542,7 @@ function searchPage(hiddenTarget) {
   const target = field({'aria-label':'Search playlists'}, 10, hiddenTarget ? {checkVisibility:()=>false} : {});
   const covered = field({'aria-label':'Search playlists'}, 40, {id:'other'});
   const old = field({'aria-label':'Old search'}, 70, {checkVisibility:()=>false});
-  const shown = field({'aria-label':'Old search'}, 70, {readOnly:false});
+  const shown = field({'aria-label':'Search playlists'}, 70, {readOnly:false});
   const dialog = control({role:'dialog','aria-label':'Cookie choices'}, {contains:()=>false});
   doc.querySelector = () => target;
   doc.querySelectorAll = css => css === '#find' ? [old, target, ...(hiddenTarget ? [shown] : [])] :
@@ -580,6 +580,40 @@ test('a hidden fill target names its visible match once for an owned retry', asy
   doc.querySelector = () => shown;
   assert.equal(await inspect('fill',doc,{selector:'#find',retry:false}), true);
   assert.ok(selected);
+});
+
+test('hidden targets never use clipped labels, conflicting field types or the first of several matches', async()=>{
+  const {doc,target,shown}=searchPage(true);
+  const common='same '.repeat(60);
+  const rename=(el,label)=>{el.getAttribute=key=>key==='aria-label'?label:null;};
+  rename(target,common+'Book');
+  rename(shown,common+'Author');
+  const fill=()=>inspect('fill',doc,{selector:'#find'});
+  await assert.rejects(fill(),/Cannot focus element/);
+  shown.id='author';
+  await assert.rejects(fill(),/Cannot focus element/);
+  shown.id=target.id;
+  rename(shown,common+'Book');
+  shown.type='password';
+  await assert.rejects(fill(),/Cannot focus element/);
+  shown.type='text';
+  shown.form={};
+  await assert.rejects(fill(),/Cannot focus element/);
+  shown.form=target.form;
+  const win={};
+  const first=await inspect('fill',doc,{selector:'#find'},win);
+  assert.ok(first.retry);
+  const clones=Array.from({length:51},()=>({...shown,checkVisibility:()=>false}));
+  const duplicate={...shown,contains:()=>true};
+  doc.querySelectorAll=()=>[target,shown,...clones,duplicate];
+  await assert.rejects(fill(),e=>{
+    const report=JSON.parse(e.message.replace('Cannot focus element ',''));
+    return report.eligible===2 && report.omitted_matches===45 && !e.message.includes('private text');
+  });
+  let touched=false;
+  shown.focus=()=>{touched=true;};
+  await assert.rejects(inspect('fill',doc,{element:first.retry,retry:false,retry_from:first.target.element},win),/changed before focus/);
+  assert.equal(touched,false);
 });
 
 test('a host that delegates focus fills the field in its shadow root', async () => {
