@@ -89,6 +89,7 @@ impl Activity {
             important: self.important,
             review: self.review.as_deref().map(str::to_owned),
             parked: self.parked.clone().unwrap_or_default(),
+            loose: tab.loose,
         }
     }
 

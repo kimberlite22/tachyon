@@ -1,8 +1,12 @@
-//! Agent tab groups: the unpinned tabs one agent session opened sit together at the end of the
-//! strip, behind a chip with the few words the agent gave: what it is doing, or what Tim should
-//! do in its tabs. The agent can change them at any time or clear them; a group without words
-//! shows no chip. A group starts open, as in Chrome; clicking the chip folds it to its tabs'
-//! icons and opens it again.
+//! Agent tab groups: the unpinned tabs one agent session opened sit side by side behind a chip
+//! with the few words the agent gave: what it is doing, or what Tim should do in its tabs. The
+//! agent can change them at any time or clear them; a group without words shows no chip. A group
+//! starts open, as in Chrome; clicking the chip folds it to its tabs' icons and opens it again.
+//!
+//! A group is one of Chrome's tab groups among the user's tabs: it opens where Chrome opens a new
+//! tab, stays where it is, and no other tab is dropped into it. Tim can drag an agent's tab out
+//! of its group; it stays the agent's tab, drawn as a plain one, until he drops it back beside
+//! the group.
 
 use super::menu::GroupAction;
 use super::*;
@@ -23,13 +27,13 @@ pub(super) struct AgentGroup {
     pub folded: bool,
 }
 
-/// The run of the strip a tab belongs to. A tab moves only within its own run.
+/// Where a tab sits on the strip: among the pinned tabs, in an agent's group, or among the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lane<'a> {
     Pinned,
-    /// The user's own tabs.
+    /// The user's own tabs, and agent tabs dragged out of their group.
     Free,
-    /// One agent session's tabs, by the session's key.
+    /// One agent session's group, by the session's key.
     Group(&'a str),
 }
 
@@ -37,12 +41,29 @@ impl Tab {
     pub(super) fn lane(&self) -> Lane<'_> {
         if self.pinned {
             Lane::Pinned
-        } else if self.agent {
+        } else if self.agent && !self.loose {
             Lane::Group(&self.group)
         } else {
             Lane::Free
         }
     }
+}
+
+/// Whether a tab may sit between neighbours in `left` and `right`: never inside a group other
+/// than its own. `own` is the agent group the tab belongs to, if it is an agent's tab.
+pub(super) fn may_sit(left: Option<Lane>, right: Option<Lane>, own: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(Lane::Group(a)), Some(Lane::Group(b))) if a == b => own == Some(a),
+        _ => true,
+    }
+}
+
+/// The number the strip knows an agent group by, the same in every window; 0 is no group.
+pub(super) fn group_id(key: &str) -> i32 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    ((hasher.finish() >> 33) as i32).max(1)
 }
 
 /// What an agent gave as its label, made fit for a chip: one line, single spaces, at most
@@ -67,23 +88,26 @@ pub(super) fn clean_label(raw: &str) -> String {
     out
 }
 
-/// Where each tab goes: pinned tabs, then the user's, then each agent group in the order it first
-/// appears. A stable sort by these keeps the tabs of each run in their order.
-pub(super) fn run_ranks(lanes: &[Lane]) -> Vec<usize> {
-    let mut groups: Vec<&str> = Vec::new();
-    lanes
-        .iter()
-        .map(|lane| match *lane {
-            Lane::Pinned => 0,
-            Lane::Free => 1,
-            Lane::Group(key) => {
-                2 + groups.iter().position(|g| *g == key).unwrap_or_else(|| {
-                    groups.push(key);
-                    groups.len() - 1
-                })
+/// The strip's order in the shape Chrome keeps it, as indices into `lanes`: the pinned tabs
+/// first, and each group's tabs side by side where its first tab is. Every other tab keeps its
+/// place.
+pub(super) fn gather(lanes: &[Lane]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lanes.len())
+        .filter(|&i| lanes[i] == Lane::Pinned)
+        .collect();
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, lane) in lanes.iter().enumerate() {
+        match *lane {
+            Lane::Pinned => {}
+            Lane::Free => order.push(i),
+            Lane::Group(key) if !seen.contains(&key) => {
+                seen.push(key);
+                order.extend((i..lanes.len()).filter(|&j| lanes[j] == *lane));
             }
-        })
-        .collect()
+            Lane::Group(_) => {}
+        }
+    }
+    order
 }
 
 /// A tab's place among the strip's agent groups, as its TabData carries it to the strip.
@@ -105,7 +129,6 @@ pub(super) struct Slot {
 /// The strip's totals over its agent groups.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Totals {
-    pub grouped: usize,
     pub folded: usize,
     pub chips: f32,
 }
@@ -146,30 +169,66 @@ pub(super) fn slots(
                 totals.folded += 1;
             }
         }
-        totals.grouped += end - i;
         i = end;
     }
     (out, totals)
 }
 
 impl App {
-    /// Puts this window's tabs in the strip's order (see `run_ranks`), keeping the same tab active.
+    /// Keeps this window's strip in shape (see `gather`) and the same tab active. Tabs are put in
+    /// place as they open and move, so this changes nothing unless one of them slipped.
     pub(super) fn settle_tabs(&mut self) {
-        let active = self.tabs.get(self.active).map(|t| t.id);
-        let ranks = run_ranks(&self.tabs.iter().map(Tab::lane).collect::<Vec<_>>());
-        if ranks.windows(2).all(|w| w[0] <= w[1]) {
+        let order = gather(&self.tabs.iter().map(Tab::lane).collect::<Vec<_>>());
+        if order.iter().enumerate().all(|(at, &i)| at == i) {
             return;
         }
-        let mut ranked: Vec<(usize, Tab)> = ranks
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        let mut tabs: Vec<Option<Tab>> = std::mem::take(&mut self.tabs)
             .into_iter()
-            .zip(std::mem::take(&mut self.tabs))
+            .map(Some)
             .collect();
-        ranked.sort_by_key(|(rank, _)| *rank);
-        self.tabs = ranked.into_iter().map(|(_, tab)| tab).collect();
+        self.tabs = order.into_iter().filter_map(|i| tabs[i].take()).collect();
         if let Some(id) = active {
             self.active = self.index_of(id).unwrap_or(0);
         }
         self.session_dirty = true;
+    }
+
+    /// The slots of the group `key`'s tabs in this window, side by side.
+    pub(super) fn run_of(&self, key: &str) -> Option<std::ops::Range<usize>> {
+        let first = self
+            .tabs
+            .iter()
+            .position(|t| t.lane() == Lane::Group(key))?;
+        let len = self.tabs[first..]
+            .iter()
+            .take_while(|t| t.lane() == Lane::Group(key))
+            .count();
+        Some(first..first + len)
+    }
+
+    /// An agent's tab at `idx` just landed there: it is in its group when it lands beside the
+    /// group's tabs, or when the group has no other tab in this window; anywhere else it is a
+    /// plain tab of the agent's, as a tab dragged out of a group in Chrome.
+    pub(super) fn fix_membership(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get(idx).filter(|t| t.agent && !t.pinned) else {
+            return;
+        };
+        let key = tab.group.as_str();
+        let banded = |i: usize| {
+            i != idx
+                && self
+                    .tabs
+                    .get(i)
+                    .is_some_and(|t| t.agent && !t.loose && !t.pinned && t.group == key)
+        };
+        let others = (0..self.tabs.len()).any(banded);
+        let beside = idx.checked_sub(1).is_some_and(banded) || banded(idx + 1);
+        let loose = others && !beside;
+        if self.tabs[idx].loose != loose {
+            self.tabs[idx].loose = loose;
+            self.session_dirty = true;
+        }
     }
 
     /// Makes `idx` a tab of the agent session `key`, naming its group when the agent gave a
@@ -334,13 +393,29 @@ mod tests {
     }
 
     #[test]
-    fn groups_gather_after_the_users_tabs_in_the_order_they_came() {
+    fn groups_stay_where_they_are_and_keep_their_tabs_together() {
         use Lane::*;
+        // A group sits wherever its first tab is, even before the user's tabs; only a pinned tab
+        // and a straggler of group "b" move.
         let lanes = [Group("b"), Free, Pinned, Group("a"), Free, Group("b")];
-        let ranks = run_ranks(&lanes);
-        let mut order: Vec<usize> = (0..lanes.len()).collect();
-        order.sort_by_key(|&i| ranks[i]);
-        assert_eq!(order, [2, 1, 4, 0, 5, 3]);
+        assert_eq!(gather(&lanes), [2, 0, 5, 1, 3, 4]);
+        let tidy = [Pinned, Free, Group("a"), Group("a"), Free, Group("b")];
+        assert_eq!(gather(&tidy), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn no_tab_lands_inside_another_group() {
+        use Lane::*;
+        let a = Some(Group("a"));
+        assert!(may_sit(a, a, Some("a")));
+        assert!(!may_sit(a, a, None));
+        assert!(!may_sit(a, a, Some("b")));
+        // At a group's edge any tab may sit.
+        assert!(may_sit(a, Some(Free), None));
+        assert!(may_sit(Some(Group("b")), a, None));
+        assert!(may_sit(None, a, Some("b")));
+        assert_ne!(group_id("a"), group_id("b"));
+        assert!(group_id("") > 0);
     }
 
     #[test]
@@ -363,7 +438,6 @@ mod tests {
         assert_eq!(
             totals,
             Totals {
-                grouped: 5,
                 folded: 2,
                 chips: 140.0
             }

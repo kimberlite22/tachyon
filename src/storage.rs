@@ -620,6 +620,9 @@ pub struct AgentTab {
     /// Where the agent parked it, until the tab is used again.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub parked: Value,
+    /// Tim dragged it out of its group: it sits among his tabs, drawn as a plain tab.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub loose: bool,
 }
 
 impl AgentTab {
@@ -1038,6 +1041,7 @@ mod tests {
             important: true,
             review: Some("Check prices".into()),
             parked: serde_json::json!({"url":"https://c.com/v","time":12.5}),
+            loose: true,
         };
         let s = Session {
             canvases: vec![("agent".into(), "board".into())],
@@ -1114,6 +1118,7 @@ mod tests {
                 important: false,
                 review: None,
                 parked: Value::Null,
+                loose: false,
             }),
             ..SessionTab::default()
         };

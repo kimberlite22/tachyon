@@ -61,6 +61,7 @@ pub(crate) mod pacing;
 mod restart;
 mod roblox;
 pub(crate) mod tab_drag;
+mod tab_order;
 
 use agent_groups::{AgentGroup, Lane};
 use menu::{
@@ -199,7 +200,10 @@ pub enum UiEvent {
         alt: bool,
     },
     OpenUrl(String),
-    OpenUrlNewTab(String),
+    /// A URL to open in a new background tab; true for a link on a page (the new tab page's
+    /// sites, the history page), which opens beside it as links do, false for a bookmark or a
+    /// suggestion, which opens at the end of the strip as in Chrome.
+    OpenUrlNewTab(String, bool),
     /// An open tab was picked from the address bar's suggestions.
     SwitchToTab(TabId),
     Back,
@@ -660,9 +664,49 @@ fn theme_globals(config: &ThemeConfig, g: &Theme) {
     g.set_use_custom(true);
 }
 
+/// How the strip's rows go from the tab ids `old` to `new` in one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowChange {
+    Same,
+    Remove(usize),
+    Insert(usize),
+    /// A row moved from the first index to the second.
+    Move(usize, usize),
+    /// More changed than one step: the rows are made again.
+    Reset,
+}
+
+fn row_change(old: &[i32], new: &[i32]) -> RowChange {
+    if old == new {
+        return RowChange::Same;
+    }
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[head..], &new[head..]);
+    let tail = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (a, b) = (&old[..old.len() - tail], &new[..new.len() - tail]);
+    let n = a.len();
+    match (n, b.len()) {
+        (1, 0) => RowChange::Remove(head),
+        (0, 1) => RowChange::Insert(head),
+        (n, m) if n == m && n >= 2 && a[0] == b[n - 1] && a[1..] == b[..n - 1] => {
+            RowChange::Move(head, head + n - 1)
+        }
+        (n, m) if n == m && n >= 2 && a[n - 1] == b[0] && a[..n - 1] == b[1..] => {
+            RowChange::Move(head + n - 1, head)
+        }
+        _ => RowChange::Reset,
+    }
+}
+
 fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     horizon.connect(ui);
     desk::connect(ui);
+    tab_drag::connect(ui);
 
     let ui_post = move |event: UiEvent| post(Event::Ui(win, event));
     ui.on_command(move |name| {
@@ -702,7 +746,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
         })
     });
     ui.on_open_url(move |url| ui_post(UiEvent::OpenUrl(url.into())));
-    ui.on_open_url_new_tab(move |url| ui_post(UiEvent::OpenUrlNewTab(url.into())));
+    ui.on_open_url_new_tab(move |url, link| ui_post(UiEvent::OpenUrlNewTab(url.into(), link)));
     ui.on_switch_to_tab(move |id| ui_post(UiEvent::SwitchToTab(id.max(0) as TabId)));
     ui.on_navigation_menu(move |forward| ui_post(UiEvent::NavigationMenu(forward)));
     ui.on_go_back(move || ui_post(UiEvent::Back));
@@ -903,6 +947,13 @@ struct Tab {
     last_resume: Option<tabs::Resume>,
     /// The tab whose page opened this one (window.open / target=_blank).
     opener: Option<TabId>,
+    /// Chrome's opener on the strip: the tab this one was opened from, which decides where the
+    /// next tab opened from there goes and which tab comes up when this one closes. Forgotten
+    /// once the user goes on to other tabs.
+    strip_opener: Option<TabId>,
+    /// Forget `strip_opener` as soon as another tab comes up: a new tab opened at the end to look
+    /// something up returns to its tab only if it is closed right away.
+    opener_until_switch: bool,
     /// Last URL written to history, so a reload or repeated event is not counted twice.
     recorded_url: String,
     /// The site icon, if known (empty image otherwise).
@@ -918,6 +969,8 @@ struct Tab {
     /// The agent session that opened it, which its tab group is keyed by; empty for an agent that
     /// gave none.
     group: String,
+    /// An agent's tab Tim dragged out of its group: still the agent's, drawn as a plain tab.
+    loose: bool,
     /// Memory of the renderers running this tab, from the last measurement; 0 when unknown.
     bytes: u64,
     /// The page last reported, when it went to the background, that it holds text the user
@@ -953,6 +1006,8 @@ impl Tab {
             suspending: false,
             last_resume: None,
             opener: None,
+            strip_opener: None,
+            opener_until_switch: false,
             recorded_url: String::new(),
             favicon: Image::default(),
             private: false,
@@ -960,6 +1015,7 @@ impl Tab {
             agent: false,
             work: agent::Activity::default(),
             group: String::new(),
+            loose: false,
             bytes: 0,
             unsaved: false,
             audible: false,
@@ -1205,7 +1261,8 @@ struct App {
     last_run: Option<std::ops::Range<TabId>>,
     sites: Rc<RefCell<pacing::Sites>>,
     pending_load: Option<(TabId, Rc<pacing::Flight>)>,
-    closed: Vec<SessionTab>,
+    /// Closed tabs for Ctrl+Shift+T, and where each was.
+    closed: Vec<(SessionTab, usize)>,
     roblox: roblox::Accounts,
     bookmarks: Bookmarks,
     history: History,
@@ -1938,17 +1995,19 @@ impl App {
 
     /// Takes a tab out of this window, page and all, for another window to take in.
     fn detach_tab(&mut self, idx: usize) -> Tab {
+        let selected = idx == self.active;
+        let next = if selected { self.successor(idx) } else { None };
         let tab = self.tabs.remove(idx);
         if let Some(view) = &tab.view {
             view.set_visibility(PageVisibility::Covered);
         }
+        self.pass_on_openers(tab.id, tab.strip_opener);
         self.session_dirty = true;
         if !self.tabs.is_empty() {
-            let selected = idx == self.active;
             if idx < self.active {
                 self.active -= 1;
-            } else if idx == self.active {
-                self.active = idx.min(self.tabs.len() - 1);
+            } else if selected {
+                self.active = next.unwrap_or(idx.min(self.tabs.len() - 1));
             }
             let active = self.active;
             self.activate_for(
@@ -1964,13 +2023,20 @@ impl App {
     }
 
     /// Inserts a tab after transferring its page (or before the new native window is ready).
-    fn adopt_tab(&mut self, at: usize, tab: Tab) -> usize {
+    /// An agent's tab joins its group when it lands beside it.
+    fn adopt_tab(&mut self, at: usize, mut tab: Tab) -> usize {
         let id = tab.id;
-        let at = at.min(self.tabs.len());
+        // Its opener stayed behind in the other window.
+        tab.strip_opener = None;
+        tab.opener_until_switch = false;
+        // It goes where it was dropped; fix_membership then puts it in its group or not.
+        tab.loose = tab.agent && !tab.pinned;
+        let at = self.fit(at, &tab);
         self.tabs.insert(at, tab);
         if at <= self.active && self.tabs.len() > 1 {
             self.active += 1;
         }
+        self.fix_membership(at);
         self.session_dirty = true;
         self.settle_tabs();
         self.index_of(id).unwrap_or(at)
@@ -2025,8 +2091,8 @@ impl App {
             self.win,
             self.tabs.len()
         );
-        for tab in &self.tabs {
-            Self::remember_closed(&mut self.closed, tab);
+        for (at, tab) in self.tabs.iter().enumerate() {
+            Self::remember_closed(&mut self.closed, tab, at);
         }
         self.drop_window();
     }
@@ -2352,7 +2418,7 @@ impl App {
             UiEvent::Navigate(_)
                 | UiEvent::NavigateWith { .. }
                 | UiEvent::OpenUrl(_)
-                | UiEvent::OpenUrlNewTab(_)
+                | UiEvent::OpenUrlNewTab(..)
                 | UiEvent::AddressEdited(_)
                 | UiEvent::FindEdited(_)
                 | UiEvent::HistorySearch(_)
@@ -2393,7 +2459,7 @@ impl App {
         match event {
             UiEvent::Command(s) => self.run_shortcut(s),
             UiEvent::Roblox(action) => self.roblox_action(action),
-            UiEvent::SelectTab(i) => self.activate_for(i, ResumeCause::UserInput),
+            UiEvent::SelectTab(i) => self.select_by_user(i),
             UiEvent::MoveTab(from, to) => {
                 self.move_tab(from, to);
                 // The strip kept the dragged look until the rows were in their new order.
@@ -2427,9 +2493,16 @@ impl App {
                 alt,
             } => self.navigate_with(text, ctrl, shift, alt),
             UiEvent::OpenUrl(url) => self.open_url(url),
-            UiEvent::OpenUrlNewTab(url) => {
-                let at = self.active + 1;
-                self.insert_tab(at, url, String::new(), None);
+            UiEvent::OpenUrlNewTab(url, link) => {
+                if link {
+                    let (at, from) = (
+                        self.link_index(self.active, false),
+                        self.tabs[self.active].id,
+                    );
+                    self.insert_tab(at, url, String::new(), Some(from));
+                } else {
+                    self.push_tab(url, String::new());
+                }
                 self.refresh_tabs();
                 self.refresh_status();
             }
@@ -2449,7 +2522,7 @@ impl App {
                     }
                 }
                 if let Some(idx) = self.index_of(id) {
-                    self.activate_for(idx, ResumeCause::UserInput);
+                    self.select_by_user(idx);
                 }
             }
             UiEvent::NavigationMenu(forward) => {
@@ -2646,9 +2719,9 @@ impl App {
                         win::window_state(hwnd)
                     );
                 }
+                // A link from another app opens at the end of the strip, as in Chrome.
                 if let Some(url) = url_input::to_url(&url, &self.cfg.search_url) {
-                    let at = self.active + 1;
-                    let idx = self.insert_tab(at, url, String::new(), None);
+                    let idx = self.push_tab(url, String::new());
                     self.activate(idx);
                 }
             }
@@ -2666,37 +2739,49 @@ impl App {
             _ => {}
         }
         match shortcut {
-            Shortcut::NewTab => {
-                let idx = self.insert_tab(count, String::new(), String::new(), None);
+            Shortcut::NewTab | Shortcut::NewPrivateTab => {
+                let private = shortcut == Shortcut::NewPrivateTab;
+                let idx = self.open_at_end(String::new());
+                self.tabs[idx].private = private;
                 self.activate(idx);
-            }
-            Shortcut::NewPrivateTab => {
-                let idx = self.insert_tab(count, String::new(), String::new(), None);
-                self.tabs[idx].private = true;
-                self.activate(idx);
-                self.set_status("Private tab: cookies, history, and cache are not saved");
+                if private {
+                    self.set_status("Private tab: cookies, history, and cache are not saved");
+                }
             }
             Shortcut::CloseTab => self.close_tab_for(self.active, ResumeCause::UserInput),
             Shortcut::ReopenClosedTab => {
-                if let Some(t) = self.closed.pop() {
-                    let idx = self.insert_tab(self.active + 1, t.url, t.title, None);
+                if let Some((t, at)) = self.closed.pop() {
+                    // Back where it was, as in Chrome.
+                    let idx = self.insert_tab(at, t.url, t.title, None);
+                    let id = self.tabs[idx].id;
                     self.tabs[idx].pinned = t.pinned;
                     self.tabs[idx].roblox_profile = t.roblox_profile;
-                    self.activate(idx);
+                    self.settle_tabs();
+                    if let Some(idx) = self.index_of(id) {
+                        self.activate(idx);
+                    }
                 }
             }
-            Shortcut::NextTab => {
-                self.activate_for((self.active + 1) % count, ResumeCause::UserInput)
-            }
-            Shortcut::PrevTab => {
-                self.activate_for((self.active + count - 1) % count, ResumeCause::UserInput)
+            // Chrome's Ctrl+Tab passes over the tabs of a folded group.
+            Shortcut::NextTab | Shortcut::PrevTab => {
+                let step = if shortcut == Shortcut::NextTab {
+                    1
+                } else {
+                    count - 1
+                };
+                if let Some(i) = (1..count)
+                    .map(|k| (self.active + k * step) % count)
+                    .find(|&i| !self.is_folded(&self.tabs[i]))
+                {
+                    self.select_by_user(i);
+                }
             }
             Shortcut::SelectTab(i) => {
                 if i < count {
-                    self.activate_for(i, ResumeCause::UserInput);
+                    self.select_by_user(i);
                 }
             }
-            Shortcut::LastTab => self.activate_for(count - 1, ResumeCause::UserInput),
+            Shortcut::LastTab => self.select_by_user(count - 1),
             Shortcut::FocusAddress => self.focus_address(),
             Shortcut::ToggleBookmark => {
                 let tab = &self.tabs[self.active];
@@ -2741,13 +2826,12 @@ impl App {
             Shortcut::ReloadTheme => self.reload_theme(),
             Shortcut::NewWindow => self.open_window(String::new(), false),
             Shortcut::CloseWindow => self.close_window("Ctrl+Shift+W"),
-            // move_tab() keeps a tab on its side of the pinned ones and inside the strip.
-            Shortcut::MoveTabLeft => {
-                if let Some(to) = self.active.checked_sub(1) {
+            Shortcut::MoveTabLeft | Shortcut::MoveTabRight => {
+                if let Some(to) = self.step_target(self.active, shortcut == Shortcut::MoveTabRight)
+                {
                     self.move_tab(self.active, to);
                 }
             }
-            Shortcut::MoveTabRight => self.move_tab(self.active, self.active + 1),
             Shortcut::FocusSearch => {
                 self.focus_address();
                 self.ui.set_address(SharedString::new());
@@ -2789,6 +2873,7 @@ impl App {
                 let (id, url) = (self.tabs[self.active].id, &self.tabs[self.active].url);
                 if self.page() == Page::Web && storage::is_recordable(url) {
                     let url = format!("view-source:{url}");
+                    self.forget_openers();
                     let idx = self.insert_tab(self.active + 1, url, String::new(), Some(id));
                     // Like Alt+Enter: Tim's own tab, even beside an agent's.
                     self.user_touch(idx);
@@ -2852,9 +2937,12 @@ impl App {
             let private = self.tabs[self.active].private;
             self.open_window(url, private);
         } else {
+            // At the end of the strip, as Chrome's Alt+Enter, or of the group of the agent tab it
+            // was typed in: it joins that group, but Tim opened it.
             let opener = self.tabs[self.active].id;
-            let idx = self.insert_tab(self.active + 1, url, String::new(), Some(opener));
-            // Beside an agent's tab the new one joins its group, but Tim opened it.
+            self.forget_openers();
+            let idx = self.insert_tab(self.tabs.len(), url, String::new(), Some(opener));
+            self.tabs[idx].opener_until_switch = true;
             self.user_touch(idx);
             self.activate(idx);
         }
@@ -3043,6 +3131,18 @@ impl App {
         self.insert_tab(at, url, title, None)
     }
 
+    /// A new tab of Tim's at the end of the strip, as Ctrl+T opens it. Like Chrome it remembers
+    /// the tab it came from until another tab comes up, so closing it right away goes back.
+    fn open_at_end(&mut self, url: String) -> usize {
+        let from = self.tabs.get(self.active).map(|t| t.id);
+        self.forget_openers();
+        let idx = self.push_tab(url, String::new());
+        let tab = &mut self.tabs[idx];
+        tab.strip_opener = from;
+        tab.opener_until_switch = true;
+        idx
+    }
+
     fn insert_tab(
         &mut self,
         at: usize,
@@ -3056,16 +3156,18 @@ impl App {
         self.index_of(id).unwrap_or(idx)
     }
 
-    /// Assign the group before sorting. Sorting an agent tab as a personal
-    /// tab first would move it in front of every existing agent tab.
+    /// An agent's new tab goes at the end of its group, as Chrome's "New tab in group", and the
+    /// group's first tab at the end of the strip, where a new tab opens.
     fn insert_agent_tab(
         &mut self,
         url: String,
         owner: mcp::agent::Identity,
         group: Option<&str>,
     ) -> usize {
-        let idx = self.insert_unsettled(self.tabs.len(), url, String::new(), None);
-        let idx = self.join_group(idx, group.unwrap_or(&owner.session), Some(&owner.label));
+        let key = group.unwrap_or(&owner.session).to_string();
+        let at = self.run_of(&key).map_or(self.tabs.len(), |run| run.end);
+        let idx = self.insert_unsettled(at, url, String::new(), None);
+        let idx = self.join_group(idx, &key, Some(&owner.label));
         self.tabs[idx].work.owner = Some(owner);
         idx
     }
@@ -3087,17 +3189,20 @@ impl App {
             tab.private = parent.private;
             tab.agent = parent.agent;
             tab.group = parent.group.clone();
+            tab.loose = parent.loose;
             tab.work = parent.work.popup();
             tab.muted = parent.muted;
         }
         tab.opener = opener;
+        tab.strip_opener = opener;
         tab.last_active_ms = self.now_ms();
         tab.favicon = self.favicons.borrow_mut().get(&tab.url).unwrap_or_default();
-        let at = at.min(self.tabs.len());
+        let at = self.fit(at, &tab);
         self.tabs.insert(at, tab);
         if at <= self.active && self.tabs.len() > 1 {
             self.active += 1;
         }
+        self.fix_membership(at);
         self.session_dirty = true;
         at
     }
@@ -3130,6 +3235,9 @@ impl App {
             self.remember_zoom(self.active);
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.last_active_ms = now;
+                if std::mem::take(&mut old.opener_until_switch) {
+                    old.strip_opener = None;
+                }
             }
             self.active = idx;
             log!(
@@ -3260,31 +3368,31 @@ impl App {
             self.quit("the last tab was closed");
             return;
         }
+        let selected = idx == self.active;
+        let next = if selected { self.successor(idx) } else { None };
         let tab = self.tabs.remove(idx);
         log!("tab {}: closed ({})", tab.id, tab.site());
-        Self::remember_closed(&mut self.closed, &tab);
+        Self::remember_closed(&mut self.closed, &tab, idx);
         if self.tabs.is_empty() {
             // Its window goes with it; the other windows stay.
             drop(tab);
             self.drop_window();
             return;
         }
+        self.pass_on_openers(tab.id, tab.strip_opener);
         let had_view = tab.view.is_some();
-        let opener = tab.opener;
         drop(tab); // closes its WebView
         if had_view {
             self.memory_sampler.invalidate();
         }
         self.session_dirty = true;
 
-        let selected = idx == self.active;
         if idx < self.active {
             self.active -= 1;
-        } else if idx == self.active {
-            // Back to the page that opened it (e.g. after a login popup), else the neighbour.
-            self.active = opener
-                .and_then(|id| self.index_of(id))
-                .unwrap_or(idx.min(self.tabs.len() - 1));
+        } else if selected {
+            // As in Chrome: a tab it opened, else its opener's other tabs or its opener (back to
+            // the page after a login popup), else its neighbour.
+            self.active = next.unwrap_or(idx.min(self.tabs.len() - 1));
         }
         let active = self.active;
         self.activate_for(
@@ -3297,16 +3405,19 @@ impl App {
         );
     }
 
-    /// Keeps a closed tab for Ctrl+Shift+T.
-    fn remember_closed(closed: &mut Vec<SessionTab>, tab: &Tab) {
+    /// Keeps a closed tab for Ctrl+Shift+T, with the place it had on the strip.
+    fn remember_closed(closed: &mut Vec<(SessionTab, usize)>, tab: &Tab, at: usize) {
         if !tab.url.is_empty() && !tab.private {
-            closed.push(SessionTab {
-                url: tab.url.clone(),
-                title: tab.title.clone(),
-                pinned: tab.pinned,
-                roblox_profile: tab.roblox_profile,
-                agent: None,
-            });
+            closed.push((
+                SessionTab {
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                    pinned: tab.pinned,
+                    roblox_profile: tab.roblox_profile,
+                    agent: None,
+                },
+                at,
+            ));
             if closed.len() > 25 {
                 closed.remove(0);
             }
@@ -3323,6 +3434,11 @@ impl App {
     /// Chrome's history and bookmarks pages do.
     fn open_url(&mut self, url: String) {
         self.user_navigation(self.active);
+        // Typing an address or picking a bookmark starts something new, as Chrome sees it,
+        // unless it fills a new tab just opened at the end of the strip.
+        if !(self.page() == Page::NewTab && self.active + 1 == self.tabs.len()) {
+            self.forget_openers();
+        }
         self.navigate_active(url);
     }
 
@@ -4236,9 +4352,15 @@ impl App {
         if agent && !self.popup_allowed(opener_idx, &url) {
             return;
         }
-        // insert_tab keeps it in the opener's private or agent session.
-        let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(id));
-        if req.background || agent {
+        // Where Chrome puts a tab opened by a link: right after its tab, or after the tabs that
+        // tab opened before. insert_tab keeps it in the opener's private or agent session.
+        let foreground = !req.background && !agent;
+        let at = self.link_index(opener_idx, foreground);
+        if foreground {
+            self.forget_openers();
+        }
+        let idx = self.insert_tab(at, url, String::new(), Some(id));
+        if !foreground {
             if agent {
                 self.ensure_view(idx);
                 self.pending_load = None;
@@ -4895,6 +5017,7 @@ impl App {
             .iter()
             .zip(slots)
             .map(|(t, slot)| TabData {
+                id: t.id as i32,
                 title: if let Some(number) = desk::slot(&t.url) {
                     desk::saved_name(number)
                 } else {
@@ -4917,6 +5040,11 @@ impl App {
                 } else {
                     SharedString::new()
                 },
+                group_id: if t.agent {
+                    agent_groups::group_id(&t.group)
+                } else {
+                    0
+                },
                 group_first: slot.group_first as i32,
                 group_last: slot.group_last as i32,
                 folded: slot.folded,
@@ -4929,23 +5057,47 @@ impl App {
             })
             .collect();
         let any_loading = data.iter().any(|t| t.loading);
-        // Rows are updated in place: resetting the model rebuilds every tab item, and a tab being
-        // dragged would be dropped mid-drag by any title or loading change.
-        if self.models.tabs.row_count() == data.len() {
-            for (i, row) in data.into_iter().enumerate() {
-                if self.models.tabs.row_data(i).as_ref() != Some(&row) {
-                    self.models.tabs.set_row_data(i, row);
-                }
+        // Rows are updated in place, and a tab that came, went or moved is added, taken out or
+        // moved on its own: the other tabs keep their items, so they slide to their new places,
+        // and a tab being dragged is not dropped by any title or loading change. Resetting the
+        // model would rebuild every tab item.
+        let model = &self.models.tabs;
+        let old: Vec<TabData> = model.iter().collect();
+        let ids = |rows: &[TabData]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+        let change = row_change(&ids(&old), &ids(&data));
+        let reshaped = |a: &TabData, b: &TabData| {
+            (a.pinned, a.folded, a.grouped, a.chip_w) != (b.pinned, b.folded, b.grouped, b.chip_w)
+        };
+        if change != RowChange::Same
+            || self.ui.get_active_tab() != self.active as i32
+            || old.iter().zip(&data).any(|(a, b)| reshaped(a, b))
+        {
+            self.ui.invoke_slide_tabs();
+        }
+        match change {
+            RowChange::Same => {}
+            RowChange::Remove(at) => {
+                model.remove(at);
             }
-        } else {
-            self.models.tabs.set_vec(data);
+            RowChange::Insert(at) => model.insert(at, data[at].clone()),
+            RowChange::Move(from, to) => {
+                let row = model.remove(from);
+                model.insert(to, row);
+            }
+            RowChange::Reset => model.set_vec(data.clone()),
+        }
+        if change != RowChange::Same {
             self.ui.invoke_end_tab_drag();
+        }
+        for (i, row) in data.into_iter().enumerate() {
+            if model.row_data(i).as_ref() != Some(&row) {
+                model.set_row_data(i, row);
+            }
         }
         self.ui.set_any_loading(any_loading);
         self.ui.set_active_tab(self.active as i32);
         self.ui
             .set_pinned_count(self.tabs.iter().filter(|t| t.pinned).count() as i32);
-        self.ui.set_grouped_count(totals.grouped as i32);
         self.ui.set_folded_count(totals.folded as i32);
         self.ui.set_chips_width(totals.chips);
     }
@@ -5182,11 +5334,6 @@ impl App {
             (mb, false) => format!("Discard tab ({mb} MB)"),
             (mb, true) => format!("Discard tab ({mb} MB, unsaved input)"),
         };
-        // Moves stay in the tab's run, as move_tab() keeps them.
-        let neighbour = |at: Option<usize>| {
-            at.and_then(|at| self.tabs.get(at))
-                .is_some_and(|t| t.lane() == tab.lane())
-        };
         let entries = menu::tab_menu_entries(&menu::TabMenu {
             pinned: tab.pinned,
             muted: tab.muted,
@@ -5195,8 +5342,8 @@ impl App {
                 && tab.view.is_some()
                 && !tab.creating
                 && !tab.work.canvas,
-            can_move_left: neighbour(idx.checked_sub(1)),
-            can_move_right: neighbour(Some(idx + 1)),
+            can_move_left: self.step_target(idx, false).is_some(),
+            can_move_right: self.step_target(idx, true).is_some(),
             tabs_to_right: idx + 1 < self.tabs.len(),
             others: self.tabs.len() > 1,
             can_reopen: !self.closed.is_empty(),
@@ -5242,8 +5389,11 @@ impl App {
                 self.refresh_tabs();
                 self.refresh_status();
             }
-            TabAction::MoveLeft => self.move_tab(idx, idx.wrapping_sub(1)),
-            TabAction::MoveRight => self.move_tab(idx, idx + 1),
+            TabAction::MoveLeft | TabAction::MoveRight => {
+                if let Some(to) = self.step_target(idx, action == TabAction::MoveRight) {
+                    self.move_tab(idx, to);
+                }
+            }
             TabAction::MoveToNewWindow if self.tabs.len() > 1 => self.move_to_new_window(idx, None),
             TabAction::MoveToNewWindow => {}
             TabAction::Close => self.close_tab_for(idx, ResumeCause::UserInput),
@@ -5283,9 +5433,14 @@ impl App {
                 .tabs
                 .iter()
                 .filter(|t| {
+                    // Tim's "Close group" closes the tabs in the group; an agent closing its
+                    // group closes its tabs dragged out of it too.
                     t.agent
                         && who.is_none_or(|owner| t.work.cleanup(owner))
-                        && group.is_none_or(|key| t.lane() == Lane::Group(key))
+                        && group.is_none_or(|key| match who {
+                            Some(_) => t.group == key,
+                            None => t.lane() == Lane::Group(key),
+                        })
                 })
                 .map(|t| t.id)
                 .collect();
@@ -5362,7 +5517,7 @@ impl App {
         };
         match (action, idx) {
             (BookmarkAction::Open, _) => self.open_url(url),
-            (BookmarkAction::OpenInNewTab, _) => self.handle_ui(UiEvent::OpenUrlNewTab(url)),
+            (BookmarkAction::OpenInNewTab, _) => self.handle_ui(UiEvent::OpenUrlNewTab(url, false)),
             (BookmarkAction::Edit, Some(idx)) => self.open_bookmark_editor(idx),
             (BookmarkAction::Delete, Some(idx)) => self.handle_ui(UiEvent::RemoveBookmark(idx)),
             (BookmarkAction::SortBar, _) => self.sort_bookmarks(""),
@@ -5604,12 +5759,21 @@ impl App {
             .collect()
     }
 
+    /// Pinning puts a tab after the pinned ones, unpinning right after them, as in Chrome.
     fn toggle_pin(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
+        if idx >= self.tabs.len() {
             return;
-        };
+        }
+        let active = self.tabs[self.active].id;
+        let mut tab = self.tabs.remove(idx);
+        let pins = self.tabs.iter().filter(|t| t.pinned).count();
         tab.pinned = !tab.pinned;
+        // An agent's tab joins its group only beside it (fix_membership).
+        tab.loose = tab.agent;
+        self.tabs.insert(pins, tab);
+        self.fix_membership(pins);
         self.settle_tabs();
+        self.active = self.index_of(active).unwrap_or(0);
         self.session_dirty = true;
         let active = self.active;
         self.activate(active);
@@ -5625,24 +5789,34 @@ impl App {
         }
         let private = tab.private;
         let profile = tab.roblox_profile;
-        let at = idx + 1;
-        let new_idx = self.insert_tab(at, url, title, None);
+        let id = tab.id;
+        // Right after it, as in Chrome, opened from it; past an agent's group it cannot join.
+        self.forget_openers();
+        let new_idx = self.insert_tab(idx + 1, url, title, None);
         self.tabs[new_idx].private = private;
         self.tabs[new_idx].roblox_profile = profile;
+        self.tabs[new_idx].strip_opener = Some(id);
         self.activate(new_idx);
     }
 
+    /// Moves a tab to `to` among its kind: pinned tabs among the pinned, the rest anywhere after
+    /// them but inside an agent's group, which only that agent's tabs join. An agent's tab that
+    /// leaves its group's side becomes a plain tab of the agent's, as a tab leaving a group in
+    /// Chrome.
     fn move_tab(&mut self, from: usize, to: usize) {
         if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
             return;
         }
-        // A tab stays in its run: pinned tabs, the user's tabs, or its agent group.
-        if self.tabs[from].lane() != self.tabs[to].lane() {
+        let pins = self.tabs.iter().filter(|t| t.pinned).count();
+        if self.tabs[from].pinned != (to < pins) || !self.may_land(from, to) {
             return;
         }
         let tab = self.tabs.remove(from);
+        self.pass_on_openers(tab.id, tab.strip_opener);
         self.tabs.insert(to, tab);
         self.active = self.index_of_active_after_move(from, to);
+        self.fix_membership(to);
+        self.settle_tabs();
         self.session_dirty = true;
         self.refresh_tabs();
     }
@@ -6459,7 +6633,7 @@ impl App {
                 };
                 // A middle click or Ctrl+click opens it in a new tab, as on the bookmarks bar.
                 if new_tab || platform::ctrl_down() {
-                    self.handle_ui(UiEvent::OpenUrlNewTab(url));
+                    self.handle_ui(UiEvent::OpenUrlNewTab(url, false));
                 } else {
                     self.open_url(url);
                 }

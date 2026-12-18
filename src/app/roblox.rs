@@ -240,7 +240,7 @@ impl App {
                     .as_ref()
                     .ok_or("Wait for the page to load.")?
                     .remove_account_profile(&self.paths.webview_data(), current)?;
-                self.closed.retain(|t| t.roblox_profile != current);
+                self.closed.retain(|(t, _)| t.roblox_profile != current);
                 self.switch_roblox(0, HOME);
                 match self.roblox.save(entries) {
                     Ok(()) => self.ui.set_notice(
