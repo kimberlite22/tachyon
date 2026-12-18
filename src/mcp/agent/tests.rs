@@ -112,6 +112,32 @@ fn clearing_site_block_requires_an_explicit_reason_and_cannot_be_batched() {
         assert!(call("clear_site_block", &args, &Value::Null, &dispatch).is_err());
     }
     assert!(!catalog::batchable("clear_site_block"));
+    for fields in [
+        json!({"scope":"all"}),
+        json!({"clear_site":"site.test","scope":"selected_sessions"}),
+        json!({"clear_site":"site.test","off":["site_spacing"]}),
+    ] {
+        assert!(catalog::validate("guardrails", &fields).is_err());
+    }
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(Command {
+            op: Op::ClearSiteBlock(host, _, scope),
+            ..
+        }) = c
+        else {
+            panic!()
+        };
+        assert_eq!(host, "site.test");
+        assert_eq!(scope, PauseScope::Session);
+        Ok(json!({"status":"cleared"}))
+    });
+    call(
+        "guardrails",
+        &json!({"session":"a","clear_site":"site.test","reason":"Reviewed"}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
 }
 
 #[test]

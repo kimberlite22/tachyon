@@ -9,7 +9,7 @@ struct Tool {
 // A trailing ? denotes an optional argument. The same catalog drives validation,
 // tool discovery and the list of supported actions in a batch.
 const TOOLS:&[Tool]=&[
-    Tool{name:"guardrails",desc:"List limits, reasons, defaults and current settings. Use off or on with IDs to change this session until restart.",fields:"off? on? reason?"},
+    Tool{name:"guardrails",desc:"List limits, reasons, defaults and current settings. Use off or on with IDs to change this session until restart.",fields:"off? on? reason? clear_site? scope? session_tabs?"},
     Tool{name:"clear_site_block",desc:"Clear a site pause for all agents and log the reason. Pauses are off by default.",fields:"host reason"},
     Tool{name:"canvas",desc:"Show or update a visual draft on a chosen display. A title alone opens a sketch. Reuse its tab for edits, feedback and selections. Current state and events are returned separately.",fields:"tab? title? html? patch? marks? label? activate? display? recent? restore? crop? preview? choose? after? wait_ms?"},
     Tool{name:"tabs",desc:"List tabs and stable IDs without waking them. Set mine=true for this session or details=true for window position, review labels, unsaved input and restart status.",fields:"scope? mine? details? cpu_seconds?"},
@@ -100,8 +100,8 @@ fn kind(field: &str) -> &'static str {
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
         | "scroll" | "request_restart" | "visitor" | "blank" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
-        "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
-        | "on" => "array",
+        "session_tabs" | "keys" | "marks" | "actions" | "times" | "positions" | "x_values"
+        | "elements" | "off" | "on" => "array",
         _ => "string",
     }
 }
@@ -337,6 +337,15 @@ fn describe(tool: &Tool) -> Value {
             "idle_seconds" => {
                 json!({"type":"integer","minimum":0,"default":0,"description":"Minimum idle time since the last action. Zero includes all idle tabs."})
             }
+            "clear_site" => {
+                json!({"type":"string","description":"Host from a blocked result. Clears this pause only. A reason is logged."})
+            }
+            "scope" if tool.name == "guardrails" => {
+                json!({"type":"string","enum":["session","selected_sessions","all"],"description":"For clear_site only. Omitted scope affects only this session."})
+            }
+            "session_tabs" => {
+                json!({"type":"array","minItems":1,"items":{"type":"integer"},"description":"One tab ID per selected agent session."})
+            }
             "scope" => {
                 json!({"type":"string","enum":["all","mine","agents","user"],"default":"all"})
             }
@@ -570,6 +579,21 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
                 }))
     {
         return Err("Use current_handle with an expected_handle beginning with @".into());
+    }
+    if name == "guardrails" {
+        if args.get("clear_site").is_some() {
+            if args.get("off").is_some() || args.get("on").is_some() {
+                return Err("clear_site cannot be combined with off or on".into());
+            }
+            let selected = args["scope"] == "selected_sessions";
+            if selected != args.get("session_tabs").is_some()
+                || (selected && args["session_tabs"].as_array().is_none_or(Vec::is_empty))
+            {
+                return Err("Supply session_tabs only with selected_sessions".into());
+            }
+        } else if args.get("scope").is_some() || args.get("session_tabs").is_some() {
+            return Err("scope and session_tabs require clear_site".into());
+        }
     }
     if name == "request_approval" {
         super::approval_reason(args)?;

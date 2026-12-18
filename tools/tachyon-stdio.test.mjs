@@ -22,6 +22,14 @@ test('long waits extend only the relevant calls and keep the original page timeo
 const bridge = fileURLToPath(new URL('./tachyon-mcp-bridge.mjs', import.meta.url));
 const tool = name => ({ name, inputSchema: { type:'object', properties:{} } });
 
+test('only consolidate site clearing when guardrails supports it',()=>{
+  const set=[tool('guardrails'),tool('clear_site_block')];
+  assert.ok(catalog(set).some(t=>t.name==='clear_site_block'));
+  set[0].inputSchema.properties.clear_site={type:'string'};
+  assert.ok(!catalog(set).some(t=>t.name==='clear_site_block'));
+  assert.equal(translate({method:'tools/call',params:{name:'clear_site_block',arguments:{host:'test'}}},{}).params.name,'clear_site_block');
+});
+
 test('tab ID translation keeps history and reload arguments',()=>{
   for(const [name,field,value] of [['go_back','steps',3],['go_forward','steps',2],['reload','bypass_cache',true]]){
     const raw=tool(name);

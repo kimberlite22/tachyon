@@ -87,6 +87,13 @@ pub struct CleanupOptions {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum PauseScope {
+    Session,
+    Selected(Vec<u64>),
+    All,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Tabs {
         scope: TabScope,
@@ -96,7 +103,7 @@ pub enum Op {
     Downloads,
     Cleanup(CleanupOptions),
     /// Host and the agent's reason.
-    ClearSiteBlock(String, String),
+    ClearSiteBlock(String, String, PauseScope),
     CheckScroll,
     BatchRead,
     PageIssue(&'static str, String),
@@ -551,17 +558,34 @@ pub(crate) fn call_as(
             + Duration::from_millis(args["queue_timeout_ms"].as_u64().unwrap_or(0)),
     };
     match name {
-        "guardrails" => return super::guardrails::call(&job.who, args).map(result),
-        "clear_site_block" => {
+        "guardrails" if args.get("clear_site").is_none() => {
+            return super::guardrails::call(&job.who, args).map(result)
+        }
+        "clear_site_block" | "guardrails" => {
+            let (host, scope) = if name == "clear_site_block" {
+                (string(args, "host")?, PauseScope::All)
+            } else {
+                let scope = match args["scope"].as_str().unwrap_or("session") {
+                    "session" => PauseScope::Session,
+                    "all" => PauseScope::All,
+                    "selected_sessions" => PauseScope::Selected(
+                        args["session_tabs"]
+                            .as_array()
+                            .ok_or("Missing session_tabs")?
+                            .iter()
+                            .map(|t| t.as_u64().ok_or("Invalid tab ID"))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    ),
+                    _ => return Err("Unknown site pause scope".into()),
+                };
+                (string(args, "clear_site")?, scope)
+            };
             let reason = string(args, "reason")?.trim();
             if reason.is_empty() {
                 return Err("Explain why the site pause can be cleared".into());
             }
             return job
-                .send(Op::ClearSiteBlock(
-                    string(args, "host")?.into(),
-                    reason.into(),
-                ))
+                .send(Op::ClearSiteBlock(host.into(), reason.into(), scope))
                 .map(result);
         }
         "tabs" => {

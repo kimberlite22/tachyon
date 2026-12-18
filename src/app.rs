@@ -3617,7 +3617,8 @@ impl App {
             return;
         }
         if tab.agent && tab.work.navigation.is_none() {
-            let nav = pacing::Navigation::new(&self.sites, &self.cfg);
+            let nav =
+                pacing::Navigation::for_owner(&self.sites, &self.cfg, tab.work.owner.as_ref());
             if let Some((_, flight)) = self.pending_load.take_if(|(id, _)| *id == tab.id) {
                 nav.reserve(flight);
             } else if tab.work.important {

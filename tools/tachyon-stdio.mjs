@@ -82,6 +82,7 @@ export function catalog(tools) {
 
 function discovery(tools) {
   const ownCloses = tools.some(tool => tool.name === 'close_page');
+  const scopedPauses = tools.some(t=>t.name==='guardrails' && t.inputSchema.properties?.clear_site);
   const result = [], compatibility = new Map();
   for (const raw of tools) {
     const {name} = raw;
@@ -99,7 +100,9 @@ function discovery(tools) {
     delete inputSchema.properties.session;
     // Keep exact argument help for saved calls, even when the flag is inverted.
     // Only the preferred names enter discovery and change notifications.
-    if (name === 'open') {
+    if (scopedPauses && name==='clear_site_block') {
+      compatibility.set(name,tool);
+    } else if (name === 'open') {
       compatibility.set(name,tool);
       const properties = {...inputSchema.properties,background:{type:'boolean',default:true}};
       delete properties.activate;

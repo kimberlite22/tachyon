@@ -545,9 +545,35 @@ impl App {
             op,
         } = cmd;
         match op {
-            Op::ClearSiteBlock(host, reason) => {
-                let cleared = self.sites.borrow_mut().clear(&host)?;
-                log!("{} lifted the agent pause on {host}: {reason}", who.name);
+            Op::ClearSiteBlock(host, reason, scope) => {
+                use crate::mcp::agent::PauseScope;
+                let (label, sessions) = match scope {
+                    PauseScope::All => ("all", None),
+                    PauseScope::Session => ("session", Some(vec![who.session.clone()])),
+                    PauseScope::Selected(ids) => {
+                        let sessions = ids
+                            .into_iter()
+                            .map(|id| {
+                                self.all_tabs()
+                                    .find(|t| t.id == id && t.agent)
+                                    .and_then(|t| t.work.owner.as_ref())
+                                    .map(|o| o.session.clone())
+                                    .ok_or("A selected tab has no agent session")
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        ("selected_sessions", Some(sessions))
+                    }
+                };
+                let mut cleared = if let Some(sessions) = sessions {
+                    self.sites.borrow_mut().exempt(&host, sessions)?
+                } else {
+                    self.sites.borrow_mut().clear(&host)?
+                };
+                cleared["scope"] = json!(label);
+                log!(
+                    "{} lifted the agent pause on {host} ({label}): {reason}",
+                    who.name
+                );
                 return Ok(Some(cleared));
             }
             Op::RequestApproval(reason, seconds) => {
