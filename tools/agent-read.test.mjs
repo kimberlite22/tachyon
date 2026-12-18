@@ -334,10 +334,70 @@ function control(attrs = {}, fields = {}) {
   };
 }
 
-function inspect(op, document, args = {}) {
+function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
+  if (op === 'snapshot') document.createTreeWalker = root => {
+    const nodes = Array.from(root.querySelectorAll('*'));
+    let i = 0;
+    return {nextNode() {
+      const el = nodes[i++];
+      if (el && el.nodeType == null) {
+        el.nodeType = 1;
+        const matches = el.matches;
+        el.matches = selector => selector.startsWith('a[href]') || matches(selector);
+      }
+      return el;
+    }};
+  };
   return runInNewContext('(' + page + ')(' + JSON.stringify({op,args,session:'test'}) + ')',
-    {document,window:{devicePixelRatio:2},crypto:webcrypto,innerWidth:100,innerHeight:100,scrollX:0,scrollY:0,CSS:{escape:id=>id}});
+    {document,window,crypto:webcrypto,innerWidth:100,innerHeight:100,scrollX:0,scrollY:0,CSS:{escape:id=>id}});
 }
+
+test('ordinary text beside controls participates in snapshots and their change baselines',async()=>{
+  const heading = control({}, {innerText:'First month free',localName:'h1',matches:()=>false});
+  const price = control({}, {localName:'div',matches:()=>false,nodeType:1});
+  const copy = {nodeType:3,nodeValue:'Then $49 per month',parentElement:price};
+  const hidden = control({}, {checkVisibility:()=>false});
+  const nodes = [heading,{nodeType:3,nodeValue:heading.innerText,parentElement:heading},
+    price,copy,{nodeType:3,nodeValue:'hidden price',parentElement:hidden},
+    control({}, {innerText:'Submit'}),control({}, {localName:'iframe'}),
+    control({}, {nodeType:1,matches:()=>false,shadowRoot:{}})];
+  const body = control({}, {matches:()=>false,querySelectorAll:()=>nodes});
+  const win = {};
+  const first = await inspect('snapshot',{body},{},win);
+  assert.match(first.view,/First month free\nThen \$49 per month\n.*Submit/);
+  assert.equal(first.view.match(/First month free/g).length,1);
+  assert.doesNotMatch(first.view,/hidden price/);
+  assert.deepEqual({...first.uninspected},{frames:1,shadowRoots:1});
+  copy.nodeValue='Then $99 per month';
+  const changed=await inspect('snapshot',{body},{changes:true},win);
+  assert.equal(changed.insert,copy.nodeValue);
+  assert.equal(changed.base,first.revision);
+  const again=await inspect('snapshot',{body},{changes:true},win);
+  assert.equal(again.base,changed.revision);
+  assert.equal(again.insert,'');
+});
+
+test('long labels, links and fallback text have reachable tails', async()=>{
+  const label='x'.repeat(260)+' renewal clause';
+  const href='https://example.test/'+'z'.repeat(250)+'/last';
+  const link=control({'aria-label':label},{localName:'a',href});
+  const body=control({}, {matches:()=>false,querySelectorAll:()=>[link]});
+  const full=await inspect('snapshot',{body});
+  assert.ok(full.view.includes(label) && full.view.endsWith(href));
+  for(const scope of [body,control({}, {matches:()=>false,querySelectorAll:()=>[],innerText:label})]) {
+    // Keep the same document. New documents have different random element IDs.
+    const win={};
+    let offset=0, value='';
+    do {
+      const part=await inspect('snapshot',{body:scope},{limit:73,offset},win);
+      assert.ok(part.view.length<=73 && (part.next==null || part.next>offset));
+      value+=part.view;
+      offset=part.next;
+    } while(offset!=null);
+    assert.ok(value.includes(label));
+    if(scope===body) assert.ok(value.endsWith(href));
+  }
+});
 
 test('capture padding includes external outlines and checks the final pixel budget', async () => {
   const target = control({}, {getBoundingClientRect:()=>({x:2,y:5,width:30,height:10})});

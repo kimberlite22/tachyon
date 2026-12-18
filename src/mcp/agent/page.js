@@ -20,11 +20,13 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     return value;
   }
   const visible = el => el?.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0;
-  const compact = s => (s ?? '').replace(/\s+/g,' ').trim().slice(0,240);
-  const labelOf = el => compact(el.getAttribute('aria-label') ||
+  const normalize = s => (s ?? '').replace(/\s+/g,' ').trim();
+  const compact = s => normalize(s).slice(0,240);
+  const fullLabel = el => normalize(el.getAttribute('aria-label') ||
     el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => document.getElementById(key)?.textContent).join(' ') ||
     el.labels?.[0]?.innerText || el.placeholder || el.innerText || el.alt || el.title ||
     el.querySelector('img')?.alt);
+  const labelOf = el => fullLabel(el).slice(0,240);
   const byId = a.element != null;
   const target = byId ? state.refs.get(a.element)?.deref() :
     a.selector != null ? document.querySelector(a.selector) : null;
@@ -58,36 +60,54 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     const rows = [];
     const dialogs = 'dialog,[role=dialog],[role=alertdialog],tp-yt-paper-dialog';
     const elements = 'a[href],button,input:not([type=hidden]),textarea,select,summary,dialog,tp-yt-paper-dialog,[role],[aria-label],[tabindex],[contenteditable=true],video,audio,iframe,h1,h2,h3,h4,h5,h6,p,li,pre,td,th,label';
-    let size = 0, index = 0, next = null;
+    let size = 0, index = 0, next = null, frames = 0, shadowRoots = 0;
+    const represented = new WeakSet();
+    // Keep the existing row cursor. Split exceptionally long rows at the page
+    // budget so an offset can retrieve their tails, including a text-only scope.
+    const append = text => {
+      const line = a.mask ? mask(text) : text;
+      for (let start = 0; start < line.length;) {
+        let end = Math.min(line.length, start + limit);
+        if (end < line.length && /[\uD800-\uDBFF]/.test(line[end-1])) {
+          end += end === start + 1 ? 1 : -1;
+        }
+        if (index++ >= offset) {
+          const length = end - start + (rows.length ? 1 : 0);
+          if (rows.length && size + length > limit) { next = index - 1; return; }
+          rows.push(line.slice(start,end));
+          size += length;
+        }
+        start = end;
+      }
+    };
     const add = el => {
       if (!visible(el)) return;
       const tag = el.localName;
       const kind = el.getAttribute('role') || (tag === 'input' ? el.type : tag);
       const account = a.account_rows && el.closest(a.account_rows);
       const hide = a.account_rows && (!account || !account.matches(':checked,[aria-current=page],[aria-current=true],[aria-selected=true],[aria-checked=true]'));
-      const label = hide ? '[masked]' : labelOf(el);
+      const label = hide ? '[masked]' : fullLabel(el);
       const interactive = el.matches('a,button,input,textarea,select,summary,[role],[tabindex],[contenteditable=true],video,audio,iframe');
       if (!interactive && !label) return;
-      if (index++ < offset) return;
+      if (tag === 'iframe') frames++;
+      if (!a.account_rows && label && label === normalize(el.innerText)) represented.add(el);
       const flags = [];
       for (const attr of ['checked','pressed','selected','expanded','current','busy','disabled']) {
         const attrValue = el.getAttribute('aria-' + attr);
         if (attrValue === 'true' || (attr === 'checked' && el.checked) ||
             (attr === 'disabled' && el.disabled) || (attr === 'selected' && el.selected)) flags.push(attr);
-        else if (attrValue) flags.push(attr + '=' + compact(attrValue));
+        else if (attrValue) flags.push(attr + '=' + normalize(attrValue));
       }
       const dialog = el.closest(dialogs);
       if (dialog && dialog !== el) flags.push('in-dialog');
       if (dialog === el && !a.account_rows) {
-        const warning = compact(el.innerText);
+        const warning = normalize(el.innerText);
         if (warning && warning !== label) flags.push(warning);
+        represented.add(el);
       }
       const parts = [interactive ? '['+id(el)+']' : '', kind, label, ...flags,
-        !hide && tag === 'a' && (a.mask ? el.href?.split(/[?#]/)[0] : el.href)?.slice(0,200)].filter(Boolean).join(' ');
-      const line = a.mask ? mask(parts) : parts;
-      if (size && size + line.length > limit) { next = index - 1; return; }
-      rows.push(line);
-      size += line.length + 1;
+        !hide && tag === 'a' && (a.mask ? el.href?.split(/[?#]/)[0] : el.href)].filter(Boolean).join(' ');
+      append(parts);
     };
     // A confirmation can be at the end of a long page. Keep its warning and
     // controls together ahead of background rows, without focusing the page.
@@ -115,27 +135,50 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
       }
     }
     if (next == null && root.matches(elements)) add(root);
-    if (next == null) {
+    if (next == null && !a.account_rows) {
+      // Include visible facts in plain divs and spans, in document order.
+      // A labelled control can have different visible text. Only suppress a
+      // descendant when its rendered text was included by an ancestor.
+      const walker = document.createTreeWalker(root, 5); // SHOW_ELEMENT | SHOW_TEXT
+      if (root.shadowRoot) shadowRoots++;
+      for (let node = walker.nextNode(); node && next == null; node = walker.nextNode()) {
+        if (node.nodeType === 1) {
+          if (node.shadowRoot && visible(node)) shadowRoots++;
+          if (!first.has(node) && node.matches(elements)) add(node);
+          continue;
+        }
+        const value = normalize(node.nodeValue);
+        const parent = node.parentElement;
+        if (!value || !parent || parent.closest('script,style,noscript,template,textarea,select,option')) continue;
+        let p = parent;
+        while (p && !represented.has(p) && p !== root) p = p.parentElement;
+        if (!represented.has(p) && visible(parent)) append(value);
+      }
+    } else if (next == null) {
       for (const el of root.querySelectorAll(elements)) {
         if (!first.has(el)) add(el);
         if (next != null) break;
       }
     }
-    if (!rows.length && !offset && !a.account_rows) {
-      const fallback = root.innerText || '';
-      rows.push((a.mask ? mask(fallback) : fallback).slice(0,limit));
-    }
+    if (!index && !a.account_rows && visible(root)) append(root.innerText || '');
     const scope = JSON.stringify([cacheKey, a.selector, a.element, offset, limit, !!a.mask, a.account_rows]);
-    const old = state.snapshots.get(scope);
+    const previous = state.snapshots.get(scope);
+    const old = previous?.rows;
+    const revision = state.snapshotRevision = (state.snapshotRevision ?? 0) + 1;
+    const meta = {next, revision};
+    if (frames || shadowRoots) meta.uninspected = {frames, shadowRoots};
+    if (size > limit) meta.extra_utf16_units = size - limit;
+    state.snapshots.delete(scope);
     if (state.snapshots.size >= 12) state.snapshots.delete(state.snapshots.keys().next().value);
-    state.snapshots.set(scope,rows);
+    state.snapshots.set(scope,{rows, revision});
     if (a.changes && old) {
       let start = 0, end = 0;
       while (start < rows.length && rows[start] === old[start]) start++;
       while (end < Math.min(rows.length,old.length)-start && rows.at(-1-end) === old.at(-1-end)) end++;
-      return {fromRow:start, remove:old.length-start-end, insert:rows.slice(start, rows.length-end).join('\n'), next};
+      return {fromRow:start, remove:old.length-start-end, insert:rows.slice(start, rows.length-end).join('\n'),
+        base:previous.revision, ...meta};
     }
-    return {view:rows.join('\n'),next};
+    return {view:rows.join('\n'),...meta};
   }
   if (op === 'point') {
     if (!target && a.x != null && a.y != null) return {x:a.x,y:a.y};
