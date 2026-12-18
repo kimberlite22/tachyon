@@ -107,9 +107,9 @@ external services, and local models. Manually drawn graphics in code are fine : 
 - **Plain words:** Explain what changes for Tim or users, why, and what it affects (code names only
   beside plain words).
 - **PR replies:** When reporting PR work, start with the PR number linked to GitHub, the status
-  **Not merged** or **Merged**, and the exact PR title, separated by commas. For multiple PRs, use a
-  numbered list with unmerged PRs first and merged PRs last. Skip the header in ordinary follow-ups
-  unless the status changed or the link helps.
+  **Merged**, **not merged**, or **closed**, and the exact PR title, separated by commas. For
+  multiple PRs, use a numbered list with unmerged PRs first and merged PRs last. Skip the header
+  in ordinary follow-ups unless the status changed or the link helps.
 - **Separators:** Never use decorative dots, vertical bars, or em dashes.
 - **User-facing text:** English only, no emojis; say what a feature does, never how.
 
