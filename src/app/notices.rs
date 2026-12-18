@@ -55,6 +55,8 @@ pub(super) enum Topic {
     Notifications,
     /// A site tried to turn on push messages, which Tachyon turns off.
     Push,
+    /// Tim answered for more sites than new pages can be told up front.
+    NotifyAnswers,
 }
 
 impl Topic {
@@ -91,6 +93,7 @@ impl Topic {
             Topic::Clipboard => "clipboard",
             Topic::Notifications => "notifications",
             Topic::Push => "push",
+            Topic::NotifyAnswers => "notification_answers",
         }
     }
 }

@@ -1743,7 +1743,7 @@ impl App {
             app.report_theme(e);
         }
         // Before any page opens, so each finds its site's answer.
-        app.publish_notify_scripts();
+        app.publish_notify_answers();
         app.refresh_notify_sites();
         log!(
             "live tab limit {}, memory budget {} MB, default browser: {}",

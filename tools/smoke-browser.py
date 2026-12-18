@@ -2980,6 +2980,7 @@ def check_notifications(executable, root, benchmark=False):
 
     chat = """<!doctype html><title>Chat</title><ul id="log"></ul><script>
         window.messages = 0;
+        window.sawApi = typeof Notification + ' ' + typeof Notification?.requestPermission;
         const log = document.querySelector('#log');
         const events = new EventSource('/events');
         events.onmessage = e => {
@@ -3152,20 +3153,9 @@ def check_notifications(executable, root, benchmark=False):
             chat_tab, ask_tab = tab_of(allowed)["tab_id"], tab_of(asking)["tab_id"]
             call("activate_tab", tab_id=chat_tab)
             wait_for("the chat page", lambda: js(chat_tab, "window.messages || 0") >= 1)
-            probe = ("[typeof __tachyonNotify, typeof window.__tachyonNotifyEvent, typeof Notification, "
-                     "location.href, document.readyState]")
-            first = js(chat_tab, probe)
-            print("The restored chat page has", first, flush=True)
-            if first[1] != "function":
-                # Tells a missed first document apart from a script that never applies.
-                js(chat_tab, "window.reloading = true; location.reload(); true")
-                def reloaded():
-                    try:
-                        return js(chat_tab, "!window.reloading && (window.messages || 0) >= 1")
-                    except RuntimeError:
-                        return False  # The old document went away mid-call.
-                wait_for("the reloaded chat page", reloaded)
-                print("After a reload it has", js(chat_tab, probe), flush=True)
+            # The tab's first page, restored at startup, has the API before its own scripts run.
+            first = js(chat_tab, "window.sawApi")
+            assert first == "function function", f"the restored chat page's script saw {first!r}"
             api = js(chat_tab, "[typeof Notification, Notification.permission, typeof PushManager, "
                                "Notification.maxActions]")
             assert api == ["function", "granted", "function", 0], api

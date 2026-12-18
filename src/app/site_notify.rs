@@ -48,9 +48,29 @@ impl App {
         }
     }
 
-    /// Hands the answers so far to the pages that open from now on.
-    pub(super) fn publish_notify_scripts(&self) {
-        webview::set_notify_scripts(self.notify.script(), self.notify_private.script());
+    /// Hands Tim's answers to the page processes that start from now on.
+    pub(super) fn publish_notify_answers(&mut self) {
+        let (ordinary, private) = (self.notify.answers(), self.notify_private.answers());
+        let length = ordinary.len() + private.len();
+        webview::set_notify_answers(ordinary, private);
+        let shown = self
+            .notices
+            .iter()
+            .find(|n| n.topic == Topic::NotifyAnswers)
+            .map(|n| n.id);
+        if length > notifications::LAUNCH_ANSWERS_LIMIT {
+            self.show_notice(
+                Topic::NotifyAnswers,
+                "You answered for too many sites for Tachyon to tell new pages up front. A page \
+                 sees its site as not yet answered until it asks, and then gets your answer \
+                 without a question. Removing sites under Notifications in Settings ends this.",
+                None,
+            );
+        } else if let Some(id) = shown {
+            // It no longer holds.
+            self.notices.close(id);
+            self.refresh_notices();
+        }
     }
 
     /// Whether tab `t` keeps running in the background for its notifications.
@@ -225,13 +245,13 @@ impl App {
                 None => "ask again",
             }
         );
-        self.publish_notify_scripts();
+        self.publish_notify_answers();
         let script = notifications::state_script(decision);
         self.for_each_window(|app| {
             for tab in app.tabs.iter_mut().filter(|t| t.private == private) {
                 let here = notifications::origin_of(&tab.url).as_deref() == Some(origin);
                 if let Some(view) = &tab.view {
-                    view.refresh_notify_script();
+                    view.send_notify_answers();
                     if here {
                         view.tell_page(&script);
                     }

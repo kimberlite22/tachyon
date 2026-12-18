@@ -2,7 +2,7 @@
 //!
 //! Chromium's own notifications stay off (`--disable-notifications` in `config.rs`). They would
 //! show through Chrome's Windows setup, which Tachyon cannot point at its tabs, and Chromium's
-//! push messages go through Google's servers. Instead [`Decisions::script`] gives every page the
+//! push messages go through Google's servers. Instead [`page_script`] gives every page the
 //! Notification API and hands what the page asks for and shows to Tachyon: Tachyon asks Tim once
 //! per site, remembers his answer here, and shows a Windows notification ([`toast`]). A site that
 //! tries to subscribe to push messages is refused with the reason, and Tim sees it.
@@ -105,19 +105,51 @@ impl Decisions {
         Ok(())
     }
 
-    /// The page script, with every answer so far: a page reads its own permission before any of
-    /// its scripts run. The answers stay inside the script's closure, out of the pages' reach.
-    pub fn script(&self) -> String {
-        let states: BTreeMap<&str, &str> = self
-            .sites
-            .iter()
-            .map(|(origin, d)| (origin.as_str(), d.page_state()))
-            .collect();
-        PAGE_SCRIPT.replace(
-            "__DECISIONS__",
-            &serde_json::to_string(&states).unwrap_or_else(|_| "{}".into()),
-        )
+    /// Every answer so far, as page processes take them ([`page_script`] reads it): one
+    /// `origin=a` (allow) or `origin=b` (block) per site, separated by commas, which no origin
+    /// contains.
+    pub fn answers(&self) -> String {
+        let mut out = String::new();
+        for (origin, decision) in &self.sites {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(origin);
+            out.push_str(match decision {
+                Decision::Allow => "=a",
+                Decision::Block => "=b",
+            });
+        }
+        out
     }
+}
+
+/// How long [`Decisions::answers`] may be to go on a page process's command line, which
+/// Windows caps at 32,767 characters with Chromium's own switches: past this a new page sees
+/// its site as not yet answered, until it asks and Tachyon answers from what Tim chose.
+pub const LAUNCH_ANSWERS_LIMIT: usize = 16 * 1024;
+
+/// The page script for pages that already know `answers` ([`Decisions::answers`]): a page reads
+/// its own permission before any of its scripts run. The answers stay inside the script's
+/// closure, out of the pages' reach.
+pub fn page_script(answers: &str) -> String {
+    let states: BTreeMap<&str, &str> = answers
+        .split(',')
+        .filter_map(|entry| {
+            let (origin, answer) = entry.rsplit_once('=')?;
+            let decision = match answer {
+                "a" => Decision::Allow,
+                "b" => Decision::Block,
+                _ => return None,
+            };
+            (origin_of(origin).as_deref() == Some(origin))
+                .then_some((origin, decision.page_state()))
+        })
+        .collect();
+    PAGE_SCRIPT.replace(
+        "__DECISIONS__",
+        &serde_json::to_string(&states).unwrap_or_else(|_| "{}".into()),
+    )
 }
 
 /// What `location.origin` says for `url`, for the pages that can notify: http and https only.
@@ -489,15 +521,30 @@ mod tests {
     #[test]
     fn the_page_script_carries_each_sites_answer() {
         let mut decisions = Decisions::in_memory();
-        let empty = decisions.script();
+        let empty = page_script(&decisions.answers());
         assert!(empty.contains("const decided = {};"), "{}", &empty[..200]);
         decisions.set("https://mail.google.com", Some(Decision::Allow));
         decisions.set("https://x.example", Some(Decision::Block));
-        let script = decisions.script();
+        decisions.set("http://[::1]:8080", Some(Decision::Allow));
+        let answers = decisions.answers();
+        assert_eq!(
+            answers,
+            "http://[::1]:8080=a,https://mail.google.com=a,https://x.example=b"
+        );
+        let script = page_script(&answers);
         assert!(script.contains(
-            r#"const decided = {"https://mail.google.com":"granted","https://x.example":"denied"};"#
+            r#"const decided = {"http://[::1]:8080":"granted","https://mail.google.com":"granted","https://x.example":"denied"};"#
         ));
         assert!(!script.contains("__DECISIONS__"));
+        // What is not an answer never reaches a page.
+        let odd = page_script(
+            r#"https://a.example=a,javascript:alert(1)=a,https://b.example"=a,=b,https://c.example=x"#,
+        );
+        assert!(
+            odd.contains(r#"const decided = {"https://a.example":"granted"};"#),
+            "{}",
+            &odd[..200]
+        );
         // Small: it runs in every page.
         assert!(script.len() < 9 * 1024, "{} bytes", script.len());
     }
