@@ -306,6 +306,10 @@ pub struct Config {
     pub unload_idle_tabs: bool,
     /// Minutes a background tab may sit unused before it is unloaded.
     pub unload_after_mins: u64,
+    /// Tabs of sites allowed to show notifications keep running in the background, neither
+    /// frozen nor unloaded, so their notifications arrive. Off, they freeze like other tabs and
+    /// notify only while awake.
+    pub notify_in_background: bool,
     /// When the whole browser uses more than this, the largest background tab is discarded.
     pub memory_budget_mb: u64,
     /// The tab limit and memory budget don't discard the two most recently used background tabs
@@ -385,6 +389,7 @@ impl Default for Config {
             suspend_after_secs: 5,
             unload_idle_tabs: true,
             unload_after_mins: 2,
+            notify_in_background: true,
             memory_budget_mb: 600,
             discard_grace_mins: 1,
             adblock: true,

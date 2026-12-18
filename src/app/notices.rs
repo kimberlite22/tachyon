@@ -51,6 +51,12 @@ pub(super) enum Topic {
     Password,
     /// Copying to the clipboard failed.
     Clipboard,
+    /// A site's notification could not be shown.
+    Notifications,
+    /// A site tried to turn on push messages, which Tachyon turns off.
+    Push,
+    /// Tim answered for more sites than new pages can be told up front.
+    NotifyAnswers,
 }
 
 impl Topic {
@@ -85,6 +91,9 @@ impl Topic {
             Topic::Page => "page",
             Topic::Password => "password",
             Topic::Clipboard => "clipboard",
+            Topic::Notifications => "notifications",
+            Topic::Push => "push",
+            Topic::NotifyAnswers => "notification_answers",
         }
     }
 }

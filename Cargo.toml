@@ -54,6 +54,10 @@ bytemuck = "1"
 spin_on = "0.1"
 tempfile = "3"
 windows = { version = "0.62", features = [
+    # Site notifications: Windows toasts, loaded with the first one shown.
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
     "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

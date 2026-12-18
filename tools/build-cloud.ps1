@@ -11,6 +11,7 @@ artifact into dist\cloud\, and verifies SHA256SUMS.txt.
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -Ref main -NoWait
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -Ref main -AgentBenchmark
+powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -Ref main -NotifyBenchmark
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -RunId 1234567890
 #>
 [CmdletBinding()]
@@ -21,6 +22,8 @@ param(
     [switch]$Benchmark,
     # Measure only the repeated-read workload and wake latency after the packaged smoke check.
     [switch]$AgentBenchmark,
+    # Measure what keeping a site that may notify running in the background costs.
+    [switch]$NotifyBenchmark,
     [switch]$NoWait
 )
 
@@ -85,6 +88,7 @@ $dispatch = @('workflow', 'run', $workflow, '--repo', $repo, '--ref', $Ref, '-f'
 if ($Desktop) { $dispatch += @('-f', 'desktop=true') }
 if ($Benchmark) { $dispatch += @('-f', 'benchmark=true') }
 if ($AgentBenchmark) { $dispatch += @('-f', 'agent_benchmark=true') }
+if ($NotifyBenchmark) { $dispatch += @('-f', 'notify_benchmark=true') }
 & gh @dispatch
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Failed to dispatch $workflow on ref $Ref." -ForegroundColor Red

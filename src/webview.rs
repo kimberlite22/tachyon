@@ -27,6 +27,7 @@ use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use std::rc::Weak;
 
 mod audio;
+mod page_process;
 mod pdf;
 mod profiles;
 pub use profiles::{purge_removed_profiles, Profile};
@@ -62,6 +63,10 @@ thread_local! {
     static ENV_READY_CB: RefCell<Option<ReadyCallback>> =
         const { RefCell::new(None) };
     static EARLY_ARGS: RefCell<Option<cef::args::Args>> = const { RefCell::new(None) };
+    /// The page script that gives pages notifications (see `notifications`), for ordinary tabs
+    /// and for private ones.
+    /// Tim's notification answers for ordinary and private tabs, as page processes take them.
+    static NOTIFY_ANSWERS: RefCell<[String; 2]> = RefCell::default();
     #[cfg(target_os = "macos")]
     static CEF_LIBRARY: RefCell<Option<cef::library_loader::LibraryLoader>> =
         const { RefCell::new(None) };
@@ -74,6 +79,16 @@ pub fn set_browser_fullscreen(on: bool) {
 pub fn blocked_requests() -> u64 {
     BLOCKED_REQUESTS.load(Ordering::Relaxed)
 }
+
+/// Tim's notification answers ([`crate::notifications::Decisions::answers`]) for ordinary and
+/// private tabs, which page processes started from now on take. Running ones take them with
+/// [`WebView::send_notify_answers`].
+pub fn set_notify_answers(ordinary: String, private: String) {
+    NOTIFY_ANSWERS.with_borrow_mut(|answers| *answers = [ordinary, private]);
+}
+
+/// Where pages send what they ask for and show; see `notifications`.
+const NOTIFY_BINDING: &str = "__tachyonNotify";
 
 /// Token proving CEF has been initialized.
 #[derive(Clone)]
@@ -139,6 +154,8 @@ pub enum EngineEvent {
         count: i32,
         active: i32,
     },
+    /// The page script's message about notifications (see `notifications::parse_call`).
+    Notify(String),
 }
 
 /// Send changes to residency guards before a tab switch can trigger eviction.
@@ -242,7 +259,8 @@ pub fn early_init(args: cef::args::Args, sandbox: *mut u8) -> Option<i32> {
         CEF_LIBRARY.with(|c| *c.borrow_mut() = Some(loader));
     }
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
-    let ret = execute_process(Some(args.as_main_args()), None, sandbox);
+    let mut app = page_process::PageProcessApp::new();
+    let ret = execute_process(Some(args.as_main_args()), Some(&mut app), sandbox);
     if ret >= 0 {
         return Some(ret);
     }
@@ -565,22 +583,27 @@ wrap_browser_process_handler! {
             }
         }
 
-        #[cfg(target_os = "macos")]
         fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
             let Some(cmd) = command_line else { return };
             let kind = CefString::from(&cmd.switch_value(Some(&CefString::from("type")))).to_string();
-            let role = match kind.as_str() {
-                "renderer" => " (Renderer)",
-                "gpu-process" => " (GPU)",
-                _ => "",
-            };
-            let Ok(bundle) = mac_bundle() else { return };
-            let helper = mac_helper(&bundle, role);
-            if helper.is_file() {
-                cmd.set_program(Some(&CefString::from(helper.to_string_lossy().as_ref())));
-                debug!("Launching Tachyon helper for {kind}");
-            } else {
-                log!("Missing Tachyon helper for {kind}");
+            if kind == "renderer" {
+                hand_notify_answers(cmd);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let role = match kind.as_str() {
+                    "renderer" => " (Renderer)",
+                    "gpu-process" => " (GPU)",
+                    _ => "",
+                };
+                let Ok(bundle) = mac_bundle() else { return };
+                let helper = mac_helper(&bundle, role);
+                if helper.is_file() {
+                    cmd.set_program(Some(&CefString::from(helper.to_string_lossy().as_ref())));
+                    debug!("Launching Tachyon helper for {kind}");
+                } else {
+                    log!("Missing Tachyon helper for {kind}");
+                }
             }
         }
 
@@ -588,6 +611,27 @@ wrap_browser_process_handler! {
             schedule_pump(delay_ms);
         }
     }
+}
+
+/// Puts Tim's notification answers on a new page process's command line, unless they are too
+/// long for it ([`crate::notifications::LAUNCH_ANSWERS_LIMIT`]; Tachyon tells Tim then).
+fn hand_notify_answers(cmd: &mut CommandLine) {
+    NOTIFY_ANSWERS.with_borrow(|[ordinary, private]| {
+        if ordinary.len() + private.len() > crate::notifications::LAUNCH_ANSWERS_LIMIT {
+            return;
+        }
+        for (switch, answers) in [
+            (page_process::ANSWERS_SWITCH, ordinary),
+            (page_process::PRIVATE_ANSWERS_SWITCH, private),
+        ] {
+            if !answers.is_empty() {
+                cmd.append_switch_with_value(
+                    Some(&CefString::from(switch)),
+                    Some(&CefString::from(answers.as_str())),
+                );
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -847,6 +891,11 @@ wrap_dev_tools_message_observer! {
                         }
                         Some("__tachyonUnsaved") => post_engine(tab, EngineEvent::UnsavedInput(on)),
                         Some("__tachyonAudible") => post_engine(tab, EngineEvent::Audible(on)),
+                        Some(NOTIFY_BINDING) => {
+                            if let Some(payload) = v["payload"].as_str() {
+                                post_engine(tab, EngineEvent::Notify(payload.to_owned()));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1029,6 +1078,12 @@ wrap_life_span_handler! {
             if let Some(host) = browser.host() {
                 let mut observer = TachyonDevToolsObserver::new(self.cdp.clone());
                 registration = host.add_dev_tools_message_observer(Some(&mut observer));
+                // Where a tab's notification API sends what its pages ask for and show.
+                // DevTools panes are made for tab 0 and get none.
+                if self.tab != 0 {
+                    send_cdp(&host, &self.cdp, "Runtime.addBinding",
+                        serde_json::json!({ "name": NOTIFY_BINDING }), None);
+                }
             }
             let view = WebView {
                 browser,
@@ -1847,6 +1902,14 @@ pub fn create_view(
         ..Default::default()
     };
 
+    // Tells the tab's page processes to give its pages the notification API.
+    let mut extra = (tab != 0).then(dictionary_value_create).flatten();
+    if let Some(extra) = &extra {
+        extra.set_bool(
+            Some(&CefString::from(page_process::TAB_KEY)),
+            i32::from(matches!(profile, Profile::Private)),
+        );
+    }
     let mut context = profile.context()?;
     let url = CefString::from(initial_url);
     let ok = browser_host_create_browser(
@@ -1854,7 +1917,7 @@ pub fn create_view(
         Some(&mut client),
         Some(&url),
         Some(&settings),
-        None,
+        extra.as_mut(),
         context.as_mut(),
     );
     if ok == 0 {
@@ -1956,6 +2019,7 @@ impl WebView {
                 "__tachyonUnsaved",
                 "__tachyonAudible",
                 "__tachyonInteraction",
+                NOTIFY_BINDING,
             ] {
                 send_cdp(
                     &host,
@@ -1975,6 +2039,33 @@ impl WebView {
             if let Some(script) = css {
                 frame.execute_java_script(Some(&CefString::from(script)), None, 0);
             }
+        }
+    }
+
+    /// Gives the page process of this tab's page Tim's current notification answers, for the
+    /// pages it starts next.
+    pub fn send_notify_answers(&self) {
+        let (Some(frame), Some(mut message)) = (
+            self.browser.main_frame(),
+            process_message_create(Some(&CefString::from(page_process::ANSWERS_MESSAGE))),
+        ) else {
+            return;
+        };
+        if let Some(args) = message.argument_list() {
+            NOTIFY_ANSWERS.with_borrow(|answers| {
+                for (i, kind) in answers.iter().enumerate() {
+                    args.set_string(i, Some(&CefString::from(kind.as_str())));
+                }
+            });
+        }
+        frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+    }
+
+    /// Runs one of `notifications`' page script calls in the page's top frame, without waiting
+    /// for it. A frozen page runs it when it wakes.
+    pub fn tell_page(&self, script: &str) {
+        if let Some(frame) = self.browser.main_frame() {
+            frame.execute_java_script(Some(&CefString::from(script)), None, 0);
         }
     }
 

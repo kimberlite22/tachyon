@@ -319,6 +319,8 @@ impl Activity {
             "speaker_muted":tab.view.as_ref().and_then(WebView::speaker_muted),
             "playing":tab.audible, "loaded":tab.view.is_some(), "loading":tab.loading || tab.creating,
             "dialog":tab.view.as_ref().and_then(WebView::dialog),
+            // What the site showed or asked for instead of a notification for Tim.
+            "notifications":(!tab.notify_notes.is_empty()).then_some(&tab.notify_notes),
             "error":self.load_error, "generation":self.generation, "parked":self.parked
         })
     }

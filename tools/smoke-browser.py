@@ -2971,6 +2971,268 @@ def check_video(root, tim_page):
             runner.join()
 
 
+def check_notifications(executable, root, benchmark=False):
+    """Site notifications in a real build: the page API, an allowed site's notification, the
+    question in Tim's tab, quiet agent tabs, refused push messages, and allowed sites kept
+    running in the background. With benchmark, measures what keeping one running costs."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    chat = """<!doctype html><title>Chat</title><ul id="log"></ul><script>
+        window.messages = 0;
+        window.sawApi = typeof Notification + ' ' + typeof Notification?.requestPermission;
+        const log = document.querySelector('#log');
+        const events = new EventSource('/events');
+        events.onmessage = e => {
+          const row = document.createElement('li');
+          row.textContent = 'Message ' + (++window.messages) + ' ' + e.data;
+          log.prepend(row);
+          while (log.children.length > 200) log.lastChild.remove();
+          document.title = '(' + window.messages + ') Chat';
+        };
+        </script>"""
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    for i in range(100000):
+                        self.wfile.write(f"data: {i} {'x' * 200}\n\n".encode())
+                        self.wfile.flush()
+                        time.sleep(1)
+                except OSError:
+                    return
+                return
+            body = (chat if self.path.startswith("/chat") else
+                    "<!doctype html><title>Ask</title><script>window.messages = 0;</script>")
+            if self.path == "/sw.js":
+                body, kind = "self.addEventListener('install', () => self.skipWaiting());", "text/javascript"
+            else:
+                kind = "text/html"
+            data = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    server.daemon_threads = True
+    runner = threading.Thread(target=server.serve_forever, daemon=True)
+    runner.start()
+    allowed = f"http://127.0.0.1:{server.server_port}"
+    asking = f"http://localhost:{server.server_port}"
+
+    def launch(data, keep_running):
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "config.toml").write_text(
+            "mcp_port = 0\ncdp_port = 0\nsuspend_after_secs = 5\nunload_after_mins = 1\n"
+            f"discard_grace_mins = 0\nnotify_in_background = {str(keep_running).lower()}\n"
+            f"log_level = \"{'trace' if benchmark else 'debug'}\"\n", encoding="utf-8")
+        (data / "notifications.json").write_text(json.dumps({allowed: "allow"}), encoding="utf-8")
+        tabs = [{"title": "", "url": ""}, {"title": "Chat", "url": f"{allowed}/chat.html"},
+                {"title": "Ask", "url": f"{asking}/ask.html"}]
+        (data / "session.json").write_text(json.dumps({"tabs": tabs, "active": 0}), encoding="utf-8")
+        return subprocess.Popen([executable], cwd=executable.parent, env={**os.environ, "TACHYON_DATA": str(data)})
+
+    def client(data, process):
+        def wait_for(what, check, timeout=30):
+            until = time.monotonic() + timeout
+            while time.monotonic() < until:
+                if process.poll() is not None:
+                    raise RuntimeError(f"Exited during {what}: {process.returncode:#x}")
+                if result := check():
+                    return result
+                time.sleep(.2)
+            raise RuntimeError(f"Timeout waiting for {what}")
+
+        wait_for("the MCP endpoint", (data / "mcp-url.txt").is_file)
+        endpoint = (data / "mcp-url.txt").read_text().strip()
+
+        def call(name, session="notify", **args):
+            key = (data / "mcp-session.key").read_bytes()
+            who = hashlib.sha256(session.encode()).hexdigest()[:24]
+            meta = {"tachyon/session": who,
+                    "tachyon/sessionProof": base64.b64encode(hmac.digest(key, who.encode(), "sha256")).decode()}
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": name, "arguments": args, "_meta": meta}}).encode()
+            with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}),
+                         timeout=15) as response:
+                result = json.load(response)["result"]
+            if result.get("isError"):
+                raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
+            return result["content"]
+
+        def tabs():
+            return json.loads(call("list_tabs")[0]["text"])["tabs"]
+
+        def tab_of(url):
+            return next(t for t in tabs() if t["url"].startswith(url))
+
+        def js(tab, script):
+            until = time.monotonic() + 20
+            while True:
+                try:
+                    text = call("execute_js", tab_id=tab, script=script)[0]["text"]
+                    try:
+                        return json.loads(text)
+                    except ValueError:
+                        return text  # Strings come back as they are.
+                except RuntimeError as error:
+                    # A page that just opened or woke answers a moment later.
+                    if "loading" not in str(error) or time.monotonic() > until:
+                        raise
+                    time.sleep(.3)
+
+        return wait_for, call, tabs, tab_of, js
+
+    def show_log(data):
+        log = data / "tachyon.log"
+        if log.exists():
+            lines = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+                     if "mcp " not in line and not any(k in line.lower() for k in ["token", "cookie", "password"])]
+            print("--- notification check log ---")
+            for line in [line for line in lines if "notification" in line.lower() or "CDP" in line] + lines[-40:]:
+                print(line)
+
+    def stop(process):
+        if process.poll() is None:
+            subprocess.run(["pwsh", "-NoProfile", "-Command",
+                            f"(Get-Process -Id {process.pid}).CloseMainWindow() | Out-Null"], check=False)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    try:
+        if benchmark:
+            results = {}
+            for keep_running in (True, False):
+                data = root / f"bench-{keep_running}"
+                process = launch(data, keep_running)
+                try:
+                    wait_for, call, tabs, tab_of, js = client(data, process)
+                    chat_tab, blank = tab_of(allowed)["tab_id"], tabs()[0]["tab_id"]
+                    call("activate_tab", tab_id=chat_tab)
+                    wait_for("chat messages", lambda: js(chat_tab, "window.messages || 0") >= 3)
+                    call("activate_tab", tab_id=blank)
+                    # Past the one-minute unload, so the other run has unloaded the chat.
+                    time.sleep(75)
+                    def readings():
+                        text = (data / "tachyon.log").read_text(encoding="utf-8", errors="replace")
+                        return re.findall(r"memory: browser (\d+) MB in (\d+) processes, CPU ([\d.]+) ms/s", text)
+                    before = len(readings())
+                    wait_for("resource samples", lambda: len(readings()) >= before + 15, 60)
+                    last = readings()[-15:]
+                    row = tab_of(allowed)
+                    results[keep_running] = (statistics.median(int(mb) for mb, _, _ in last),
+                                             statistics.mean(float(cpu) for _, _, cpu in last), row)
+                    print(f"notify_in_background={keep_running}: {results[keep_running][0]} MiB median, "
+                          f"{results[keep_running][1]:.2f} CPU ms/s mean over 15 samples; chat tab "
+                          f"loaded={row['loaded']} suspended={row['suspended']}", flush=True)
+                except Exception:
+                    show_log(data)
+                    raise
+                finally:
+                    stop(process)
+            (on_mb, on_cpu, on_row), (off_mb, off_cpu, off_row) = results[True], results[False]
+            assert on_row["loaded"] and not on_row["suspended"], on_row
+            assert not (off_row["loaded"] and not off_row["suspended"]), off_row
+            print(f"Keeping one chat page running in the background costs {on_mb - off_mb} MiB and "
+                  f"{on_cpu - off_cpu:.2f} CPU ms/s ({(on_cpu - off_cpu) / 10:.3f} % of one core)", flush=True)
+            return
+
+        data = root / "notify"
+        process = launch(data, True)
+        try:
+            wait_for, call, tabs, tab_of, js = client(data, process)
+            chat_tab, ask_tab = tab_of(allowed)["tab_id"], tab_of(asking)["tab_id"]
+            call("activate_tab", tab_id=chat_tab)
+            wait_for("the chat page", lambda: js(chat_tab, "window.messages || 0") >= 1)
+            # The tab's first page, restored at startup, has the API before its own scripts run.
+            first = js(chat_tab, "window.sawApi")
+            assert first == "function function", f"the restored chat page's script saw {first!r}"
+            api = js(chat_tab, "[typeof Notification, Notification.permission, typeof PushManager, "
+                               "Notification.maxActions]")
+            assert api == ["function", "granted", "function", 0], api
+            js(chat_tab, """window.shown = null;
+                const note = new Notification('Smoke', {body: 'From the chat page', tag: 'smoke'});
+                note.onshow = () => window.shown = 'show';
+                note.onerror = () => window.shown = 'error';
+                true""")
+            shown = wait_for("the notification's answer", lambda: js(chat_tab, "window.shown"), 10)
+            status = json.loads(call("browser_status")[0]["text"])
+            notices = [n["text"] for n in status.get("notices", [])]
+            if shown == "error":
+                # A runner without a desktop session may refuse toasts; Tim must hear why.
+                assert any("Could not show a notification" in n for n in notices), notices
+            print(f"An allowed site's notification answered {shown!r}", notices, flush=True)
+            # Blink adds service workers after Tachyon's script starts; the script waits for them.
+            workers = js(chat_tab, "[typeof navigator.serviceWorker, "
+                                   "typeof ServiceWorkerRegistration.prototype.showNotification]")
+            assert workers == ["object", "function"], workers
+            js(chat_tab, """window.pushed = null;
+                navigator.serviceWorker.register('/sw.js')
+                  .then(r => r.pushManager.subscribe({userVisibleOnly: true}))
+                  .then(() => window.pushed = 'subscribed', e => window.pushed = e.name + ': ' + e.message);
+                true""")
+            pushed = wait_for("the push refusal", lambda: js(chat_tab, "window.pushed"), 15)
+            assert pushed.startswith("AbortError") and "Google" in pushed, pushed
+            notices = [n["text"] for n in json.loads(call("browser_status")[0]["text"])["notices"]]
+            assert any("push messages" in n for n in notices), notices
+            print("A push subscription was refused with its reason, and Tim was told", flush=True)
+
+            # An undecided site in Tim's tab waits for his answer.
+            call("activate_tab", tab_id=ask_tab)
+            wait_for("the asking page", lambda: js(ask_tab, "typeof Notification") == "function")
+            assert js(ask_tab, "Notification.permission") == "default"
+            js(ask_tab, "window.answer = 'waiting'; Notification.requestPermission().then(a => window.answer = a); true")
+            wait_for("the question", lambda: tab_of(asking)["notification_question"] == f"localhost:{server.server_port}")
+            time.sleep(1)
+            assert js(ask_tab, "window.answer") == "waiting"
+            print("An undecided site's question waits for Tim over its tab", flush=True)
+
+            # The allowed chat keeps running in the background; the other page freezes.
+            time.sleep(9)
+            chat_row, ask_row = tab_of(allowed), tab_of(asking)
+            assert chat_row["loaded"] and not chat_row["suspended"], chat_row
+            call("activate_tab", tab_id=chat_tab)
+            time.sleep(9)
+            assert tab_of(asking)["suspended"], tab_of(asking)
+            print("The allowed site kept running in the background while the other page froze", flush=True)
+
+            # An agent's tab never notifies Tim: the agent hears it instead.
+            agent_tab = json.loads(call("open", url=f"{allowed}/ask.html")[0]["text"])["tab"]
+            reply = call("evaluate", tab=agent_tab, script="""new Promise(done => {
+                const note = new Notification('For the agent', {body: 'Quiet'});
+                note.onshow = () => done('show'); note.onerror = () => done('error'); })""")
+            # Strings come back as they are.
+            assert reply[1]["text"].strip('"') == "show", reply
+            other = json.loads(call("open", url=f"{asking}/ask.html")[0]["text"])["tab"]
+            asked = call("evaluate", tab=other, script="Notification.requestPermission()")
+            assert asked[1]["text"].strip('"') == "default", asked
+            listed = {t["tab"]: t for t in json.loads(call("tabs", mine=True)[0]["text"])["tabs"]}
+            assert listed[agent_tab]["notifications"][0]["title"] == "For the agent", listed[agent_tab]
+            assert listed[other]["notifications"][0]["asked"] == "notifications", listed[other]
+            print("Agent tabs' notifications and questions went to the agent, not to Tim", flush=True)
+        except Exception:
+            show_log(data)
+            raise
+        finally:
+            stop(process)
+    finally:
+        server.shutdown()
+        runner.join()
+
+
 def check_profiles(executable, root):
     from functools import partial
     from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -3151,12 +3413,18 @@ if __name__ == "__main__":
         defaults = "--benchmark-defaults" in sys.argv or agent_only
         executable = Path(sys.argv[1]).resolve()
         benchmark = "--benchmark" in sys.argv or defaults
-        if benchmark:
+        if "--benchmark-notify" in sys.argv:
+            if sys.platform != "win32":
+                raise SystemExit("The notification benchmark requires the Windows runner.")
+            check_notifications(executable, Path(scratch), benchmark=True)
+        elif benchmark:
             smoke(executable, Path(scratch), benchmark, defaults, agent_only=agent_only)
         else:
             from smoke_pacing import synthetic_proxy
             with synthetic_proxy() as proxy:
                 smoke(executable, Path(scratch), proxy=proxy)
+            if sys.platform == "win32":
+                check_notifications(executable, Path(scratch) / "notifications")
             profiles = Path(scratch) / "profiles"
             profiles.mkdir()
             check_profiles(executable, profiles)

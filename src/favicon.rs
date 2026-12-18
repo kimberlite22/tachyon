@@ -44,6 +44,12 @@ impl FaviconCache {
         self.dir.join(format!("{hash:016x}.png"))
     }
 
+    /// The PNG on disk with the icon for a URL's host, when there is one.
+    pub fn file_of(&self, url: &str) -> Option<PathBuf> {
+        let file = self.file(&url_input::host_of(url)?);
+        file.is_file().then_some(file)
+    }
+
     /// The icon for a URL's host, loading from disk on first use. `None` until one is known.
     pub fn get(&mut self, url: &str) -> Option<Image> {
         let host = url_input::host_of(url)?;

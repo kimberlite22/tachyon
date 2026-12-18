@@ -818,6 +818,206 @@ fn notices_stack_each_with_its_own_buttons() {
     draw(&window, 1.5, size).save(dump.as_deref(), "notices-150");
 }
 
+/// `shot` with a 2-pixel frame in the review blue around rows `top..=bottom`, columns
+/// `left..=right`: what changed, for the screenshots Tim reviews.
+fn framed(shot: &Shot, [left, top, right, bottom]: [usize; 4]) -> Shot {
+    let mut out = Shot {
+        width: shot.width,
+        height: shot.height,
+        pixels: shot.pixels.clone(),
+    };
+    let blue = Rgb8Pixel {
+        r: 100,
+        g: 203,
+        b: 255,
+    };
+    for y in top..=bottom.min(shot.height - 1) {
+        for x in left..=right.min(shot.width - 1) {
+            if y < top + 2 || y + 2 > bottom || x < left + 2 || x + 2 > right {
+                out.pixels[y * shot.width + x] = blue;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_site_asks_to_notify_over_its_own_tab() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let icon = site_icon(234, 67, 53);
+    let tabs: Vec<TabData> = ["Inbox (3) - Gmail", "Tachyon"]
+        .into_iter()
+        .map(|title| TabData {
+            title: title.into(),
+            page: Page::Web,
+            favicon: icon.clone(),
+            ..Default::default()
+        })
+        .collect();
+    ui.set_tabs(ModelRc::new(VecModel::from(tabs)));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_address("https://mail.google.com/mail/u/0/#inbox".into());
+    ui.set_reduced_motion(true);
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    ui.on_answer_site_prompt({
+        let answers = answers.clone();
+        move |answer| answers.borrow_mut().push(answer)
+    });
+    ui.show().unwrap();
+    let (width, height) = (1100usize, 360usize);
+    let size = (width as f32, height as f32);
+    let plain = draw(&window, 1., size);
+    plain.save(dump.as_deref(), "site-prompt-before");
+
+    ui.set_site_prompt("mail.google.com".into());
+    let asked = draw(&window, 1., size);
+    let rows: Vec<usize> = (0..height)
+        .filter(|&y| (0..width).any(|x| asked.at(x, y) != plain.at(x, y)))
+        .collect();
+    let (top, bottom) = (rows[0], *rows.last().unwrap());
+    let row = bottom - top + 1;
+    assert!(
+        (40..=46).contains(&row),
+        "the question is one row: {row} px"
+    );
+    framed(&asked, [0, top - 2, width - 1, top + row + 1]).save(dump.as_deref(), "site-prompt");
+
+    // Allow is the one white button: its fill shows above its label.
+    let middle = top + row / 2;
+    let white: Vec<usize> = (width / 2..width)
+        .filter(|&x| {
+            let p = asked.at(x, middle - 10);
+            p.r > 240 && p.g > 240 && p.b > 240
+        })
+        .collect();
+    assert!(
+        white.len() > 30,
+        "Allow is drawn in white: {} px",
+        white.len()
+    );
+    let (allow_left, allow_right) = (white[0], *white.last().unwrap());
+    let close_x = (width - 8 - 14) as f32;
+    assert!(
+        allow_right < width - 8 - 28,
+        "Allow sits left of the close button"
+    );
+    press(
+        &window,
+        ((allow_left + allow_right) / 2) as f32,
+        middle as f32,
+    );
+    press(&window, (allow_left - 12 - 20) as f32, middle as f32);
+    press(&window, close_x, middle as f32);
+    assert_eq!(
+        *answers.borrow(),
+        [1, 2, 0],
+        "Allow, Block, and the close button"
+    );
+
+    // Notices go under it, so neither hides the other. The pointer leaves the close button
+    // first so the picture shows the row at rest.
+    hover(&window, 4., (height - 4) as f32);
+    ui.set_notices(ModelRc::new(VecModel::from(vec![NoticeData {
+        id: 1,
+        text: "discord.com tried to turn on push messages. Tachyon turns them off because they \
+               go through Google's servers. The site can still notify while it is open in a tab."
+            .into(),
+        ..Default::default()
+    }])));
+    let both = draw(&window, 1., size);
+    assert!((top..top + row).all(|y| both.at(width - 3, y) == asked.at(width - 3, y)));
+    let below: Vec<usize> = (top + row..height)
+        .filter(|&y| both.at(width - 3, y) != plain.at(width - 3, y))
+        .collect();
+    assert!(below.len() >= 40, "the notice sits under the question");
+    framed(&both, [0, top - 2, width - 1, *below.last().unwrap() + 2])
+        .save(dump.as_deref(), "site-prompt-and-notice");
+}
+
+#[test]
+fn settings_list_the_sites_with_their_notifications() {
+    let (screen, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Settings".into(),
+        url: "tachyon://settings".into(),
+        page: Page::Settings,
+        ..Default::default()
+    }])));
+    ui.set_settings(SettingsData {
+        search_url: "https://www.google.com/search?q={}".into(),
+        notify_in_background: true,
+        ..Default::default()
+    });
+    let site = |origin: &str, allowed| SiteData {
+        origin: origin.into(),
+        site: origin.trim_start_matches("https://").into(),
+        allowed,
+    };
+    ui.set_notify_sites(ModelRc::new(VecModel::from(vec![
+        site("https://mail.google.com", true),
+        site("https://app.slack.com", false),
+        site("https://discord.com", true),
+    ])));
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    ui.on_set_site_notifications({
+        let changes = changes.clone();
+        move |origin, allowed| changes.borrow_mut().push(format!("{origin} {allowed}"))
+    });
+    ui.on_forget_site_notifications({
+        let changes = changes.clone();
+        move |origin| changes.borrow_mut().push(format!("{origin} forget"))
+    });
+    let saved = Rc::new(RefCell::new(None));
+    ui.on_save_settings({
+        let saved = saved.clone();
+        move |s| *saved.borrow_mut() = Some(s.notify_in_background)
+    });
+    ui.set_settings_section(0);
+    ui.set_page(Page::Settings);
+    ui.show().unwrap();
+    let (width, height) = (1024usize, 720usize);
+    let shot = draw(&window, 1., (width as f32, height as f32));
+    // The switches that are on: Notify from background tabs, mail.google.com, discord.com.
+    let mut on = Vec::new();
+    let mut y = 100;
+    while y < height {
+        let white: Vec<usize> = (width / 2..width - 20)
+            .filter(|&x| shot.at(x, y).r > 240 && shot.at(x, y).g > 240)
+            .collect();
+        if white.len() > 19 && white.windows(2).all(|w| w[1] - w[0] < 4) {
+            on.push((y + 6, white[0] + 8, *white.last().unwrap()));
+            y += 24;
+        } else {
+            y += 1;
+        }
+    }
+    assert_eq!(on.len(), 3, "three switches are on: {on:?}");
+    let (first, last) = (on[0], on[2]);
+    // From the Notifications heading above the first switch to the last site's row.
+    let left = (0..width / 2)
+        .find(|&x| (first.0 - 60..last.0).any(|y| shot.at(x, y).r > 200))
+        .unwrap_or(250);
+    framed(&shot, [left - 12, first.0 - 62, first.2 + 12, last.0 + 26])
+        .save(dump.as_deref(), "notification-settings");
+
+    press(&window, on[1].1 as f32, on[1].0 as f32);
+    assert_eq!(*changes.borrow(), ["https://mail.google.com false"]);
+    // Remove sits left of its row's switch.
+    press(&window, (last.1 - 8 - 24 - 20) as f32, last.0 as f32);
+    assert_eq!(changes.borrow()[1], "https://discord.com forget");
+    press(&window, first.1 as f32, first.0 as f32);
+    assert_eq!(
+        *saved.borrow(),
+        Some(false),
+        "the background switch saves the setting"
+    );
+}
+
 /// Pixels in Theme.warn's amber, the color of a crashed tab's mark, in `rows` of a shot.
 fn amber(shot: &Shot, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> usize {
     rows.flat_map(|y| cols.clone().map(move |x| (x, y)))
