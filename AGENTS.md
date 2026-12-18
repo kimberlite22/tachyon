@@ -149,10 +149,9 @@ sandbox or other security protections to save resources. Tachyon is open source:
 data out of the repo.
 
 **Nothing hidden.** Tachyon never hides or silently leaves out anything from its user, Tim, or
-agents. Every limit, cap, cut-off, block, throttle, and guardrail shows where it applies, says
-why, and has a way to turn it off; tool descriptions name the defaults. Prefer limits that warn or
-slow down over absolute ones, and never use a hidden quota such as "20 a day". Errors reach the
-person or agent who can act on them, not only `tachyon.log`, and a new message never hides an
+agents. Every limit, cap, cut-off, block, throttle, and guardrail shows where it applies and says
+why. Prefer limits that warn or slow down over absolute ones, and never use a hidden quota such as
+"20 a day". Errors reach the person or agent who can act on them, and a new message never hides an
 older one that still matters.
 
 **Customizable by code.** Users and their agents can change Tachyon with plugins. Build every
