@@ -258,20 +258,35 @@ const PAGE_SCRIPT: &str = r#"(() => {
   const origin = location.origin;
   const hide = (target, name, value) =>
     Object.defineProperty(target, name, {value, configurable: true, writable: true});
-  const Registration = window.ServiceWorkerRegistration;
+  // Blink adds what only secure pages have, service workers among it, after this script runs and
+  // before the page's own scripts: what needs it waits for it.
+  const withWorkers = install => {
+    let done = false;
+    const run = () => {
+      if (done || !window.ServiceWorkerRegistration) return;
+      done = true;
+      install(window.ServiceWorkerRegistration);
+    };
+    run();
+    if (!done && isSecureContext) {
+      queueMicrotask(run);
+      setTimeout(run, 0);
+    }
+  };
   let top = null;
   try {
     if (window.top !== window && window.top.location.origin === origin) top = window.top;
   } catch {}
   if (top && Object.getOwnPropertyDescriptor(top, '__tachyonNotifyEvent')) {
     hide(window, 'Notification', top.Notification);
-    if (Registration && top.ServiceWorkerRegistration) {
-      const from = top.ServiceWorkerRegistration.prototype;
+    if (isSecureContext && !window.PushManager && top.PushManager) hide(window, 'PushManager', top.PushManager);
+    withWorkers(Registration => {
+      const from = top.ServiceWorkerRegistration && top.ServiceWorkerRegistration.prototype;
+      if (!from) return;
       for (const name of ['showNotification', 'getNotifications']) hide(Registration.prototype, name, from[name]);
       const push = Object.getOwnPropertyDescriptor(from, 'pushManager');
       if (push && !('pushManager' in Registration.prototype)) Object.defineProperty(Registration.prototype, 'pushManager', push);
-      if (!window.PushManager && top.PushManager) hide(window, 'PushManager', top.PushManager);
-    }
+    });
     return;
   }
   const main = window === window.top && isSecureContext && /^https?:$/.test(location.protocol);
@@ -384,7 +399,20 @@ const PAGE_SCRIPT: &str = r#"(() => {
   }
   Object.defineProperty(Notification.prototype, Symbol.toStringTag, {value: 'Notification', configurable: true});
   hide(window, 'Notification', Notification);
-  if (Registration) {
+  // Chromium's own push messages are off, so pages find this one instead.
+  class PushManager {
+    static get supportedContentEncodings() { return ['aes128gcm']; }
+    subscribe() {
+      send({t: 'push'});
+      return Promise.reject(new DOMException(
+        "Registration failed - Tachyon turns off push messages because they go through Google's servers. Notifications from open tabs still work.",
+        'AbortError'));
+    }
+    getSubscription() { return Promise.resolve(null); }
+    permissionState() { return Promise.resolve(state === 'default' ? 'prompt' : state); }
+  }
+  if (isSecureContext && !window.PushManager) hide(window, 'PushManager', PushManager);
+  withWorkers(Registration => {
     const persistent = [];
     hide(Registration.prototype, 'showNotification', function showNotification(title, options) {
       if (state !== 'granted') return Promise.reject(new TypeError('No notification permission has been granted for this origin.'));
@@ -396,19 +424,7 @@ const PAGE_SCRIPT: &str = r#"(() => {
       const tag = filter && filter.tag;
       return Promise.resolve(persistent.filter(n => shown.has(info.get(n).id) && (!tag || n.tag === tag)));
     });
-    if (!('pushManager' in Registration.prototype)) {
-      class PushManager {
-        static get supportedContentEncodings() { return ['aes128gcm']; }
-        subscribe() {
-          send({t: 'push'});
-          return Promise.reject(new DOMException(
-            "Registration failed - Tachyon turns off push messages because they go through Google's servers. Notifications from open tabs still work.",
-            'AbortError'));
-        }
-        getSubscription() { return Promise.resolve(null); }
-        permissionState() { return Promise.resolve(state === 'default' ? 'prompt' : state); }
-      }
-      hide(window, 'PushManager', PushManager);
+    if (!('pushManager' in Registration.prototype) && window.PushManager === PushManager) {
       const managers = new WeakMap();
       Object.defineProperty(Registration.prototype, 'pushManager', {
         configurable: true, enumerable: true,
@@ -419,7 +435,7 @@ const PAGE_SCRIPT: &str = r#"(() => {
         },
       });
     }
-  }
+  });
   const permissions = window.Permissions && Permissions.prototype.query;
   if (permissions) {
     hide(Permissions.prototype, 'query', function query(descriptor) {

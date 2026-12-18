@@ -3175,6 +3175,10 @@ def check_notifications(executable, root, benchmark=False):
                 # A runner without a desktop session may refuse toasts; Tim must hear why.
                 assert any("Could not show a notification" in n for n in notices), notices
             print(f"An allowed site's notification answered {shown!r}", notices, flush=True)
+            # Blink adds service workers after Tachyon's script starts; the script waits for them.
+            workers = js(chat_tab, "[typeof navigator.serviceWorker, "
+                                   "typeof ServiceWorkerRegistration.prototype.showNotification]")
+            assert workers == ["object", "function"], workers
             js(chat_tab, """window.pushed = null;
                 navigator.serviceWorker.register('/sw.js')
                   .then(r => r.pushManager.subscribe({userVisibleOnly: true}))
