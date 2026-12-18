@@ -22,6 +22,17 @@ test('long waits extend only the relevant calls and keep the original page timeo
 const bridge = fileURLToPath(new URL('./tachyon-mcp-bridge.mjs', import.meta.url));
 const tool = name => ({ name, inputSchema: { type:'object', properties:{} } });
 
+test('tab ID translation keeps history and reload arguments',()=>{
+  for(const [name,field,value] of [['go_back','steps',3],['go_forward','steps',2],['reload','bypass_cache',true]]){
+    const raw=tool(name);
+    raw.inputSchema.properties={tab_id:{},[field]:{default:1}};
+    const {properties}=catalog([raw])[0].inputSchema;
+    assert.ok(properties.tab && properties[field] && !properties.tab_id);
+    const request=translate({method:'tools/call',params:{name,arguments:{tab:9,[field]:value}}},{});
+    assert.deepEqual(request.params.arguments,{tab_id:9,[field]:value});
+  }
+});
+
 test('only the bridge can supply session metadata, including for aliases and old catalogs', () => {
   const who = {'tachyon/session':'mine','tachyon/sessionProof':'issued'};
   const stale = tool('tabs');

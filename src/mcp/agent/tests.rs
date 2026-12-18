@@ -2,6 +2,79 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn multi_step_history_uses_the_destination_entry_once_and_stays_on_the_same_tab() {
+    let dispatch: Dispatcher = Arc::new(|call| {
+        let Call::Agent(Command {
+            op, tab: Some(9), ..
+        }) = call
+        else {
+            panic!()
+        };
+        match op {
+            Op::Begin(_) | Op::End => Ok(json!({"generation":3})),
+            Op::Cdp(method, _) if method == "Page.getNavigationHistory" => Ok(
+                json!({"currentIndex":2,"entries":[{"id":7,"url":"https://first.test/"},{},{},{},{"id":11,"url":"https://last.test/"}]}),
+            ),
+            Op::HistoryEntry { entry, url } => {
+                assert!(matches!(
+                    (entry, url.as_str()),
+                    (7, "https://first.test/") | (11, "https://last.test/")
+                ));
+                Ok(json!({}))
+            }
+            other => panic!("Unexpected history step {other:?}"),
+        }
+    });
+    for forward in [true, false] {
+        let who = Identity::new("one", "agent", "");
+        assert!(jump(who.clone(), 9, forward, 2, &dispatch).is_ok());
+        assert!(jump(who, 9, forward, 3, &dispatch).is_err());
+    }
+}
+
+#[test]
+fn key_sequences_validate_before_input_and_release_each_press() {
+    for invalid in [
+        json!({"keys":[]}),
+        json!({"key":"Enter","keys":["A"]}),
+        json!({"key":"Tab","repeat":0}),
+        json!({"key":"Enter","hold_ms":90000}),
+    ] {
+        let mut args = invalid;
+        args["tab"] = json!(2);
+        assert!(catalog::validate("press", &args).is_err());
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({"generation":1})),
+            Op::Cdp(method, p) if method == "Input.dispatchKeyEvent" => {
+                assert_eq!(p["modifiers"], 10);
+                seen.lock()
+                    .unwrap()
+                    .push(p["type"].as_str().unwrap().to_string());
+                Ok(json!({}))
+            }
+            other => panic!("Unexpected press step {other:?}"),
+        }
+    });
+    let reply = call(
+        "press",
+        &json!({"session":"a","tab":2,"keys":["Control","Shift","A"],"repeat":2,"snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false);
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["keyDown", "keyUp", "keyDown", "keyUp"]
+    );
+}
+
+#[test]
 fn explicit_page_navigation_only_reserves_the_main_frame() {
     let dispatch: Dispatcher = Arc::new(|call| {
         let Call::Agent(cmd) = call else { panic!() };

@@ -94,6 +94,10 @@ pub enum Op {
     OwnedEval(Value, Option<String>),
     /// Page.navigate to this URL, checked at dispatch like [`Op::OwnedEval`].
     OwnedNavigate(String),
+    HistoryEntry {
+        entry: i64,
+        url: String,
+    },
     /// An explicit Page.navigate target outside the main frame. CEF only
     /// delivers the main frame's load events to the site budget.
     ChildNavigate(Value),
@@ -347,6 +351,25 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
     }
 }
 
+/// Keep a chord in one representation for validation and dispatch.
+fn key_chord(args: &Value) -> Result<String, String> {
+    let chord = match (args.get("key"), args.get("keys")) {
+        (Some(Value::String(key)), None) => key.clone(),
+        (None, Some(Value::Array(keys))) if !keys.is_empty() => keys
+            .iter()
+            .map(|k| {
+                k.as_str()
+                    .filter(|s| !s.contains('+'))
+                    .ok_or("Expected individual key names")
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("+"),
+        _ => return Err("Supply key or keys".into()),
+    };
+    parse_chord(&chord)?;
+    Ok(chord)
+}
+
 /// A key or chord like Enter, ArrowDown or Ctrl+A, as Chromium's key events take it.
 struct Chord<'a> {
     key: &'a str,
@@ -414,6 +437,50 @@ fn first_batch_action(args: &Value) -> Result<&str, String> {
         catalog::validate_step(action, step).map_err(|e| format!("Step {}: {e}", i + 1))?;
     }
     string(&steps[0], "action")
+}
+
+/// Resolve a multi-step move once. Chromium checks the entry ID again when it navigates.
+pub(super) fn jump(
+    who: Identity,
+    tab: u64,
+    forward: bool,
+    steps: u64,
+    dispatch: &Dispatcher,
+) -> ResultValue {
+    let mut job = Job {
+        agent_page: false,
+        dispatch,
+        who,
+        tab: Some(tab),
+        generation: None,
+        deadline: Instant::now() + Duration::from_secs(90),
+    };
+    let start = job.send(Op::Begin("history".into()))?;
+    job.generation = start["generation"].as_u64();
+    let moved: ResultValue = (|| {
+        let history = job.cdp("Page.getNavigationHistory", json!({}))?;
+        let current = history["currentIndex"]
+            .as_u64()
+            .ok_or("Missing history position")?;
+        let index = if forward {
+            current.checked_add(steps)
+        } else {
+            current.checked_sub(steps)
+        }
+        .and_then(|i| usize::try_from(i).ok())
+        .ok_or("No history entry at that distance")?;
+        let dest = &history["entries"][index];
+        let entry = dest["id"]
+            .as_i64()
+            .ok_or("No history entry at that distance")?;
+        let url = string(dest, "url")?.to_owned();
+        job.send(Op::HistoryEntry { entry, url })?;
+        Ok(json!({"ok":true,"steps":steps}))
+    })();
+    let end = job.send(Op::End);
+    let response: Value = moved?;
+    end?;
+    Ok(result(response))
 }
 
 #[cfg(test)]
@@ -671,7 +738,9 @@ pub(crate) fn call_as(
 
 impl Job<'_> {
     fn send(&self, op: Op) -> ResultValue {
-        if !matches!(op, Op::End | Op::Close | Op::PdfDetach(_)) && Instant::now() >= self.deadline
+        if !matches!(op, Op::End | Op::Close | Op::PdfDetach(_))
+            && !matches!(&op, Op::Cdp(method,p) if method=="Input.dispatchKeyEvent" && p["type"]=="keyUp")
+            && Instant::now() >= self.deadline
         {
             return Err("Operation timed out".into());
         }
@@ -1194,7 +1263,7 @@ impl Job<'_> {
                 let text = string(args, "text")?;
                 progress.delivery = Some("unknown");
                 let typed = if name == "fill" && text.is_empty() {
-                    self.press("Backspace")?
+                    self.press("Backspace",Duration::ZERO)?
                 } else {
                     self.cdp("Input.insertText", json!({"text": text}))?
                 };
@@ -1216,11 +1285,20 @@ impl Job<'_> {
                 Ok(if answer == json!({}) { typed } else { answer })
             }
             "press" => {
-                let key = string(args, "key")?;
-                progress.delivery = Some("unknown");
-                let result = self.press(key)?;
-                progress.sent();
-                Ok(result)
+                let key = key_chord(args)?;
+                let hold = Duration::from_millis(args["hold_ms"].as_u64().unwrap_or(0));
+                let gap = Duration::from_millis(args["interval_ms"].as_u64().unwrap_or(0));
+                let repeat = args["repeat"].as_u64().unwrap_or(1);
+                for i in 0..repeat {
+                    if i>0 {std::thread::sleep(gap);}
+                    if self.deadline.saturating_duration_since(Instant::now()) <= hold {
+                        return Err(format!("Not enough time for another press. {i} of {repeat} completed."));
+                    }
+                    progress.delivery = Some("unknown");
+                    self.press(&key,hold).map_err(|e|format!("Press {} of {repeat}: {e}",i+1))?;
+                    progress.sent();
+                }
+                Ok(json!({"pressed":key,"count":repeat}))
             }
             "diagnostics" => {
                 let enabled = args["enabled"].as_bool();
@@ -1297,7 +1375,7 @@ impl Job<'_> {
         }
     }
 
-    fn press(&self, chord: &str) -> ResultValue {
+    fn press(&self, chord: &str, hold: Duration) -> ResultValue {
         let Chord {
             key,
             modifiers,
@@ -1305,6 +1383,11 @@ impl Job<'_> {
             text,
         } = parse_chord(chord)?;
         for kind in ["keyDown", "keyUp"] {
+            if kind == "keyUp" && !hold.is_zero() {
+                std::thread::sleep(
+                    hold.min(self.deadline.saturating_duration_since(Instant::now())),
+                );
+            }
             self.cdp(
                 "Input.dispatchKeyEvent",
                 json!({"type":kind,"key":key,"modifiers":modifiers,"windowsVirtualKeyCode":code,

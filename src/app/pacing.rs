@@ -663,7 +663,7 @@ impl App {
             }
             Call::Back { tab } => (tab, Request::History(false)),
             Call::Forward { tab } => (tab, Request::History(true)),
-            Call::Reload { tab } => (tab, Request::Reload),
+            Call::Reload { tab, .. } => (tab, Request::Reload),
             Call::PageText { tab }
             | Call::PageHtml { tab }
             | Call::Screenshot { tab }
@@ -711,6 +711,7 @@ impl App {
                     }
                     Op::CheckScroll => Request::Scroll,
                     Op::Status => Request::Check,
+                    Op::HistoryEntry { url, .. } => Request::Load(url.clone()),
                     Op::OwnedNavigate(url) => {
                         // Visitor checks open about:blank first. Don't reserve
                         // their real destination if dispatch will reject them.

@@ -6316,7 +6316,7 @@ impl App {
             Call::Navigate { tab, .. }
             | Call::Back { tab }
             | Call::Forward { tab }
-            | Call::Reload { tab }
+            | Call::Reload { tab, .. }
             | Call::PageText { tab }
             | Call::PageHtml { tab }
             | Call::ExecuteJs { tab, .. }
@@ -6482,7 +6482,7 @@ impl App {
                     Err(e) => reply(&answer, Err(e)),
                 }
             }
-            Call::Back { tab } | Call::Forward { tab } | Call::Reload { tab } => {
+            Call::Back { tab } | Call::Forward { tab } | Call::Reload { tab, .. } => {
                 let is_back = matches!(call, Call::Back { .. });
                 let is_forward = matches!(call, Call::Forward { .. });
                 let result = self.mcp_tab_index(tab).and_then(|idx| {
@@ -6492,7 +6492,16 @@ impl App {
                     } else if is_forward {
                         view.go_forward();
                     } else {
-                        self.reload_tab(idx, false);
+                        self.reload_tab(
+                            idx,
+                            matches!(
+                                call,
+                                Call::Reload {
+                                    bypass_cache: true,
+                                    ..
+                                }
+                            ),
+                        );
                     }
                     Ok(serde_json::json!({ "ok": true }))
                 });

@@ -89,7 +89,8 @@ function discovery(tools) {
     const inputSchema = {...raw.inputSchema, properties:{...raw.inputSchema.properties}};
     const tool = {...raw,inputSchema};
     if (usesId.has(name)) {
-      inputSchema.properties = {tab:{type:'integer',description:'Tab ID from new_page or list_pages'}};
+      delete inputSchema.properties.tab_id;
+      inputSchema.properties = {...inputSchema.properties,tab:{type:'integer',description:'Tab ID from new_page or list_pages'}};
       inputSchema.required = ['tab'];
     }
     if (name==='canvas' && inputSchema.properties.recent) {

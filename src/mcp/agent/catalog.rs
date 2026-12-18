@@ -35,7 +35,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"chart_hover",desc:"Sample chart tooltips at specified positions on SVG or canvas charts.",fields:"tab selector? element? plot? x_ticks? count? positions? x_values? y? tooltip? tooltip_x? report? ready? timeout?"},
     Tool{name:"fill",desc:"Replace an editable field's contents. In your tab, a hidden field can switch to one unambiguous match. Otherwise, report up to 8 candidates without typing. Set verify=true to check the edit.",fields:"tab selector? element? text snapshot? ready? timeout? verify?"},
     Tool{name:"type_text",desc:"Insert text at the caret, optionally focusing an element first.",fields:"tab selector? element? text snapshot?"},
-    Tool{name:"press",desc:"Press a key.",fields:"tab key snapshot?"},
+    Tool{name:"press",desc:"Press a key.",fields:"tab key? keys? hold_ms? repeat? interval_ms? snapshot?"},
     Tool{name:"select",desc:"Choose an option by its HTML value.",fields:"tab selector? element? value snapshot?"},
     Tool{name:"scroll",desc:"Scroll a page or element by pixels.",fields:"tab selector? element? x? y? snapshot?"},
     Tool{name:"wait",desc:"Wait for all supplied conditions. With no conditions, wait for page load.",fields:"tab text? selector? url? timeout? ready?"},
@@ -88,7 +88,7 @@ pub fn batchable(name: &str) -> bool {
 
 fn kind(field: &str) -> &'static str {
     match field {
-        "page" | "end_page" => "integer",
+        "page" | "end_page" | "hold_ms" | "repeat" | "interval_ms" => "integer",
         "max_matches" | "timeout_seconds" | "queue_timeout_ms" | "seconds" | "frames" | "tab"
         | "wait_for" | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms"
         | "context" | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count"
@@ -99,9 +99,8 @@ fn kind(field: &str) -> &'static str {
         | "details" | "keep" | "collapsed" | "mask" | "summary" | "hide_popups" | "verify"
         | "allow_blocked" | "scroll" | "request_restart" | "visitor" | "blank" => "boolean",
         "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
-        "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off" | "on" => {
-            "array"
-        }
+        "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
+        | "on" => "array",
         _ => "string",
     }
 }
@@ -386,6 +385,15 @@ fn describe(tool: &Tool) -> Value {
             "seconds" => json!({"type":"integer","minimum":1,"maximum":30,"default":5}),
             "frames" => json!({"type":"integer","minimum":1,"maximum":12,"default":4}),
             "audio" => json!({"type":"boolean","default":true,"description":"Include WAV audio."}),
+            "keys" => {
+                json!({"type":"array","minItems":1,"items":{"type":"string"},"description":"Modifiers followed by the key, such as Control, Shift, A. Use instead of key."})
+            }
+            "hold_ms" | "interval_ms" => {
+                json!({"type":"integer","minimum":0,"default":0,"description": if key=="hold_ms" {"Milliseconds held per press."} else {"Milliseconds between presses."}})
+            }
+            "repeat" => {
+                json!({"type":"integer","minimum":1,"default":1,"description":"Number of presses within the 90-second operation budget."})
+            }
             "key" => {
                 json!({"type":"string","description":"A key or combination such as Enter, ArrowDown or Ctrl+Shift+A."})
             }
@@ -753,8 +761,23 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     }
     // Arguments the page or key step would refuse, checked before a batch sends its first step.
     if name == "press" {
-        if let Some(key) = args["key"].as_str() {
-            super::parse_chord(key)?;
+        super::key_chord(args)?;
+        let repeat = args["repeat"].as_u64().unwrap_or(1);
+        let duration = args["hold_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_mul(repeat)
+            .saturating_add(
+                args["interval_ms"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_mul(repeat.saturating_sub(1)),
+            );
+        if repeat == 0 || duration >= 90_000 {
+            return Err(
+                "Press needs a positive repeat count and must fit the 90-second operation budget"
+                    .into(),
+            );
         }
     }
     let target = args.get("selector").is_some() || args.get("element").is_some();

@@ -766,6 +766,10 @@ impl App {
         // Repeat on the UI thread after each wait, including immediately before
         // evaluating in the plugin. A tab ID or an earlier status is not proof.
         let op = match op {
+            Op::HistoryEntry { entry, .. } => Op::Cdp(
+                "Page.navigateToHistoryEntry".into(),
+                json!({"entryId":entry}),
+            ),
             Op::ChildNavigate(params) => Op::Cdp("Page.navigate".into(), params),
             Op::OwnedNavigate(url) => {
                 t.require_untouched_owner(&who)?;
