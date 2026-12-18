@@ -175,8 +175,12 @@ impl Config {
     pub fn browser_args(&self) -> String {
         let renderer_cap = self.max_live_tabs.clamp(2, 8);
         // Avoid retaining whole prior pages or starting unused Chromium services.
+        // FedCm: Alloy tabs have no Chrome browser window, so CEF 158 dereferences null in
+        // IdentityDialogController::TrySetAccountView and takes down the browser process once a
+        // page's Google One Tap prompt has fetched accounts. Without it, Google's sign-in script
+        // falls back to its iframe prompt.
         let mut args = vec![
-            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess,LiveCaption,LensOverlay,BackgroundTracing,MediaEngagementBypassAutoplayPolicies,Prerender2".to_string(),
+            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess,LiveCaption,LensOverlay,BackgroundTracing,MediaEngagementBypassAutoplayPolicies,Prerender2,FedCm".to_string(),
             "--enable-features=IntensiveWakeUpThrottling:grace_period_seconds/10,QuickIntensiveTimerThrottlingAfterLoading,UseEcoQoSForBackgroundProcess,BatterySaverModeAlignWakeUps,ThrottleUnimportantFrameTimers".into(),
             "--disable-background-networking".into(),
             "--disable-domain-reliability".into(),
@@ -226,6 +230,11 @@ mod tests {
         assert!(args.contains("--renderer-process-limit=3"));
         assert!(args.contains("--disable-background-networking"));
         assert!(args.contains("BackForwardCache"));
+        let disabled = args
+            .split_whitespace()
+            .find_map(|a| a.strip_prefix("--disable-features="))
+            .unwrap();
+        assert!(disabled.split(',').any(|f| f == "FedCm"));
         assert!(args.contains("IntensiveWakeUpThrottling:grace_period_seconds/10"));
         assert!(args.contains("QuickIntensiveTimerThrottlingAfterLoading"));
         assert!(args.contains("UseEcoQoSForBackgroundProcess"));
