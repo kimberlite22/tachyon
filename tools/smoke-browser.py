@@ -2982,9 +2982,14 @@ def check_plugins(executable, root):
         raise RuntimeError(f"Timeout waiting for {description}")
 
     def lines():
-        if not log.exists():
-            return []
-        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("{")]
+        found = []
+        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+        for line in text.splitlines():
+            try:
+                found.append(json.loads(line))
+            except ValueError:
+                pass  # Node's own warnings, or a line still being written
+        return [line for line in found if isinstance(line, dict)]
 
     try:
         wait_for("the MCP endpoint", (root / "mcp-url.txt").is_file)
@@ -3030,6 +3035,37 @@ def check_plugins(executable, root):
             (l for l in lines() if l.get("command") == "page-title"), None))
         assert answer == {"command": "page-title", "tab": tab, "title": "Plugin page"}, answer
         print("Its command read the tab through MCP with the plugin's own session", flush=True)
+
+        def threads():
+            if sys.platform == "win32":
+                out = subprocess.run(["pwsh", "-NoProfile", "-Command",
+                                      f"(Get-Process -Id {process.pid}).Threads.Count"],
+                                     capture_output=True, text=True, timeout=20).stdout
+                return int(out.strip())
+            if sys.platform == "linux":
+                status = Path(f"/proc/{process.pid}/status").read_text().splitlines()
+                return int(next(l for l in status if l.startswith("Threads:")).split()[1])
+            return None
+
+        def settled_threads():
+            time.sleep(2)
+            samples = [threads() for _ in range(3)]
+            return None if None in samples else min(samples)
+
+        # What a running plugin costs Tachyon, and how fast a command reaches a stopped one.
+        call("plugins", action="reload", plugin="event-log")
+        assert not call("plugins")["plugins"][0]["running"]
+        idle = settled_threads()
+        start = time.monotonic()
+        call("plugins", action="run", plugin="event-log", command="page-title", tab=tab)
+        first = started["started"]
+        wait_for("the restarted plugin's answer", lambda: any(l.get("started", first) != first for l in lines())
+                 and any(l.get("title") == "Plugin page" for l in lines()))
+        answered = (time.monotonic() - start) * 1000
+        running = settled_threads()
+        started = next(l for l in lines() if "started" in l)
+        print(f"Plugin cost: Tachyon threads {idle} stopped, {running} running; first command "
+              f"answered through MCP in {answered:.0f} ms including the plugin's start", flush=True)
 
         broken = root / "plugins" / "broken"
         broken.mkdir()
