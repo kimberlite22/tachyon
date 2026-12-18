@@ -2175,13 +2175,14 @@ def check_approval(call, pid, wait_for):
     finally:
         user.DestroyWindow(desk)
 
-    # A click on the stack spreads it into a list under a header, the newest at the top.
+    # A click on the stack spreads it into a list under a header, the oldest at the top.
     click(notice, bounds(notice, client=True).right // 2, px(2))
     wait_for("spread-out list", lambda: height(notice) > 2 * single, 8)
     assert bounds(notice).bottom == one.bottom
     save_window_png(notice, Path("previews") / "approval-notice-list.png")
     right = bounds(notice, client=True).right
-    click(notice, right - px(25), px(38) + single // 2)  # the newest request's close button
+    client = bounds(notice, client=True)
+    click(notice, right - px(25), client.bottom - px(1) - single // 2)  # the newer request's close button
     second[0].join(8)
     assert second[1] and second[1][0]["approved"] is False and second[1][0]["answer"] == "declined", second[1]
     # One request left folds the list back into its card.

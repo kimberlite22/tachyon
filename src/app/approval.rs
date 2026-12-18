@@ -264,13 +264,12 @@ impl App {
         Ok(notice)
     }
 
-    /// The waiting requests, newest first as the list shows them.
+    /// The waiting requests, oldest first as the notice shows them.
     fn show_approvals(&self) {
         let rows: Vec<_> = self
             .approvals
             .open
             .iter()
-            .rev()
             .map(|r| ApprovalRequest {
                 id: i32::try_from(r.id).unwrap_or(i32::MAX),
                 reason: r.reason.clone(),

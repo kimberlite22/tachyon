@@ -5474,10 +5474,10 @@ export struct ApprovalRequest {
 // Agents ask before a sensitive task in the browser, as Tachyon Desk asks before sharing the PC:
 // one window in the corner of the screen, above other apps, that never takes the focus. Several
 // requests lie behind each other, the oldest in front; a click on the stack spreads them into a
-// list that scrolls past three. Rust cuts the window to the cards' shapes and closes a request
-// unanswered after a while.
+// list, oldest first as they expire, that scrolls past three. Rust cuts the window to the cards'
+// shapes and closes a request unanswered after a while.
 export component ApprovalNotice inherits Window {
-    // Newest first, as the list shows them from the top. The oldest is the card in front.
+    // Oldest first: the card in front, and the top of the list.
     in property <[ApprovalRequest]> requests;
     in-out property <bool> expanded;
     // A request's Allow (true) or close button (false).
@@ -5493,15 +5493,6 @@ export component ApprovalNotice inherits Window {
     property <length> list-limit: 203px;
     property <length> header-height: 36px;
     property <length> list-height: min(rows.preferred-height, root.list-limit);
-    // The list shows its bottom, where the oldest request stays nearest the corner, until Tim
-    // scrolls it. Its text may settle its height only after it is first laid out.
-    property <bool> anchored;
-
-    function stick() {
-        if (root.anchored) {
-            list.content-y = min(0px, list.height - list.content-height);
-        }
-    }
 
     // Its size, for Rust to place it in the corner and cut its shape.
     out property <length> natural-width: 500px;
@@ -5522,8 +5513,7 @@ export component ApprovalNotice inherits Window {
         }
     }
     changed expanded => {
-        root.anchored = true;
-        root.stick();
+        list.content-y = 0px;
         root.size-changed();
     }
 
@@ -5577,9 +5567,9 @@ export component ApprovalNotice inherits Window {
 
             front := ApprovalRow {
                 width: parent.width;
-                reason: root.requests[root.count - 1].reason;
+                reason: root.requests[0].reason;
                 answer(allowed) => {
-                    root.answer(root.requests[root.count - 1].id, allowed);
+                    root.answer(root.requests[0].id, allowed);
                 }
             }
         }
@@ -5628,15 +5618,6 @@ export component ApprovalNotice inherits Window {
             list := Flickable {
                 height: root.list-height;
                 content-height: rows.preferred-height;
-                flicked => {
-                    root.anchored = false;
-                }
-                changed content-height => {
-                    root.stick();
-                }
-                changed height => {
-                    root.stick();
-                }
                 rows := VerticalLayout {
                     width: list.width;
                     for request[i] in root.requests: VerticalLayout {

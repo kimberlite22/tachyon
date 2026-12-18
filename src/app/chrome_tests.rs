@@ -550,13 +550,12 @@ fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
     assert!(reasons
         .iter()
         .all(|r| r.chars().count() <= mcp::agent::REASON_LIMIT));
-    // As Rust shows them: newest first, the oldest in front.
+    // As Rust shows them: oldest first, in front.
     let model = Rc::new(VecModel::<ApprovalRequest>::default());
     notice.set_requests(ModelRc::from(model.clone()));
     let waiting = |count: usize| {
         model.set_vec(
             (0..count)
-                .rev()
                 .map(|i| ApprovalRequest {
                     id: i as i32,
                     reason: reasons[i].into(),
@@ -602,27 +601,24 @@ fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
     press(&window, width - 9. - 40. - 33., front);
     assert_eq!(*answers.borrow(), [(0, true)]);
 
-    // A fourth arrives, still two cards behind. A click on them spreads all four out, the
-    // oldest at the bottom where it was in front, and the list scrolls past three.
+    // A fourth arrives, still two cards behind. A click on them spreads all four out, oldest
+    // first as they expire, and the list scrolls past three.
     waiting(4);
     assert_eq!(notice.get_behind(), 2);
     press(&window, width / 2., 2.);
     assert!(notice.get_expanded());
-    // Its text settles its height on the first frame; the list stays at its bottom.
-    draw(&window, 1., size());
-    slint::platform::update_timers_and_animations();
     shoot("approval-notice-list");
     let tall = size().1;
     assert_eq!(tall, 36. + 1. + 203. + 2.);
-    press(&window, width - 9. - 16., tall - 1. - single / 2.);
+    press(&window, width - 9. - 16., 38. + single / 2.);
     assert_eq!(answers.borrow().last(), Some(&(0, false)));
     window.dispatch_event(WindowEvent::PointerScrolled {
         position: LogicalPosition::new(width / 2., tall / 2.),
         delta_x: 0.,
-        delta_y: 1000.,
+        delta_y: -1000.,
     });
-    shoot("approval-notice-list-top");
-    press(&window, width - 9. - 40. - 33., 37. + single / 2.);
+    shoot("approval-notice-list-end");
+    press(&window, width - 9. - 40. - 33., tall - 1. - single / 2.);
     assert_eq!(answers.borrow().last(), Some(&(3, true)));
 
     // The header folds the list back into the stack, as does a single request left.
