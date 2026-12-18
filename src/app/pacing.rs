@@ -147,8 +147,12 @@ impl Site {
 
     /// A captcha, bot check, rate limit or consent wall on this page while site pauses are off.
     fn challenged(&self, tab: TabId, reason: &str) -> Value {
-        json!({"status":"challenge","reason":reason,"host":self.host,"url":self.origin,"tab":tab,
-            "message":"This page asks to prove a person is using it, so Tachyon returns this instead of the page. Other pages on this site and other agents are not affected. Ask the user to solve it in this tab, or use another page."})
+        let message = match reason {
+            "http_429" => "The site says it got too many requests (HTTP 429), so Tachyon returns this instead of the page. Other agents are not paused. Wait before loading this site again, or use another site.",
+            "consent" => "This page asks for cookie consent before it shows its content, which is the user's choice, so Tachyon returns this instead of the page. Ask the user to answer it in this tab, or use another page.",
+            _ => "This page asks to prove a person is using it, so Tachyon returns this instead of the page. Other pages on this site and other agents are not affected. Ask the user to solve it in this tab, or use another page.",
+        };
+        json!({"status":"challenge","reason":reason,"host":self.host,"url":self.origin,"tab":tab,"message":message})
     }
 
     fn parse(url: &str) -> Option<Self> {
@@ -1105,6 +1109,15 @@ mod tests {
         assert!(sites.0.is_empty());
         let status = page.challenged(4, "verification");
         assert_eq!(status["status"], "challenge");
+        let says = |reason, words| {
+            page.challenged(4, reason)["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(words))
+        };
+        assert!(says("verification", "prove a person"));
+        assert!(says("unusual_traffic", "prove a person"));
+        assert!(says("consent", "cookie consent"));
+        assert!(says("http_429", "HTTP 429"));
         assert_eq!(
             (status["url"].as_str(), status["tab"].as_u64()),
             (Some("https://example.org"), Some(4))
