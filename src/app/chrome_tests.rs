@@ -3151,3 +3151,141 @@ fn chromium_settings_list_every_feature_tachyon_turns_off() {
         "a white Restart button at the top"
     );
 }
+
+#[test]
+fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
+    let (Headless { windows, .. }, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = windows.borrow().last().unwrap().clone();
+    let url = "https://sentry.io/";
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "sentry.io".into(),
+        url: url.into(),
+        page: Page::Web,
+        ..Default::default()
+    }])));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_address(url.into());
+    ui.set_page_url(url.into());
+    ui.set_display_address("sentry.io".into());
+    ui.set_site_kind("secure".into());
+    ui.set_can_go_back(true);
+    let once = Rc::new(Cell::new(0));
+    let always = Rc::new(Cell::new(0));
+    let info = Rc::new(Cell::new(None));
+    ui.on_open_blocked_once({
+        let once = once.clone();
+        move || once.set(once.get() + 1)
+    });
+    ui.on_always_allow_blocked({
+        let always = always.clone();
+        move || always.set(always.get() + 1)
+    });
+    ui.on_page_info({
+        let info = info.clone();
+        move |x, y, w, h| info.set(Some([x, y, w, h]))
+    });
+    ui.show().unwrap();
+    let size = (WIDTH, HEIGHT);
+    let plain = draw(&window, 1.0, size);
+
+    let rule = crate::adblock::Blocklist::builtin()
+        .rule("sentry.io")
+        .unwrap();
+    ui.set_blocked_host("sentry.io".into());
+    ui.set_blocked_reason(rule.reason().into());
+    let blocked = draw(&window, 1.0, size);
+    blocked.save(dump.as_deref(), "blocked-site");
+    draw(&window, 2.0, size).save(dump.as_deref(), "blocked-site-2x");
+    let shot = draw(&window, 1.0, size);
+    // The toolbar is untouched; the page area shows the blocked page.
+    let toolbar = 78 * shot.width;
+    assert_eq!(&shot.pixels[..toolbar], &plain.pixels[..toolbar]);
+    assert!(shot.pixels[toolbar..] != plain.pixels[toolbar..]);
+
+    // Open once is the white pill; Always allow sits right of it.
+    let white = |p: Rgb8Pixel| p.r > 240 && p.g > 240 && p.b > 240;
+    let (y, start, end) = (toolbar / shot.width..shot.height)
+        .find_map(|y| {
+            let mut run = 0;
+            for x in 0..shot.width {
+                run = if white(shot.at(x, y)) { run + 1 } else { 0 };
+                if run > 70 && !white(shot.at(x + 1, y)) {
+                    return Some((y, x + 1 - run, x));
+                }
+            }
+            None
+        })
+        .expect("a white Open once button");
+    let middle = y as f32 + 12.0;
+    press(&window, (start + end) as f32 / 2.0, middle);
+    assert_eq!((once.get(), always.get()), (1, 0));
+    press(&window, end as f32 + 10.0 + 40.0, middle);
+    assert_eq!((once.get(), always.get()), (1, 1));
+
+    // The page info button at the omnibox's start hands Rust its place for the menu.
+    let field = |p: Rgb8Pixel| (18..=40).contains(&p.r) && p.r == p.g && p.g == p.b;
+    let left = (0..shot.width)
+        .find(|&x| field(shot.at(x, 44)))
+        .expect("the omnibox");
+    let glyph = (left as f32 + 22.0, 36.0 + 21.0);
+    hover(&window, glyph.0, glyph.1);
+    draw(&window, 1.0, size).save(dump.as_deref(), "page-info-button-hover");
+    press(&window, glyph.0, glyph.1);
+    let [x, y, w, h] = info.get().expect("the page info button opens its menu");
+    assert!((x - (glyph.0 - 14.0)).abs() < 2.0 && (y - (glyph.1 - 14.0)).abs() < 2.0);
+    assert_eq!((w, h), (28.0, 28.0));
+    // While typing it is the search glyph, and no button.
+    info.set(None);
+    ui.set_suggestions_open(true);
+    draw(&window, 1.0, size);
+    press(&window, glyph.0, glyph.1);
+    assert!(info.get().is_none());
+    ui.set_suggestions_open(false);
+
+    // Its menu: each blocked host with a switch, on while it is blocked.
+    let tab = crate::adblock::TabBlocks::default();
+    for (host, n) in [
+        ("www.googletagmanager.com", 3),
+        ("www.google-analytics.com", 2),
+        ("connect.facebook.net", 2),
+        ("static.hotjar.com", 1),
+    ] {
+        for _ in 0..n {
+            tab.record(host);
+        }
+    }
+    let entries = super::blocked::page_info_entries(&tab.page(), |h| h == "static.hotjar.com");
+    assert_eq!(entries[0].label, "Blocked on this page");
+    assert!(!entries[0].enabled);
+    assert_eq!(entries[1].label, "www.googletagmanager.com");
+    assert!(entries[1..5].iter().all(|e| e.toggle && e.enabled));
+    assert!(entries[1..4].iter().all(|e| e.checked));
+    assert!(!entries[4].checked, "an allowed host shows its switch off");
+    assert!(entries[5].separator);
+    assert_eq!(entries[6].id, super::blocked::PAGE_INFO_EDIT);
+    let menu = open(&windows, entries);
+    menu.draw(1.0).save(dump.as_deref(), "page-info-menu");
+    menu.hover_line(2);
+    menu.draw(1.0).save(dump.as_deref(), "page-info-menu-hover");
+    menu.menu.hide().unwrap();
+
+    let empty = super::blocked::page_info_entries(&Default::default(), |_| false);
+    assert_eq!(empty[0].label, "Nothing blocked on this page");
+    assert_eq!(empty.len(), 3);
+    let menu = open(&windows, empty);
+    menu.draw(1.0).save(dump.as_deref(), "page-info-menu-empty");
+    menu.menu.hide().unwrap();
+
+    // More hosts than the menu names say how many more.
+    let many = crate::adblock::TabBlocks::default();
+    for i in 0..15 {
+        many.record(&format!("t{i}.doubleclick.net"));
+    }
+    let entries = super::blocked::page_info_entries(&many.page(), |_| false);
+    assert_eq!(entries.iter().filter(|e| e.toggle).count(), 12);
+    assert!(entries
+        .iter()
+        .any(|e| e.label == "3 more hosts" && !e.enabled));
+}

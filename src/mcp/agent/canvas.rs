@@ -211,6 +211,7 @@ impl Job<'_> {
                 muted: true,
                 private: true,
                 queue_timeout_ms: None,
+                unblock: None,
                 canvas: Some(Box::new(
                     json!({"display":args["display"],"restore":args["restore"],
                     "previous_tab":saved["previous_tab"],"window":saved["window"]}),

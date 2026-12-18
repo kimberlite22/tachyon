@@ -14,18 +14,18 @@ const TOOLS:&[Tool]=&[
     Tool{name:"canvas",desc:"Show or update a visual draft on a chosen display. A title alone opens a sketch. Reuse its tab for edits, feedback and selections. Current state and events are returned separately.",fields:"tab? title? html? patch? marks? label? activate? display? recent? restore? crop? preview? choose? after? wait_ms?"},
     Tool{name:"tabs",desc:"List tabs and stable IDs without waking them. Set mine=true for this session or details=true for window position, review labels, unsaved input and restart status. Sites in agent tabs never notify Tim: what they showed or asked for is in notifications.",fields:"scope? mine? details? cpu_seconds?"},
     Tool{name:"review_tab",desc:"Keep your tab out of cleanup with keep=true. Release it with keep=false. This does not save edits, prevent manual closure or survive every restart.",fields:"tab keep label?"},
-    Tool{name:"open",desc:"Open a tab. Return its ID, status and snapshot.",fields:"url label? activate? private? muted? wait? timeout? queue_timeout_ms? snapshot? ready?"},
+    Tool{name:"open",desc:"Open a tab. Return its ID, status and snapshot.",fields:"url label? activate? private? muted? wait? timeout? queue_timeout_ms? snapshot? ready? unblock?"},
     Tool{name:"label",desc:"Set your tab group's label, up to 32 characters. An empty label clears it.",fields:"label"},
     Tool{name:"request_approval",desc:"Ask the user to approve an action.",fields:"reason timeout_seconds?"},
     Tool{name:"browser_status",desc:"Show the running version, commit, uptime, known update and restart blockers. Set request_restart=true to offer the user a restart. This does not check for updates or restart the browser.",fields:"request_restart?"},
     Tool{name:"plugins",desc:"List plugins, commands, errors and the plugin folder by default. Enable or disable a plugin persistently. Reload one by ID or all if omitted. Run sends a command for the specified or foreground tab and returns without waiting for completion.",fields:"action? plugin? command? tab?"},
     Tool{name:"cleanup",desc:"Close this session's idle tabs. Report which tabs stayed open and why.",fields:"keep_canvas? keep_review? keep_user_modified? idle_seconds? preview?"},
     Tool{name:"downloads",desc:"List this session's recent downloads with IDs, paths, byte counts and status. Optionally wait for one to finish.",fields:"tab? wait_for? timeout?"},
-    Tool{name:"go",desc:"Navigate an existing tab to an absolute URL. A snapshot follows by default.",fields:"tab url timeout? snapshot? ready?"},
+    Tool{name:"go",desc:"Navigate an existing tab to an absolute URL. A snapshot follows by default.",fields:"tab url timeout? snapshot? ready? unblock?"},
     Tool{name:"read",desc:"Read page or element text. Continue with the same arguments plus continue_with. A changed HTML revision returns a restart position. PDF scan size is adjustable.",fields:"tab selector? element? within? scan_limit? revision? offset? limit? find? max_matches? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
     Tool{name:"snapshot",desc:"List visible text and controls with stable IDs. Set changes=true for differences since the last snapshot. Use within to inspect marked open components and same-origin frames.",fields:"tab selector? element? within? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible sign-in, confirmation and blocker indicators without returning page text, names or URLs. Missing or conflicting account indicators return unknown.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
-    Tool{name:"check",desc:"Check a URL in a new tab or inspect a tab you opened. Return the final URL, title, available HTTP status and optional first match. Existing tabs stay open.",fields:"url? tab? selector? ready? keep? private? muted? label? timeout? visitor? sections? signed_in? signed_out? consent?"},
+    Tool{name:"check",desc:"Check a URL in a new tab or inspect a tab you opened. Return the final URL, title, available HTTP status and optional first match. Existing tabs stay open.",fields:"url? tab? selector? ready? keep? private? muted? label? timeout? visitor? sections? signed_in? signed_out? consent? unblock?"},
     Tool{name:"capture",desc:"Capture a tab, element, region or PDF page as a PNG.",fields:"tab selector? element? region? padding? stable_ms? timeout? hide_popups? hide? allow_blocked? page?"},
     Tool{name:"images",desc:"Load images by selector or snapshot ID. Report which loaded and why others are missing.",fields:"tab selector? elements? limit? scroll? timeout?"},
     Tool{name:"image",desc:"Inspect one public image URL in a temporary private tab. Return its type, dimensions, HTTP status and capture, then close the tab.",fields:"url max_size? timeout?"},
@@ -99,7 +99,7 @@ fn kind(field: &str) -> &'static str {
         | "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
         | "accept" | "enabled" | "clear" | "structured" | "mine" | "details" | "keep"
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
-        | "scroll" | "request_restart" | "visitor" | "blank" => "boolean",
+        | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" => "boolean",
         "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "session_tabs" | "keys" | "marks" | "actions" | "times" | "positions" | "x_values"
         | "elements" | "off" | "on" => "array",
@@ -160,6 +160,9 @@ fn describe(tool: &Tool) -> Value {
             }
             "hide" => {
                 json!({"type":"string","description":"CSS selector of more elements to make transparent for this capture only, such as a layer named in an earlier result. Nothing is clicked or dismissed. Only in an untouched tab opened by this session."})
+            }
+            "unblock" => {
+                json!({"type":"boolean","default":false,"description":"Open the site even though Tachyon's ad blocker blocks it, once and only in this tab, until the tab leaves the site. Logged. Without it a blocked site fails with the blocking list and host. Status blocked lists hosts the page could not load from, with counts; those stay blocked."})
             }
             "allow_blocked" => {
                 json!({"type":"boolean","description":"Capture an element even when the page failed to load or a layer covers it. The result still names the problem."})
