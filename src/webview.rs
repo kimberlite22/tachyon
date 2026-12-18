@@ -1109,8 +1109,10 @@ wrap_life_span_handler! {
                 let mut observer = TachyonDevToolsObserver::new(self.cdp.clone());
                 registration = host.add_dev_tools_message_observer(Some(&mut observer));
                 // Before the first page commits, so its own scripts already find the API.
-                // DevTools panes are made for tab 0 and get none.
+                // Blink runs registered scripts only where the Page domain is on, which adds a
+                // few small events per navigation. DevTools panes are made for tab 0 and get none.
                 if self.tab != 0 {
+                    send_cdp(&host, &self.cdp, "Page.enable", serde_json::json!({}), None);
                     send_cdp(&host, &self.cdp, "Runtime.addBinding",
                         serde_json::json!({ "name": NOTIFY_BINDING }), None);
                     register_notify_script(&host, &self.cdp);

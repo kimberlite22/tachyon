@@ -3088,6 +3088,13 @@ def check_notifications(executable, root, benchmark=False):
 
         return wait_for, call, tabs, tab_of, js
 
+    def show_log(data):
+        log = data / "tachyon.log"
+        if log.exists():
+            for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]:
+                if "mcp " not in line and not any(k in line.lower() for k in ["token", "cookie", "password"]):
+                    print(line)
+
     def stop(process):
         if process.poll() is None:
             subprocess.run(["pwsh", "-NoProfile", "-Command",
@@ -3124,6 +3131,9 @@ def check_notifications(executable, root, benchmark=False):
                     print(f"notify_in_background={keep_running}: {results[keep_running][0]} MiB median, "
                           f"{results[keep_running][1]:.2f} CPU ms/s mean over 15 samples; chat tab "
                           f"loaded={row['loaded']} suspended={row['suspended']}", flush=True)
+                except Exception:
+                    show_log(data)
+                    raise
                 finally:
                     stop(process)
             (on_mb, on_cpu, on_row), (off_mb, off_cpu, off_row) = results[True], results[False]
@@ -3197,6 +3207,9 @@ def check_notifications(executable, root, benchmark=False):
             assert listed[agent_tab]["notifications"][0]["title"] == "For the agent", listed[agent_tab]
             assert listed[other]["notifications"][0]["asked"] == "notifications", listed[other]
             print("Agent tabs' notifications and questions went to the agent, not to Tim", flush=True)
+        except Exception:
+            show_log(data)
+            raise
         finally:
             stop(process)
     finally:
