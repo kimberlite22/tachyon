@@ -123,7 +123,8 @@ Tachyon itself never fetches them. Agent features stay local: the MCP server and
 listen on this machine only, unless the user changes that. Any new request Tachyon would make on
 its own needs Tim's OK and a setting that is off by default. Never weaken Chromium's sandbox, site
 isolation, certificate checks, or the encrypted password store to save resources. Tachyon is open
-source (GPL-3.0): keep secrets, tokens, and personal data out of the repo, its tests, PRs, and issues.
+source (GPL-3.0): keep secrets, tokens, and personal data out of the repo, its tests, PRs, and
+issues.
 
 ### Machine safety and CI
 
