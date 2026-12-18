@@ -1402,7 +1402,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert output_muted() is True
             meter.finish()
             print("Confirmed Chromium speaker mute, live WAV capture and timed background frames", flush=True)
-        assert first("first", "close_all_pages")["closed"] == [tab]
+        plan = first("first", "cleanup", preview=True)
+        assert plan["would_close"] == [tab] and plan["closed"] == [], plan
+        cleanup = first("first", "close_all_pages")
+        assert cleanup["closed"] == [tab], cleanup
         assert first("second", "cleanup")["closed"] == [second]
         check_charts(root, request)
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]

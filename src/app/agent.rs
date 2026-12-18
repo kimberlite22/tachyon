@@ -145,7 +145,7 @@ impl Activity {
         if self.user_kept {
             return Some("user_kept");
         }
-        if unsaved {
+        if self.important && unsaved {
             return Some("unsaved_input");
         }
         if self.important && !options.include_interacted {
@@ -1339,6 +1339,8 @@ mod tests {
         assert_eq!(work.keep_reason(defaults, false), Some("canvas"));
         assert_eq!(work.keep_reason(all, false), None);
         work.canvas = false;
+        // A form filled only by this agent does not confer human ownership.
+        assert_eq!(work.keep_reason(defaults, true), None);
         work.review = Some("later".into());
         assert_eq!(work.keep_reason(defaults, false), Some("review"));
         work.important = true;

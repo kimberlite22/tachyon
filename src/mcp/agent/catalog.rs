@@ -339,7 +339,7 @@ fn describe(tool: &Tool) -> Value {
             }
             "keep_canvas" | "keep_review" => json!({"type":"boolean","default":true}),
             "keep_user_modified" => {
-                json!({"type":"boolean","default":true,"description":"Keep tabs the user interacted with. Unsaved input and explicit Keep or Stop remain protected."})
+                json!({"type":"boolean","default":true,"description":"Keep tabs the user interacted with. Unsaved user input and explicit Keep or Stop remain protected."})
             }
             "idle_seconds" => {
                 json!({"type":"integer","minimum":0,"default":0,"description":"Minimum idle time since the last action. Zero includes all idle tabs."})
