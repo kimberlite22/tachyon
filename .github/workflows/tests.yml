@@ -130,6 +130,9 @@ jobs:
       - name: Check MCP discovery and page reads
         run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs
 
+      - name: Check the crash stack reader
+        run: python -m unittest discover -s tools -p crash_stack_test.py -v
+
       - name: Check cloud failure reporting and local compiler selection
         shell: powershell
         run: |

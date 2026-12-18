@@ -38,6 +38,11 @@ jobs:
     defaults:
       run:
         shell: pwsh
+    # Line tables go into a separate PDB for crash stacks (tools/crash_stack.py); tachyon.dll only
+    # gains the PDB's name and ID. Set for the whole job so rust-cache keys on it.
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - uses: actions/checkout@v7
 
@@ -107,6 +112,22 @@ jobs:
           $exeMb = (Get-Item dist\tachyon.exe).Length / 1MB
           $totalMb = ((Get-ChildItem -Recurse -File dist | Measure-Object -Property Length -Sum).Sum) / 1MB
           Write-Host ("Built tachyon.exe ({0:N2} MB), stripped bundle {1:N1} MB" -f $exeMb, $totalMb)
+          Write-Host ("tachyon.dll is {0:N0} bytes" -f (Get-Item dist\tachyon.dll).Length)
+
+      # Never part of the bundle or the update: agents fetch it to read crash dumps.
+      - name: Package debug symbols
+        run: |
+          $pdb = Get-Item target/release/tachyon.pdb
+          New-Item -ItemType Directory -Force symbols | Out-Null
+          Copy-Item $pdb.FullName symbols/
+          Compress-Archive -Path symbols\* -DestinationPath tachyon-windows-x64-symbols.zip -Force
+          Write-Host ("tachyon.pdb {0:N1} MB, zipped {1:N1} MB" -f ($pdb.Length / 1MB), ((Get-Item tachyon-windows-x64-symbols.zip).Length / 1MB))
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tachyon-windows-x64-symbols
+          path: tachyon-windows-x64-symbols.zip
+          retention-days: 14
 
       - uses: actions/upload-artifact@v7
         with:
@@ -152,6 +173,7 @@ jobs:
           make_latest: true
           files: |
             tachyon-windows-x64.zip
+            tachyon-windows-x64-symbols.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
 
@@ -161,6 +183,7 @@ jobs:
         with:
           files: |
             tachyon-windows-x64.zip
+            tachyon-windows-x64-symbols.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
 
