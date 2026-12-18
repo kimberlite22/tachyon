@@ -64,7 +64,8 @@ pub enum Op {
     Review(bool),
     Downloads,
     Cleanup,
-    ClearSiteBlock(String),
+    /// Host and the agent's reason.
+    ClearSiteBlock(String, String),
     CheckScroll,
     BatchRead,
     PageIssue(&'static str, String),
@@ -362,11 +363,15 @@ pub(crate) fn call_as(
     };
     match name {
         "clear_site_block" => {
-            if string(args, "reason")?.trim().is_empty() {
+            let reason = string(args, "reason")?.trim();
+            if reason.is_empty() {
                 return Err("Explain why the site pause can be cleared".into());
             }
             return job
-                .send(Op::ClearSiteBlock(string(args, "host")?.into()))
+                .send(Op::ClearSiteBlock(
+                    string(args, "host")?.into(),
+                    reason.into(),
+                ))
                 .map(result);
         }
         "tabs" => {

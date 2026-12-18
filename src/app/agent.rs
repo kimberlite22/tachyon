@@ -508,7 +508,11 @@ impl App {
             op,
         } = cmd;
         match op {
-            Op::ClearSiteBlock(host) => return self.sites.borrow_mut().clear(&host).map(Some),
+            Op::ClearSiteBlock(host, reason) => {
+                let cleared = self.sites.borrow_mut().clear(&host)?;
+                log!("{} lifted the agent pause on {host}: {reason}", who.name);
+                return Ok(Some(cleared));
+            }
             Op::RequestApproval(reason) => {
                 self.request_approval(&who, reason, answer.clone())?;
                 return Ok(None);

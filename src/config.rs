@@ -52,8 +52,8 @@ pub struct Config {
     pub agent_sensitive_interval_ms: u64,
     /// Longest an agent request waits for its turn before it is told the site is busy.
     pub agent_max_wait_ms: u64,
-    /// How long agents stay off a site after one of them hit a captcha or rate limit there;
-    /// 0 turns the pause off.
+    /// How long every agent stays off a site after one of them hit a captcha or rate limit
+    /// there. 0, the default, only refuses that page: other pages and agents carry on.
     pub agent_cooldown_secs: u64,
     /// Remote debugging (CDP) port for CEF (e.g. 9222, or 0 for automatic). Needs a restart.
     pub cdp_port: u16,
@@ -114,7 +114,7 @@ impl Default for Config {
             agent_interval_ms: 1000,
             agent_sensitive_interval_ms: 3000,
             agent_max_wait_ms: 5000,
-            agent_cooldown_secs: 900,
+            agent_cooldown_secs: 0,
             cdp_port: 9222,
             restore_session: true,
             show_bookmarks_bar: false,
