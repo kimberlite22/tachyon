@@ -895,7 +895,7 @@ fn problems_show_as_notices_and_a_crashed_tab_is_marked() {
         ..Default::default()
     };
     ui.set_notices(ModelRc::new(VecModel::from(vec![
-        notice(1, &unreadable, true),
+        notice(1, &notices::on_screen(&unreadable), true),
         notice(
             2,
             "Tachyon could not save your bookmarks and settings. It tries again with the next \

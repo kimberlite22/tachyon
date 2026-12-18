@@ -1956,7 +1956,7 @@ impl App {
             .iter()
             .map(|n| NoticeData {
                 id: n.id,
-                text: n.text.as_str().into(),
+                text: notices::on_screen(&n.text).into(),
                 restart: n.topic == notices::Topic::Update,
                 details: n.details.is_some(),
             })

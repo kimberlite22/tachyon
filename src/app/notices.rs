@@ -86,6 +86,13 @@ pub(super) struct Notice {
     pub details: Option<String>,
 }
 
+/// `text` as its notice row shows it: a Windows path stays whole, since a line break after its
+/// drive's colon reads as two words. Agents get `text` as it is.
+pub(super) fn on_screen(text: &str) -> String {
+    // A word joiner, which draws nothing, holds the colon and the backslash together.
+    text.replace(":\\", ":\u{2060}\\")
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Notices {
     list: Vec<Notice>,
@@ -203,6 +210,18 @@ mod tests {
                 {"topic": "roblox", "text": "Could not open Roblox profile."}
             ])
         );
+    }
+
+    #[test]
+    fn a_path_stays_whole_on_screen_only() {
+        let text = r"The damaged files are kept in C:\Users\Me\Tachyon as a.broken. Note: none.";
+        assert_eq!(
+            on_screen(text),
+            "The damaged files are kept in C:\u{2060}\\Users\\Me\\Tachyon as a.broken. Note: none."
+        );
+        let mut notices = Notices::default();
+        notices.show(Topic::LastRun, text.into(), None);
+        assert_eq!(notices.status()[0]["text"], text);
     }
 
     #[test]
