@@ -5395,23 +5395,126 @@ export component MenuWindow inherits Window {
     }
 }
 
-// An agent asks before a sensitive task in the browser, as Tachyon Desk asks before sharing the
-// PC: a window of its own in the corner of the screen, above other apps, that never takes the
-// focus. Allow or the close button answers; Rust closes it unanswered after a while.
-export component ApprovalNotice inherits Window {
-    // What the agent will do and where, in its own words.
+// One agent's request in the notice below: Allow or the close button answers it.
+component ApprovalRow inherits HorizontalLayout {
     in property <string> reason;
-    // Windows 10 draws no frame round it (see MenuWindow).
-    in property <bool> outline;
-    // Allow (true) or the close button (false).
     callback answer(bool);
 
-    // Its size, for Rust to place it in the corner of the screen above any notice below.
+    padding-left: 14px;
+    padding-right: 9px;
+
+    VerticalLayout {
+        alignment: center;
+        Path {
+            width: 24px;
+            height: 24px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            commands: Icons.globe;
+            stroke: Theme.strong;
+            stroke-width: 1.65px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            fill: transparent;
+        }
+    }
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        padding-left: 10px;
+        padding-right: 12px;
+        padding-top: 13px;
+        padding-bottom: 16px;
+        spacing: 5px;
+        Text {
+            text: "Agent wants to use the browser";
+            font-size: 14px;
+            font-weight: 700;
+            color: Theme.strong;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: root.reason;
+            color: Theme.strong;
+            wrap: word-wrap;
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        Button {
+            text: "Allow";
+            primary: true;
+            clicked => {
+                root.answer(true);
+            }
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        padding-left: 8px;
+        IconButton {
+            icon: Icons.close;
+            icon-size: 16px;
+            icon-color: Theme.strong;
+            clicked => {
+                root.answer(false);
+            }
+        }
+    }
+}
+
+export struct ApprovalRequest {
+    id: int,
+    reason: string,
+}
+
+// Agents ask before a sensitive task in the browser, as Tachyon Desk asks before sharing the PC:
+// one window in the corner of the screen, above other apps, that never takes the focus. Several
+// requests lie behind each other, the oldest in front; a click on the stack spreads them into a
+// list that scrolls past three. Rust cuts the window to the cards' shapes and closes a request
+// unanswered after a while.
+export component ApprovalNotice inherits Window {
+    // Newest first, as the list shows them from the top. The oldest is the card in front.
+    in property <[ApprovalRequest]> requests;
+    in-out property <bool> expanded;
+    // A request's Allow (true) or close button (false).
+    callback answer(int, bool);
+
+    property <int> count: root.requests.length;
+    // Cards peeking out above the one in front while collapsed.
+    out property <int> behind: root.expanded ? 0 : max(0, min(root.count - 1, 2));
+    out property <length> peek: 8px;
+    out property <length> inset: 12px;
+    out property <length> radius: 14px;
+    // Three single-line requests; more scroll.
+    property <length> list-limit: 203px;
+    property <length> header-height: 36px;
+    property <length> list-height: min(rows.preferred-height, root.list-limit);
+
+    // Its size, for Rust to place it in the corner and cut its shape.
     out property <length> natural-width: 500px;
-    out property <length> natural-height: card.preferred-height;
+    out property <length> natural-height: root.expanded
+        ? root.header-height + 1px + root.list-height + 2px
+        : front.preferred-height + root.behind * root.peek;
     callback size-changed();
 
     changed natural-height => {
+        root.size-changed();
+    }
+    changed behind => {
+        root.size-changed();
+    }
+    changed count => {
+        if (root.count <= 1) {
+            root.expanded = false;
+        }
+    }
+    changed expanded => {
+        // The oldest request stays nearest the corner, where it was in front.
+        list.content-y = min(0px, list.height - list.content-height);
         root.size-changed();
     }
 
@@ -5428,75 +5531,110 @@ export component ApprovalNotice inherits Window {
         Palette.color-scheme = ColorScheme.dark;
     }
 
-    card := HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 9px;
-
-        VerticalLayout {
-            alignment: center;
-            Path {
-                width: 24px;
-                height: 24px;
-                viewbox-width: 24;
-                viewbox-height: 24;
-                commands: Icons.globe;
-                stroke: Theme.strong;
-                stroke-width: 1.65px;
-                stroke-line-cap: round;
-                stroke-line-join: round;
-                fill: transparent;
-            }
-        }
-
-        VerticalLayout {
-            horizontal-stretch: 1;
-            padding-left: 10px;
-            padding-right: 12px;
-            padding-top: 13px;
-            padding-bottom: 16px;
-            spacing: 5px;
-            Text {
-                text: "Agent wants to use the browser";
-                font-size: 14px;
-                font-weight: 700;
-                color: Theme.strong;
-                wrap: word-wrap;
-            }
-
-            Text {
-                text: root.reason;
-                color: Theme.strong;
-                wrap: word-wrap;
-            }
-        }
-
-        VerticalLayout {
-            alignment: center;
-            Button {
-                text: "Allow";
-                primary: true;
+    // Collapsed: the cards behind first, so the one in front covers all but their top edges.
+    Rectangle {
+        visible: !root.expanded;
+        for level in [2, 1]: Rectangle {
+            visible: level <= root.behind;
+            x: level * root.inset;
+            y: (root.behind - level) * root.peek;
+            width: parent.width - 2 * self.x;
+            height: parent.height - self.y;
+            border-radius: root.radius;
+            border-width: 1px;
+            border-color: Theme.popup-border;
+            background: Theme.surface;
+            TouchArea {
+                mouse-cursor: pointer;
                 clicked => {
-                    root.answer(true);
+                    root.expanded = true;
                 }
             }
         }
-
-        VerticalLayout {
-            alignment: center;
-            padding-left: 8px;
-            IconButton {
-                icon: Icons.close;
-                icon-size: 16px;
-                icon-color: Theme.strong;
+        Rectangle {
+            y: root.behind * root.peek;
+            height: parent.height - self.y;
+            border-radius: root.radius;
+            border-width: 1px;
+            border-color: Theme.popup-border;
+            background: Theme.surface;
+            TouchArea {
+                enabled: root.behind > 0;
+                mouse-cursor: root.behind > 0 ? MouseCursor.pointer : MouseCursor.default;
                 clicked => {
-                    root.answer(false);
+                    root.expanded = true;
+                }
+            }
+
+            front := ApprovalRow {
+                width: parent.width;
+                reason: root.requests[root.count - 1].reason;
+                answer(allowed) => {
+                    root.answer(root.requests[root.count - 1].id, allowed);
                 }
             }
         }
     }
 
-    if root.outline: Rectangle {
+    // Expanded: every request in one list under a header that folds it back.
+    Rectangle {
+        visible: root.expanded;
+        border-radius: root.radius;
         border-width: 1px;
         border-color: Theme.popup-border;
+        background: Theme.surface;
+        clip: true;
+        VerticalLayout {
+            padding: 1px;
+            HorizontalLayout {
+                height: root.header-height;
+                padding-left: 16px;
+                padding-right: 9px;
+                Text {
+                    text: root.count + " requests";
+                    font-weight: 700;
+                    color: Theme.strong;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: Icons.chevron-down;
+                        icon-size: 16px;
+                        icon-color: Theme.strong;
+                        clicked => {
+                            root.expanded = false;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.popup-border;
+            }
+
+            list := Flickable {
+                height: root.list-height;
+                content-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    width: list.width;
+                    for request[i] in root.requests: VerticalLayout {
+                        if i > 0: Rectangle {
+                            height: 1px;
+                            background: Theme.popup-border;
+                        }
+                        ApprovalRow {
+                            reason: request.reason;
+                            answer(allowed) => {
+                                root.answer(request.id, allowed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

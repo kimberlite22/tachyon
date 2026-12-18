@@ -482,81 +482,155 @@ fn pc_settings_change_only_the_selected_mode() {
     assert_eq!(&*changes.borrow(), &[("guide".to_string(), false)]);
 }
 
+/// `shot` as Windows shows the notice: cut to `cards` (window pixels, corners of `radius`) on a
+/// dark screen, framed as Tachyon Desk frames its own notices.
+fn on_screen(shot: &Shot, cards: &[[f32; 4]], radius: f32) -> Shot {
+    let inside = |x: f32, y: f32| {
+        cards.iter().any(|&[left, top, width, height]| {
+            let (dx, dy) = (
+                (left + radius - x).max(x - (left + width - radius)).max(0.),
+                (top + radius - y).max(y - (top + height - radius)).max(0.),
+            );
+            x >= left
+                && x < left + width
+                && y >= top
+                && y < top + height
+                && dx * dx + dy * dy <= radius * radius
+        })
+    };
+    let (pad, (w, h)) = (24, (shot.width, shot.height));
+    let screen = Rgb8Pixel {
+        r: 20,
+        g: 20,
+        b: 20,
+    };
+    let mut framed = Shot {
+        width: w + pad * 2,
+        height: h + pad * 2,
+        pixels: vec![screen; (w + pad * 2) * (h + pad * 2)],
+    };
+    for y in 0..h {
+        for x in 0..w {
+            if inside(x as f32 + 0.5, y as f32 + 0.5) {
+                framed.pixels[(y + pad) * framed.width + x + pad] = shot.at(x, y);
+            }
+        }
+    }
+    for y in pad - 6..h + pad + 6 {
+        for x in pad - 6..w + pad + 6 {
+            if y <= pad - 5 || y >= h + pad + 4 || x <= pad - 5 || x >= w + pad + 4 {
+                framed.pixels[y * framed.width + x] = Rgb8Pixel {
+                    r: 100,
+                    g: 203,
+                    b: 255,
+                };
+            }
+        }
+    }
+    framed
+}
+
 #[test]
-fn approval_notice_shows_the_reason_and_answers_from_its_buttons() {
+fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
     let (screen, dump) = setup();
     let notice = ApprovalNotice::new().unwrap();
     let window = screen.windows.borrow().last().unwrap().clone();
     let answers = Rc::new(RefCell::new(Vec::new()));
     notice.on_answer({
         let answers = answers.clone();
-        move |allowed| answers.borrow_mut().push(allowed)
+        move |id, allowed| answers.borrow_mut().push((id, allowed))
     });
-    let long = "Buy the Roblox Premium 1000 monthly plan with the saved card, then turn on \
-        two-step verification for the account";
-    assert!(long.chars().count() <= mcp::agent::REASON_LIMIT);
-    let mut sizes = Vec::new();
-    for (name, reason) in [
-        (
-            "approval-notice",
-            "Delete the Upload API key on create.roblox.com",
-        ),
-        ("approval-notice-long", long),
-    ] {
-        notice.set_reason(reason.into());
-        notice.show().unwrap();
-        let size = (notice.get_natural_width(), notice.get_natural_height());
-        sizes.push(size);
-        let shot = draw(&window, 1., size);
-        // The left edge is the card itself and the right edge leaves room for the close button.
-        assert!(shot.at(2, shot.height / 2).r < 30);
-        // On a dark screen behind it, framed as Tachyon Desk frames its own notices.
-        let (pad, (w, h)) = (24, (shot.width, shot.height));
-        let mut framed = Shot {
-            width: w + pad * 2,
-            height: h + pad * 2,
-            pixels: vec![
-                Rgb8Pixel {
-                    r: 20,
-                    g: 20,
-                    b: 20
-                };
-                (w + pad * 2) * (h + pad * 2)
-            ],
-        };
-        for y in 0..h {
-            for x in 0..w {
-                framed.pixels[(y + pad) * framed.width + x + pad] = shot.at(x, y);
-            }
-        }
-        for y in pad - 6..h + pad + 6 {
-            for x in pad - 6..w + pad + 6 {
-                if y <= pad - 5 || y >= h + pad + 4 || x <= pad - 5 || x >= w + pad + 4 {
-                    framed.pixels[y * framed.width + x] = Rgb8Pixel {
-                        r: 100,
-                        g: 203,
-                        b: 255,
-                    };
-                }
-            }
-        }
-        framed.save(dump.as_deref(), name);
-        draw(&window, 2., size).save(dump.as_deref(), &format!("{name}-2x"));
-    }
-    let ((width, short), (_, tall)) = (sizes[0], sizes[1]);
+    let reasons = [
+        "Delete the Upload API key on create.roblox.com",
+        "Buy the Roblox Premium 1000 monthly plan with the saved card, then turn on \
+            two-step verification for the account",
+        "Post the release notes in #announcements as Tim",
+        "Remove the old payment card from the Steam account",
+    ];
+    assert!(reasons
+        .iter()
+        .all(|r| r.chars().count() <= mcp::agent::REASON_LIMIT));
+    // As Rust shows them: newest first, the oldest in front.
+    let model = Rc::new(VecModel::<ApprovalRequest>::default());
+    notice.set_requests(ModelRc::from(model.clone()));
+    let waiting = |count: usize| {
+        model.set_vec(
+            (0..count)
+                .rev()
+                .map(|i| ApprovalRequest {
+                    id: i as i32,
+                    reason: reasons[i].into(),
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    notice.show().unwrap();
+    let size = || (notice.get_natural_width(), notice.get_natural_height());
+    let shoot = |name: &str| {
+        let (width, height) = size();
+        let behind = notice.get_behind() as usize;
+        let shot = draw(&window, 1., (width, height));
+        let cards = approval::cards(
+            (width, height),
+            behind,
+            notice.get_peek(),
+            notice.get_inset(),
+        );
+        on_screen(&shot, &cards, notice.get_radius()).save(dump.as_deref(), name);
+        draw(&window, 2., (width, height)).save(dump.as_deref(), &format!("{name}-2x"));
+        shot
+    };
+
+    waiting(1);
+    shoot("approval-notice");
+    let (width, single) = size();
     assert_eq!(width, 500.);
-    assert!((55. ..=85.).contains(&short), "one line of reason: {short}");
     assert!(
-        tall > short + 20. && tall <= 125.,
-        "three lines of reason: {tall}"
+        (55. ..=85.).contains(&single),
+        "one line of reason: {single}"
     );
-    // Nothing answers until a button is clicked; then each answers once.
-    let middle = tall / 2.;
-    press(&window, 250., middle);
-    assert!(answers.borrow().is_empty());
-    press(&window, width - 9. - 16., middle);
-    press(&window, width - 9. - 40. - 33., middle);
-    assert_eq!(*answers.borrow(), [false, true]);
+    assert_eq!(notice.get_behind(), 0);
+
+    // Two more agents ask: their cards peek out above the first one, which stays in front.
+    waiting(3);
+    let stack = shoot("approval-notice-stack");
+    assert_eq!(notice.get_behind(), 2);
+    assert_eq!(size().1, single + 2. * notice.get_peek());
+    // The card behind shows its edge above the front card, inset from the sides.
+    assert!(stack.at(250, 0).r > 20 && stack.at(4, 0).r < 20);
+    let front = size().1 - single / 2.;
+    press(&window, width - 9. - 40. - 33., front);
+    assert_eq!(*answers.borrow(), [(0, true)]);
+
+    // A fourth arrives, still two cards behind. A click on them spreads all four out, the
+    // oldest at the bottom where it was in front, and the list scrolls past three.
+    waiting(4);
+    assert_eq!(notice.get_behind(), 2);
+    press(&window, width / 2., 2.);
+    assert!(notice.get_expanded());
+    shoot("approval-notice-list");
+    let tall = size().1;
+    assert_eq!(tall, 36. + 1. + 203. + 2.);
+    press(&window, width - 9. - 16., tall - 1. - single / 2.);
+    assert_eq!(answers.borrow().last(), Some(&(0, false)));
+    window.dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(width / 2., tall / 2.),
+        delta_x: 0.,
+        delta_y: 1000.,
+    });
+    shoot("approval-notice-list-top");
+    press(&window, width - 9. - 40. - 33., 37. + single / 2.);
+    assert_eq!(answers.borrow().last(), Some(&(3, true)));
+
+    // The header folds the list back into the stack, as does a single request left.
+    press(&window, width - 9. - 16., 18.);
+    assert!(!notice.get_expanded());
+    press(&window, width / 2., 2.);
+    assert!(notice.get_expanded());
+    waiting(1);
+    slint::platform::update_timers_and_animations();
+    assert!(!notice.get_expanded());
+    assert_eq!(size().1, single);
 }
 
 #[test]

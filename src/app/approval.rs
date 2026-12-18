@@ -1,7 +1,8 @@
 //! Agents may use the browser for anything Tim would. Before something sensitive, one asks him
 //! first: a notice in the corner of the screen with its reason, Allow and a close button, the way
 //! Tachyon Desk asks before sharing the PC. It never takes the focus, so Tim answers when he looks
-//! up, and it exists only while an agent waits. It grants nothing; it only asks.
+//! up. Several requests share one window, stacked behind each other until he spreads them out.
+//! The window exists only while an agent waits. It grants nothing; it only asks.
 
 use super::*;
 use mcp::agent::Identity;
@@ -12,13 +13,13 @@ use slint::{Timer, TimerMode};
 
 /// How long a request waits for Tim before the agent hears that he did not answer.
 pub(super) const WAIT: Duration = Duration::from_secs(mcp::agent::APPROVAL_SECONDS);
-/// Notices on screen at once. More would cover too much of the screen.
-const SHOWN: usize = 3;
-/// From the edges of the screen, and between notices, logical pixels.
+/// Requests waiting at once, one per agent. The list scrolls past three.
+const WAITING: usize = 8;
+/// From the edges of the screen, and from Tachyon Desk's notice, logical pixels.
 const MARGIN: f32 = 16.0;
 const SPACING: f32 = 8.0;
 
-/// What Tim did with a notice.
+/// What Tim did with a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Allowed,
@@ -35,12 +36,18 @@ impl Answer {
         }
     }
 
+    /// What the agent hears. Without an Allow it skips only this step and keeps working.
     pub(super) fn reply(self) -> Value {
         let message = match self {
             Answer::Allowed => "Tim allowed this. Do only what your reason said.".into(),
-            Answer::Declined => "Tim declined. Do not do this, and do not ask again for it.".into(),
+            Answer::Declined => "Tim declined. Do not do this or anything with the same effect, \
+                and do not ask again. Continue with the rest of your task and mention it in your \
+                final reply."
+                .into(),
             Answer::Unanswered => format!(
-                "Tim did not answer within {} seconds. Do not do it now. Ask in chat if it is still needed.",
+                "Tim did not answer within {} seconds. Do not do this now. Continue with the rest \
+                of your task or a way that does not need it, and ask him in your final reply. If \
+                it is urgent, reach him another way, such as a push notification.",
                 WAIT.as_secs()
             ),
         };
@@ -52,41 +59,44 @@ struct Request {
     id: u64,
     session: String,
     agent: String,
-    window: ApprovalNotice,
+    reason: SharedString,
     answer: McpAnswer,
     /// Dropping it stops the countdown.
     _expiry: Timer,
 }
 
-/// The notices on screen and where they go, shared with their windows so each can be placed
-/// again the moment its text has a size, before it is seen.
-#[derive(Default)]
-struct Stack {
-    /// Oldest first, from the corner up.
-    notices: Vec<slint::Weak<ApprovalNotice>>,
+/// Where the notice goes: the screen's work area and scale, in screen pixels.
+#[derive(Clone, Copy, Default)]
+struct Spot {
     area: Bounds,
     scale: f32,
 }
 
-impl Stack {
-    fn place(&self) {
-        let px = |v: f32| (v * self.scale).round() as i32;
-        let mut bottom = self.area.bottom - px(MARGIN);
-        for notice in self.notices.iter().filter_map(slint::Weak::upgrade) {
-            let (x, y) = corner(
-                self.area,
-                (
-                    px(notice.get_natural_width()),
-                    px(notice.get_natural_height()),
-                ),
-                bottom,
-                px(MARGIN),
-            );
-            notice
-                .window()
-                .set_position(slint::PhysicalPosition::new(x, y));
-            bottom = y - px(SPACING);
-        }
+/// The notice's outline in window pixels: the card in front and those peeking out above it, or
+/// one card for the spread-out list.
+pub(super) fn cards(size: (f32, f32), behind: usize, peek: f32, inset: f32) -> Vec<[f32; 4]> {
+    let (width, height) = size;
+    (0..=behind)
+        .map(|level| {
+            let x = level as f32 * inset;
+            let y = (behind - level) as f32 * peek;
+            [x, y, width - 2.0 * x, height - y]
+        })
+        .collect()
+}
+
+/// The bottom edge for notices `width` wide at the right of `area`: `margin` above its bottom,
+/// and `gap` above Tachyon Desk's notice when that is in the way. Desk stops sharing the PC when
+/// its Stop button is covered.
+pub(super) fn bottom(area: Bounds, width: i32, margin: i32, gap: i32, desk: Option<Bounds>) -> i32 {
+    let (left, right, bottom) = (
+        area.right - margin - width,
+        area.right - margin,
+        area.bottom - margin,
+    );
+    match desk {
+        Some(d) if d.left < right && d.right > left && d.top < bottom => bottom.min(d.top - gap),
+        _ => bottom,
     }
 }
 
@@ -104,10 +114,48 @@ pub(super) fn corner(
     )
 }
 
+/// Puts `notice` in the corner of `spot`, clear of Tachyon Desk's notice, cut to its cards.
+fn place(notice: &ApprovalNotice, spot: Spot) {
+    let px = |v: f32| (v * spot.scale).round() as i32;
+    let size = (notice.get_natural_width(), notice.get_natural_height());
+    let desk = win::desk_notice();
+    let edge = bottom(
+        spot.area,
+        px(size.0),
+        px(MARGIN),
+        px(SPACING),
+        desk.map(|(_, b)| b),
+    );
+    let (x, y) = corner(spot.area, (px(size.0), px(size.1)), edge, px(MARGIN));
+    notice
+        .window()
+        .set_position(slint::PhysicalPosition::new(x, y));
+    let Some(hwnd) = win::window_of(notice.window()) else {
+        return;
+    };
+    let behind = usize::try_from(notice.get_behind()).unwrap_or(0);
+    let shapes: Vec<Bounds> = cards(size, behind, notice.get_peek(), notice.get_inset())
+        .into_iter()
+        .map(|[x, y, w, h]| Bounds {
+            left: px(x),
+            top: px(y),
+            right: px(x + w),
+            bottom: px(y + h),
+        })
+        .collect();
+    win::shape_notice(hwnd, &shapes, px(notice.get_radius()));
+    if let Some((desk, _)) = desk {
+        win::keep_below(hwnd, desk);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Approvals {
+    /// Oldest first.
     open: Vec<Request>,
-    stack: Rc<RefCell<Stack>>,
+    notice: Option<ApprovalNotice>,
+    model: Rc<VecModel<ApprovalRequest>>,
+    spot: Rc<Cell<Spot>>,
     next: u64,
 }
 
@@ -122,90 +170,140 @@ impl App {
         if self.approvals.open.iter().any(|r| r.session == who.session) {
             return Err("Wait for Tim's answer to your earlier request".into());
         }
-        if self.approvals.open.len() >= SHOWN {
+        if self.approvals.open.len() >= WAITING {
             return Err("Tim has other requests to answer. Try again in a minute".into());
         }
-        let border = menu::rgb(self.ui.global::<Theme>().get_popup_border());
-        let window = win::make_notice(border, ApprovalNotice::new).map_err(|e| {
+        let notice = match &self.approvals.notice {
+            Some(notice) => notice.clone_strong(),
+            None => self.make_approval_notice()?,
+        };
+        let id = self.approvals.next;
+        self.approvals.next += 1;
+        let expiry = Timer::default();
+        expiry.start(TimerMode::SingleShot, WAIT, move || {
+            post(Event::Ui(
+                ANY_WINDOW,
+                UiEvent::Approval(id, Answer::Unanswered),
+            ))
+        });
+        self.approvals.open.push(Request {
+            id,
+            session: who.session.clone(),
+            agent: who.name.clone(),
+            reason: reason.into(),
+            answer,
+            _expiry: expiry,
+        });
+        self.show_approvals();
+        self.approvals.spot.set({
+            let (area, scale) = win::notice_area(self.ui.window().scale_factor());
+            Spot { area, scale }
+        });
+        place(&notice, self.approvals.spot.get());
+        if let Err(e) = notice.show() {
+            log!("cannot show an approval notice: {e}");
+            let request = self.approvals.open.pop();
+            self.show_approvals();
+            drop(request);
+            return Err("Could not show the request to Tim".into());
+        }
+        win::watch_desk_notice(true);
+        log!("{} asks Tim before a browser task", who.name);
+        Ok(())
+    }
+
+    fn make_approval_notice(&mut self) -> Result<ApprovalNotice, String> {
+        let notice = win::make_notice(ApprovalNotice::new).map_err(|e| {
             log!("cannot create an approval notice: {e}");
             "Could not show the request to Tim".to_string()
         })?;
-        theme_globals(&self.theme, &window.global::<Theme>());
-        window.set_reason(reason.into());
-        window.set_outline(!win::draws_menu_frame());
-        let id = self.approvals.next;
-        self.approvals.next += 1;
-        let answered = move |answer| post(Event::Ui(ANY_WINDOW, UiEvent::Approval(id, answer)));
-        window.on_answer(move |allowed| {
-            answered(if allowed {
+        theme_globals(&self.theme, &notice.global::<Theme>());
+        notice.set_requests(ModelRc::from(self.approvals.model.clone()));
+        notice.on_answer(|id, allowed| {
+            let answer = if allowed {
                 Answer::Allowed
             } else {
                 Answer::Declined
-            })
+            };
+            post(Event::Ui(
+                ANY_WINDOW,
+                UiEvent::Approval(u64::try_from(id).unwrap_or(u64::MAX), answer),
+            ));
         });
-        window.window().on_close_requested(move || {
-            answered(Answer::Declined);
-            slint::CloseRequestResponse::KeepWindowShown
-        });
-        let stack = self.approvals.stack.clone();
-        window.on_size_changed({
-            let stack = stack.clone();
-            move || stack.borrow().place()
+        // Nothing closes it but its answers.
+        notice
+            .window()
+            .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
+        let spot = self.approvals.spot.clone();
+        notice.on_size_changed({
+            let (notice, spot) = (notice.as_weak(), spot.clone());
+            move || {
+                if let Some(notice) = notice.upgrade() {
+                    place(&notice, spot.get());
+                }
+            }
         });
         #[cfg(windows)]
         {
-            let quiet = Cell::new(false);
-            window.window().on_winit_window_event(move |window, _| {
+            let (weak, quiet) = (notice.as_weak(), Cell::new(false));
+            notice.window().on_winit_window_event(move |window, _| {
                 if !quiet.get() {
                     if let Some(hwnd) = win::window_of(window) {
                         win::quiet_notice(hwnd);
                         quiet.set(true);
+                        // Now that it exists it can be cut to its cards.
+                        if let Some(notice) = weak.upgrade() {
+                            place(&notice, spot.get());
+                        }
                     }
                 }
                 EventResult::Propagate
             });
         }
-        {
-            let mut stack = stack.borrow_mut();
-            (stack.area, stack.scale) = win::notice_area(self.ui.window().scale_factor());
-            stack.notices.push(window.as_weak());
-        }
-        // Placing reads every notice's size, which may call back into the stack.
-        stack.borrow().place();
-        if let Err(e) = window.show() {
-            stack.borrow_mut().notices.pop();
-            log!("cannot show an approval notice: {e}");
-            return Err("Could not show the request to Tim".into());
-        }
-        let expiry = Timer::default();
-        expiry.start(TimerMode::SingleShot, WAIT, move || {
-            answered(Answer::Unanswered)
-        });
-        log!("{} asks Tim before a browser task", who.name);
-        self.approvals.open.push(Request {
-            id,
-            session: who.session.clone(),
-            agent: who.name.clone(),
-            window,
-            answer,
-            _expiry: expiry,
-        });
-        Ok(())
+        self.approvals.notice = Some(notice.clone_strong());
+        Ok(notice)
     }
 
-    /// Tim answered notice `id`, or it expired: tell its agent and close it.
+    /// The waiting requests, newest first as the list shows them.
+    fn show_approvals(&self) {
+        let rows: Vec<_> = self
+            .approvals
+            .open
+            .iter()
+            .rev()
+            .map(|r| ApprovalRequest {
+                id: i32::try_from(r.id).unwrap_or(i32::MAX),
+                reason: r.reason.clone(),
+            })
+            .collect();
+        self.approvals.model.set_vec(rows);
+    }
+
+    /// Tachyon Desk's notice came or went: move clear of it.
+    pub(super) fn place_approvals(&self) {
+        if let Some(notice) = &self.approvals.notice {
+            place(notice, self.approvals.spot.get());
+        }
+    }
+
+    /// Tim answered request `id`, or it expired: tell its agent, and close the notice once
+    /// nobody waits.
     pub(super) fn approval_answered(&mut self, id: u64, answer: Answer) {
-        let approvals = &mut self.approvals;
-        let Some(i) = approvals.open.iter().position(|r| r.id == id) else {
+        let Some(i) = self.approvals.open.iter().position(|r| r.id == id) else {
             return;
         };
-        let request = approvals.open.remove(i);
-        let _ = request.window.hide();
+        let request = self.approvals.open.remove(i);
         log!("{} browser request {}", request.agent, answer.name());
         let _ = request.answer.send(Ok(answer.reply()));
-        approvals.stack.borrow_mut().notices =
-            approvals.open.iter().map(|r| r.window.as_weak()).collect();
-        approvals.stack.borrow().place();
+        self.show_approvals();
+        if self.approvals.open.is_empty() {
+            win::watch_desk_notice(false);
+            if let Some(notice) = self.approvals.notice.take() {
+                let _ = notice.hide();
+            }
+        } else {
+            self.place_approvals();
+        }
     }
 }
 
@@ -213,17 +311,18 @@ impl App {
 mod tests {
     use super::*;
 
+    const SCREEN: Bounds = Bounds {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+
     #[test]
-    fn notices_stack_up_from_the_corner_and_stay_on_screen() {
-        let area = Bounds {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        assert_eq!(corner(area, (750, 100), 1016, 24), (1146, 916));
-        // A stack taller than the screen stops at its top margin instead of leaving it.
-        assert_eq!(corner(area, (750, 100), 50, 24), (1146, 24));
+    fn notices_sit_in_the_corner_and_stay_on_screen() {
+        assert_eq!(corner(SCREEN, (750, 100), 1016, 24), (1146, 916));
+        // A list taller than the screen stops at its top margin instead of leaving it.
+        assert_eq!(corner(SCREEN, (750, 100), 50, 24), (1146, 24));
         // A second monitor left of the primary one has negative coordinates.
         let left = Bounds {
             left: -1280,
@@ -235,10 +334,44 @@ mod tests {
     }
 
     #[test]
-    fn only_allow_approves_and_the_agent_hears_how_long_tim_had() {
+    fn notices_move_above_tachyon_desk_only_when_it_is_in_the_way() {
+        assert_eq!(bottom(SCREEN, 500, 16, 8, None), 1024);
+        let desk = Bounds {
+            left: 1404,
+            top: 950,
+            right: 1904,
+            bottom: 1024,
+        };
+        assert_eq!(bottom(SCREEN, 500, 16, 8, Some(desk)), 942);
+        // Desk moved its notice to the left edge, out of the way.
+        let aside = Bounds {
+            left: 16,
+            right: 516,
+            ..desk
+        };
+        assert_eq!(bottom(SCREEN, 500, 16, 8, Some(aside)), 1024);
+    }
+
+    #[test]
+    fn collapsed_cards_peek_out_above_the_front_one() {
+        assert_eq!(cards((500., 67.), 0, 8., 12.), [[0., 0., 500., 67.]]);
+        let stack = cards((500., 83.), 2, 8., 12.);
+        // Front, then each card behind narrower and higher, all reaching the bottom.
+        assert_eq!(stack[0], [0., 16., 500., 67.]);
+        assert_eq!(stack[1], [12., 8., 476., 75.]);
+        assert_eq!(stack[2], [24., 0., 452., 83.]);
+    }
+
+    #[test]
+    fn only_allow_approves_and_otherwise_the_agent_keeps_working() {
         assert_eq!(Answer::Allowed.reply()["approved"], true);
         for answer in [Answer::Declined, Answer::Unanswered] {
-            assert_eq!(answer.reply()["approved"], false);
+            let reply = answer.reply();
+            assert_eq!(reply["approved"], false);
+            assert!(reply["message"]
+                .as_str()
+                .unwrap()
+                .contains("Continue with the rest of your task"));
         }
         let silent = Answer::Unanswered.reply();
         assert_eq!(silent["answer"], "no_answer");
