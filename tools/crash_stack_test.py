@@ -159,6 +159,19 @@ class StackTest(unittest.TestCase):
 3c 00000083`bc77fe20 00000000`00000000     ntdll!RtlUserThreadStart+0x2c"""
         self.assertEqual(cs.stack_modules(text), {"libcef", "tachyon", "tachyon_exe", "ntdll"})
 
+    def test_shortens_template_arguments_only(self):
+        frame = (
+            "10 00000083`bc7799c0 00007ffe`e70ee5c9     libcef!base::internal::Invoker<base::internal::"
+            "FunctorTraits<void (A::*&&)(B<C>)>,D>::RunOnce+0x77 [Y:\\src\\bind_internal.h @ 982]"
+        )
+        self.assertEqual(
+            cs.shorten(frame),
+            "10 00000083`bc7799c0 00007ffe`e70ee5c9     libcef!base::internal::Invoker<...>::RunOnce+0x77"
+            " [Y:\\src\\bind_internal.h @ 982]",
+        )
+        self.assertEqual(cs.shorten("libcef!a::operator<+0x1"), "libcef!a::operator<+0x1")
+        self.assertEqual(cs.shorten("tachyon!x->y+0x2"), "tachyon!x->y+0x2")
+
 
 if __name__ == "__main__":
     unittest.main()

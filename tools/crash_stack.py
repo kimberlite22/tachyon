@@ -541,6 +541,23 @@ def stack_modules(text):
     return found
 
 
+def shorten(line):
+    """Collapses template arguments, which can run to thousands of characters, to <...>."""
+    out, depth = [], 0
+    for ch in line:
+        if ch == "<":
+            if depth == 0:
+                out.append("<...")
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+            if depth == 0:
+                out.append(">")
+        elif depth == 0:
+            out.append(ch)
+    return line if depth else "".join(out)
+
+
 def run_cdb(cdb, dump, symbols, images, threads):
     stack = "~*kn 60" if threads else ".ecxr; kn 100"
     commands = f'.printf "{BEGIN}\\n"; {stack}; .printf "{END}\\n"; q'
@@ -575,6 +592,7 @@ def main(argv=None):
     parser.add_argument("dump", nargs="?", help="default: the newest Tachyon dump")
     parser.add_argument("--threads", action="store_true", help="every thread, for hangs")
     parser.add_argument("--no-cef", action="store_true", help="skip CEF's 930 MB of symbols")
+    parser.add_argument("--full-names", action="store_true", help="keep template arguments")
     parser.add_argument("--clean", action="store_true", help="delete everything this tool cached")
     args = parser.parse_args(argv)
     if os.name != "nt":
@@ -636,7 +654,7 @@ def main(argv=None):
             symbols.append(str(cef_symbols(cache, libcef.version)))
         text = run_cdb(cdb, dump_path, *paths(), args.threads)
     print()
-    print(text)
+    print(text if args.full_names else "\n".join(map(shorten, text.splitlines())))
 
 
 if __name__ == "__main__":
