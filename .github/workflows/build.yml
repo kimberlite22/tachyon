@@ -85,6 +85,8 @@ jobs:
           $bootstrap = @(Get-Item -Path (Join-Path $env:RUNNER_TEMP 'cef-cache/*/*/bootstrap.exe'))
           if ($bootstrap.Count -ne 1) { throw 'Expected a single Windows CEF distribution' }
           $cefDir = $bootstrap[0].DirectoryName
+          python tools/rust_licenses.py target/RUST-LICENSES.txt --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # CEF's sandboxed Windows executable loads the matching app DLL.
           foreach ($name in Get-Content assets/windows-runtime.txt) {
             $source = switch ($name) {
@@ -93,6 +95,7 @@ jobs:
               'LICENSE' { 'LICENSE' }
               'CEF-LICENSE.txt' { 'assets/CEF-LICENSE.txt' }
               'OFL-Inter.txt' { 'assets/fonts/OFL-Inter.txt' }
+              'RUST-LICENSES.txt' { 'target/RUST-LICENSES.txt' }
               default { Join-Path $cefDir $name }
             }
             Copy-Item -LiteralPath $source -Destination (Join-Path dist $name)
