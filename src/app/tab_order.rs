@@ -273,6 +273,19 @@ mod tests {
     }
 
     #[test]
+    fn strip_rows_change_one_step_at_a_time() {
+        use super::super::{row_change, RowChange::*};
+        assert_eq!(row_change(&[1, 2, 3], &[1, 2, 3]), Same);
+        assert_eq!(row_change(&[1, 2, 3], &[1, 3]), Remove(1));
+        assert_eq!(row_change(&[1, 2, 3], &[1, 2, 3, 4]), Insert(3));
+        assert_eq!(row_change(&[1, 2, 3, 4], &[1, 3, 4, 2]), Move(1, 3));
+        assert_eq!(row_change(&[1, 2, 3, 4], &[1, 4, 2, 3]), Move(3, 1));
+        assert_eq!(row_change(&[1, 2], &[2, 1]), Move(0, 1));
+        assert_eq!(row_change(&[1, 2, 3], &[3]), Reset);
+        assert_eq!(row_change(&[], &[1]), Insert(0));
+    }
+
+    #[test]
     fn links_open_in_order_after_their_tab() {
         // 2 is on screen; 3 and 4 it opened before, and 4 opened 5.
         let tabs = [

@@ -661,6 +661,45 @@ fn theme_globals(config: &ThemeConfig, g: &Theme) {
     g.set_use_custom(true);
 }
 
+/// How the strip's rows go from the tab ids `old` to `new` in one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowChange {
+    Same,
+    Remove(usize),
+    Insert(usize),
+    /// A row moved from the first index to the second.
+    Move(usize, usize),
+    /// More changed than one step: the rows are made again.
+    Reset,
+}
+
+fn row_change(old: &[i32], new: &[i32]) -> RowChange {
+    if old == new {
+        return RowChange::Same;
+    }
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[head..], &new[head..]);
+    let tail = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (a, b) = (&old[..old.len() - tail], &new[..new.len() - tail]);
+    let n = a.len();
+    match (n, b.len()) {
+        (1, 0) => RowChange::Remove(head),
+        (0, 1) => RowChange::Insert(head),
+        (n, m) if n == m && n >= 2 && a[0] == b[n - 1] && a[1..] == b[..n - 1] => {
+            RowChange::Move(head, head + n - 1)
+        }
+        (n, m) if n == m && n >= 2 && a[n - 1] == b[0] && a[..n - 1] == b[1..] => {
+            RowChange::Move(head + n - 1, head)
+        }
+        _ => RowChange::Reset,
+    }
+}
+
 fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     horizon.connect(ui);
     desk::connect(ui);
@@ -4966,6 +5005,7 @@ impl App {
             .iter()
             .zip(slots)
             .map(|(t, slot)| TabData {
+                id: t.id as i32,
                 title: if let Some(number) = desk::slot(&t.url) {
                     desk::saved_name(number)
                 } else {
@@ -5005,17 +5045,42 @@ impl App {
             })
             .collect();
         let any_loading = data.iter().any(|t| t.loading);
-        // Rows are updated in place: resetting the model rebuilds every tab item, and a tab being
-        // dragged would be dropped mid-drag by any title or loading change.
-        if self.models.tabs.row_count() == data.len() {
-            for (i, row) in data.into_iter().enumerate() {
-                if self.models.tabs.row_data(i).as_ref() != Some(&row) {
-                    self.models.tabs.set_row_data(i, row);
-                }
+        // Rows are updated in place, and a tab that came, went or moved is added, taken out or
+        // moved on its own: the other tabs keep their items, so they slide to their new places,
+        // and a tab being dragged is not dropped by any title or loading change. Resetting the
+        // model would rebuild every tab item.
+        let model = &self.models.tabs;
+        let old: Vec<TabData> = model.iter().collect();
+        let ids = |rows: &[TabData]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+        let change = row_change(&ids(&old), &ids(&data));
+        let reshaped = |a: &TabData, b: &TabData| {
+            (a.pinned, a.folded, a.grouped, a.chip_w) != (b.pinned, b.folded, b.grouped, b.chip_w)
+        };
+        if change != RowChange::Same
+            || self.ui.get_active_tab() != self.active as i32
+            || old.iter().zip(&data).any(|(a, b)| reshaped(a, b))
+        {
+            self.ui.invoke_slide_tabs();
+        }
+        match change {
+            RowChange::Same => {}
+            RowChange::Remove(at) => {
+                model.remove(at);
             }
-        } else {
-            self.models.tabs.set_vec(data);
+            RowChange::Insert(at) => model.insert(at, data[at].clone()),
+            RowChange::Move(from, to) => {
+                let row = model.remove(from);
+                model.insert(to, row);
+            }
+            RowChange::Reset => model.set_vec(data.clone()),
+        }
+        if change != RowChange::Same {
             self.ui.invoke_end_tab_drag();
+        }
+        for (i, row) in data.into_iter().enumerate() {
+            if model.row_data(i).as_ref() != Some(&row) {
+                model.set_row_data(i, row);
+            }
         }
         self.ui.set_any_loading(any_loading);
         self.ui.set_active_tab(self.active as i32);

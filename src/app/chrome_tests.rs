@@ -299,6 +299,8 @@ fn tab_landing_slot_and_tear_off() {
     ui.set_active_tab(1);
     ui.set_pinned_count(1);
     tab_drag::connect(&ui);
+    // The tabs take their places at once, for the frames below.
+    ui.set_reduced_motion(true);
     ui.show().unwrap();
     let render = || draw(&window, 1.0, (960.0, 540.0));
     let before = render();
@@ -564,6 +566,7 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
     ui.set_pinned_count(1);
     ui.set_active_tab(20);
     tab_drag::connect(&ui);
+    ui.set_reduced_motion(true);
     ui.show().unwrap();
     let render = || draw(&window, 1.0, (960., 540.));
     let shot = render();
@@ -648,6 +651,7 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();
     tab_drag::connect(&ui);
+    ui.set_reduced_motion(true);
     let window = screen.windows.borrow().last().unwrap().clone();
     let icon = site_icon(255, 0, 51);
     let label = "YouTube stats";
@@ -850,6 +854,7 @@ fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
     let (screen, dump) = setup();
     let ui = AppWindow::new().unwrap();
     tab_drag::connect(&ui);
+    ui.set_reduced_motion(true);
     let window = screen.windows.borrow().last().unwrap().clone();
     let label = "Book a table";
     ui.set_chip_probe(label.into());
@@ -940,6 +945,68 @@ fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
     // The group's second tab, dragged onto Tim's first tab, leaves the group.
     let out = ui.invoke_tab_slot_x(1) - ui.invoke_tab_slot_x(3);
     assert_eq!(drag(3, out, "agent-tab-leaving-group"), Some((3, 1)));
+}
+
+#[test]
+fn tabs_slide_to_their_new_places_then_rest() {
+    let (screen, _dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let colors = [(66, 133, 244), (234, 67, 53), (52, 168, 83)];
+    let rows: Vec<TabData> = colors
+        .iter()
+        .enumerate()
+        .map(|(i, &(r, g, b))| TabData {
+            id: i as i32 + 1,
+            title: format!("Tab {i}").into(),
+            page: Page::Web,
+            favicon: site_icon(r, g, b),
+            ..Default::default()
+        })
+        .collect();
+    let model = Rc::new(VecModel::from(rows));
+    ui.set_tabs(ModelRc::from(model.clone()));
+    ui.set_active_tab(0);
+    ui.show().unwrap();
+    let render = |width: f32| draw(&window, 1.0, (width, 300.));
+    // Where the green tab's icon starts on the strip.
+    let green = |shot: &Shot| {
+        (0..shot.width)
+            .find(|&x| {
+                let p = shot.at(x, 19);
+                p.g > 140 && p.r < 90 && p.b < 110
+            })
+            .expect("the green tab shows") as f32
+    };
+    let before = green(&render(960.));
+    let pitch = ui.invoke_tab_slot_x(2) - ui.invoke_tab_slot_x(1);
+    let advance = |ms| screen.now.set(screen.now.get() + Duration::from_millis(ms));
+
+    // The middle tab closes the way Rust takes it out: the green tab slides into its place.
+    ui.invoke_slide_tabs();
+    model.remove(1);
+    let start = green(&render(960.));
+    advance(60);
+    let middle = green(&render(960.));
+    advance(400);
+    let end = green(&render(960.));
+    assert!((start - before).abs() < 2.0, "it starts where it was");
+    assert!(end < middle && middle < start, "{start} > {middle} > {end}");
+    assert!(
+        (end - (before - pitch)).abs() < 2.0,
+        "it ends one slot to the left: {before} - {pitch} = {end}"
+    );
+    let inset = end - ui.invoke_tab_slot_x(1);
+
+    // At rest nothing slides: a narrower window, with narrower tabs, puts them in place at once.
+    advance(400);
+    let narrow = green(&render(560.));
+    let slot = ui.invoke_tab_slot_x(1);
+    assert!(slot + 1.0 < end - inset, "the tabs got narrower: {slot}");
+    assert!(
+        (narrow - (slot + inset)).abs() < 2.0,
+        "{narrow} at once, slot at {slot}"
+    );
 }
 
 #[test]

@@ -29,6 +29,8 @@ export enum Page { web, new-tab, bookmarks, history, extensions, settings, impor
 export enum DockSide { bottom, left, right }
 
 export struct TabData {
+    // The tab's id, so Rust can tell which rows came and went.
+    id: int,
     title: string,
     url: string,
     loading: bool,
@@ -2325,6 +2327,13 @@ export component AppWindow inherits Window {
         tab-strip.drag-index = -1;
         tab-strip.drag-dx = 0;
         tab-strip.drop-index = -1;
+        // A tab let go where it was glides back into its slot.
+        tab-strip.sliding = true;
+    }
+
+    // The tabs are about to change places: they slide there (see tab-strip.sliding).
+    public function slide-tabs() {
+        tab-strip.sliding = true;
     }
 
     // Where tab i's slot starts and how wide it is, with the strip at rest.
@@ -2578,6 +2587,7 @@ export component AppWindow inherits Window {
                 property <bool> pointer-in: strip-area.has-hover;
                 changed pointer-in => {
                     if (!self.pointer-in) {
+                        self.sliding = true;
                         self.held-w = 0;
                     }
                 }
@@ -2618,6 +2628,21 @@ export component AppWindow inherits Window {
                 }
                 function tab-w(i: int) -> length {
                     return i == self.wide-tab ? self.wide-w : self.step-w(i);
+                }
+
+                // For a moment after the tabs change places (one opened, closed, moved or folded, or
+                // the active one widened) they slide there, as in Chrome, and so do the tabs a
+                // dragged tab passes. Nothing slides at rest or while the window is resized, and
+                // the timer runs only for that moment.
+                property <bool> sliding;
+                property <bool> animated: (self.sliding || self.dragging) && !root.reduced-motion;
+                property <duration> slide-time: 150ms;
+                Timer {
+                    interval: 250ms;
+                    running: tab-strip.sliding;
+                    triggered => {
+                        tab-strip.sliding = false;
+                    }
                 }
 
                 // Where a tab held over the strip from another window starts if it lands at q, in the
@@ -2733,6 +2758,10 @@ export component AppWindow inherits Window {
                             y: 4px;
                             width: min(tab-strip.slot-x(tab-strip.band-last(t.group-last)) + tab-strip.tab-w(tab-strip.band-last(t.group-last)),
                                 tab-strip.row-end) - 3px - self.x;
+                            animate x, width {
+                                duration: tab-strip.animated ? tab-strip.slide-time : 0ms;
+                                easing: ease-out;
+                            }
                             height: parent.height - 4px;
                             label: t.group-label;
                             chip-w: t.chip-w;
@@ -2750,6 +2779,11 @@ export component AppWindow inherits Window {
                         z: i == tab-strip.drag-index ? 1 : 0;
                         y: 4px;
                         width: tab-strip.tab-w(i) - 6px;
+                        // The dragged tab keeps to the pointer.
+                        animate x, width {
+                            duration: tab-strip.animated && i != tab-strip.drag-index ? tab-strip.slide-time : 0ms;
+                            easing: ease-out;
+                        }
                         height: parent.height - 4px;
                         // As in Chrome, a tab that would run past the end of the row is left out whole.
                         visible: i == tab-strip.drag-index || tab-strip.slot-x(i) + tab-strip.tab-w(i) <= tab-strip.row-end + 0.5px;
@@ -2837,6 +2871,10 @@ export component AppWindow inherits Window {
 
                     IconButton {
                         x: min(tab-strip.tab-x(root.tabs.length), tab-strip.row-end) + 3px;
+                        animate x {
+                            duration: tab-strip.animated ? tab-strip.slide-time : 0ms;
+                            easing: ease-out;
+                        }
                         y: (parent.height - self.height) / 2;
                         size: 28px;
                         icon-size: 18px;
