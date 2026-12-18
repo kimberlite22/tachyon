@@ -100,6 +100,8 @@ pub(super) enum MenuKind {
     /// A folder's right-click menu: its path.
     BookmarkFolder(String),
     Address,
+    /// The address bar's page info button: what the ad blocker stopped on this tab's page.
+    PageInfo(TabId),
     /// A bookmarks-bar folder (its path) or the » list ("»"): its lines' ids are bookmark indexes.
     Bookmarks(String),
 }
@@ -766,6 +768,14 @@ impl Menu {
     }
 
     /// Flips the switch on line `id` of the first level to `on`, keeping the menu open.
+    /// The name on the open menu's switch line `id`, as it shows.
+    pub(super) fn switch_label(&self, id: i32) -> Option<String> {
+        self.lines
+            .iter()
+            .find(|l| l.entry.id == id && l.entry.toggle)
+            .map(|l| l.entry.label.to_string())
+    }
+
     pub(super) fn set_checked(&mut self, id: i32, on: bool) {
         let Some(row) = self
             .lines

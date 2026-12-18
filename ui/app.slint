@@ -357,6 +357,8 @@ global Icons {
     // A plug, for a plugin's line in the ⋮ menu.
     out property <string> plugin: "M 9 3.5 L 9 8 M 15 3.5 L 15 8 M 6.5 8 L 17.5 8 L 17.5 11.5 A 5.5 5.5 0 0 1 6.5 11.5 Z M 12 17 L 12 20.5";
     out property <string> bell: "M 6 16.5 L 6 11 A 6 6 0 0 1 18 11 L 18 16.5 L 19.5 18 L 4.5 18 Z M 10 20.5 L 14 20.5";
+    // A shield with a bar across it, for a site the ad blocker turned away.
+    out property <string> blocked: "M 12 3 L 19.5 6 L 19.5 11.5 Q 19.5 17.8 12 21 Q 4.5 17.8 4.5 11.5 L 4.5 6 Z M 8.5 12 L 15.5 12";
 }
 
 // Icon button: a grey glyph that turns white under the pointer, over a faint circle.
@@ -2156,6 +2158,14 @@ export component AppWindow inherits Window {
     in property <string> display-address;
     // "secure" (https), "insecure" (http) or "" for anything else; picks the omnibox's site icon.
     in property <string> site-kind;
+    // The site the ad blocker kept the active tab from opening, and why; empty when none.
+    in property <string> blocked-host;
+    in property <string> blocked-reason;
+    callback open-blocked-once();
+    callback always-allow-blocked();
+    // The page info button at the omnibox's start, at (x, y, width, height): Rust lists what the
+    // ad blocker stopped on the page in a menu below it.
+    callback page-info(length, length, length, length);
     in property <bool> can-go-back;
     in property <bool> can-go-forward;
     in property <bool> loading;
@@ -3639,6 +3649,80 @@ export component AppWindow inherits Window {
                     height: parent.height;
                     text: root.loading ? "Loading" : "";
                     vertical-alignment: center;
+                }
+
+                // A site the ad blocker turned away, in the place of the page the tab stays on.
+                if root.page == Page.web && root.blocked-host != "": Rectangle {
+                    background: Theme.page;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-left: 32px;
+                        padding-right: 32px;
+                        VerticalLayout {
+                            alignment: center;
+                            preferred-width: 520px;
+                            max-width: 520px;
+                            padding-bottom: 48px;
+                            Path {
+                                width: 44px;
+                                height: 44px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: Icons.blocked;
+                                stroke: Theme.icon;
+                                stroke-width: 1.4px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                            }
+
+                            Rectangle {
+                                height: 22px;
+                            }
+
+                            Text {
+                                text: "Tachyon blocked " + root.blocked-host;
+                                font-size: 22px;
+                                font-weight: 600;
+                                color: Theme.strong;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                height: 10px;
+                            }
+
+                            Text {
+                                text: root.blocked-reason;
+                                font-size: 14px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                height: 28px;
+                            }
+
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 10px;
+                                Button {
+                                    text: "Open once";
+                                    primary: true;
+                                    clicked => {
+                                        root.open-blocked-once();
+                                    }
+                                }
+
+                                Button {
+                                    text: "Always allow";
+                                    clicked => {
+                                        root.always-allow-blocked();
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if root.page == Page.new-tab: ntp := Rectangle {
@@ -5182,20 +5266,48 @@ export component AppWindow inherits Window {
                     padding-right: 5px;
                     spacing: 10px;
 
-                    // Page info: the site's glyph (and "Not secure" on http). While typing it is
-                    // just a search glyph.
+                    // Page info: the site's glyph (and "Not secure" on http), a button over a web
+                    // page that lists what the ad blocker stopped there. While typing it is just a
+                    // search glyph.
                     VerticalLayout {
                         alignment: center;
-                        Path {
+                        page-info-chip := Rectangle {
+                            property <bool> info: !root.suggestions-open && root.site-kind != "";
                             width: 16px;
                             height: 16px;
-                            viewbox-width: 24;
-                            viewbox-height: 24;
-                            commands: root.suggestions-open || root.site-kind == "" ? Icons.search : root.site-kind == "secure" ? Icons.tune : Icons.warning;
-                            stroke: root.site-kind == "insecure" && !root.suggestions-open ? Theme.warn : Theme.icon;
-                            stroke-width: 1.6px;
-                            stroke-line-cap: round;
-                            stroke-line-join: round;
+
+                            if page-info-chip.info: Rectangle {
+                                x: -6px;
+                                y: -6px;
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: page-info-touch.pressed ? Theme.pressed : page-info-touch.has-hover ? Theme.hover : transparent;
+                            }
+
+                            Path {
+                                width: 16px;
+                                height: 16px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: root.suggestions-open || root.site-kind == "" ? Icons.search : root.site-kind == "secure" ? Icons.tune : Icons.warning;
+                                stroke: root.site-kind == "insecure" && !root.suggestions-open ? Theme.warn
+                                    : page-info-touch.has-hover && page-info-chip.info ? Theme.strong : Theme.icon;
+                                stroke-width: 1.6px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                            }
+
+                            page-info-touch := TouchArea {
+                                x: -6px;
+                                y: -6px;
+                                width: 28px;
+                                height: 28px;
+                                enabled: page-info-chip.info;
+                                clicked => {
+                                    root.page-info(self.absolute-position.x, self.absolute-position.y, self.width, self.height);
+                                }
+                            }
                         }
                     }
 

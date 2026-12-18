@@ -57,6 +57,8 @@ pub(super) enum Topic {
     Push,
     /// Tim answered for more sites than new pages can be told up front.
     NotifyAnswers,
+    /// An allow line could not be written to or removed from blocklist.txt.
+    Blocklist,
 }
 
 impl Topic {
@@ -94,6 +96,7 @@ impl Topic {
             Topic::Notifications => "notifications",
             Topic::Push => "push",
             Topic::NotifyAnswers => "notification_answers",
+            Topic::Blocklist => "blocklist",
         }
     }
 }

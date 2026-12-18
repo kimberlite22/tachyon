@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
-use crate::adblock::Blocklist;
+use crate::adblock::{Blocklist, TabBlocks};
 use crate::config::{Config, DevtoolsDock};
 use crate::favicon::{self, FaviconCache};
 use crate::horizon::Horizon;
@@ -50,6 +50,7 @@ const TICK_MS: u64 = 2_000;
 mod agent;
 mod agent_groups;
 mod approval;
+mod blocked;
 mod canvas;
 #[cfg(test)]
 mod chrome_tests;
@@ -69,6 +70,7 @@ pub(crate) mod tab_drag;
 mod tab_order;
 
 use agent_groups::{AgentGroup, Lane};
+use blocked::BlockedSite;
 use menu::{
     Anchor, BookmarkAction, FolderAction, GroupAction, Line, MainAction, Menu, MenuKind, Outcome,
     TabAction,
@@ -281,6 +283,11 @@ pub enum UiEvent {
     EditBlocklist,
     /// A switch in the settings page's Chromium section: the feature's name and its new state.
     SetChromiumFeature(String, bool),
+    /// The blocked page's Open once and Always allow.
+    OpenBlockedOnce,
+    AlwaysAllowBlocked,
+    /// The address bar's page info button, at (x, y, width, height) in logical pixels.
+    PageInfo([f32; 4]),
     EditTheme,
     EditUserCss,
     ReloadTheme,
@@ -964,6 +971,9 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_open_log_file(move || ui_post(UiEvent::OpenLogFile));
     ui.on_edit_blocklist(move || ui_post(UiEvent::EditBlocklist));
     ui.on_set_chromium_feature(move |key, on| ui_post(UiEvent::SetChromiumFeature(key.into(), on)));
+    ui.on_open_blocked_once(move || ui_post(UiEvent::OpenBlockedOnce));
+    ui.on_always_allow_blocked(move || ui_post(UiEvent::AlwaysAllowBlocked));
+    ui.on_page_info(move |x, y, w, h| ui_post(UiEvent::PageInfo([x, y, w, h])));
     ui.on_edit_theme(move || ui_post(UiEvent::EditTheme));
     ui.on_edit_user_css(move || ui_post(UiEvent::EditUserCss));
     ui.on_reload_theme(move || ui_post(UiEvent::ReloadTheme));
@@ -1165,6 +1175,11 @@ struct Tab {
     /// What the site in an agent's tab notified or asked for, for the agent's tool results.
     notify_notes: VecDeque<serde_json::Value>,
     _toasts: site_notify::TabToasts,
+    /// The ad blocker's side of this tab: sites opened once, and what its page had blocked.
+    /// Outlives its WebView, like its URL.
+    blocks: Arc<TabBlocks>,
+    /// The site the ad blocker kept this tab from opening, shown until the tab moves on.
+    blocked: Option<BlockedSite>,
 }
 
 impl Tab {
@@ -1206,6 +1221,8 @@ impl Tab {
             notify_ask: None,
             notify_notes: VecDeque::new(),
             _toasts: site_notify::TabToasts(id),
+            blocks: Arc::default(),
+            blocked: None,
         }
     }
 
@@ -2855,7 +2872,7 @@ impl App {
                     );
                 }
             }
-            UiEvent::Back => self.with_active_view(WebView::go_back),
+            UiEvent::Back => self.go_back(),
             UiEvent::Forward => self.with_active_view(WebView::go_forward),
             UiEvent::Reload => self.reload_active(),
             UiEvent::Stop => self.with_active_view(WebView::stop),
@@ -2941,6 +2958,9 @@ impl App {
             UiEvent::OpenLogFile => self.open_in_notepad(&self.paths.log()),
             UiEvent::EditBlocklist => self.open_in_notepad(&self.paths.blocklist()),
             UiEvent::SetChromiumFeature(key, on) => self.set_chromium_feature(&key, on),
+            UiEvent::OpenBlockedOnce => self.open_blocked_once(),
+            UiEvent::AlwaysAllowBlocked => self.always_allow_blocked(),
+            UiEvent::PageInfo(at) => self.page_info_menu(at),
             UiEvent::EditTheme => {
                 if !self.paths.theme().exists() {
                     let _ = self.theme.save(&self.paths.theme());
@@ -3156,7 +3176,7 @@ impl App {
                 self.focus_address();
                 self.ui.set_address(SharedString::new());
             }
-            Shortcut::Back => self.with_active_view(WebView::go_back),
+            Shortcut::Back => self.go_back(),
             Shortcut::Forward => self.with_active_view(WebView::go_forward),
             Shortcut::Home => self.open_url(String::new()),
             Shortcut::HardReload => match self.page() {
@@ -3381,6 +3401,11 @@ impl App {
     }
 
     fn reload_tab(&mut self, idx: usize, bypass_cache: bool) {
+        // The blocked site is what the tab shows, so that is what loads again.
+        if let Some(url) = self.tabs[idx].blocked.as_ref().map(|s| s.url.clone()) {
+            self.load(idx, url);
+            return;
+        }
         self.wake_agent_page(idx, ResumeCause::Navigation);
         let tab = &self.tabs[idx];
         let Some(view) = &tab.view else {
@@ -3399,6 +3424,13 @@ impl App {
             view.reload_ignore_cache();
         } else {
             view.reload();
+        }
+    }
+
+    /// Back leaves a blocked page for the one the tab stayed on before it goes back in history.
+    fn go_back(&mut self) {
+        if !self.leave_blocked() {
+            self.with_active_view(WebView::go_back);
         }
     }
 
@@ -3801,6 +3833,10 @@ impl App {
         if page_of(&tab.url) != Page::Web {
             tab.title.clear();
         }
+        if let Some(site) = tab.blocked.take() {
+            tab.work.load_error = None;
+            tab.title = site.title().to_string();
+        }
         tab.url = url;
         self.session_dirty = true;
         if page != Page::Web {
@@ -3877,6 +3913,7 @@ impl App {
             profile,
             id,
             blocklist,
+            self.tabs[idx].blocks.clone(),
             self.tabs[idx]
                 .work
                 .navigation
@@ -3983,6 +4020,10 @@ impl App {
 
     fn web_shown(&self) -> bool {
         self.page() == Page::Web
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| t.blocked.is_none())
             && !self.suggestions_open
             && !self.ui.get_accounts_open()
             && !self.minimized
@@ -4384,6 +4425,10 @@ impl App {
                 }
             }
             EngineEvent::SourceChanged(url) => {
+                if let Some(site) = self.tabs[idx].blocked.as_mut() {
+                    site.under = Some(url);
+                    return;
+                }
                 // Within a site, the zoom the page has now is the user's (Ctrl+wheel): keep it
                 // rather than putting the site's old one back below.
                 if url_input::host_of(&self.tabs[idx].url) == url_input::host_of(&url) {
@@ -4425,6 +4470,19 @@ impl App {
             }
             EngineEvent::NavigationStarting { reload } => {
                 self.tabs[idx].work.load_error = None;
+                // The page underneath moved on by itself: it is what the tab shows now.
+                if let Some(site) = self.tabs[idx].blocked.take() {
+                    let tab = &mut self.tabs[idx];
+                    tab.title = site.title().to_string();
+                    if let Some(url) = site.under {
+                        tab.url = url;
+                    }
+                    if is_active {
+                        self.sync_address();
+                        self.refresh_toolbar();
+                        self.layout_views();
+                    }
+                }
                 // A new page ends the find, as Chrome closes its bar; a reload only loses the
                 // matches.
                 let tab = &mut self.tabs[idx];
@@ -4635,6 +4693,7 @@ impl App {
                 tab.audible = playing;
                 self.refresh_tabs();
             }
+            EngineEvent::Blocked { url, host, rule } => self.on_blocked(idx, url, host, rule),
             EngineEvent::FullScreen(on) => {
                 debug!("tab {id}: page full screen {on}");
                 // A background tab's video must not take over the window.
@@ -5483,8 +5542,9 @@ impl App {
             return;
         };
         let web = self.page() == Page::Web;
-        self.ui
-            .set_can_go_back(web && tab.view.is_some() && tab.can_back);
+        self.ui.set_can_go_back(
+            web && (tab.blocked.is_some() || (tab.view.is_some() && tab.can_back)),
+        );
         self.ui
             .set_can_go_forward(web && tab.view.is_some() && tab.can_forward);
         self.ui.set_loading(web && tab.loading);
@@ -5497,6 +5557,7 @@ impl App {
         self.ui.set_find_count(tab.find_count);
         self.ui.set_find_active(tab.find_active);
         self.refresh_site_prompt();
+        self.refresh_blocked();
     }
 
     fn refresh_title(&self) {
@@ -6896,6 +6957,7 @@ impl App {
                 webview::Profile::Default,
                 0,
                 None,
+                Arc::default(),
                 Default::default(),
                 move |result| post(Event::DevtoolsViewCreated(win, generation, result)),
             )
@@ -6966,6 +7028,13 @@ impl App {
     /// A line of the open menu was picked.
     fn menu_picked(&mut self, id: i32, new_tab: bool) {
         let kind = self.menu.kind.clone();
+        if let MenuKind::PageInfo(tab) = kind {
+            if !self.page_info_picked(tab, id) {
+                self.menu.close();
+                self.ui.set_menu_open(false);
+            }
+            return;
+        }
         // The bookmarks bar's switch flips where it is and the menu stays, so the bar is seen to
         // come and go.
         if kind == MenuKind::Main && MainAction::from_id(id) == Some(MainAction::BookmarksBar) {
@@ -7030,6 +7099,7 @@ impl App {
                 };
                 self.ui.invoke_address_action(action.into());
             }
+            MenuKind::PageInfo(_) => {}
             MenuKind::Bookmarks(_) => {
                 let Some(url) = usize::try_from(id)
                     .ok()
