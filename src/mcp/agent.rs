@@ -1185,16 +1185,16 @@ impl Job<'_> {
         }
     }
 
-    /// Focuses the requested field. When it was hidden, a visible field with its ID
-    /// or label is tried once, decided at dispatch in this session's untouched tab.
+    /// Recheck a unique match in this session's untouched tab before focusing it.
     fn focus(&self, name: &str, args: &Value) -> Result<Option<Value>, String> {
         let first = self.page(name, args)?;
         let Some(next) = first["retry"].as_str() else {
             return Ok(None);
         };
         let report = json!({"target":first["target"],"matches":first["matches"],
-            "match_count":first["match_count"]});
-        match self.owned_page(name, &json!({"element":next,"retry":false}))? {
+            "match_count":first["match_count"],"omitted_matches":first["omitted_matches"]});
+        let retry = json!({"element":next,"retry":false,"retry_from":first["target"]["element"]});
+        match self.owned_page(name, &retry)? {
             Some(_) => Ok(Some(json!({"from":first["target"],"to":next,
                 "reason":"The requested field was hidden"}))),
             None => Err(format!(

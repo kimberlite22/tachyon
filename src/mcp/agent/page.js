@@ -21,7 +21,6 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
   }
   const visible = el => el?.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0;
   const normalize = s => (s ?? '').replace(/\s+/g,' ').trim();
-  const compact = s => normalize(s).slice(0,240);
   const fullLabel = el => normalize(el.getAttribute('aria-label') ||
     el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => document.getElementById(key)?.textContent).join(' ') ||
     el.labels?.[0]?.innerText || el.placeholder || el.innerText || el.alt || el.title ||
@@ -243,14 +242,9 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     for (const event of ['input','change']) target.dispatchEvent(new Event(event,{bubbles:true}));
     return target.value;
   }
-  target.focus();
-  let field = document.activeElement;
-  while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
-  // A host that delegates focus hands it to the field inside its shadow root.
-  const within = node => { for (; node; node = node.parentNode ?? node.host) if (node === target) return true; return false; };
-  if (field !== target && !(target.shadowRoot?.delegatesFocus && within(field))) {
+  function replacement(original) {
     // Report where the target and every field with its ID or label are, never their values.
-    const name = el => compact(el.getAttribute('aria-label') ||
+    const name = el => normalize(el.getAttribute('aria-label') ||
       el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => document.getElementById(key)?.textContent).join(' ') ||
       el.labels?.[0]?.innerText || el.placeholder || el.getAttribute('aria-placeholder') || el.title);
     const where = el => {
@@ -265,20 +259,58 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     };
     const describe = el => ({element:id(el), ...where(el),
       disabled:!!el.disabled || el.getAttribute('aria-disabled') === 'true', read_only:!!el.readOnly});
-    const label = name(target);
-    const others = new Set(target.id ? document.querySelectorAll('#' + CSS.escape(target.id)) : []);
+    const label = name(original);
+    const others = new Set(original.id ? document.querySelectorAll('#' + CSS.escape(original.id)) : []);
     if (label) for (const el of document.querySelectorAll('input:not([type=hidden]),textarea,' +
         '[contenteditable]:not([contenteditable=false]),[role=textbox],[role=searchbox],[role=combobox]'))
       if (name(el) === label) others.add(el);
-    others.delete(target);
-    const matches = Array.from(others).slice(0, 50).map(el => ({...describe(el),
-      same_id:!!target.id && el.id === target.id, same_label:!!label && name(el) === label}))
-      .sort((x, y) => (x.state === 'hidden') - (y.state === 'hidden'));
-    const report = {target:{...describe(target), label}, matches:matches.slice(0, 8), match_count:others.size};
-    // Only a hidden target is replaced, and only by a field that can take the text.
-    const next = a.retry !== false && report.target.state === 'hidden' &&
-      matches.find(m => (m.state === 'visible' || m.state === 'offscreen') && !m.disabled && !m.read_only);
-    if (next) return {focused:false, retry:next.element, ...report};
+    others.delete(original);
+    const source = describe(original);
+    const matches = [];
+    let unique, eligible = 0;
+    for (const el of others) {
+      const other = name(el);
+      const same_id = !!original.id && el.id === original.id;
+      const same_label = !!label && other === label;
+      const compatible = (same_id || same_label) && label === other &&
+        (!el.id || !original.id || same_id) && el.localName === original.localName &&
+        el.type === original.type && el.form === original.form && el.name === original.name &&
+        el.getAttribute('autocomplete') === original.getAttribute('autocomplete') &&
+        (el.localName === 'textarea' || el.isContentEditable ||
+          (el.localName === 'input' && /^(text|search|email|url|tel|password|number)$/.test(el.type)));
+      const info = {...describe(el),same_id,same_label,compatible};
+      matches.push(info);
+      if (compatible && !info.disabled && !info.read_only && (info.state === 'visible' || info.state === 'offscreen')) {
+        eligible++;
+        unique = el;
+      }
+    }
+    // The preview size never affects the choice. Include every candidate in the
+    // uniqueness check and put usable fields ahead of hidden copies.
+    matches.sort((x,y) => (x.state === 'hidden') - (y.state === 'hidden') || y.compatible - x.compatible);
+    const report = {target:{...source,label}, matches:matches.slice(0,8), match_count:matches.length,
+      omitted_matches:Math.max(0,matches.length-8), eligible};
+    const choice = source.state === 'hidden' && !source.disabled && !source.read_only && eligible === 1 ? unique : null;
+    return {choice, report};
+  }
+  if (a.retry_from) {
+    const original = state.refs.get(a.retry_from)?.deref();
+    if (!original?.isConnected) throw Error('Original field is stale.');
+    const {choice, report} = replacement(original);
+    if (choice !== target) throw Error('Field changed before focus ' + JSON.stringify(report));
+  }
+  target.focus();
+  const active = () => {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  };
+  const field = active();
+  // A host that delegates focus hands it to the field inside its shadow root.
+  const within = node => { for (; node; node = node.parentNode ?? node.host) if (node === target) return true; return false; };
+  if (field !== target && !(target.shadowRoot?.delegatesFocus && within(field))) {
+    const {choice,report} = replacement(target);
+    if (choice && a.retry !== false) return {focused:false, retry:id(choice), ...report};
     throw Error('Cannot focus element ' + JSON.stringify(report));
   }
   if (op === 'fill') {
@@ -286,5 +318,6 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
     else if (field.select && !field.readOnly) field.select();
     else throw Error('Not an editable field');
   }
+  if (active() !== field || !target.isConnected) throw Error('Field changed while preparing input.');
   return true;
 }
