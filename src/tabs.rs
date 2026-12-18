@@ -130,12 +130,12 @@ impl Policy {
     pub fn from_config(cfg: &crate::config::Config) -> Self {
         Self {
             max_live: cfg.max_live_tabs.max(1),
-            suspend_after_ms: cfg.suspend_after_secs * 1000,
+            suspend_after_ms: cfg.suspend_after_secs.saturating_mul(1000),
             unload_after_ms: cfg
                 .unload_idle_tabs
-                .then_some(cfg.unload_after_mins * 60 * 1000),
-            budget_bytes: cfg.memory_budget_mb * 1024 * 1024,
-            grace_ms: cfg.discard_grace_mins * 60 * 1000,
+                .then_some(cfg.unload_after_mins.saturating_mul(60 * 1000)),
+            budget_bytes: cfg.memory_budget_mb.saturating_mul(1024 * 1024),
+            grace_ms: cfg.discard_grace_mins.saturating_mul(60 * 1000),
         }
     }
 }

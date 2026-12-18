@@ -1534,7 +1534,8 @@ component StepButton inherits Rectangle {
 component Stepper inherits HorizontalLayout {
     in-out property <int> value;
     in property <int> minimum: 0;
-    in property <int> maximum: 100;
+    // No upper limit unless a setting has a real one, such as a port number.
+    in property <int> maximum: 2147483647;
     in property <int> step-size: 1;
     in property <bool> enabled: true;
     // What the number counts ("tabs", "MB"), after it.
@@ -4449,7 +4450,6 @@ export component AppWindow inherits Window {
                                                 Stepper {
                                                     unit: "tabs";
                                                     minimum: 1;
-                                                    maximum: 32;
                                                     value: settings-page.draft.max-live-tabs;
                                                     edited(v) => {
                                                         settings-page.draft.max-live-tabs = v;
@@ -4463,7 +4463,6 @@ export component AppWindow inherits Window {
                                                 Stepper {
                                                     unit: "sec";
                                                     minimum: 5;
-                                                    maximum: 3600;
                                                     step-size: 5;
                                                     value: settings-page.draft.suspend-after-secs;
                                                     edited(v) => {
@@ -4490,7 +4489,6 @@ export component AppWindow inherits Window {
                                                     unit: "min";
                                                     enabled: settings-page.draft.unload-idle-tabs;
                                                     minimum: 1;
-                                                    maximum: 1440;
                                                     value: settings-page.draft.unload-after-mins;
                                                     edited(v) => {
                                                         settings-page.draft.unload-after-mins = v;
@@ -4504,7 +4502,6 @@ export component AppWindow inherits Window {
                                                 Stepper {
                                                     unit: "MB";
                                                     minimum: 100;
-                                                    maximum: 16000;
                                                     step-size: 50;
                                                     value: settings-page.draft.memory-budget-mb;
                                                     edited(v) => {

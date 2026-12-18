@@ -83,6 +83,12 @@ impl Wait {
     }
 }
 
+/// `now + gap`, or a century from now when config.toml asks for a gap too long to add.
+fn later(now: Instant, gap: Duration) -> Instant {
+    now.checked_add(gap)
+        .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600))
+}
+
 // Even a renderer that never responds cannot keep a host indefinitely.
 const MAX_LOAD: Duration = Duration::from_secs(30);
 const MAX_SITES: usize = 1024;
@@ -269,10 +275,10 @@ impl Sites {
             return false;
         }
         let status = json!({"status":"blocked","host":site.host,"url":site.origin,"reason":reason,
-            "until_unix_seconds":storage::now_secs()+secs,
+            "until_unix_seconds":storage::now_secs().saturating_add(secs),
             "message":"Stop using this site until the pause expires or it has been reviewed. Use clear_site_block with a reason after review."});
         self.0.entry(site.host.clone()).or_default().block =
-            Some((now + Duration::from_secs(secs), status));
+            Some((later(now, Duration::from_secs(secs)), status));
         true
     }
 
@@ -303,7 +309,10 @@ impl Sites {
                     let mut listeners = f.listeners.borrow_mut();
                     listeners.retain(|(until, _)| *until > now);
                     let deadline = f.started + MAX_LOAD;
-                    listeners.push((deadline.min(now + Duration::from_millis(rates.wait)), tx));
+                    listeners.push((
+                        deadline.min(later(now, Duration::from_millis(rates.wait))),
+                        tx,
+                    ));
                     (deadline, rx)
                 }),
             });
@@ -313,7 +322,7 @@ impl Sites {
         } else {
             rates.ordinary
         };
-        slot.next = Some(now + Duration::from_millis(interval));
+        slot.next = Some(later(now, Duration::from_millis(interval)));
         let Some(tab) = tab else {
             return Decision::Allow;
         };

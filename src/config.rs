@@ -46,10 +46,14 @@ pub struct Config {
     pub mcp_host: String,
     /// Port for the MCP endpoint; 0 picks a free one.
     pub mcp_port: u16,
-    /// Minimum gap between agent page requests to the same host.
+    /// Minimum gap between agent page requests to the same host; 0 turns it off.
     pub agent_interval_ms: u64,
+    /// The same gap for YouTube, TikTok and Google Search; 0 turns it off.
     pub agent_sensitive_interval_ms: u64,
+    /// Longest an agent request waits for its turn before it is told the site is busy.
     pub agent_max_wait_ms: u64,
+    /// How long agents stay off a site after one of them hit a captcha or rate limit there;
+    /// 0 turns the pause off.
     pub agent_cooldown_secs: u64,
     /// Remote debugging (CDP) port for CEF (e.g. 9222, or 0 for automatic). Needs a restart.
     pub cdp_port: u16,
@@ -128,15 +132,23 @@ impl Default for Config {
 impl Config {
     /// Loads the config, writing a default one when the file is missing.
     /// A broken file falls back to defaults but is left untouched so the user can fix it.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    /// The messages say what was wrong and which values Tachyon could not use as written.
+    pub fn load(path: &Path) -> (Self, Vec<String>) {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str::<Config>(&text)
-                .map(Config::sanitized)
-                .map_err(|e| format!("config.toml parse error, using defaults: {e}")),
+            Ok(text) => match toml::from_str::<Config>(&text) {
+                Ok(mut cfg) => {
+                    let changed = cfg.sanitize();
+                    (cfg, changed)
+                }
+                Err(e) => (
+                    Config::default(),
+                    vec![format!("config.toml parse error, using defaults: {e}")],
+                ),
+            },
             Err(_) => {
                 let cfg = Config::default();
                 let _ = cfg.save(path);
-                Ok(cfg)
+                (cfg, Vec::new())
             }
         }
     }
@@ -146,29 +158,56 @@ impl Config {
         crate::paths::write_atomic(path, text.as_bytes())
     }
 
-    pub fn sanitized(mut self) -> Self {
-        self.agent_interval_ms = self.agent_interval_ms.clamp(1, 60_000);
-        self.agent_sensitive_interval_ms = self
-            .agent_sensitive_interval_ms
-            .clamp(self.agent_interval_ms, 60_000);
-        self.agent_max_wait_ms = self.agent_max_wait_ms.min(10_000);
-        self.agent_cooldown_secs = self.agent_cooldown_secs.clamp(1, 86_400);
-        self.max_live_tabs = self.max_live_tabs.clamp(1, 32);
-        self.suspend_after_secs = self.suspend_after_secs.clamp(5, 24 * 3600);
-        self.unload_after_mins = self.unload_after_mins.clamp(1, 24 * 60);
-        self.memory_budget_mb = self.memory_budget_mb.clamp(100, 64 * 1024);
-        self.discard_grace_mins = self.discard_grace_mins.min(24 * 60);
+    /// Replaces values Tachyon cannot use and says what it changed, one message per value.
+    /// Nothing has an upper limit: a larger number only waits, keeps or allows more.
+    pub fn sanitize(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        at_least(&mut changed, "max_live_tabs", &mut self.max_live_tabs, 1);
+        at_least(
+            &mut changed,
+            "suspend_after_secs",
+            &mut self.suspend_after_secs,
+            5,
+        );
+        at_least(
+            &mut changed,
+            "unload_after_mins",
+            &mut self.unload_after_mins,
+            1,
+        );
+        at_least(
+            &mut changed,
+            "memory_budget_mb",
+            &mut self.memory_budget_mb,
+            100,
+        );
+        let defaults = Config::default();
         if !self.search_url.contains("{}") {
-            self.search_url = Config::default().search_url;
+            changed.push(format!(
+                "In config.toml, search_url has no {{}} for the search words, so Tachyon uses {}.",
+                defaults.search_url
+            ));
+            self.search_url = defaults.search_url;
         }
-        self.mcp_host = match self.mcp_host.trim().parse::<std::net::IpAddr>() {
-            Ok(ip) => ip.to_string(),
-            Err(_) => Config::default().mcp_host,
-        };
-        self.log_level = crate::logging::Level::from_name(self.log_level.trim())
-            .name()
-            .into();
-        self
+        match self.mcp_host.trim().parse::<std::net::IpAddr>() {
+            Ok(ip) => self.mcp_host = ip.to_string(),
+            Err(_) => {
+                changed.push(format!(
+                    "In config.toml, mcp_host = \"{}\" is not an IP address, so Tachyon uses {}.",
+                    self.mcp_host, defaults.mcp_host
+                ));
+                self.mcp_host = defaults.mcp_host;
+            }
+        }
+        let level = crate::logging::Level::from_name(self.log_level.trim()).name();
+        if level != self.log_level.trim() {
+            changed.push(format!(
+                "In config.toml, log_level = \"{}\" is not info, debug or trace, so Tachyon uses {level}.",
+                self.log_level
+            ));
+        }
+        self.log_level = level.into();
+        changed
     }
 
     /// Stripped, low-CPU and low-RAM Chromium/CEF command-line switches.
@@ -218,6 +257,21 @@ impl Config {
     }
 }
 
+/// Raises `value` to `min`, the lowest Tachyon can work with, and says so.
+fn at_least<T: PartialOrd + Copy + std::fmt::Display>(
+    changed: &mut Vec<String>,
+    name: &str,
+    value: &mut T,
+    min: T,
+) {
+    if *value < min {
+        changed.push(format!(
+            "In config.toml, {name} = {value} is below {min}, the lowest Tachyon can use, so it uses {min}."
+        ));
+        *value = min;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +298,35 @@ mod tests {
         assert!(!args.contains("--no-sandbox"));
         assert!(!args.contains("remote-allow-origins=*"));
         assert!(!args.contains("disable-client-side-phishing-detection"));
+    }
+
+    #[test]
+    fn large_values_stay_and_replaced_ones_are_reported() {
+        let mut config: Config = toml::from_str(
+            "max_live_tabs = 500\nsuspend_after_secs = 18446744073709551615\n\
+             unload_after_mins = 100000\nmemory_budget_mb = 50\nagent_interval_ms = 0\n\
+             agent_max_wait_ms = 600000\nagent_cooldown_secs = 0\nlog_level = \"loud\"\n",
+        )
+        .unwrap();
+        let changed = config.sanitize();
+        assert_eq!(config.max_live_tabs, 500);
+        assert_eq!(config.suspend_after_secs, u64::MAX);
+        assert_eq!(config.unload_after_mins, 100_000);
+        assert_eq!(config.agent_interval_ms, 0);
+        assert_eq!(config.agent_max_wait_ms, 600_000);
+        assert_eq!(config.agent_cooldown_secs, 0);
+        assert_eq!(config.memory_budget_mb, 100);
+        assert_eq!(config.log_level, "info");
+        assert_eq!(
+            changed,
+            [
+                "In config.toml, memory_budget_mb = 50 is below 100, the lowest Tachyon can use, so it uses 100.",
+                "In config.toml, log_level = \"loud\" is not info, debug or trace, so Tachyon uses info.",
+            ]
+        );
+        let policy = crate::tabs::Policy::from_config(&config);
+        assert_eq!(policy.suspend_after_ms, u64::MAX);
+        assert!(Config::default().sanitize().is_empty());
     }
 
     #[test]
