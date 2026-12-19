@@ -86,13 +86,6 @@ pub struct CleanupOptions {
     pub preview: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum PauseScope {
-    Session,
-    Selected(Vec<u64>),
-    All,
-}
-
 /// An agent's way past the ad blocker for the site of `url`: once in its tab, or `always`
 /// everywhere from now on, as Tim's Always allow.
 #[derive(Debug, Clone, PartialEq)]
@@ -120,11 +113,6 @@ pub enum Op {
     Review(bool),
     Downloads,
     Cleanup(CleanupOptions),
-    /// Host and the agent's reason.
-    ClearSiteBlock(String, String, PauseScope),
-    CheckScroll,
-    BatchRead,
-    PageIssue(&'static str, String),
     /// Sets the session's group label to `who.label`; empty clears it.
     Label,
     Open {
@@ -133,7 +121,6 @@ pub enum Op {
         muted: bool,
         private: bool,
         canvas: Option<Box<Value>>,
-        queue_timeout_ms: Option<u64>,
         /// The site of this URL opens in the new tab even when the ad blocker blocks it.
         unblock: Option<Unblock>,
     },
@@ -237,10 +224,10 @@ impl PluginAction {
 pub const REASON_LIMIT: usize = 120;
 /// How long Tim has to answer a [`Op::RequestApproval`] before the agent hears he did not.
 pub const APPROVAL_SECONDS: u64 = 45;
-/// The browser advertises its own configured wait, including a zero wait.
-pub(crate) static QUEUE_DEFAULT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// Maximum single timer in the stdio bridge, less the usual transport allowance.
 const MAX_WAIT_MS: u64 = i32::MAX as u64 - 125_000;
+/// UTF-16 budget for automatic follow-up snapshots returned by open, go, and actions.
+const AUTO_SNAPSHOT_LIMIT: usize = 6000;
 
 /// The reason as Tim reads it: one line of plain text, checked before anything is shown.
 pub fn approval_reason(args: &Value) -> Result<String, String> {
@@ -264,41 +251,7 @@ type ResultValue = Result<Value, String>;
 /// Why an [`Op::OwnedEval`] was refused.
 pub const TAKEN: &str = "Stopped because the tab changed owners or Tim used it";
 
-pub fn page_read(action: &str) -> bool {
-    let action = action.strip_suffix("_ready").unwrap_or(action);
-    matches!(
-        action,
-        "read"
-            | "check_existing"
-            | "snapshot"
-            | "page_status"
-            | "evaluate"
-            | "capture"
-            | "video_frames"
-            | "media"
-            | "watch"
-            | "listen"
-            | "chart"
-            | "chart_hover"
-            | "images"
-    )
-}
-
-pub const BLOCK_CHECK: &str = include_str!("agent/block.js");
-pub fn page_reason(code: &str) -> Option<&'static str> {
-    [
-        "unusual_traffic",
-        "verification",
-        "consent",
-        "http_429",
-        "http_403",
-    ]
-    .into_iter()
-    .find(|r| *r == code)
-}
-
 struct Job<'a> {
-    agent_page: bool,
     dispatch: &'a Dispatcher,
     who: Identity,
     tab: Option<u64>,
@@ -518,7 +471,6 @@ pub(super) fn jump(
     dispatch: &Dispatcher,
 ) -> ResultValue {
     let mut job = Job {
-        agent_page: false,
         dispatch,
         who,
         tab: Some(tab),
@@ -580,46 +532,14 @@ pub(crate) fn call_as(
 ) -> ResultValue {
     catalog::validate(name, args)?;
     let mut job = Job {
-        agent_page: false,
         dispatch,
         who,
         tab: args["tab"].as_u64(),
         generation: None,
-        deadline: Instant::now()
-            + Duration::from_secs(90)
-            + Duration::from_millis(args["queue_timeout_ms"].as_u64().unwrap_or(0)),
+        deadline: Instant::now() + Duration::from_secs(90),
     };
     match name {
-        "guardrails" if args.get("clear_site").is_none() => {
-            return super::guardrails::call(&job.who, args).map(result)
-        }
-        "clear_site_block" | "guardrails" => {
-            let (host, scope) = if name == "clear_site_block" {
-                (string(args, "host")?, PauseScope::All)
-            } else {
-                let scope = match args["scope"].as_str().unwrap_or("session") {
-                    "session" => PauseScope::Session,
-                    "all" => PauseScope::All,
-                    "selected_sessions" => PauseScope::Selected(
-                        args["session_tabs"]
-                            .as_array()
-                            .ok_or("Missing session_tabs")?
-                            .iter()
-                            .map(|t| t.as_u64().ok_or("Invalid tab ID"))
-                            .collect::<Result<Vec<_>, _>>()?,
-                    ),
-                    _ => return Err("Unknown site pause scope".into()),
-                };
-                (string(args, "clear_site")?, scope)
-            };
-            let reason = string(args, "reason")?.trim();
-            if reason.is_empty() {
-                return Err("Explain why the site pause can be cleared".into());
-            }
-            return job
-                .send(Op::ClearSiteBlock(host.into(), reason.into(), scope))
-                .map(result);
-        }
+        "guardrails" => return super::guardrails::call(&job.who, args).map(result),
         "tabs" => {
             let mut listing = job.tabs(args)?;
             job.targets(&mut listing);
@@ -675,7 +595,6 @@ pub(crate) fn call_as(
                 muted: args["muted"] != false,
                 private: visitor || args["private"] == true,
                 canvas: None,
-                queue_timeout_ms: args["queue_timeout_ms"].as_u64(),
                 unblock: Unblock::asked(args, url),
             })?;
             job.tab = opened["tab"].as_u64();
@@ -716,7 +635,6 @@ pub(crate) fn call_as(
             let _ = job.send(Op::Close);
         }
     })?;
-    job.agent_page = start["agent_page"] == true;
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
     let mut progress = Progress::default();
@@ -768,7 +686,7 @@ pub(crate) fn call_as(
     }
     let mut info = match status {
         Ok(mut v) => {
-            if args["verbose"] != true && errors.is_empty() && v["error"].is_null() {
+            if args["verbose"] != true && v["error"].is_null() {
                 compact_status(name, &start, &mut v);
             }
             v
@@ -946,32 +864,17 @@ impl Job<'_> {
         Self::eval_result(self.cdp("Runtime.evaluate", eval_params_sync(expression))?)
     }
 
-    // A site may replace the document with a challenge after it finished
-    // loading. Check in the same renderer round trip as the requested read.
     fn inspect(&self, expression: &str) -> ResultValue {
-        if !self.agent_page {
-            return self.eval_sync(expression);
-        }
-        let value = self.eval_sync(&format!("(() => {{ const reason = /^https?:$/.test(location.protocol) && ({BLOCK_CHECK}); return reason ? {{tachyonBlock:reason,origin:location.origin}} : ({expression}); }})()"))?;
-        if let Some(reason) = value["tachyonBlock"].as_str().and_then(page_reason) {
-            self.send(Op::PageIssue(
-                reason,
-                value["origin"].as_str().unwrap_or_default().into(),
-            ))?;
-            return Err("The page requires review".into());
-        }
-        Ok(value)
+        self.eval_sync(expression)
     }
 
     fn eval_result(response: Value) -> ResultValue {
         if let Some(exc) = response.get("exceptionDetails") {
-            return Err(exc["exception"]["description"]
+            let raw = exc["exception"]["description"]
                 .as_str()
                 .or_else(|| exc["text"].as_str())
-                .unwrap_or("Script failed")
-                .chars()
-                .take(450)
-                .collect());
+                .unwrap_or("Script failed");
+            return Err(strip_anonymous_stack(raw).chars().take(450).collect());
         }
         Ok(response["result"]["value"].clone())
     }
@@ -1142,9 +1045,6 @@ impl Job<'_> {
                 }
                 committed = true;
             }
-            if ready["scroll"] == true {
-                self.send(Op::CheckScroll)?;
-            }
             let mut view = match self.inspect(&expr) {
                 Err(e)
                     if e.contains("Execution context was destroyed")
@@ -1238,9 +1138,6 @@ impl Job<'_> {
             for (i, step) in steps.iter().enumerate() {
                 let action = string(step, "action")?;
                 progress.start(action);
-                if page_read(action) {
-                    self.send(Op::BatchRead)?;
-                }
                 let v = self
                     .step(action, step, progress)
                     .map_err(|e| format!("Step {} ({action}) failed: {e}", i + 1))?;
@@ -1286,7 +1183,7 @@ impl Job<'_> {
             if state["dialog"].is_object() {
                 return Ok(None);
             }
-            let mut snapshot = json!({"changes":name!="open"});
+            let mut snapshot = json!({"changes":name!="open","limit":AUTO_SNAPSHOT_LIMIT});
             if let Some(selector) = args["ready"].get("selector") {
                 snapshot["selector"] = selector.clone();
             }
@@ -1296,9 +1193,6 @@ impl Job<'_> {
     }
 
     fn step(&self, name: &str, args: &Value, progress: &mut Progress) -> ResultValue {
-        if name == "scroll" || (name == "images" && args["scroll"] != false) {
-            self.send(Op::CheckScroll)?;
-        }
         match name {
             "open" | "wait" if args.get("ready").is_some() => self.wait_for_view(args, None),
             "open" => {
@@ -1353,11 +1247,7 @@ impl Job<'_> {
             "capture" => self.checked_capture(args),
             "images" => self.images(args),
             "click" | "hover" => {
-                let mut target = args.clone();
-                if self.agent_page && (args.get("selector").is_some() || args.get("element").is_some()) {
-                    target["prevent_scroll"] = self.send(Op::Status)?["prevent_scroll"].clone();
-                }
-                let point = self.locate_point(&target)?;
+                let point = self.locate_point(args)?;
                 let (x, y) = (&point["x"], &point["y"]);
                 if name == "hover" {
                     progress.delivery = Some("unknown");
@@ -1557,6 +1447,21 @@ impl Job<'_> {
             .filter(|s| !s.is_empty())
             .ok_or("No frame was available")?;
         Ok(json!({"type":"image","mimeType":"image/png","data":data}))
+    }
+}
+
+/// Drops trailing V8 `<anonymous>` stack frames produced by Tachyon's injected page scripts.
+fn strip_anonymous_stack(desc: &str) -> &str {
+    let Some((first, rest)) = desc.split_once('\n') else {
+        return desc;
+    };
+    if rest
+        .lines()
+        .all(|line| line.trim_start().starts_with("at ") && line.contains("<anonymous>:"))
+    {
+        first.trim_end()
+    } else {
+        desc
     }
 }
 

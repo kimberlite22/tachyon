@@ -518,7 +518,8 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     function initializeOffline() {
       return output({jsonrpc:'2.0',id:message.id,result:{
         protocolVersion:message.params?.protocolVersion ?? '2025-06-18', capabilities:{tools:{listChanged:true},logging:{}},
-        serverInfo:{name:'tachyon',version:'offline'}
+        serverInfo:{name:'tachyon',version:'offline'},
+        instructions:'Tachyon browser MCP. Open background silent tabs with new_page (pass private=true for a clean in-memory profile and a short label for the tab group) and close them with close_page or cleanup when done. Pass ready conditions on navigation and clicks to wait for target content instead of polling. Use read (view="article" or find) for prose, snapshot with changes=true for incremental updates, and perform to batch up to 40 steps on one tab. guardrails lists active limits and switches them for this session with a logged reason shown in browser_status.'
       }});
     }
     if (!endpoint) {

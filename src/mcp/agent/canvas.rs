@@ -210,7 +210,6 @@ impl Job<'_> {
                 activate: args["activate"] == true,
                 muted: true,
                 private: true,
-                queue_timeout_ms: None,
                 unblock: None,
                 canvas: Some(Box::new(
                     json!({"display":args["display"],"restore":args["restore"],

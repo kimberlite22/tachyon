@@ -330,15 +330,6 @@ pub struct Config {
     pub mcp_host: String,
     /// Port for the MCP endpoint; 0 picks a free one.
     pub mcp_port: u16,
-    /// Minimum gap between agent page requests to the same host; 0 turns it off.
-    pub agent_interval_ms: u64,
-    /// The same gap for YouTube, TikTok and Google Search; 0 turns it off.
-    pub agent_sensitive_interval_ms: u64,
-    /// Longest an agent request waits for its turn before it is told the site is busy.
-    pub agent_max_wait_ms: u64,
-    /// How long every agent stays off a site after one of them hit a captcha or rate limit
-    /// there. 0, the default, only refuses that page: other pages and agents carry on.
-    pub agent_cooldown_secs: u64,
     /// Remote debugging (CDP) port for CEF (e.g. 9222, or 0 for automatic). Needs a restart.
     pub cdp_port: u16,
     /// Reopen the tabs from last time (as discarded tabs, so they cost no memory until opened).
@@ -399,10 +390,6 @@ impl Default for Config {
             mcp_enabled: true,
             mcp_host: "127.0.0.1".into(),
             mcp_port: 9340,
-            agent_interval_ms: 0,
-            agent_sensitive_interval_ms: 0,
-            agent_max_wait_ms: 10000,
-            agent_cooldown_secs: 0,
             cdp_port: 9222,
             restore_session: true,
             show_bookmarks_bar: false,
@@ -643,17 +630,13 @@ mod tests {
     fn large_values_stay_and_replaced_ones_are_reported() {
         let mut config: Config = toml::from_str(
             "max_live_tabs = 500\nsuspend_after_secs = 18446744073709551615\n\
-             unload_after_mins = 100000\nmemory_budget_mb = 50\nagent_interval_ms = 0\n\
-             agent_max_wait_ms = 600000\nagent_cooldown_secs = 0\nlog_level = \"loud\"\n",
+             unload_after_mins = 100000\nmemory_budget_mb = 50\nlog_level = \"loud\"\n",
         )
         .unwrap();
         let changed = config.sanitize();
         assert_eq!(config.max_live_tabs, 500);
         assert_eq!(config.suspend_after_secs, u64::MAX);
         assert_eq!(config.unload_after_mins, 100_000);
-        assert_eq!(config.agent_interval_ms, 0);
-        assert_eq!(config.agent_max_wait_ms, 600_000);
-        assert_eq!(config.agent_cooldown_secs, 0);
         assert_eq!(config.memory_budget_mb, 100);
         assert_eq!(config.log_level, "info");
         assert_eq!(

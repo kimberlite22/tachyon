@@ -2363,15 +2363,9 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
     };
     let run = |app: &mut App, call| {
         let (sender, replies) = std::sync::mpsc::channel();
-        app.run_mcp_call(
-            call,
-            McpAnswer {
-                sender,
-                navigation: None,
-            },
-        );
+        app.run_mcp_call(call, McpAnswer { sender });
         match replies.try_recv() {
-            Ok(Reply::Done(result)) => result,
+            Ok(result) => result,
             _ => panic!("a close answers at once"),
         }
     };
@@ -3007,7 +3001,7 @@ fn plugins_hear_the_browser_and_run_from_the_menu_and_their_keys() {
         1,
         serde_json::json!({"type":"tab_opened","tab":id,"url":"https://example.test/"}),
     );
-    app.handle_engine(id, EngineEvent::NavigationCompleted(None, None));
+    app.handle_engine(id, EngineEvent::NavigationCompleted(None));
     log(
         1,
         serde_json::json!({"type":"page_loaded","tab":id,"title":"Example"}),
@@ -3015,7 +3009,7 @@ fn plugins_hear_the_browser_and_run_from_the_menu_and_their_keys() {
     let private = app.push_tab("https://private.test/".into(), String::new());
     app.tabs[private].private = true;
     let private_id = app.tabs[private].id;
-    app.handle_engine(private_id, EngineEvent::NavigationCompleted(None, None));
+    app.handle_engine(private_id, EngineEvent::NavigationCompleted(None));
     let seen = log(
         1,
         serde_json::json!({"type":"page_loaded","tab":private_id,"private":true}),

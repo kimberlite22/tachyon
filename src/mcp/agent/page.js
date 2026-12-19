@@ -93,8 +93,10 @@
       (a.text != null || a.url != null || a.selector != null || document.readyState === 'complete');
     return {matched: !!matched, url: location.href.split(/[?#]/)[0]};
   }
-  if ((byId || a.selector != null) && !target?.isConnected)
+  if (byId && !target?.isConnected)
     throw Error('Element missing or stale. Request a fresh snapshot.');
+  if (a.selector != null && !target?.isConnected)
+    throw Error('No element matches selector ' + JSON.stringify(a.selector));
   const root = target ?? scopeRoot.body ?? scopeRoot.documentElement ?? scopeRoot;
   const shadow = root.nodeType === 11;
   const frame = root.ownerDocument && root.ownerDocument !== document;
@@ -328,6 +330,7 @@
     }
     if (frames || shadowRoots) meta.uninspected = {frames, shadowRoots};
     if (size > limit) meta.extra_utf16_units = size - limit;
+    const hadOtherScope = !old && state.snapshots.size > 0;
     state.snapshots.delete(scope);
     if (state.snapshots.size >= 12) state.snapshots.delete(state.snapshots.keys().next().value);
     state.snapshots.set(scope,{rows, revision});
@@ -338,16 +341,17 @@
       return {fromRow:start, remove:old.length-start-end, insert:rows.slice(start, rows.length-end).join('\n'),
         base:previous.revision, ...meta};
     }
+    if (a.changes && !old) {
+      meta.full_view_reason = hadOtherScope ? 'scope_changed' : 'no_previous_snapshot';
+    }
     return {view:rows.join('\n'),...meta};
   }
   if (op === 'point') {
     if (!target && a.x != null && a.y != null) return {x:a.x,y:a.y};
     if (!target) throw Error('Specify an element, selector or x and y');
     if (op === 'point' && target.matches(':disabled')) throw Error('Element disabled');
-    if (!a.prevent_scroll) target.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+    target.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
     const r = target.getBoundingClientRect();
-    if (a.prevent_scroll && (r.right<=0 || r.bottom<=0 || r.left>=innerWidth || r.top>=innerHeight))
-      throw Error('Element outside the viewport. Automated scrolling is disabled on this site.');
     const x = (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
     const y = (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
     let hit = document.elementFromPoint(x,y);
