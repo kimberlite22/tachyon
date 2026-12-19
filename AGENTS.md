@@ -38,9 +38,7 @@ external services, and local models. Manually drawn graphics in code are fine : 
   command and the few local checks that are allowed.
 - **Browser:** Never the T3 integrated browser (`preview_*` tools). Use the `chrome-devtools` MCP,
   which drives Tim's Tachyon browser: open pages with `new_page` (background agent tabs), never
-  touch tabs you did not open, and close your own with `close_page` when done. Every time you use
-  it, log what got in your way and even the smallest idea to improve the browser integration in
-  that turn's feedback with `-Category browser`.
+  touch tabs you did not open, and close your own with `close_page` when done.
 - **Tasks in Tachyon:** Do any web task your work needs yourself in Tachyon. Before anything you
   are unsure Tim wants, call `request_approval`. If he does not approve, skip that step and raise
   it in your final reply. If it is urgent, reach Tim another way.
@@ -75,19 +73,15 @@ external services, and local models. Manually drawn graphics in code are fine : 
 - **Tim owns design.** Show UI changes inline in chat. Draw a box around what changed on every
   screenshot. If a PR needs a decision only Tim can make, ask him in chat and wait for his answer.
 
-### Feedback after every turn
+### Feedback
 
-- Every agent, including subagents, must record feedback before each final reply or handoff, even
-  for questions, planning, research, reviews, corrections, approval waits, failures and smooth turns.
-  Do this even without a reminder. If interrupted, record the missed turn separately when resuming.
-- On Tim's PC run `C:\Dev\Kimberlites-Macro-Menu\tools\feedback.ps1 turn`. Elsewhere use the repo's
-  `tools\feedback.ps1 turn` when available. Give `-Project` (repo name), `-Agent`, `-Feature`,
-  `-ThreadId` when known and `-Pr` when applicable. Reuse the reminder's `-TurnId` across all entries
-  for this turn. Without a reminder, generate one GUID for the turn.
+- Agents record feedback. Ideas count too. If your turn hits anything that can be improved,
+  fixed or gives you an idea, record it. Disclose any failure to record.
+- Use `C:\Dev\tools\feedback.ps1 turn`. Give `-Project`, `-Agent`, `-Feature`, `-ThreadId` when known
+  and `-Pr` when applicable. Use one GUID as `-TurnId` for entries from one turn.
 - Log each problem as its own entry. Write the gap as actual vs best possible, with numbers if
   appropriate. Add the change that closes it.
-- Log ideas for the project and name each in your reply.
-- For a smooth turn, one sentence is enough. Disclose any failure to record feedback.
+- Name each idea you log in your reply.
 - Feel free to record an entry the moment you notice something, mid-turn. If you see it
   differently later, add another entry instead of changing the first: both views are useful.
 
@@ -102,6 +96,9 @@ external services, and local models. Manually drawn graphics in code are fine : 
 - **Tim owns agent rules.** Anything you add or change that tells future agents what to do or
   limits what they can do waits for Tim's approval. Show it as a before and after diff with your
   reason.
+- **Review the user's work:** When the user writes or changes agent facing text, review it
+  critically when appropriate. Comment, and suggest a - in your view - better option. Flag for
+  review instead of applying them silently.
 - **Voice dictation:** Tim often prompts by voice, so occasional misheard words or odd phrasing are
   transcription slips; read for intent from context and only ask if genuinely unclear.
 - **Plain words:** Explain what changes for Tim or users, why, and what it affects (code names only
