@@ -4,7 +4,7 @@ impl Job<'_> {
     pub(super) fn chart(&self, name: &str, args: &Value) -> ResultValue {
         if args.get("ready").is_some() {
             self.wait_for_view(args, None)
-                .map_err(|_| "Requested chart content did not settle")?;
+                .map_err(|e| Self::settle_error(e, false, "chart"))?;
         }
         let hover = name == "chart_hover";
         let project = if hover {
@@ -20,7 +20,7 @@ impl Job<'_> {
         let expression = format!("({})({args},{project},{report})", include_str!("chart.js"));
         // Never grant transient activation to the site's hover handlers.
         let params = json!({
-            "expression":expression, "returnByValue":true, "awaitPromise":true,
+            "expression":expression, "returnByValue":true, "awaitPromise":hover,
             "userGesture":false, "timeout":10000
         });
         Self::eval_result(if hover {

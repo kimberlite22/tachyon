@@ -287,6 +287,7 @@ impl Activity {
             "diagnostics" | "mute" => PageWork::RunHidden,
             _ => PageWork::Draw,
         });
+        let action = action.strip_suffix("_ready").unwrap_or(&action).to_owned();
         if action != "park" {
             self.parked = None;
         }
@@ -1227,6 +1228,12 @@ mod tests {
             work.begin(who.clone(), action.into());
             assert!(work.page_work == PageWork::Inspect);
             assert!(!work.end());
+        }
+        for action in ["read_ready", "page_status_ready", "chart_ready"] {
+            work.begin(who.clone(), action.into());
+            assert!(work.page_work == PageWork::Draw);
+            assert_eq!(work.action, action.strip_suffix("_ready").unwrap());
+            assert!(work.end());
         }
         for action in [
             "mute",

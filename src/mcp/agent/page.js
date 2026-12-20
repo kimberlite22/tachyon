@@ -1,4 +1,4 @@
-async ({op, args: a, cacheKey}, search, view, report, extra) => {
+({op, args: a, cacheKey}, search, view, report, extra) => {
   if (op === 'snapshot' && document.contentType === 'application/pdf' && a.within != null)
     throw Error('This scope belongs to an HTML document.');
   if (op === 'snapshot' && document.contentType === 'application/pdf')
@@ -394,11 +394,13 @@ async ({op, args: a, cacheKey}, search, view, report, extra) => {
       if (!el.textTracks[a.track]) throw Error('Missing caption track');
       for (const track of el.textTracks) track.mode = track === el.textTracks[a.track] ? 'showing' : 'disabled';
     }
-    if (a.playing === true) await el.play();
-    if (a.playing === false) el.pause();
-    return {time:el.currentTime, duration:el.duration, playing:!el.paused, playerMuted:el.muted, rate:el.playbackRate,
-      ...await view(el, {}),tracks:Array.from(el.textTracks,t=>({label:t.label,language:t.language,mode:t.mode,
-        cues:Array.from(t.activeCues??[],c=>c.text)}))};
+    return (async () => {
+      if (a.playing === true) await el.play();
+      if (a.playing === false) el.pause();
+      return {time:el.currentTime, duration:el.duration, playing:!el.paused, playerMuted:el.muted, rate:el.playbackRate,
+        ...await view(el, {}),tracks:Array.from(el.textTracks,t=>({label:t.label,language:t.language,mode:t.mode,
+          cues:Array.from(t.activeCues??[],c=>c.text)}))};
+    })();
   }
   if (!target) throw Error('Specify element or selector');
   if (op === 'select') {

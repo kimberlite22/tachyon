@@ -265,6 +265,7 @@ type ResultValue = Result<Value, String>;
 pub const TAKEN: &str = "Stopped because the tab changed owners or Tim used it";
 
 pub fn page_read(action: &str) -> bool {
+    let action = action.strip_suffix("_ready").unwrap_or(action);
     matches!(
         action,
         "read"
@@ -348,6 +349,13 @@ impl Progress {
 
 fn eval_params(expression: &str) -> Value {
     json!({"expression":expression, "returnByValue":true, "awaitPromise":true,
+        "userGesture":true, "timeout":10000})
+}
+
+/// Synchronous page helpers avoid Chromium's `awaitPromise` hook, which can stall on frozen
+/// background tabs when the frame's task queues are suspended.
+fn eval_params_sync(expression: &str) -> Value {
+    json!({"expression":expression, "returnByValue":true, "awaitPromise":false,
         "userGesture":true, "timeout":10000})
 }
 
@@ -683,6 +691,10 @@ pub(crate) fn call_as(
     }
     let existing_check = name == "check" && args.get("tab").is_some();
     let close_after_check = name == "check" && !existing_check && args["keep"] != true;
+    let wait_for_content = matches!(
+        name,
+        "wait" | "page_status" | "read" | "chart" | "chart_hover"
+    ) && args.get("ready").is_some();
     let begin = if existing_check {
         Op::Begin("check_existing".into())
     } else if name == "perform" {
@@ -693,6 +705,9 @@ pub(crate) fn call_as(
                 return Ok(json!({"isError":true,"content":[text(info)]}));
             }
         }
+    } else if wait_for_content && matches!(name, "read" | "page_status" | "chart") {
+        // Waiting for dynamic content requires a live page; frozen tabs cannot fetch or render.
+        Op::Begin(format!("{name}_ready"))
     } else {
         Op::Begin(name.to_owned())
     };
@@ -708,10 +723,6 @@ pub(crate) fn call_as(
     if name != "perform" {
         progress.start(name);
     }
-    let wait_for_content = matches!(
-        name,
-        "wait" | "page_status" | "read" | "chart" | "chart_hover"
-    ) && args.get("ready").is_some();
     let protected = start["mine"] != true || start["important"] == true;
     let output = if name == "chart_hover" && protected {
         Err("Only hover charts on an untouched tab opened by this session".into())
@@ -931,13 +942,17 @@ impl Job<'_> {
         Self::eval_result(self.cdp("Runtime.evaluate", eval_params(expression))?)
     }
 
+    fn eval_sync(&self, expression: &str) -> ResultValue {
+        Self::eval_result(self.cdp("Runtime.evaluate", eval_params_sync(expression))?)
+    }
+
     // A site may replace the document with a challenge after it finished
     // loading. Check in the same renderer round trip as the requested read.
     fn inspect(&self, expression: &str) -> ResultValue {
         if !self.agent_page {
-            return self.eval(expression);
+            return self.eval_sync(expression);
         }
-        let value = self.eval(&format!("(() => {{ const reason = /^https?:$/.test(location.protocol) && ({BLOCK_CHECK}); return reason ? {{tachyonBlock:reason,origin:location.origin}} : ({expression}); }})()"))?;
+        let value = self.eval_sync(&format!("(() => {{ const reason = /^https?:$/.test(location.protocol) && ({BLOCK_CHECK}); return reason ? {{tachyonBlock:reason,origin:location.origin}} : ({expression}); }})()"))?;
         if let Some(reason) = value["tachyonBlock"].as_str().and_then(page_reason) {
             self.send(Op::PageIssue(
                 reason,
@@ -965,8 +980,10 @@ impl Job<'_> {
         let expr = self.script(action, args);
         let value = if matches!(action, "read" | "snapshot" | "wait") {
             self.inspect(&expr)
-        } else {
+        } else if matches!(action, "media" | "video_frames") || action.starts_with("images_") {
             self.eval(&expr)
+        } else {
+            self.eval_sync(&expr)
         }?;
         if action == "read" && value["pdf"] == true {
             return self.pdf(args, false);
@@ -1054,11 +1071,21 @@ impl Job<'_> {
             if s["loaded"] != true || s["loading"] == true {
                 return Ok(None);
             }
-            let page = self.eval("({state:document.readyState,url:location.href.split(/[?#]/)[0],title:document.title,language:document.documentElement?.lang})")?;
+            let page = self.eval_sync("({state:document.readyState,url:location.href.split(/[?#]/)[0],title:document.title,language:document.documentElement?.lang})")?;
             Ok((page["state"] != "loading"
                 && (page["url"] != "about:blank" || s["url"] == "about:blank"))
                 .then_some(page))
         })
+    }
+
+    /// Keep fixed `ready.js` timeout reasons visible even on masked reads, while keeping private
+    /// page/navigation errors out of masked or marker-only responses.
+    pub(super) fn settle_error(error: String, private: bool, kind: &str) -> String {
+        if !private || error.starts_with("Timed out waiting for page content (") {
+            error
+        } else {
+            format!("Requested {kind} content did not settle")
+        }
     }
 
     fn page_markers(&self, args: &Value) -> ResultValue {
@@ -1066,7 +1093,7 @@ impl Job<'_> {
         if args.get("ready").is_some() {
             // Readiness includes private metadata. Keep it out of the marker result and errors.
             self.wait_for_view(args, None)
-                .map_err(|_| "Requested page content did not settle")?;
+                .map_err(|e| Self::settle_error(e, true, "page"))?;
         }
         let expression = format!("({})({args})", include_str!("agent/page-status.js"));
         let read = || {
@@ -1301,7 +1328,7 @@ impl Job<'_> {
             }
             "read" if args.get("ready").is_some() => {
                 self.wait_for_view(args, None)
-                    .map_err(|_| "Requested report content did not settle")?;
+                    .map_err(|e| Self::settle_error(e, args["mask"] == true, "report"))?;
                 self.page(name, args)
             }
             "read" | "snapshot" | "media" => self.page(name, args),
@@ -1330,7 +1357,7 @@ impl Job<'_> {
                 if self.agent_page && (args.get("selector").is_some() || args.get("element").is_some()) {
                     target["prevent_scroll"] = self.send(Op::Status)?["prevent_scroll"].clone();
                 }
-                let point = self.page("point", &target)?;
+                let point = self.locate_point(&target)?;
                 let (x, y) = (&point["x"], &point["y"]);
                 if name == "hover" {
                     progress.delivery = Some("unknown");
@@ -1433,6 +1460,19 @@ impl Job<'_> {
                 self.cdp(method, args.get("params").cloned().unwrap_or(json!({})))
             }
             _ => Err(format!("Unsupported action: {name}")),
+        }
+    }
+
+    /// Retry briefly when a target is covered by a fading modal backdrop or overlay transition.
+    fn locate_point(&self, target: &Value) -> ResultValue {
+        let until = (Instant::now() + Duration::from_millis(600)).min(self.deadline);
+        loop {
+            match self.page("point", target) {
+                Err(error) if error.contains("Element covered by ") && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
         }
     }
 

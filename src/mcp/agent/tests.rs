@@ -2041,3 +2041,202 @@ fn blocked_hosts_show_with_a_new_page_and_when_they_change() {
     compact_status("go", &before, &mut opened);
     assert_eq!(opened["blocked"], blocked);
 }
+
+#[test]
+fn synchronous_page_reads_skip_await_promise_and_ready_waits_wake_frozen_tabs() {
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<bool>)>::new()));
+    let log = seen.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Begin(action) => {
+                log.lock().unwrap().push((format!("begin:{action}"), None));
+                Ok(json!({"tab":1,"mine":true,"loaded":true,"loading":false}))
+            }
+            Op::Status => Ok(json!({"loaded":true,"loading":false,"url":"https://a.test/"})),
+            Op::End => Ok(json!({"tab":1,"mine":true,"loaded":true,"loading":false})),
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let await_promise = params["awaitPromise"].as_bool();
+                let expr = params["expression"].as_str().unwrap_or("");
+                let tag = if expr.contains("readyState") && expr.contains("control not selected") {
+                    "ready_js"
+                } else if expr.contains("\"op\":\"read\"") {
+                    "read_js"
+                } else if expr.contains("\"op\":\"snapshot\"") {
+                    "snapshot_js"
+                } else if expr.contains("axis-labels") {
+                    "chart_js"
+                } else {
+                    "eval_js"
+                };
+                log.lock().unwrap().push((tag.into(), await_promise));
+                if tag == "ready_js" {
+                    Ok(json!({"result":{"value":{"matched":true,"url":"https://a.test/"}}}))
+                } else if tag == "chart_js" {
+                    Ok(json!({"result":{"value":{"kind":"svg","status":"ok"}}}))
+                } else {
+                    Ok(json!({"result":{"value":{"text":"ok","view":"ok","next":null}}}))
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+
+    // Plain read, snapshot, and chart stay Inspect (no _ready wake) and use awaitPromise: false.
+    assert_eq!(
+        call(
+            "read",
+            &json!({"session":"s","tab":1}),
+            &Value::Null,
+            &dispatch
+        )
+        .unwrap()["isError"],
+        false
+    );
+    assert_eq!(
+        call(
+            "snapshot",
+            &json!({"session":"s","tab":1}),
+            &Value::Null,
+            &dispatch
+        )
+        .unwrap()["isError"],
+        false
+    );
+    assert_eq!(
+        call(
+            "chart",
+            &json!({"session":"s","tab":1,"selector":"svg"}),
+            &Value::Null,
+            &dispatch
+        )
+        .unwrap()["isError"],
+        false
+    );
+    // Arbitrary evaluate keeps awaitPromise: true.
+    assert_eq!(
+        call(
+            "evaluate",
+            &json!({"session":"s","tab":1,"script":"Promise.resolve(1)"}),
+            &Value::Null,
+            &dispatch
+        )
+        .unwrap()["isError"],
+        false
+    );
+    // read / page_status / chart with ready send *_ready so frozen background tabs wake to settle.
+    assert_eq!(
+        call(
+            "read",
+            &json!({"session":"s","tab":1,"ready":{"absent":"Loading"}}),
+            &Value::Null,
+            &dispatch
+        )
+        .unwrap()["isError"],
+        false
+    );
+    assert_eq!(
+        call(
+            "chart",
+            &json!({"session":"s","tab":1,"selector":"svg","ready":{"absent":"Loading"}}),
+            &Value::Null,
+            &dispatch
+        )
+        .unwrap()["isError"],
+        false
+    );
+    assert!(page_read("read_ready"));
+    assert!(page_read("page_status_ready"));
+    assert!(page_read("chart_ready"));
+
+    let entries = seen.lock().unwrap();
+    assert_eq!(
+        *entries,
+        [
+            ("begin:read".into(), None),
+            ("read_js".into(), Some(false)),
+            ("begin:snapshot".into(), None),
+            ("snapshot_js".into(), Some(false)),
+            ("begin:chart".into(), None),
+            ("chart_js".into(), Some(false)),
+            ("begin:evaluate".into(), None),
+            ("eval_js".into(), Some(true)),
+            ("begin:read_ready".into(), None),
+            ("ready_js".into(), Some(false)),
+            ("read_js".into(), Some(false)),
+            ("begin:chart_ready".into(), None),
+            ("ready_js".into(), Some(false)),
+            ("chart_js".into(), Some(false)),
+        ]
+    );
+}
+
+#[test]
+fn read_with_ready_preserves_timeout_reason_and_masks_private_errors() {
+    assert_eq!(
+        Job::settle_error(
+            "Timed out waiting for page content (old text still visible)".into(),
+            true,
+            "report"
+        ),
+        "Timed out waiting for page content (old text still visible)"
+    );
+    assert_eq!(
+        Job::settle_error(
+            "A dialog is blocking the requested content".into(),
+            false,
+            "report"
+        ),
+        "A dialog is blocking the requested content"
+    );
+    assert_eq!(
+        Job::settle_error(
+            "Failed to load https://private.example/secret".into(),
+            true,
+            "page"
+        ),
+        "Requested page content did not settle"
+    );
+}
+
+#[test]
+fn click_retries_briefly_while_a_closing_overlay_covers_the_target() {
+    let attempts = Arc::new(Mutex::new(0usize));
+    let clicks = Arc::new(Mutex::new(0usize));
+    let attempts_ref = attempts.clone();
+    let clicks_ref = clicks.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({"tab":1,"mine":true,"loaded":true})),
+            Op::Status => Ok(json!({"loaded":true,"loading":false})),
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                assert_eq!(params["awaitPromise"], json!(false));
+                let mut n = attempts_ref.lock().unwrap();
+                *n += 1;
+                if *n < 3 {
+                    Ok(
+                        json!({"exceptionDetails":{"exception":{"description":"Error: Element covered by div \"\""}}}),
+                    )
+                } else {
+                    Ok(json!({"result":{"value":{"x":42,"y":24}}}))
+                }
+            }
+            Op::Cdp(method, _) if method == "Input.dispatchMouseEvent" => {
+                *clicks_ref.lock().unwrap() += 1;
+                Ok(json!({}))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let reply = call(
+        "click",
+        &json!({"session":"s","tab":1,"selector":"button","snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(*attempts.lock().unwrap(), 3);
+    assert_eq!(*clicks.lock().unwrap(), 3);
+}

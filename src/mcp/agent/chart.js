@@ -1,6 +1,6 @@
 // One projection per request. Never install page hooks, or create a snapshot
 // registry during a read. Resolve IDs from the existing document only.
-async (a, project, report) => {
+(a, project, report) => {
   const unsupported = reason => ({status:'unsupported', reason});
   const visible = el => el?.checkVisibility({visibilityProperty:true, opacityProperty:true}) &&
     el.getClientRects().length > 0;
@@ -92,5 +92,8 @@ async (a, project, report) => {
     return {ticks, estimate, locate, matchesTime};
   }
 
-  return Object.assign(result, await project({a, plot, svg, rect, axis, visible, clean, exact, unsupported}));
+  const projected = project({a, plot, svg, rect, axis, visible, clean, exact, unsupported});
+  return projected && typeof projected.then === 'function'
+    ? projected.then(extra => Object.assign(result, extra))
+    : Object.assign(result, projected);
 }
