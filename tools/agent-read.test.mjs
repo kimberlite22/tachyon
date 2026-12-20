@@ -334,7 +334,7 @@ function control(attrs = {}, fields = {}) {
   };
 }
 
-function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
+async function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
   if (op === 'snapshot') document.createTreeWalker = root => {
     const nodes = Array.from(root.querySelectorAll('*'));
     let i = 0;
@@ -943,7 +943,7 @@ test('only the document MIME type marks a PDF, including extensionless URLs', as
   assert.equal((await run({op:'read',args:{}})).pdf, true);
   document.contentType = 'text/html';
   document.URL = 'https://site/doc.pdf';
-  await assert.rejects(run({op:'read',args:{page:1}}), /not a PDF/);
+  assert.throws(() => run({op:'read',args:{page:1}}), /not a PDF/);
 });
 
 test('literal search in an element returns original reusable offsets', async () => {
@@ -1104,7 +1104,7 @@ function capturePage(document, {status = 200, protocol = 'https:'} = {}) {
     performance: {getEntriesByType: () => [{responseStatus: status}]},
     getComputedStyle: el => ({position: el.position, opacity: el.style.getPropertyValue('opacity') || '1'}),
     setTimeout: () => 0, clearTimeout: () => {}};
-  return (op, args) => runInNewContext('(' + page + ')(' + JSON.stringify({op, args, session: 'test'}) +
+  return async (op, args) => runInNewContext('(' + page + ')(' + JSON.stringify({op, args, session: 'test'}) +
     ',null,null,null,' + layers + ')', context);
 }
 
