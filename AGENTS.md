@@ -73,7 +73,9 @@ external services, and local models. It does not apply to manually drawn graphic
   tool you changed in chat with its description, arguments and their description, defaults and
   everything else. When the user writes or changes such text, review it critically: comment,
   suggest what you think is a better option, and flag it for review instead of applying it
-  silently.
+  silently. Models solve problems well once they see the problem, while prescribed solutions
+  backfire. Illustrative examples anchor models to that list alone, so examples help only as
+  output schemas, and changing specifics rot silently unless a tool checks them.
 - **Voice dictation:** The user usually prompts by voice. Occasional misheard words or odd
   phrasing are transcription slips; read for intent from context and ask if genuinely unclear.
 - **How to write:** Explain what changes for users, why, and what it affects.
