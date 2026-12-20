@@ -1761,6 +1761,7 @@ impl App {
         }
         // Before any page opens, so each finds its site's answer.
         app.publish_notify_answers();
+        webview::set_microphone_origins(&app.cfg.microphone_origins);
         app.refresh_notify_sites();
         log!(
             "live tab limit {}, memory budget {} MB, default browser: {}",
