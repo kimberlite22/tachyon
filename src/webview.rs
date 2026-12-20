@@ -26,6 +26,8 @@ use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use std::rc::Weak;
 
 mod audio;
+mod microphone;
+pub use microphone::set_microphone_origins;
 mod page_process;
 mod pdf;
 mod profiles;
@@ -2026,9 +2028,13 @@ mod client {
             keyboard: KeyboardHandler,
             audio: AudioHandler,
             find: FindHandler,
+            default_tab: bool,
         }
 
         impl Client {
+            fn permission_handler(&self) -> Option<PermissionHandler> {
+                self.default_tab.then(microphone::handler).flatten()
+            }
             fn frame_handler(&self) -> Option<FrameHandler> {
                 Some(TachyonFrameHandler::new())
             }
@@ -2133,6 +2139,7 @@ pub fn create_view(
         TachyonKeyboardHandler::new(tab),
         audio::TabAudio::new(cdp.borrow().audio.clone()),
         TachyonFindHandler::new(tab),
+        tab != 0 && matches!(profile, Profile::Default),
     );
 
     let rect = bounds.to_cef_rect();
