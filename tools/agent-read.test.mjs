@@ -334,7 +334,7 @@ function control(attrs = {}, fields = {}) {
   };
 }
 
-function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
+async function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
   if (op === 'snapshot') document.createTreeWalker = root => {
     const nodes = Array.from(root.querySelectorAll('*'));
     let i = 0;
@@ -943,7 +943,7 @@ test('only the document MIME type marks a PDF, including extensionless URLs', as
   assert.equal((await run({op:'read',args:{}})).pdf, true);
   document.contentType = 'text/html';
   document.URL = 'https://site/doc.pdf';
-  await assert.rejects(run({op:'read',args:{page:1}}), /not a PDF/);
+  assert.throws(() => run({op:'read',args:{page:1}}), /not a PDF/);
 });
 
 test('literal search in an element returns original reusable offsets', async () => {
@@ -1104,7 +1104,7 @@ function capturePage(document, {status = 200, protocol = 'https:'} = {}) {
     performance: {getEntriesByType: () => [{responseStatus: status}]},
     getComputedStyle: el => ({position: el.position, opacity: el.style.getPropertyValue('opacity') || '1'}),
     setTimeout: () => 0, clearTimeout: () => {}};
-  return (op, args) => runInNewContext('(' + page + ')(' + JSON.stringify({op, args, session: 'test'}) +
+  return async (op, args) => runInNewContext('(' + page + ')(' + JSON.stringify({op, args, session: 'test'}) +
     ',null,null,null,' + layers + ')', context);
 }
 
@@ -1444,4 +1444,52 @@ test('Stop clears request fonts, styles and SVG filters even when PDF terminatio
   f.timers.get(250)();
   await assert.rejects(result,/cancelled/);
   f.clean();
+});
+
+test('page.js and chart.js return plain values synchronously for non-async operations', () => {
+  const box = {
+    localName:'button', nodeType:1, isConnected:true, innerText:'Approve',
+    checkVisibility:()=>true, getClientRects:()=>[{}],
+    getBoundingClientRect:()=>({x:10,y:10,left:10,top:10,right:90,bottom:40,width:80,height:30}),
+    scrollIntoView(){}, getAttribute:()=>null, matches:s=>s.includes('button'),
+    closest:()=>null, contains(n){ return n === this; }, querySelector:()=>null, querySelectorAll:()=>[],
+  };
+  const body = {
+    localName:'body', nodeType:1, isConnected:true, innerText:'Approve',
+    checkVisibility:()=>true, getClientRects:()=>[{}],
+    getAttribute:()=>null, matches:()=>false, closest:()=>null,
+    querySelector:s=>s==='button' ? box : null, querySelectorAll:()=>[],
+  };
+  const doc = {
+    contentType:'text/html', readyState:'complete', body, documentElement:body,
+    querySelector:s=>s==='button' ? box : null, querySelectorAll:()=>[],
+    elementFromPoint:()=>box,
+    createTreeWalker:()=>({nextNode:()=>null}),
+  };
+  const ctx = {
+    window:{}, document:doc, location:{href:'https://example.test/'},
+    crypto:webcrypto, innerWidth:800, innerHeight:600, scrollX:0, scrollY:0,
+    scrollBy(){},
+  };
+  ctx.window = ctx;
+  const runPage = runInNewContext('(' + page + ')', ctx);
+  for (const [op, args] of [
+    ['read', {}],
+    ['snapshot', {}],
+    ['wait', {text:'Approve'}],
+    ['point', {selector:'button'}],
+    ['scroll', {y:100}],
+  ]) {
+    const out = runPage({op, args, cacheKey:'k'}, null, null, null, null);
+    assert.equal(typeof out?.then, 'undefined', `${op} must not return a Promise`);
+  }
+  const svg = {...box, localName:'svg', matches:s=>s.includes('svg'), closest:s=>s==='svg' ? svg : null};
+  const runChart = runInNewContext('(' + source('chart.js') + ')', {
+    window:{}, document:{querySelectorAll:()=>[svg]}, Node:{DOCUMENT_POSITION_FOLLOWING:4},
+  });
+  const syncChart = runChart({selector:'svg'}, () => ({status:'ok'}));
+  assert.equal(typeof syncChart?.then, 'undefined', 'synchronous chart projection must not return a Promise');
+  assert.equal(syncChart.status, 'ok');
+  const asyncChart = runChart({selector:'svg'}, async () => ({status:'ok'}));
+  assert.equal(typeof asyncChart?.then, 'function', 'async chart projection must preserve its Promise');
 });
