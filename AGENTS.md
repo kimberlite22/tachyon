@@ -5,7 +5,7 @@ browser, written in Rust.
 <!-- Edit this block only in the Automatoes repo, then run C:\Dev\tools\rulebook.ps1 sync. -->
 ## Rules
 
-Do what the user asks unless it has a workflow or technical flaw; stop and tell them directly.
+Do what the user asks unless a workflow or technical flaw could change their decision; stop and tell them directly. Solve ordinary implementation problems yourself.
 
 **Nothing hidden.** In anything you tell people or agents, never hide or leave out anything that
 could change what they decide: errors, skipped checks, side effects, partial results, guesses,
@@ -44,8 +44,8 @@ external services, and local models. It does not apply to manually drawn graphic
   only on a conflict. A red main comes first: fixing or reverting it beats your own work.
 - **Approval:** A PR that changes, adds visuals, or requires a decision only the user can make
   waits for their approval. If the user requests changes those still require approval. Get that
-  approval by asking in chat. Provide necessary context e.g.
-  screenshots of the visuals. Highlight what changed in screenshots.
+  approval by asking in chat with the evidence needed to decide. For visual changes, highlight
+  what changed in screenshots.
 
 ### Feedback
 
@@ -73,7 +73,9 @@ external services, and local models. It does not apply to manually drawn graphic
   tool you changed in chat with its description, arguments and their description, defaults and
   everything else. When the user writes or changes such text, review it critically: comment,
   suggest what you think is a better option, and flag it for review instead of applying it
-  silently.
+  silently. Models solve problems well once they see the problem, while prescribed solutions
+  backfire. Illustrative examples anchor models to that list alone, so examples help only as
+  output schemas, and changing specifics rot silently unless a tool checks them.
 - **Voice dictation:** The user usually prompts by voice. Occasional misheard words or odd
   phrasing are transcription slips; read for intent from context and ask if genuinely unclear.
 - **How to write:** Explain what changes for users, why, and what it affects.
@@ -103,28 +105,27 @@ Applies to anything the user sees.
 
 ## This repo
 
-**Lightweight above all.** Tachyon's standing goal is to use as little as possible of everything:
-RAM, CPU, GPU, disk (install size, cache, and profile data), processes, threads, wakeups, network,
-and startup time. Every feature and integration must cost nothing while unused and as little as
-possible while used: start it lazily, free it when idle, wait on events instead of polling or
-timers, and add a crate, asset, or Chromium switch only after weighing it against a lighter option.
-When costs trade off, favor idle CPU and RAM, then active CPU and RAM, then disk. Never give up
-correctness, security, or sites working for it, and ask Tim before removing a feature. Code PRs
-state what they add or save, measured when you can. When you spot waste outside your task, fix it
-in its own small PR if safe; otherwise tell Tim.
+**Lightweight above all.** Tachyon's standing goal is minimal resource use across RAM, CPU, GPU,
+disk, processes, threads, wakeups, network, and startup time. Unused features consume no resources;
+active features minimize ongoing cost, and any new dependency, asset, or Chromium flag carries a
+permanent cost to weigh against lighter options. When costs trade off, favor idle CPU and RAM,
+then active CPU and RAM, then disk. Never trade away correctness, security, or site compatibility
+for resource savings, and ask Tim before removing a feature. Code PRs state what they add or save,
+measured when possible. When you spot waste outside your task, fix it in its own small PR if safe;
+otherwise tell Tim.
 
 **Private and secure, always.** Tachyon never sends anything about its user or how they use it
 to anyone. It connects only where the user sends it. Logs, crash records, and dumps stay on the
 PC; debug symbols ship beside each release, and Tachyon itself never fetches them. Agent features
 stay local. Any new request Tachyon would make on its own needs Tim's OK. Never weaken Chromium's
-sandbox or other security protections to save resources. Tachyon is open source: keep sensitive
+sandbox or other security protections to save resources, which exposes the host PC to untrusted
+web content. Tachyon is open source: anything committed is permanently public, so keep sensitive
 data out of the repo.
 
-**Nothing hidden.** Tachyon never hides or silently leaves out anything from its user, Tim, or
-agents. Every limit, cap, cut-off, block, throttle, and guardrail shows where it applies and says
-why. Prefer limits that warn or slow down over absolute ones, and never use a hidden quota such as
-"20 a day". Errors reach the person or agent who can act on them, and a new message never hides an
-older one that still matters.
+**Limits and errors.** Prefer visible warnings or slowdowns over hard limits or silent quotas;
+hard cutoffs block legitimate work without giving the user a way through. Keep unresolved errors
+visible to the person or agent who can act on them, so a newer message never hides an older
+failure that still matters.
 
 **Customizable by code.** Users and their agents can change Tachyon with plugins. Build every
 feature so it can be extended or replaced that way.
@@ -132,7 +133,7 @@ feature so it can be extended or replaced that way.
 ### Machine safety and CI
 
 - **Tests:** Never run `cargo test`, `cargo build --release`, `npm test`, or `*.tests.ps1` /
-  `test-*.ps1` locally.
+  `test-*.ps1` locally (they saturate Tim's PC).
   - Local Rust checks: `powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1` (add
     `-Clippy`, `-Fmt`, or `-FmtCheck`; serialized by mutex, capped to 4 jobs at BelowNormal
     priority, using shared target dir `%USERPROFILE%\.cargo-target\tachyon`). Local PS AST checks
@@ -146,32 +147,23 @@ feature so it can be extended or replaced that way.
     `-Ref <branch-or-sha>`, `-NoWait`, `-RunId <id>`; downloads `dist\cloud\tachyon.exe` with
     SHA-256 verification). Install locally via
     `powershell -ExecutionPolicy Bypass -File tools\install-cloud.ps1` only when asked and Tachyon
-    is closed.
+    is closed (a running executable cannot be overwritten).
 - **Browser bridge:** routes through `tools\tachyon-mcp-bridge.mjs`, switchable between Tachyon and
   Vivaldi with `tools\switch-agent-browser.ps1`.
 - **Crashes:** `python tools\crash_stack.py [dump]` prints a crash dump's stack with Tachyon, CEF,
   and Windows symbols (newest dump in `%LOCALAPPDATA%\CrashDumps` by default; `--threads` for
-  hangs; `--clean` frees its cache, which holds 5.5 GB of CEF symbols once they are needed).
+  hangs; `--clean` frees its cache, which holds multi-GB CEF symbols once fetched).
 
 ### Workflow and domain judgment
 
-- **GUI:** UI here means `ui/app.slint`, `src/theme.rs`, and icons/assets. Read `ui/app.slint` and
-  `src/theme.rs` first and reuse shared `Theme` tokens. Drawn graphics are SVG/vector in code.
-- **Architecture overview:** Tachyon embeds its own Chromium through CEF (Alloy style), not
-  WebView2.
+- **GUI:** Read `ui/app.slint` and `src/theme.rs` first and reuse shared `Theme` tokens. Drawn
+  graphics are SVG or vector in code.
+- **Architecture:** Tachyon embeds its own Chromium through CEF (Alloy style), not WebView2, with
+  native window glue hosting CEF child windows inside the Slint window. Key entry points:
   - `ui/app.slint`: Slint desktop UI.
-  - `src/app.rs`: Main UI-thread controller, tab lifecycle, shortcuts, settings sync, MCP dispatch,
-    and DevTools docking.
-  - `src/theme.rs`: Live-reloadable `theme.toml` color/height config (`Ctrl+Alt+R`) and global
-    `user.css` page injection.
-  - `src/config.rs`: `config.toml` defaults and the Chromium switches CEF starts with.
-  - `src/tabs.rs`: Pure-logic policy for freezing and discarding background tabs.
-  - `src/memory.rs`: CPU time and memory of Tachyon and its CEF child processes.
-  - `src/mcp.rs`: Built-in local MCP server. `src/devtools.rs`: Docked DevTools over Chromium's
-    local debug server.
-  - `src/webview.rs`: CEF engine wrapper with page script injection, ad blocking (list in
-    `src/adblock.rs`), extensions, and downloads; `src/webview/profiles.rs` holds private-tab and
-    account contexts.
-  - `src/win.rs`: Native window glue between the Slint window and CEF child windows.
-  - `src/import/`: Direct bookmark/history import from Chrome, Vivaldi, Edge, Brave, and Firefox,
-    plus CSV password import into Tachyon's own encrypted Chromium password store.
+  - `src/app.rs`: UI-thread coordination (tab lifecycle, shortcuts, settings, MCP, DevTools).
+  - `src/webview.rs`: Chromium/CEF Alloy integration.
+  Other non-obvious facts: `theme.toml` colors and heights reload live (`Ctrl+Alt+R`), DevTools
+  docks over Chromium's local debug server, and imported passwords go into Tachyon's own encrypted
+  Chromium store. Read the source files directly for module details instead of relying on a list
+  here.
