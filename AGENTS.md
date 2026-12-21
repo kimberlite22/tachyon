@@ -5,7 +5,7 @@ browser, written in Rust.
 <!-- Edit this block only in the Automatoes repo, then run C:\Dev\tools\rulebook.ps1 sync. -->
 ## Rules
 
-Do what the user asks unless it has a workflow or technical flaw; stop and tell them directly.
+Do what the user asks unless a workflow or technical flaw could change their decision; stop and tell them directly. Solve ordinary implementation problems yourself.
 
 **Nothing hidden.** In anything you tell people or agents, never hide or leave out anything that
 could change what they decide: errors, skipped checks, side effects, partial results, guesses,
@@ -44,8 +44,8 @@ external services, and local models. It does not apply to manually drawn graphic
   only on a conflict. A red main comes first: fixing or reverting it beats your own work.
 - **Approval:** A PR that changes, adds visuals, or requires a decision only the user can make
   waits for their approval. If the user requests changes those still require approval. Get that
-  approval by asking in chat. Provide necessary context e.g.
-  screenshots of the visuals. Highlight what changed in screenshots.
+  approval by asking in chat with the evidence needed to decide. For visual changes, highlight
+  what changed in screenshots.
 
 ### Feedback
 
@@ -73,7 +73,9 @@ external services, and local models. It does not apply to manually drawn graphic
   tool you changed in chat with its description, arguments and their description, defaults and
   everything else. When the user writes or changes such text, review it critically: comment,
   suggest what you think is a better option, and flag it for review instead of applying it
-  silently.
+  silently. Models solve problems well once they see the problem, while prescribed solutions
+  backfire. Illustrative examples anchor models to that list alone, so examples help only as
+  output schemas, and changing specifics rot silently unless a tool checks them.
 - **Voice dictation:** The user usually prompts by voice. Occasional misheard words or odd
   phrasing are transcription slips; read for intent from context and ask if genuinely unclear.
 - **How to write:** Explain what changes for users, why, and what it affects.
