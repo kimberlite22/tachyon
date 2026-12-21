@@ -76,7 +76,6 @@ impl Job<'_> {
             muted: true,
             private: true,
             canvas: None,
-            queue_timeout_ms: None,
             unblock: None,
         })?;
         let tab = opened["tab"]

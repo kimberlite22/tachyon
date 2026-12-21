@@ -16,7 +16,6 @@ use cef::rc::Rc as _;
 use cef::*;
 
 use crate::adblock::{Blocklist, Rule, TabBlocks};
-use crate::app::pacing::Navigation;
 use crate::app::{post, Event};
 use crate::crx;
 use crate::devtools;
@@ -120,8 +119,7 @@ pub enum EngineEvent {
         reload: bool,
     },
     /// Why the page did not load; None when it did, or when the navigation was superseded.
-    NavigationCompleted(Option<String>, Option<Instant>),
-    AgentChecked(Instant, Option<&'static str>),
+    NavigationCompleted(Option<String>),
     /// A renderer or helper process for this tab terminated abnormally.
     ProcessFailed {
         detail: String,
@@ -1230,7 +1228,6 @@ wrap_display_handler! {
 wrap_load_handler! {
     struct TachyonLoadHandler {
         tab: TabId,
-        navigation: Weak<Navigation>,
         cdp: Rc<RefCell<CdpState>>,
     }
 
@@ -1250,8 +1247,7 @@ wrap_load_handler! {
                 },
             );
             if is_loading == 0 {
-                let token = self.navigation.upgrade().and_then(|n| n.completed());
-                post_engine(self.tab, EngineEvent::NavigationCompleted(None, token));
+                post_engine(self.tab, EngineEvent::NavigationCompleted(None));
             }
         }
 
@@ -1262,7 +1258,6 @@ wrap_load_handler! {
             transition_type: TransitionType,
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
-                if let Some(nav) = self.navigation.upgrade() { nav.committed(); }
                 // Chromium can reset the speaker at document commit. Do this
                 // synchronously, even if nobody ever sends a command to this tab.
                 if self.cdp.borrow().speaker_muted {
@@ -1282,12 +1277,9 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             error_code: Errorcode,
             error_text: Option<&CefString>,
-            failed_url: Option<&CefString>,
+            _failed_url: Option<&CefString>,
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
-                if let (Some(nav), Some(url)) = (self.navigation.upgrade(), failed_url) {
-                    nav.failed(&url.to_string());
-                }
                 if error_code == Errorcode::ABORTED {return;}
                 let msg = error_text
                     .map(|t| t.to_string())
@@ -1298,7 +1290,7 @@ wrap_load_handler! {
                     EngineEvent::NavigationCompleted(Some(format!(
                         "{msg} ({})",
                         error_code.get_raw()
-                    )), None),
+                    ))),
                 );
             }
         }
@@ -1348,7 +1340,6 @@ wrap_resource_request_handler! {
 wrap_request_handler! {
     struct TachyonRequestHandler {
         tab: TabId,
-        navigation: Weak<Navigation>,
         blocker: Option<ResourceRequestHandler>,
         blocklist: Option<Arc<Blocklist>>,
         blocks: Arc<TabBlocks>,
@@ -1367,21 +1358,16 @@ wrap_request_handler! {
             if !frame.is_some_and(|f| f.is_main() != 0) {return 0;}
             let url = CefString::from(&request.url()).to_string();
             let host = crate::url_input::host_of(&url);
-            // Turned away before pacing takes a turn at the site: the page never loads.
             if let (Some(list), Some(host)) = (&self.blocklist, &host) {
                 if let Some(rule) = list.rule(host).filter(|_| !self.blocks.allows(host)) {
                     post_engine(self.tab, EngineEvent::Blocked { url, host: host.clone(), rule });
                     return 1;
                 }
             }
-            let cancel = self
-                .navigation
-                .upgrade()
-                .is_some_and(|nav| nav.cancel_browse(self.tab, &url, is_redirect != 0));
-            if !cancel && is_redirect == 0 {
+            if is_redirect == 0 {
                 self.blocks.page_started(host.as_deref());
             }
-            cancel as i32
+            0
         }
 
         fn resource_request_handler(
@@ -1900,7 +1886,6 @@ pub fn create_view(
     tab: TabId,
     blocklist: Option<Arc<Blocklist>>,
     blocks: Arc<TabBlocks>,
-    navigation: Weak<Navigation>,
     done: impl FnOnce(Result<WebView, String>) + 'static,
 ) -> Result<(), String> {
     let cdp = Rc::new(RefCell::new(CdpState::new(tab, parent)));
@@ -1909,10 +1894,9 @@ pub fn create_view(
     let mut client = TachyonClient::new(
         TachyonLifeSpanHandler::new(tab, cdp.clone(), on_created),
         TachyonDisplayHandler::new(tab),
-        TachyonLoadHandler::new(tab, navigation.clone(), cdp.clone()),
+        TachyonLoadHandler::new(tab, cdp.clone()),
         TachyonRequestHandler::new(
             tab,
-            navigation,
             blocklist
                 .clone()
                 .map(|list| AdblockResourceHandler::new(tab, list, blocks.clone())),
@@ -1987,43 +1971,7 @@ fn restore_speaker_mute(host: &BrowserHost) {
     }
 }
 
-// CEF visits in history order on the UI thread. Keep only the adjacent URL.
-wrap_navigation_entry_visitor! {
-    struct AdjacentEntry {
-        forward: bool,
-        seen: Rc<Cell<bool>>,
-        url: Rc<RefCell<Option<String>>>,
-    }
-    impl NavigationEntryVisitor {
-        fn visit(&self, entry: Option<&mut NavigationEntry>, current: i32, _index: i32, _total: i32) -> i32 {
-            if current != 0 {
-                self.seen.set(true);
-                return i32::from(self.forward);
-            }
-            if self.seen.get() == self.forward {
-                *self.url.borrow_mut() = entry.map(|e| CefString::from(&e.url()).to_string());
-            }
-            i32::from(!self.seen.get())
-        }
-    }
-}
-
 impl WebView {
-    pub fn history_destination(&self, forward: bool) -> Option<String> {
-        let url = Rc::new(RefCell::new(None));
-        let mut visitor = AdjacentEntry::new(forward, Default::default(), url.clone());
-        self.host()?.navigation_entries(Some(&mut visitor), 0);
-        url.take()
-    }
-
-    pub fn http_status(&self) -> Option<i32> {
-        Some(self.host()?.visible_navigation_entry()?.http_status_code())
-    }
-
-    pub fn loading(&self) -> bool {
-        self.browser.is_loading() != 0
-    }
-
     pub fn host(&self) -> Option<BrowserHost> {
         self.browser.host()
     }

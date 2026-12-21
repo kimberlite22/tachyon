@@ -926,8 +926,6 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     if not defaults:
         settings += "max_live_tabs = 2\nsuspend_after_secs = 5\ndiscard_grace_mins = 0\n"
     if not benchmark and not profile_case:
-        # Exercise the opt-in site pause; by default a challenge refuses only its page.
-        settings += "agent_interval_ms = 350\nagent_sensitive_interval_ms = 3000\nagent_max_wait_ms = 1800\nagent_cooldown_secs = 900\n"
         # Exercise sound in the first script, before any agent can interact.
         settings += f'extra_browser_args = "--autoplay-policy=no-user-gesture-required --proxy-server={proxy}"\n'
     settings += 'log_level = "trace"\n' if benchmark or proxy else 'log_level = "info"\n'

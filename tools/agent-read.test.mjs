@@ -1493,3 +1493,29 @@ test('page.js and chart.js return plain values synchronously for non-async opera
   const asyncChart = runChart({selector:'svg'}, async () => ({status:'ok'}));
   assert.equal(typeof asyncChart?.then, 'function', 'async chart projection must preserve its Promise');
 });
+
+test('missing CSS selector reports selector mismatch instead of stale snapshot', async () => {
+  const doc = { body: control({}, { matches: () => false, querySelectorAll: () => [] }), querySelector: () => null };
+  await assert.rejects(
+    inspect('point', doc, { selector: '#does-not-exist' }, {}),
+    /No element matches selector "#does-not-exist"/,
+  );
+  await assert.rejects(
+    inspect('point', doc, { element: 'stale-99' }, {}),
+    /Element missing or stale\. Request a fresh snapshot\./,
+  );
+});
+
+test('snapshot changes=true explains when falling back to a full view', async () => {
+  const win = {};
+  const main = control({}, { localName: 'main', matches: () => false, innerText: 'Main body', querySelectorAll: () => [] });
+  const body = control({}, { localName: 'body', matches: () => false, innerText: 'Full body', querySelectorAll: () => [] });
+  const doc = { body, querySelector: sel => (sel === 'main' ? main : null) };
+  const first = await inspect('snapshot', doc, { changes: true, selector: 'main' }, win);
+  assert.equal(first.full_view_reason, 'no_previous_snapshot');
+  const diff = await inspect('snapshot', doc, { changes: true, selector: 'main' }, win);
+  assert.equal(diff.full_view_reason, undefined);
+  assert.equal(diff.base, first.revision);
+  const changedScope = await inspect('snapshot', doc, { changes: true }, win);
+  assert.equal(changedScope.full_view_reason, 'scope_changed');
+});

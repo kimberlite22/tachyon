@@ -9,12 +9,11 @@ struct Tool {
 // A trailing ? denotes an optional argument. The same catalog drives validation,
 // tool discovery and the list of supported actions in a batch.
 const TOOLS:&[Tool]=&[
-    Tool{name:"guardrails",desc:"List limits, reasons, defaults and current settings. Use off or on with IDs to change this session until restart.",fields:"off? on? reason? clear_site? scope? session_tabs?"},
-    Tool{name:"clear_site_block",desc:"Clear a site pause for all agents and log the reason. Pauses are off by default.",fields:"host reason"},
+    Tool{name:"guardrails",desc:"List limits, reasons, defaults and current settings. Use off or on with IDs to change this session until restart.",fields:"off? on? reason?"},
     Tool{name:"canvas",desc:"Show or update a visual draft on a chosen display. A title alone opens a sketch. Reuse its tab for edits, feedback and selections. Current state and events are returned separately.",fields:"tab? title? html? patch? marks? label? activate? display? recent? restore? crop? preview? choose? after? wait_ms?"},
     Tool{name:"tabs",desc:"List tabs and stable IDs without waking them. Set mine=true for this session or details=true for window position, review labels, unsaved input and restart status. Sites in agent tabs never notify Tim: what they showed or asked for is in notifications.",fields:"scope? mine? details? cpu_seconds?"},
     Tool{name:"review_tab",desc:"Keep your tab out of cleanup with keep=true. Release it with keep=false. This does not save edits, prevent manual closure or survive every restart.",fields:"tab keep label?"},
-    Tool{name:"open",desc:"Open a tab. Return its ID, status and snapshot.",fields:"url label? activate? private? muted? wait? timeout? queue_timeout_ms? snapshot? ready? unblock? always_allow?"},
+    Tool{name:"open",desc:"Open a tab. Return its ID, status and snapshot.",fields:"url label? activate? private? muted? wait? timeout? snapshot? ready? unblock? always_allow?"},
     Tool{name:"label",desc:"Set your tab group's label, up to 32 characters. An empty label clears it.",fields:"label"},
     Tool{name:"request_approval",desc:"Ask the user to approve an action.",fields:"reason timeout_seconds?"},
     Tool{name:"browser_status",desc:"Show the running version, commit, uptime, known update and restart blockers. Set request_restart=true to offer the user a restart. This does not check for updates or restart the browser.",fields:"request_restart?"},
@@ -23,7 +22,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"downloads",desc:"List this session's recent downloads with IDs, paths, byte counts and status. Optionally wait for one to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate an existing tab to an absolute URL. A snapshot follows by default.",fields:"tab url timeout? snapshot? ready? unblock? always_allow?"},
     Tool{name:"read",desc:"Read page or element text. Continue with the same arguments plus continue_with. A changed HTML revision returns a restart position. PDF scan size is adjustable.",fields:"tab selector? element? within? scan_limit? revision? offset? limit? find? max_matches? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
-    Tool{name:"snapshot",desc:"List visible text and controls with stable IDs. Set changes=true for differences since the last snapshot. Use within to inspect marked open components and same-origin frames.",fields:"tab selector? element? within? changes? offset? limit? mask? account_rows?"},
+    Tool{name:"snapshot",desc:"List visible text and controls with stable IDs. When controls share a label, context_rows maps each ID to its unique nearby text row index (or null). Set changes=true for differences since the last snapshot of the same scope; full_view_reason explains when a full view is returned instead. Use within to inspect marked open components and same-origin frames.",fields:"tab selector? element? within? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible sign-in, confirmation and blocker indicators without returning page text, names or URLs. Missing or conflicting account indicators return unknown.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
     Tool{name:"check",desc:"Check a URL in a new tab or inspect a tab you opened. Return the final URL, title, available HTTP status and optional first match. Existing tabs stay open.",fields:"url? tab? selector? ready? keep? private? muted? label? timeout? visitor? sections? signed_in? signed_out? consent? unblock? always_allow?"},
     Tool{name:"capture",desc:"Capture a tab, element, region or PDF page as a PNG.",fields:"tab selector? element? region? padding? stable_ms? timeout? hide_popups? hide? allow_blocked? page?"},
@@ -65,7 +64,6 @@ pub fn batchable(name: &str) -> bool {
                 | "check"
                 | "browser_status"
                 | "request_approval"
-                | "clear_site_block"
                 | "guardrails"
                 | "cleanup"
                 | "label"
@@ -90,10 +88,10 @@ fn kind(field: &str) -> &'static str {
     match field {
         "scan_limit" | "idle_seconds" | "page" | "end_page" | "hold_ms" | "repeat"
         | "interval_ms" => "integer",
-        "max_matches" | "timeout_seconds" | "queue_timeout_ms" | "seconds" | "frames" | "tab"
-        | "wait_for" | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms"
-        | "context" | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count"
-        | "max_size" | "cpu_seconds" => "integer",
+        "max_matches" | "timeout_seconds" | "seconds" | "frames" | "tab" | "wait_for"
+        | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms" | "context"
+        | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count" | "max_size"
+        | "cpu_seconds" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "keep_canvas" | "keep_review" | "keep_user_modified" | "recent" | "crop" | "audio"
         | "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
@@ -103,8 +101,8 @@ fn kind(field: &str) -> &'static str {
             "boolean"
         }
         "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
-        "session_tabs" | "keys" | "marks" | "actions" | "times" | "positions" | "x_values"
-        | "elements" | "off" | "on" => "array",
+        "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
+        | "on" => "array",
         _ => "string",
     }
 }
@@ -250,7 +248,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"string","description":"With mask=true, hide labels and links in these CSS account rows unless explicitly selected. Scope the snapshot to the account list."})
             }
             "private" => {
-                json!({"type":"boolean","description":"Use a temporary in-memory profile, separate from personal cookies and browsing history. For public research use a few pages at a time. Avoid bulk fetches and automated scrolling on sensitive sites."})
+                json!({"type":"boolean","description":"Use a temporary in-memory profile, separate from personal cookies and browsing history."})
             }
             "signed_in" | "signed_out" => {
                 json!({"type":"string","description":"CSS selector for a visible account indicator outside of dialogs. Missing or conflicting indicators return unknown."})
@@ -352,15 +350,6 @@ fn describe(tool: &Tool) -> Value {
             "idle_seconds" => {
                 json!({"type":"integer","minimum":0,"default":0,"description":"Minimum idle time since the last action. Zero includes all idle tabs."})
             }
-            "clear_site" => {
-                json!({"type":"string","description":"Host from a blocked result. Clears this pause only. A reason is logged."})
-            }
-            "scope" if tool.name == "guardrails" => {
-                json!({"type":"string","enum":["session","selected_sessions","all"],"description":"For clear_site only. Omitted scope affects only this session."})
-            }
-            "session_tabs" => {
-                json!({"type":"array","minItems":1,"items":{"type":"integer"},"description":"One tab ID per selected agent session."})
-            }
             "scope" => {
                 json!({"type":"string","enum":["all","mine","agents","user"],"default":"all"})
             }
@@ -440,9 +429,6 @@ fn describe(tool: &Tool) -> Value {
             }
             "timeout_seconds" => {
                 json!({"type":"integer","minimum":1,"maximum":super::MAX_WAIT_MS/1000,"default":super::APPROVAL_SECONDS,"description":"Time for the user to answer in seconds."})
-            }
-            "queue_timeout_ms" => {
-                json!({"type":"integer","minimum":0,"maximum":super::MAX_WAIT_MS,"default":super::QUEUE_DEFAULT.get().copied().unwrap_or(10000),"description":"Wait for a busy site in milliseconds. Zero returns immediately if busy."})
             }
             "muted" if matches!(tool.name, "open" | "check") => {
                 json!({"type":"boolean","default":true})
@@ -595,21 +581,6 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     {
         return Err("Use current_handle with an expected_handle beginning with @".into());
     }
-    if name == "guardrails" {
-        if args.get("clear_site").is_some() {
-            if args.get("off").is_some() || args.get("on").is_some() {
-                return Err("clear_site cannot be combined with off or on".into());
-            }
-            let selected = args["scope"] == "selected_sessions";
-            if selected != args.get("session_tabs").is_some()
-                || (selected && args["session_tabs"].as_array().is_none_or(Vec::is_empty))
-            {
-                return Err("Supply session_tabs only with selected_sessions".into());
-            }
-        } else if args.get("scope").is_some() || args.get("session_tabs").is_some() {
-            return Err("scope and session_tabs require clear_site".into());
-        }
-    }
     if name == "request_approval" {
         super::approval_reason(args)?;
         if args.get("timeout_seconds").is_some_and(|v| {
@@ -621,16 +592,6 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
                 super::MAX_WAIT_MS / 1000
             ));
         }
-    }
-    if name == "open"
-        && args
-            .get("queue_timeout_ms")
-            .is_some_and(|v| v.as_u64().is_none_or(|n| n > super::MAX_WAIT_MS))
-    {
-        return Err(format!(
-            "The bridge timer supports 0 to {} milliseconds",
-            super::MAX_WAIT_MS
-        ));
     }
     if name == "diagnostics" {
         if args

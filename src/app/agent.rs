@@ -26,7 +26,6 @@ enum PageWork {
 
 #[derive(Default)]
 pub(super) struct Activity {
-    pub navigation: Option<Rc<pacing::Navigation>>,
     pub owner: Option<Identity>,
     /// Direct DevTools clients do not bracket work with native Begin/End.
     pub direct_cdp: bool,
@@ -266,9 +265,6 @@ impl Activity {
     }
 
     pub(super) fn interrupt(&mut self) {
-        if let Some(nav) = &self.navigation {
-            nav.takeover();
-        }
         self.generation += 1;
         self.running = 0;
         self.page_work = PageWork::Inspect;
@@ -333,8 +329,8 @@ impl Tab {
     pub(super) fn canvas_source_changed(&mut self, url: &str) {
         if self.work.canvas && url != mcp::agent::canvas::URL {
             // A link or script can leave a Canvas after review input without
-            // going through user_navigation. An agent load has its own token.
-            if !self.agent_page() {
+            // going through user_navigation.
+            if self.work.important {
                 self.work.interrupt();
             }
             self.work.canvas = false;
@@ -346,12 +342,8 @@ impl Tab {
         if !self.agent {
             return false;
         }
-        if navigating || (self.agent_page() && !self.work.canvas) {
+        if navigating || (!self.work.important && !self.work.canvas) {
             self.work.interrupt();
-        } else if let Some(nav) = &self.work.navigation {
-            // Canvas review input can follow a link, but must leave the
-            // editor's pending work intact until the user actually navigates.
-            nav.takeover();
         }
         !std::mem::replace(&mut self.work.important, true)
     }
@@ -550,37 +542,6 @@ impl App {
             op,
         } = cmd;
         match op {
-            Op::ClearSiteBlock(host, reason, scope) => {
-                use crate::mcp::agent::PauseScope;
-                let (label, sessions) = match scope {
-                    PauseScope::All => ("all", None),
-                    PauseScope::Session => ("session", Some(vec![who.session.clone()])),
-                    PauseScope::Selected(ids) => {
-                        let sessions = ids
-                            .into_iter()
-                            .map(|id| {
-                                self.all_tabs()
-                                    .find(|t| t.id == id && t.agent)
-                                    .and_then(|t| t.work.owner.as_ref())
-                                    .map(|o| o.session.clone())
-                                    .ok_or("A selected tab has no agent session")
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        ("selected_sessions", Some(sessions))
-                    }
-                };
-                let mut cleared = if let Some(sessions) = sessions {
-                    self.sites.borrow_mut().exempt(&host, sessions)?
-                } else {
-                    self.sites.borrow_mut().clear(&host)?
-                };
-                cleared["scope"] = json!(label);
-                log!(
-                    "{} lifted the agent pause on {host} ({label}): {reason}",
-                    who.name
-                );
-                return Ok(Some(cleared));
-            }
             Op::RequestApproval(reason, seconds) => {
                 self.request_approval(&who, reason, seconds, answer.clone())?;
                 return Ok(None);
@@ -622,7 +583,6 @@ impl App {
                             continue;
                         }
                         let mut v = t.work.status(t, &who, &self.task_of(t));
-                        self.sites.borrow().redact(t, &mut v);
                         v["active"] = json!(i == selected);
                         v["suspended"] = json!(t.suspended);
                         if let Some(old) = t.work.previous_tab {
@@ -910,7 +870,6 @@ impl App {
         };
         let batch = matches!(op, Op::BeginBatch(_));
         match op {
-            Op::CheckScroll | Op::BatchRead | Op::PageIssue(..) => return Ok(Some(Value::Null)),
             Op::Unblock(unblock) => {
                 self.agent_unblock(idx, &unblock, &who);
                 return Ok(Some(Value::Null));
@@ -966,8 +925,7 @@ impl App {
             // Avoid walking every window or serializing the full tab each tick.
             Op::Status => {
                 return Ok(Some(json!({
-                    "loaded":t.view.is_some(), "loading":t.loading || t.creating || t.work.navigation.as_ref().is_some_and(|n| n.loading()),
-                    "prevent_scroll":pacing::prevent_scroll(t),
+                    "loaded":t.view.is_some(), "loading":t.loading || t.creating,
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url.split(['?', '#']).next(),
                     "blocked_page":t.blocked.as_ref().map(BlockedSite::agent_json),
@@ -1049,10 +1007,6 @@ impl App {
         }
         let t = &self.tabs[idx];
         let mut status = t.work.status(t, &who, &self.task_of(t));
-        self.sites.borrow().redact(t, &mut status);
-        if generation.is_none() && t.agent_page() {
-            status["agent_page"] = json!(true);
-        }
         if let Some(geometry) = geometry {
             status["own_canvas"] = json!(true);
             status["window"] = geometry;
@@ -1079,16 +1033,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_navigation_cancels_pacing_even_on_an_already_touched_canvas() {
+    fn user_navigation_interrupts_even_on_an_already_touched_canvas() {
         for canvas in [false, true] {
-            let sites = Rc::new(RefCell::new(pacing::Sites::default()));
-            let nav = pacing::Navigation::new(&sites, &Config::default());
             let mut tab = Tab::new(1, String::new(), String::new());
             tab.agent = true;
             tab.work.canvas = canvas;
-            tab.work.navigation = Some(nav.clone());
-            assert!(!nav.cancel_browse(1, "https://agent.example/", false));
-            nav.committed();
             let generation = tab.work.generation;
             if canvas {
                 tab.work
@@ -1096,25 +1045,15 @@ mod tests {
                 assert!(tab.user_input(false));
                 assert!(tab.work.busy());
                 assert_eq!(tab.work.generation, generation);
-            }
-            if canvas {
-                let queued = tab.wait_token();
-                assert!(!nav.cancel_browse(1, mcp::agent::canvas::URL, false));
                 tab.canvas_source_changed(mcp::agent::canvas::URL);
                 assert!(tab.work.busy() && tab.work.canvas);
-                assert!(queued == tab.wait_token());
-                assert!(!nav.cancel_browse(1, "https://personal.example/", false));
-                assert!(queued != tab.wait_token());
                 tab.canvas_source_changed("https://personal.example/");
                 assert!(!tab.work.canvas);
             } else {
                 tab.user_input(true);
             }
-            assert!(tab.work.important && !tab.agent_page() && !tab.work.busy());
+            assert!(tab.work.important && !tab.work.busy());
             assert_ne!(tab.work.generation, generation);
-            assert!(nav.completed().is_none());
-            assert!(!nav.cancel_browse(1, "https://personal.example/", false));
-            assert!(!nav.loading());
         }
     }
 

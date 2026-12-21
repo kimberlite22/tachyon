@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 
 pub(crate) mod agent;
 pub(crate) mod guardrails;
-pub(crate) mod pacing;
 pub(crate) mod restored;
 mod session;
 
@@ -101,6 +100,7 @@ pub type Dispatcher = Arc<dyn Fn(Call) -> Result<Value, String> + Send + Sync>;
 
 pub const SERVER_NAME: &str = "tachyon";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
+const SERVER_INSTRUCTIONS: &str = "Tachyon browser MCP. Open background silent tabs with new_page (pass private=true for a clean in-memory profile and a short label for the tab group) and close them with close_page or cleanup when done. Pass ready conditions on navigation and clicks to wait for target content instead of polling. Use read (view=\"article\" or find) for prose, snapshot with changes=true for incremental updates, and perform to batch up to 40 steps on one tab. guardrails lists active limits and switches them for this session with a logged reason shown in browser_status.";
 
 /// The previous process may still own the preferred port during an update.
 /// Let the OS choose and reserve a replacement in one operation on the same
@@ -171,18 +171,8 @@ fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &
             .and_then(|owner| owner.ok_or(session::REQUIRED))
             .map_err(str::to_string)
             .and_then(|owner| dispatch(legacy_tabs(owner, &args, open)));
-        let report = pacing::take();
         let body = match result {
-            Ok(mut res) => {
-                report.annotate(&mut res);
-                serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec())
-            }
-            Err(_) if report.stop.is_some() => {
-                let mut status = report.stop.unwrap();
-                status["waited_ms"] = json!(report.waited.as_millis());
-                status["error"] = json!(status.to_string());
-                status.to_string().into_bytes()
-            }
+            Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
             Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
                 .unwrap_or_else(|_| b"{}".to_vec()),
         };
@@ -302,6 +292,7 @@ fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Opt
                 "protocolVersion": protocol,
                 "capabilities": { "tools": {}, "experimental": { "tachyon/deskSlots": {} } },
                 "serverInfo": { "name": SERVER_NAME, "version": crate::update::VERSION },
+                "instructions": SERVER_INSTRUCTIONS,
             }))
         }
         "ping" => Ok(json!({})),
@@ -318,14 +309,11 @@ fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Opt
         "tools/call" => {
             let mut caller = None;
             let result = call_tool(&params, key, dispatch, &mut caller);
-            let report = pacing::take();
             let raw = matches!(
                 params["name"].as_str(),
                 Some("get_page_text" | "get_page_html" | "execute_js" | "screenshot")
             );
-            result.map(|reply| {
-                let mut reply = report.finish(reply, raw);
-                // After `finish`, which replaces a reply that hit a site block.
+            result.map(|mut reply| {
                 if let Some(notice) = caller.as_deref().and_then(restored::take) {
                     restored::annotate(&mut reply, notice, raw);
                 }
@@ -631,10 +619,6 @@ mod tests {
         for (name, args) in [
             ("tabs", json!({})),
             ("cleanup", json!({})),
-            (
-                "clear_site_block",
-                json!({"host":"site.test","reason":"Reviewed"}),
-            ),
             ("read", json!({"tab":1})),
             ("new_tab", json!({})),
             ("close_page", json!({"tab_id":1})),

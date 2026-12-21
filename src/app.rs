@@ -60,7 +60,6 @@ mod desk;
 mod horizon_tests;
 mod menu;
 mod notices;
-pub(crate) mod pacing;
 mod plugin_host;
 mod problems;
 mod restart;
@@ -651,7 +650,6 @@ fn start_mcp_server() {
     let (enabled, host, port, paths) = APP.with(|cell| {
         let app = cell.borrow();
         let app = app.as_ref().expect("app exists before the event loop runs");
-        let _ = mcp::agent::QUEUE_DEFAULT.set(app.cfg.agent_max_wait_ms);
         (
             app.cfg.mcp_enabled,
             app.cfg.mcp_host.clone(),
@@ -1017,28 +1015,18 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
 // The MCP server runs on its own thread, but CEF may only be touched on the UI thread, so
 // every call hops across with `invoke_from_event_loop` and waits for the answer on a channel.
 
-use pacing::{McpAnswer, Reply};
+#[derive(Clone)]
+pub(super) struct McpAnswer {
+    pub sender: std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
+}
 
-fn mcp_dispatch(mut call: mcp::Call) -> Result<serde_json::Value, String> {
-    let mut resume = None;
-    loop {
-        match dispatch_once(call, resume)? {
-            Reply::Done(result) => return result,
-            Reply::Stop(status) => {
-                mcp::pacing::record(Duration::ZERO, Some(status));
-                return Err("Agent page request stopped".into());
-            }
-            Reply::Wait(pending, wait) => {
-                resume = wait.resume;
-                wait.run()?;
-                call = *pending;
-            }
-        }
+impl McpAnswer {
+    pub fn send(&self, result: Result<serde_json::Value, String>) -> Result<(), ()> {
+        self.sender.send(result).map_err(|_| ())
     }
 }
 
-fn dispatch_once(call: mcp::Call, resume: Option<pacing::WaitToken>) -> Result<Reply, String> {
-    let legacy = pacing::legacy_navigation(&call);
+fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     let timeout = match &call {
         mcp::Call::Agent(mcp::agent::Command {
             op: mcp::agent::Op::CanvasRead(_),
@@ -1052,10 +1040,7 @@ fn dispatch_once(call: mcp::Call, resume: Option<pacing::WaitToken>) -> Result<R
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let tx = McpAnswer {
-        sender: tx,
-        navigation: None,
-    };
+    let tx = McpAnswer { sender: tx };
     slint::invoke_from_event_loop(move || {
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
             Ok(mut app) => match app.as_mut() {
@@ -1063,14 +1048,7 @@ fn dispatch_once(call: mcp::Call, resume: Option<pacing::WaitToken>) -> Result<R
                     // Calls that name no tab act on the window the user is in.
                     let focused = app.focused;
                     app.enter(focused);
-                    if resume.is_some_and(|token| !app.all_tabs().any(|t| t.wait_token() == token))
-                    {
-                        let _ = tx.send(Err(
-                            "Tab changed while waiting. Observe it again before continuing.".into(),
-                        ));
-                    } else {
-                        app.paced_call(call, tx.clone());
-                    }
+                    app.dispatch_mcp_call(call, tx.clone());
                     true
                 }
                 None => false,
@@ -1083,17 +1061,8 @@ fn dispatch_once(call: mcp::Call, resume: Option<pacing::WaitToken>) -> Result<R
     })
     .map_err(|e| format!("Could not dispatch to browser UI thread: {e}"))?;
     // Long enough for a page to load and a script to run, short enough not to hang the model.
-    let reply = rx
-        .recv_timeout(Duration::from_secs(timeout))
-        .map_err(|_| "Browser did not respond in time".to_string())?;
-    // Legacy calls acknowledge starting a load. An agent load retains one
-    // sender until its page check completes. Otherwise this channel is closed.
-    if legacy && matches!(reply, Reply::Done(Ok(_))) {
-        if let Ok(blocked) = rx.recv_timeout(Duration::from_secs(3)) {
-            return Ok(blocked);
-        }
-    }
-    Ok(reply)
+    rx.recv_timeout(Duration::from_secs(timeout))
+        .map_err(|_| "Browser did not respond in time".to_string())?
 }
 
 /// An event as the log shows it: in full, or only its name when its fields are typed text or
@@ -1234,15 +1203,11 @@ impl Tab {
         {
             self.loading = false;
             self.work.load_error = Some("Cannot navigate: CEF has no main frame".into());
-            if let Some(nav) = &self.work.navigation {
-                nav.failed(&self.url);
-            }
         }
     }
 
     /// Lets go of the WebView and of everything that only lived in its page.
     fn drop_view(&mut self) {
-        self.work.navigation = None;
         self.view = None;
         self.suspended = false;
         self.suspending = false;
@@ -1463,8 +1428,6 @@ struct App {
     /// This run's first tab ID, and the IDs the run before it handed out (see `restart`).
     first_id: TabId,
     last_run: Option<std::ops::Range<TabId>>,
-    sites: Rc<RefCell<pacing::Sites>>,
-    pending_load: Option<(TabId, Rc<pacing::Flight>)>,
     /// Closed tabs for Ctrl+Shift+T, and where each was.
     closed: Vec<(SessionTab, usize)>,
     roblox: roblox::Accounts,
@@ -1682,8 +1645,6 @@ impl App {
             next_id: 0,
             first_id: 0,
             last_run: None,
-            sites: Default::default(),
-            pending_load: None,
             closed: Vec::new(),
             suggestions_open: false,
             address_focused: false,
@@ -3867,16 +3828,6 @@ impl App {
         if tab.view.is_some() || tab.creating || page_of(&tab.url) != Page::Web {
             return;
         }
-        if tab.agent && tab.work.navigation.is_none() {
-            let nav =
-                pacing::Navigation::for_owner(&self.sites, &self.cfg, tab.work.owner.as_ref());
-            if let Some((_, flight)) = self.pending_load.take_if(|(id, _)| *id == tab.id) {
-                nav.reserve(flight);
-            } else if tab.work.important {
-                nav.takeover();
-            }
-            self.tabs[idx].work.navigation = Some(nav);
-        }
         let tab = &self.tabs[idx];
         if self.env.is_none() || self.hwnd.is_none() {
             if tab.agent {
@@ -3914,12 +3865,6 @@ impl App {
             id,
             blocklist,
             self.tabs[idx].blocks.clone(),
-            self.tabs[idx]
-                .work
-                .navigation
-                .as_ref()
-                .map(Rc::downgrade)
-                .unwrap_or_default(),
             move |result| {
                 post(Event::ViewCreated {
                     tab: id,
@@ -3937,7 +3882,6 @@ impl App {
     }
 
     fn show_view_error(&mut self, idx: usize, error: &str) {
-        self.tabs[idx].work.navigation = None;
         if self.tabs[idx].roblox_profile != 0 {
             self.show_notice(
                 notices::Topic::Roblox,
@@ -4506,13 +4450,7 @@ impl App {
                     self.refresh_toolbar();
                 }
             }
-            EngineEvent::AgentChecked(started, reason) => {
-                self.finish_agent_load(idx, started, reason)
-            }
-            EngineEvent::NavigationCompleted(error, navigation) => {
-                if let Some(started) = navigation {
-                    self.check_agent_load(idx, started);
-                }
+            EngineEvent::NavigationCompleted(error) => {
                 if error.is_some() {
                     self.tabs[idx].work.load_error = error.clone();
                 }
@@ -4768,9 +4706,6 @@ impl App {
             self.open_window(url, private);
             return;
         }
-        if agent && !self.popup_allowed(opener_idx, &url) {
-            return;
-        }
         // Where Chrome puts a tab opened by a link: right after its tab, or after the tabs that
         // tab opened before. insert_tab keeps it in the opener's private or agent session.
         let foreground = !req.background && !agent;
@@ -4782,7 +4717,6 @@ impl App {
         if !foreground {
             if agent {
                 self.ensure_view(idx);
-                self.pending_load = None;
             }
             self.refresh_all();
         } else {
@@ -6619,7 +6553,6 @@ impl App {
                 | Op::CanvasLibrary(_)
                 | Op::BrowserStatus { .. }
                 | Op::RequestApproval(..)
-                | Op::ClearSiteBlock(..)
                 | Op::Plugins(_)
                 | Op::Open { .. } => return Ok(()),
                 _ => (
@@ -6643,6 +6576,18 @@ impl App {
         };
         let i = self.mcp_tab_index(tab)?;
         self.tabs[i].check_session(owner)
+    }
+
+    fn dispatch_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
+        let (owner, operation) = match &call {
+            mcp::Call::As(who, inner) => (Some(who), inner.as_ref()),
+            other => (None, other),
+        };
+        if let Err(error) = self.authorize_mcp_target(operation, owner) {
+            let _ = answer.send(Err(error));
+            return;
+        }
+        self.run_mcp_call(call, answer);
     }
 
     fn run_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
@@ -6680,7 +6625,7 @@ impl App {
                                 row["active"] = serde_json::json!(i == active);
                                 return row;
                             }
-                            let mut status = serde_json::json!({
+                            serde_json::json!({
                                 "tab_id": t.id,
                                 "title": t.title,
                                 "url": t.url,
@@ -6698,9 +6643,7 @@ impl App {
                                 // The site asks Tim about notifications, and waits for him.
                                 "notification_question": t.notify_ask.as_deref()
                                     .map(crate::notifications::site_label),
-                            });
-                            this.sites.borrow().redact(t, &mut status);
-                            status
+                            })
                         })
                     })
                     .collect();
@@ -6958,7 +6901,6 @@ impl App {
                 0,
                 None,
                 Arc::default(),
-                Default::default(),
                 move |result| post(Event::DevtoolsViewCreated(win, generation, result)),
             )
         });

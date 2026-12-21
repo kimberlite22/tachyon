@@ -13,33 +13,13 @@ pub struct Guardrail {
     why: &'static str,
 }
 
-pub const SITE_SPACING: &str = "site_spacing";
-pub const CHALLENGE_PAGES: &str = "challenge_pages";
-pub const SENSITIVE_SCROLL: &str = "sensitive_scroll";
 pub const DEVTOOLS_SCOPE: &str = "devtools_scope";
 
-pub const ALL: &[Guardrail] = &[
-    Guardrail {
-        id: SITE_SPACING,
-        what: "Agent loads on one site queue while a page is loading. Both agent_interval_ms and agent_sensitive_interval_ms default to 0. new_page.queue_timeout_ms overrides agent_max_wait_ms (default 10000). A busy site returns paced when the wait exceeds the budget.",
-        why: "Agents share the user's internet address and logins, so bursts can make a site show captchas to the user too.",
-    },
-    Guardrail {
-        id: CHALLENGE_PAGES,
-        what: "A page showing a captcha, bot check, Google's unusual traffic page, HTTP 429 or a cookie consent wall comes back as status challenge instead of its content.",
-        why: "Those pages are for a person to answer; the user can do it in the tab.",
-    },
-    Guardrail {
-        id: SENSITIVE_SCROLL,
-        what: "No automated scrolling on Google Search, YouTube and TikTok: scroll returns scroll_refused, clicks don't scroll their target into view, and images reports only what is on screen.",
-        why: "Added with site spacing to lower the chance of bot checks on those sites.",
-    },
-    Guardrail {
-        id: DEVTOOLS_SCOPE,
-        what: "The devtools tool refuses Target.* and Browser.* methods.",
-        why: "Those reach other tabs, including the user's and other agents', and the whole browser.",
-    },
-];
+pub const ALL: &[Guardrail] = &[Guardrail {
+    id: DEVTOOLS_SCOPE,
+    what: "The devtools tool refuses Target.* and Browser.* methods.",
+    why: "Those reach other tabs, including the user's and other agents', and the whole browser.",
+}];
 
 struct Off {
     session: String,
@@ -137,26 +117,26 @@ mod tests {
     fn switching_off_needs_a_reason_and_stays_in_its_session() {
         let one = Identity::new("guardrail-test-one", "Codex", "");
         let two = Identity::new("guardrail-test-two", "Claude", "");
-        assert!(call(&one, &json!({"off":[SITE_SPACING]})).is_err());
+        assert!(call(&one, &json!({"off":[DEVTOOLS_SCOPE]})).is_err());
         assert!(call(&one, &json!({"off":"nonsense","reason":"x"})).is_err());
         let listed = call(
             &one,
-            &json!({"off":[SITE_SPACING],"reason":"bulk check of my own site"}),
+            &json!({"off":[DEVTOOLS_SCOPE],"reason":"inspect browser target list"}),
         )
         .unwrap();
         assert!(listed["guardrails"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|g| g["id"] == SITE_SPACING && g["off"] == true));
-        assert!(is_off(&one.session, SITE_SPACING));
-        assert!(!is_off(&two.session, SITE_SPACING));
+            .any(|g| g["id"] == DEVTOOLS_SCOPE && g["off"] == true));
+        assert!(is_off(&one.session, DEVTOOLS_SCOPE));
+        assert!(!is_off(&two.session, DEVTOOLS_SCOPE));
         assert!(status()
             .as_array()
             .unwrap()
             .iter()
-            .any(|o| o["agent"] == "Codex" && o["reason"] == "bulk check of my own site"));
-        call(&one, &json!({"on":SITE_SPACING})).unwrap();
-        assert!(!is_off(&one.session, SITE_SPACING));
+            .any(|o| o["agent"] == "Codex" && o["reason"] == "inspect browser target list"));
+        call(&one, &json!({"on":DEVTOOLS_SCOPE})).unwrap();
+        assert!(!is_off(&one.session, DEVTOOLS_SCOPE));
     }
 }

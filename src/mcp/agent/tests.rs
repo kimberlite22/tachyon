@@ -105,39 +105,44 @@ fn explicit_page_navigation_only_reserves_the_main_frame() {
 }
 
 #[test]
-fn clearing_site_block_requires_an_explicit_reason_and_cannot_be_batched() {
-    let dispatch: Dispatcher = Arc::new(|_| panic!("missing reason reached browser"));
-    for reason in ["", "  "] {
-        let args = json!({"session":"a","host":"site.test","reason":reason});
-        assert!(call("clear_site_block", &args, &Value::Null, &dispatch).is_err());
-    }
-    assert!(!catalog::batchable("clear_site_block"));
-    for fields in [
-        json!({"scope":"all"}),
-        json!({"clear_site":"site.test","scope":"selected_sessions"}),
-        json!({"clear_site":"site.test","off":["site_spacing"]}),
-    ] {
-        assert!(catalog::validate("guardrails", &fields).is_err());
-    }
-    let dispatch: Dispatcher = Arc::new(|c| {
-        let Call::Agent(Command {
-            op: Op::ClearSiteBlock(host, _, scope),
-            ..
-        }) = c
-        else {
-            panic!()
-        };
-        assert_eq!(host, "site.test");
-        assert_eq!(scope, PauseScope::Session);
-        Ok(json!({"status":"cleared"}))
-    });
-    call(
+fn guardrails_only_exposes_devtools_scope_and_cannot_be_batched() {
+    let dispatch: Dispatcher = Arc::new(|_| panic!("guardrails should not dispatch"));
+    assert!(!catalog::known("clear_site_block"));
+    assert!(!catalog::batchable("guardrails"));
+    let listed = call(
         "guardrails",
-        &json!({"session":"a","clear_site":"site.test","reason":"Reviewed"}),
+        &json!({"session":"a"}),
         &Value::Null,
         &dispatch,
     )
     .unwrap();
+    let payload: Value =
+        serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ids: Vec<_> = payload["guardrails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["devtools_scope"]);
+    assert!(catalog::validate("guardrails", &json!({"clear_site":"site.test"})).is_err());
+    assert!(call(
+        "guardrails",
+        &json!({"session":"a","off":["devtools_scope"]}),
+        &Value::Null,
+        &dispatch,
+    )
+    .is_err());
+    assert_eq!(
+        strip_anonymous_stack(
+            "Error: No element matches selector \"#missing\"\n    at <anonymous>:97:11\n    at <anonymous>:491:2"
+        ),
+        "Error: No element matches selector \"#missing\""
+    );
+    assert_eq!(
+        strip_anonymous_stack("TypeError: boom\n    at app (https://example.test/app.js:4:2)"),
+        "TypeError: boom\n    at app (https://example.test/app.js:4:2)"
+    );
 }
 
 #[test]
@@ -145,7 +150,6 @@ fn snapshot_cache_is_separate_per_owner_and_tab_without_exposing_the_session() {
     let dispatch: Dispatcher = Arc::new(|_| panic!("only building a script"));
     let script = |session, tab, action| {
         Job {
-            agent_page: false,
             dispatch: &dispatch,
             who: Identity::new(session, "Agent", ""),
             tab: Some(tab),
@@ -2145,9 +2149,6 @@ fn synchronous_page_reads_skip_await_promise_and_ready_waits_wake_frozen_tabs() 
         .unwrap()["isError"],
         false
     );
-    assert!(page_read("read_ready"));
-    assert!(page_read("page_status_ready"));
-    assert!(page_read("chart_ready"));
 
     let entries = seen.lock().unwrap();
     assert_eq!(
