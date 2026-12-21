@@ -85,6 +85,9 @@ external services, and local models. It does not apply to manually drawn graphic
   follow-up about the same PR when its status did not change.
 - **User-facing text:** English only, no emojis; explain what a feature does instead of overly
   verbose and duplicate instructions.
+- **Narration:** Gemini models, in top-level user threads only (subagents and swarm workers skip
+  this): the built-in Thinking box is heavily compressed, so write a short plain-words update before
+  each tool batch on multi-step tasks, and skip filenames and file links unless useful to Tim.
 
 ### Design
 
