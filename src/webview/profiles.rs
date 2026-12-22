@@ -6,8 +6,9 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use cef::{
-    request_context_create_context, request_context_get_global_context, CefString, ImplBrowserHost,
-    ImplRequestContext, RequestContext, RequestContextSettings,
+    request_context_create_context, request_context_get_global_context, value_create, CefString,
+    ImplBrowserHost, ImplPreferenceManager, ImplRequestContext, ImplValue, RequestContext,
+    RequestContextSettings,
 };
 
 use super::WebView;
@@ -60,7 +61,33 @@ impl Profile {
         {
             return Err("Chromium could not isolate the requested profile.".into());
         }
+        disable_chromium_autofill(&context);
         Ok(Some(context))
+    }
+}
+
+/// Turns off Chromium's built-in autofill and password manager UI (which misbehaves in Alloy
+/// windows and locks its SQLite databases) so Tachyon's own autofill handles forms cleanly.
+pub(super) fn disable_chromium_autofill(context: &RequestContext) {
+    for pref in [
+        "credentials_enable_service",
+        "credentials_enable_autosignin",
+        "autofill.profile_enabled",
+        "autofill.credit_card_enabled",
+        "autofill.iban_enabled",
+    ] {
+        let Some(mut val) = value_create() else {
+            continue;
+        };
+        val.set_bool(0);
+        let mut err = CefString::default();
+        if context.set_preference(Some(&CefString::from(pref)), Some(&mut val), Some(&mut err)) == 0
+        {
+            let msg = err.to_string();
+            if !msg.is_empty() {
+                log!("Could not disable Chromium autofill pref {pref}: {msg}");
+            }
+        }
     }
 }
 

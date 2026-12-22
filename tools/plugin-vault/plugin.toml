@@ -1,0 +1,12 @@
+name = "Vault bridge"
+description = "Syncs Agent-tier site credentials from a local vault.ps1 script into Tachyon autofill."
+run = "node plugin.mjs"
+start = "on_demand"
+
+[[commands]]
+id = "sync-agent-entries"
+title = "Sync Agent vault entries"
+
+[[commands]]
+id = "vault-status"
+title = "Check vault status"

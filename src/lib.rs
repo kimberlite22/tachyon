@@ -1,5 +1,6 @@
 mod adblock;
 mod app;
+mod autofill;
 mod config;
 mod crash;
 mod crx;

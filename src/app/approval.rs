@@ -52,12 +52,15 @@ impl Answer {
     }
 }
 
+type ApprovalCallback = Box<dyn FnOnce(&mut App, Answer)>;
+
 struct Request {
     id: u64,
     session: String,
     agent: String,
     reason: SharedString,
-    answer: McpAnswer,
+    answer: Option<McpAnswer>,
+    callback: Option<ApprovalCallback>,
     seconds: u64,
     /// Dropping it stops the countdown.
     _expiry: Timer,
@@ -166,6 +169,28 @@ impl App {
         seconds: u64,
         answer: McpAnswer,
     ) -> Result<(), String> {
+        self.enqueue_approval(who, reason, seconds, Some(answer), None)
+    }
+
+    /// Shows `who` asking Tim with `reason`, then runs `callback` with his answer on the UI thread.
+    pub(super) fn request_approval_then(
+        &mut self,
+        who: &Identity,
+        reason: String,
+        seconds: u64,
+        callback: impl FnOnce(&mut App, Answer) + 'static,
+    ) -> Result<(), String> {
+        self.enqueue_approval(who, reason, seconds, None, Some(Box::new(callback)))
+    }
+
+    fn enqueue_approval(
+        &mut self,
+        who: &Identity,
+        reason: String,
+        seconds: u64,
+        answer: Option<McpAnswer>,
+        callback: Option<ApprovalCallback>,
+    ) -> Result<(), String> {
         if self.approvals.open.iter().any(|r| r.session == who.session) {
             return Err("Wait for the user's answer to your earlier request".into());
         }
@@ -198,6 +223,7 @@ impl App {
             agent: who.name.clone(),
             reason: reason.into(),
             answer,
+            callback,
             seconds,
             _expiry: expiry,
         });
@@ -311,7 +337,6 @@ impl App {
         };
         let request = self.approvals.open.remove(i);
         log!("{} browser request {}", request.agent, answer.name());
-        let _ = request.answer.send(Ok(answer.reply(request.seconds)));
         self.show_approvals();
         if self.approvals.open.is_empty() {
             win::watch_desk_notice(false);
@@ -320,6 +345,11 @@ impl App {
             }
         } else {
             self.place_approvals();
+        }
+        if let Some(callback) = request.callback {
+            callback(self, answer);
+        } else if let Some(tx) = request.answer {
+            let _ = tx.send(Ok(answer.reply(request.seconds)));
         }
     }
 }

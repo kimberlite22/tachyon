@@ -2085,3 +2085,100 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
         .iter()
         .any(|e| e.label == "3 more hosts" && !e.enabled));
 }
+
+#[test]
+fn autofill_page_prompt_bar_and_popup_render_cleanly() {
+    let (Headless { windows, .. }, dump) = setup();
+    let ui = AppWindow::new().unwrap();
+    let window = windows.borrow().last().unwrap().clone();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Passwords".into(),
+        url: "tachyon://passwords".into(),
+        page: Page::Passwords,
+        ..Default::default()
+    }])));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Passwords);
+    ui.set_autofill_tab(0);
+    ui.set_password_items(ModelRc::new(VecModel::from(vec![
+        PasswordData {
+            id: "pw_1".into(),
+            site: "github.com".into(),
+            username: "tim@example.com".into(),
+            password: "".into(),
+            note: "".into(),
+            revealed: false,
+            protected: false,
+            favicon: Image::default(),
+        },
+        PasswordData {
+            id: "pw_2".into(),
+            site: "stripe.com".into(),
+            username: "billing@example.com".into(),
+            password: "".into(),
+            note: "".into(),
+            revealed: false,
+            protected: true,
+            favicon: Image::default(),
+        },
+    ])));
+    ui.set_card_items(ModelRc::new(VecModel::from(vec![CardData {
+        id: "card_1".into(),
+        title: "Personal Visa ending 4242".into(),
+        subtitle: "Tim Example, 08/28".into(),
+        number: "".into(),
+        cvc: "".into(),
+        revealed: false,
+        protected: true,
+    }])));
+    ui.show().unwrap();
+    let size = (WIDTH, HEIGHT);
+    let pw_shot = draw(&window, 1.0, size);
+    pw_shot.save(dump.as_deref(), "autofill-passwords");
+
+    ui.set_autofill_tab(1);
+    ui.set_autofill_editing(true);
+    ui.set_autofill_edit_protected(true);
+    let cards_shot = draw(&window, 1.0, size);
+    cards_shot.save(dump.as_deref(), "autofill-cards");
+    assert!(pw_shot.pixels != cards_shot.pixels);
+
+    // Save/update bar over a web page.
+    ui.set_autofill_editing(false);
+    ui.set_page(Page::Web);
+    ui.set_address("https://github.com/login".into());
+    ui.set_page_url("https://github.com/login".into());
+    ui.set_display_address("github.com".into());
+    let plain_web = draw(&window, 1.0, size);
+    ui.set_autofill_prompt_text("Save password for tim@example.com on github.com?".into());
+    ui.set_autofill_prompt_action("Save".into());
+    ui.set_autofill_prompt_has_never(true);
+    let prompt_shot = draw(&window, 1.0, size);
+    prompt_shot.save(dump.as_deref(), "autofill-prompt");
+    assert!(plain_web.pixels != prompt_shot.pixels);
+
+    // Non-focus-stealing dropdown popup.
+    let popup = AutofillPopup::new().unwrap();
+    let popup_win = windows.borrow().last().unwrap().clone();
+    popup.set_items(ModelRc::new(VecModel::from(vec![
+        AutofillSuggestion {
+            id: "pw_1".into(),
+            title: "tim@example.com".into(),
+            subtitle: "github.com".into(),
+        },
+        AutofillSuggestion {
+            id: "pw_2".into(),
+            title: "work@example.com".into(),
+            subtitle: "github.com".into(),
+        },
+    ])));
+    popup.set_highlighted(0);
+    popup.set_outline(true);
+    popup.show().unwrap();
+    let pw = popup.get_natural_width().ceil() as u32;
+    let ph = popup.get_natural_height().ceil() as u32;
+    assert!(pw >= 240 && ph >= 80);
+    let popup_shot = draw(&popup_win, 1.0, (pw as f32, ph as f32));
+    popup_shot.save(dump.as_deref(), "autofill-popup");
+    popup.hide().unwrap();
+}

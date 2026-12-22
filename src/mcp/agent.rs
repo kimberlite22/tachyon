@@ -175,6 +175,8 @@ pub enum Op {
     RequestApproval(String, u64),
     /// List, switch, reload or run Tachyon's plugins.
     Plugins(PluginAction),
+    /// List, read, fill or save Tachyon autofill entries (passwords, payment methods, addresses).
+    Autofill(Value),
 }
 
 /// What the `plugins` tool asks.
@@ -604,6 +606,7 @@ pub(crate) fn call_as(
         }
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
         "plugins" => return job.send(Op::Plugins(PluginAction::of(args)?)).map(result),
+        "autofill" => return job.send(Op::Autofill(args.clone())).map(result),
         "cleanup" => {
             return job
                 .send(Op::Cleanup(CleanupOptions {

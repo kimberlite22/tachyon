@@ -163,6 +163,21 @@ pub enum EngineEvent {
     },
     /// The page script's message about notifications (see `notifications::parse_call`).
     Notify(String),
+    /// The page autofill script reported focus, blur, keyboard navigation, or a captured form.
+    AutofillEvent {
+        frame_id: String,
+        payload: String,
+    },
+    /// One frame finished a requested autofill fill operation.
+    AutofillFillDone {
+        req_id: u64,
+        payload: String,
+    },
+    /// Main frame reported `document.activeElement.getBoundingClientRect()` for iframe positioning.
+    AutofillFrameRect {
+        seq: u64,
+        payload: String,
+    },
     /// The ad blocker stopped the tab from opening `url`; the tab stays on its page.
     Blocked {
         url: String,
@@ -624,6 +639,9 @@ wrap_browser_process_handler! {
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
+            if let Some(ctx) = request_context_get_global_context() {
+                profiles::disable_chromium_autofill(&ctx);
+            }
             let cb = ENV_READY_CB.with(|cell| cell.borrow_mut().take());
             if let Some(done) = cb {
                 done(Ok(CefEnvironment { cdp_port: self.cdp_port, tasks: None }));
@@ -2054,6 +2072,7 @@ mod client {
 
     wrap_client! {
         pub(super) struct TachyonClient {
+            tab: TabId,
             life_span: LifeSpanHandler,
             display: DisplayHandler,
             load: LoadHandler,
@@ -2093,6 +2112,44 @@ mod client {
             }
             fn find_handler(&self) -> Option<FindHandler> {
                 Some(self.find.clone())
+            }
+            fn on_process_message_received(
+                &self,
+                _browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                _source_process: ProcessId,
+                message: Option<&mut ProcessMessage>,
+            ) -> ::std::os::raw::c_int {
+                let Some(message) = message else { return 0 };
+                let name = CefString::from(&message.name()).to_string();
+                let Some(args) = message.argument_list() else { return 0 };
+                match name.as_str() {
+                    page_process::AUTOFILL_EVENT_MSG => {
+                        let frame_id = CefString::from(&args.string(0)).to_string();
+                        let payload = CefString::from(&args.string(1)).to_string();
+                        post_engine(self.tab, EngineEvent::AutofillEvent { frame_id, payload });
+                        1
+                    }
+                    page_process::AUTOFILL_FILL_DONE_MSG => {
+                        let req_id = CefString::from(&args.string(0))
+                            .to_string()
+                            .parse::<u64>()
+                            .unwrap_or(0);
+                        let payload = CefString::from(&args.string(1)).to_string();
+                        post_engine(self.tab, EngineEvent::AutofillFillDone { req_id, payload });
+                        1
+                    }
+                    page_process::AUTOFILL_RECT_RES_MSG => {
+                        let seq = CefString::from(&args.string(0))
+                            .to_string()
+                            .parse::<u64>()
+                            .unwrap_or(0);
+                        let payload = CefString::from(&args.string(1)).to_string();
+                        post_engine(self.tab, EngineEvent::AutofillFrameRect { seq, payload });
+                        1
+                    }
+                    _ => 0,
+                }
             }
         }
     }
@@ -2157,6 +2214,7 @@ pub fn create_view(
     let on_created: CreatedCb = Rc::new(RefCell::new(Some(Box::new(done))));
 
     let mut client = TachyonClient::new(
+        tab,
         TachyonLifeSpanHandler::new(tab, cdp.clone(), on_created),
         TachyonDisplayHandler::new(tab, cdp.clone()),
         TachyonLoadHandler::new(tab, cdp.clone()),
@@ -2316,6 +2374,112 @@ impl WebView {
     pub fn tell_page(&self, script: &str) {
         if let Some(frame) = self.browser.main_frame() {
             frame.execute_java_script(Some(&CefString::from(script)), None, 0);
+        }
+    }
+
+    pub fn client_bounds(&self) -> Bounds {
+        self.bounds.get()
+    }
+
+    /// Sends an autofill fill payload to every live frame in this tab (main frame plus
+    /// cross-origin payment iframes such as Stripe Elements). Returns how many frames were messaged.
+    pub fn send_autofill_fill(&self, payload: &str, req_id: Option<u64>) -> usize {
+        let mut list = CefStringList::new();
+        self.browser.frame_identifiers(Some(&mut list));
+        let raw: *mut sys::_cef_string_list_t = (&mut list).into();
+        let mut ids = Vec::new();
+        if !raw.is_null() {
+            unsafe {
+                let count = sys::cef_string_list_size(raw);
+                for i in 0..count {
+                    let mut val = std::mem::zeroed();
+                    if sys::cef_string_list_value(raw, i, &mut val) > 0 {
+                        ids.push(CefString::from(std::ptr::from_ref(&val)).to_string());
+                    }
+                    sys::cef_string_utf16_clear(&mut val);
+                }
+            }
+        }
+        let req_str = req_id.map(|id| id.to_string()).unwrap_or_default();
+        let mut sent = 0usize;
+        for id in ids {
+            let Some(frame) = self
+                .browser
+                .frame_by_identifier(Some(&CefString::from(id.as_str())))
+            else {
+                continue;
+            };
+            if frame.is_valid() == 0 {
+                continue;
+            }
+            if let Some(mut msg) =
+                process_message_create(Some(&CefString::from(page_process::AUTOFILL_FILL_MSG)))
+            {
+                if let Some(args) = msg.argument_list() {
+                    args.set_string(0, Some(&CefString::from(payload)));
+                    args.set_string(1, Some(&CefString::from(req_str.as_str())));
+                }
+                frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+                sent += 1;
+            }
+        }
+        if sent == 0 {
+            if let Some(frame) = self.browser.main_frame() {
+                if let Some(mut msg) =
+                    process_message_create(Some(&CefString::from(page_process::AUTOFILL_FILL_MSG)))
+                {
+                    if let Some(args) = msg.argument_list() {
+                        args.set_string(0, Some(&CefString::from(payload)));
+                        args.set_string(1, Some(&CefString::from(req_str.as_str())));
+                    }
+                    frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+                    sent = 1;
+                }
+            }
+        }
+        if sent > 0 {
+            arm_pump(Instant::now());
+        }
+        sent
+    }
+
+    /// Tells a frame (or the main frame when `frame_id` is empty) whether Tachyon's autofill
+    /// dropdown popup is open so it intercepts ArrowUp/ArrowDown/Enter/Escape cleanly.
+    pub fn send_autofill_popup(&self, frame_id: &str, open: bool) {
+        let frame = if frame_id.is_empty() {
+            self.browser.main_frame()
+        } else {
+            self.browser
+                .frame_by_identifier(Some(&CefString::from(frame_id)))
+                .or_else(|| self.browser.main_frame())
+        };
+        let Some(frame) = frame else { return };
+        if let Some(mut msg) =
+            process_message_create(Some(&CefString::from(page_process::AUTOFILL_POPUP_MSG)))
+        {
+            if let Some(args) = msg.argument_list() {
+                args.set_string(0, Some(&CefString::from(if open { "1" } else { "0" })));
+            }
+            frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+            arm_pump(Instant::now());
+        }
+    }
+
+    /// Asks the main frame for `document.activeElement.getBoundingClientRect()`, used to locate a
+    /// cross-origin iframe inside the viewport when positioning the autofill dropdown.
+    pub fn request_main_frame_active_rect(&self, seq: u64) {
+        let Some(frame) = self.browser.main_frame() else {
+            return;
+        };
+        if let Some(mut msg) =
+            process_message_create(Some(&CefString::from(page_process::AUTOFILL_RECT_REQ_MSG)))
+        {
+            if let Some(args) = msg.argument_list() {
+                let s = seq.to_string();
+                args.set_string(0, Some(&CefString::from(s.as_str())));
+            }
+            frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+            arm_pump(Instant::now());
         }
     }
 

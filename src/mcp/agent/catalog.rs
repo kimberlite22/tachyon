@@ -18,6 +18,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"request_approval",desc:"Ask the user to approve an action.",fields:"reason timeout_seconds?"},
     Tool{name:"browser_status",desc:"Show the running version, commit, uptime, known update and restart blockers. Set request_restart=true to offer the user a restart. This does not check for updates or restart the browser.",fields:"request_restart?"},
     Tool{name:"plugins",desc:"List plugins, commands, errors and the plugin folder by default. Enable or disable a plugin persistently. Reload one by ID or all if omitted. Run sends a command for the specified or foreground tab and returns without waiting for completion.",fields:"action? plugin? command? tab?"},
+    Tool{name:"autofill",desc:"List, read, fill or save Tachyon autofill passwords, payment methods and addresses. Agent-tier entries work immediately; Protected-tier entries ask Tim via Tachyon's approval notice before reading or filling.",fields:"action? kind? id? tab? site? query? tier? timeout_seconds? username? password? note? label? holder? number? exp_month? exp_year? cvc? billing_zip? full_name? email? phone? organization? street? street2? city? state? postal_code? country?"},
     Tool{name:"cleanup",desc:"Close this session's idle tabs. Report which tabs stayed open and why.",fields:"keep_canvas? keep_review? keep_user_modified? idle_seconds? preview?"},
     Tool{name:"downloads",desc:"List this session's recent downloads with IDs, paths, byte counts and status. Optionally wait for one to finish.",fields:"tab? wait_for? timeout?"},
     Tool{name:"go",desc:"Navigate an existing tab to an absolute URL. A snapshot follows by default.",fields:"tab url timeout? snapshot? ready? unblock? always_allow?"},
@@ -81,13 +82,14 @@ pub fn batchable(name: &str) -> bool {
                 | "video_frames"
                 | "park"
                 | "plugins"
+                | "autofill"
         )
 }
 
 fn kind(field: &str) -> &'static str {
     match field {
         "scan_limit" | "idle_seconds" | "page" | "end_page" | "hold_ms" | "repeat"
-        | "interval_ms" => "integer",
+        | "interval_ms" | "exp_month" | "exp_year" => "integer",
         "max_matches" | "timeout_seconds" | "seconds" | "frames" | "tab" | "wait_for"
         | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms" | "context"
         | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count" | "max_size"
@@ -378,6 +380,33 @@ fn describe(tool: &Tool) -> Value {
             }
             "action" if tool.name == "plugins" => {
                 json!({"type":"string","enum":["list","enable","disable","reload","run"],"default":"list"})
+            }
+            "action" if tool.name == "autofill" => {
+                json!({"type":"string","enum":["list","get","fill","save"],"default":"list","description":"list returns metadata only; get returns decrypted fields; fill populates matching fields in tab and its iframes; save adds or updates an entry."})
+            }
+            "kind" if tool.name == "autofill" => {
+                json!({"type":"string","enum":["all","password","card","address"],"default":"all","description":"Entry category. Required for save; defaults to password for fill when id is omitted."})
+            }
+            "id" if tool.name == "autofill" => {
+                json!({"type":"string","description":"Entry ID from list. Required for get; optional for fill (defaults to best match for the tab's site) and save (updates an existing Agent-tier entry)."})
+            }
+            "tab" if tool.name == "autofill" => {
+                json!({"type":"integer","description":"Tab ID to fill (required for fill) or to filter list by that tab's current URL."})
+            }
+            "site" if tool.name == "autofill" => {
+                json!({"type":"string","description":"Site URL or host to filter list or save a password for."})
+            }
+            "query" if tool.name == "autofill" => {
+                json!({"type":"string","description":"Case-insensitive text filter for list."})
+            }
+            "tier" if tool.name == "autofill" => {
+                json!({"type":"string","enum":["agent","protected"],"description":"Access tier when saving (defaults to agent for passwords and addresses, protected for cards). Agents cannot lower an existing protected entry to agent."})
+            }
+            "exp_month" if tool.name == "autofill" => {
+                json!({"type":"integer","minimum":1,"maximum":12,"description":"Card expiration month (1 to 12)."})
+            }
+            "exp_year" if tool.name == "autofill" => {
+                json!({"type":"integer","minimum":2000,"maximum":2100,"description":"Four-digit card expiration year."})
             }
             "plugin" => {
                 json!({"type":"string","description":"Plugin ID: its folder name under plugins. Optional for reload, which then reloads all."})

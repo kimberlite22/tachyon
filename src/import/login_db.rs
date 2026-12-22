@@ -2,12 +2,17 @@
 //! Only user-exported CSV files supply new logins. Writes run before browser
 //! initialization and reads use a copy so a live database can remain locked.
 
+#[cfg(test)]
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::path::Path;
 
+#[cfg(test)]
 use super::crypto::{self, Key};
+#[cfg(test)]
 use super::{origin_of, ImportedLogin};
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Applied {
     pub added: usize,
@@ -16,6 +21,7 @@ pub struct Applied {
 
 /// Inserts `logins` into an existing Chromium `Login Data` file. The file must already exist
 /// (Chromium creates it on its first run); callers defer the import otherwise.
+#[cfg(test)]
 pub fn apply(login_data: &Path, key: &Key, logins: &[ImportedLogin]) -> Result<Applied, String> {
     if !login_data.is_file() {
         return Err(
@@ -61,6 +67,7 @@ pub fn apply(login_data: &Path, key: &Key, logins: &[ImportedLogin]) -> Result<A
 
 /// One login Chromium saved, its password still encrypted: it is decrypted only when the user asks
 /// to see or copy it.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedLogin {
     /// Chromium's grouping key, e.g. "https://github.com/".
@@ -71,6 +78,7 @@ pub struct SavedLogin {
 
 /// Reads the saved logins from a `Login Data` file, sorted by site then username. Sites the user
 /// told Chromium never to save for (`blacklisted_by_user`) carry no password and are left out.
+#[cfg(test)]
 pub fn read(login_data: &Path) -> Result<Vec<SavedLogin>, String> {
     let conn = super::open_db(login_data)?;
     let mut stmt = conn
@@ -100,6 +108,7 @@ pub fn site_of(realm: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
+#[cfg(test)]
 fn table_columns(conn: &rusqlite::Connection, table: &str) -> Result<BTreeSet<String>, String> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -115,6 +124,7 @@ fn table_columns(conn: &rusqlite::Connection, table: &str) -> Result<BTreeSet<St
     Ok(cols)
 }
 
+#[cfg(test)]
 fn existing_keys(conn: &rusqlite::Connection) -> Result<BTreeSet<(String, String)>, String> {
     let mut stmt = conn
         .prepare("SELECT signon_realm, username_value FROM logins")
@@ -131,6 +141,7 @@ fn existing_keys(conn: &rusqlite::Connection) -> Result<BTreeSet<(String, String
 }
 
 /// Inserts one row, filling only the columns the table actually has; the rest use their defaults.
+#[cfg(test)]
 fn insert_login(
     conn: &rusqlite::Connection,
     columns: &BTreeSet<String>,
@@ -203,6 +214,7 @@ fn insert_login(
 }
 
 /// Microseconds since 1601-01-01 UTC (Chromium's time base).
+#[cfg(test)]
 fn chromium_now() -> i64 {
     const WINDOWS_TO_UNIX_SECS: i64 = 11_644_473_600;
     let secs = std::time::SystemTime::now()
