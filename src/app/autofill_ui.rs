@@ -1265,7 +1265,7 @@ impl App {
                         self.autofill.store.as_ref().unwrap().describe(id)
                     {
                         return Err(
-                            "Agents cannot modify a Protected entry; Tim can edit it in tachyon://passwords"
+                            "Agents cannot modify a Protected entry; the user can edit it in tachyon://passwords"
                                 .into(),
                         );
                     }
@@ -1305,7 +1305,7 @@ impl App {
                                 as u16,
                             cvc: str_arg("cvc"),
                             billing_zip: str_arg("billing_zip"),
-                            // Payment methods default to Protected unless Tim changes them.
+                            // Payment methods default to Protected unless the user changes them.
                             tier: requested_tier.unwrap_or(Tier::Protected),
                         };
                         match edit_id {

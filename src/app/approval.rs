@@ -172,7 +172,7 @@ impl App {
         self.enqueue_approval(who, reason, seconds, Some(answer), None)
     }
 
-    /// Shows `who` asking Tim with `reason`, then runs `callback` with his answer on the UI thread.
+    /// Shows `who` asking the user with `reason`, then runs `callback` with their answer on the UI thread.
     pub(super) fn request_approval_then(
         &mut self,
         who: &Identity,

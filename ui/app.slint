@@ -2716,7 +2716,7 @@ export component AppWindow inherits Window {
     callback dismiss-notice(int);
     // The user's answer to site-prompt: 1 Allow, 2 Block, 0 its close button (the site may ask again).
     callback answer-site-prompt(int);
-    // Tim's answer to autofill-prompt: 1 Save/Update, 2 Never for this site, 0 dismiss.
+    // User's answer to autofill-prompt: 1 Save/Update, 2 Never for this site, 0 dismiss.
     callback answer-autofill-prompt(int);
     // A site's switch in Settings, and its Remove (the site asks again next time).
     callback set-site-notifications(string, bool);

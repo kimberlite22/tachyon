@@ -5,7 +5,7 @@
 //! - Secrets (passwords, card numbers, CVCs, detailed address fields) are encrypted with
 //!   AES-256-GCM using a random 32-byte key wrapped via Windows DPAPI (or 0600 key file on Unix).
 //! - Each entry has an access tier: `Agent` (agents may read and fill directly) or `Protected`
-//!   (requires Tim's approval on Tachyon's approval notice before an agent can read or fill it).
+//!   (requires the user's approval on Tachyon's approval notice before an agent can read or fill it).
 //! - Migrates existing entries once from CEF's `Login Data` and `Web Data`, and supports live
 //!   CSV password imports without restarting Tachyon.
 
@@ -33,7 +33,7 @@ pub enum Tier {
     /// Any agent session can read and fill this entry directly.
     #[default]
     Agent,
-    /// Requires Tim's approval before an agent can read or fill this entry.
+    /// Requires the user's approval before an agent can read or fill this entry.
     Protected,
 }
 

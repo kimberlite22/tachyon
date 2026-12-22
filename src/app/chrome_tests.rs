@@ -2104,7 +2104,7 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
         PasswordData {
             id: "pw_1".into(),
             site: "github.com".into(),
-            username: "tim@example.com".into(),
+            username: "alice@example.com".into(),
             password: "".into(),
             note: "".into(),
             revealed: false,
@@ -2125,7 +2125,7 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     ui.set_card_items(ModelRc::new(VecModel::from(vec![CardData {
         id: "card_1".into(),
         title: "Personal Visa ending 4242".into(),
-        subtitle: "Tim Example, 08/28".into(),
+        subtitle: "Alice Example, 08/28".into(),
         number: "".into(),
         cvc: "".into(),
         revealed: false,
@@ -2150,7 +2150,7 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     ui.set_page_url("https://github.com/login".into());
     ui.set_display_address("github.com".into());
     let plain_web = draw(&window, 1.0, size);
-    ui.set_autofill_prompt_text("Save password for tim@example.com on github.com?".into());
+    ui.set_autofill_prompt_text("Save password for alice@example.com on github.com?".into());
     ui.set_autofill_prompt_action("Save".into());
     ui.set_autofill_prompt_has_never(true);
     let prompt_shot = draw(&window, 1.0, size);
@@ -2163,7 +2163,7 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     popup.set_items(ModelRc::new(VecModel::from(vec![
         AutofillSuggestion {
             id: "pw_1".into(),
-            title: "tim@example.com".into(),
+            title: "alice@example.com".into(),
             subtitle: "github.com".into(),
         },
         AutofillSuggestion {
