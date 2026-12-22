@@ -224,7 +224,7 @@ pub const REASON_LIMIT: usize = 120;
 /// How long the user has to answer a [`Op::RequestApproval`] before the agent hears they did not.
 pub const APPROVAL_SECONDS: u64 = 45;
 /// Maximum single timer in the stdio bridge, less the usual transport allowance.
-const MAX_WAIT_MS: u64 = i32::MAX as u64 - 125_000;
+pub const MAX_WAIT_MS: u64 = i32::MAX as u64 - 125_000;
 /// UTF-16 budget for automatic follow-up snapshots returned by open, go, and actions.
 const AUTO_SNAPSHOT_LIMIT: usize = 6000;
 

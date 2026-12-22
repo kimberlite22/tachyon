@@ -2534,6 +2534,7 @@ export component AppWindow inherits Window {
     in property <[PasswordData]> password-items;
     in property <[CardData]> card-items;
     in property <[AddressData]> address-items;
+    in property <[string]> never-save-sites;
     // Why the autofill page has nothing to list ("" when it simply has no saved entries).
     in property <string> passwords-message;
     in-out property <bool> autofill-editing;
@@ -2738,6 +2739,7 @@ export component AppWindow inherits Window {
     callback start-autofill-edit(string);
     callback save-autofill-edit();
     callback cancel-autofill-edit();
+    callback remove-never-save-site(string);
     callback toggle-devtools();
     // A dock button on the DevTools strip.
     callback devtools-dock-to(DockSide);
@@ -4787,6 +4789,45 @@ export component AppWindow inherits Window {
                                         toggle-tier => { root.toggle-autofill-tier(addr.id); }
                                         edit => { root.start-autofill-edit(addr.id); }
                                         delete => { root.delete-autofill-entry(addr.id); }
+                                    }
+                                }
+                            }
+
+                            if root.autofill-tab == 0 && root.never-save-sites.length > 0: VerticalLayout {
+                                vertical-stretch: 0;
+                                padding-top: 12px;
+                                spacing: 4px;
+
+                                Text {
+                                    text: "Never save passwords for";
+                                    font-size: 12px;
+                                    color: Theme.dim;
+                                }
+
+                                for site in root.never-save-sites: HorizontalLayout {
+                                    height: 30px;
+                                    padding-left: 12px;
+                                    padding-right: 6px;
+                                    spacing: 12px;
+
+                                    Text {
+                                        text: site;
+                                        font-size: 13px;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        TextButton {
+                                            text: "Remove";
+                                            font-size: 12px;
+                                            clicked => {
+                                                root.remove-never-save-site(site);
+                                            }
+                                        }
                                     }
                                 }
                             }

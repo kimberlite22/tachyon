@@ -467,13 +467,19 @@ fn store_version() -> u32 {
 #[derive(Clone, Debug, Default)]
 pub struct MigrationReport {
     pub passwords: usize,
+    pub passwords_failed: usize,
     pub cards: usize,
+    pub cards_failed: usize,
     pub addresses: usize,
 }
 
 impl MigrationReport {
     pub fn total(&self) -> usize {
         self.passwords + self.cards + self.addresses
+    }
+
+    pub fn failed(&self) -> usize {
+        self.passwords_failed + self.cards_failed
     }
 }
 
@@ -551,10 +557,24 @@ impl AutofillStore {
         self.file.migrated_cef
     }
 
+    pub fn never_save_sites(&self) -> Vec<String> {
+        self.file.never_save_sites.iter().cloned().collect()
+    }
+
     pub fn never_save_site(&mut self, site: &str) {
         let host = normalize_host(site);
         if !host.is_empty() && self.file.never_save_sites.insert(host) {
             self.dirty = true;
+        }
+    }
+
+    pub fn remove_never_save_site(&mut self, site: &str) -> bool {
+        let host = normalize_host(site);
+        if !host.is_empty() && self.file.never_save_sites.remove(&host) {
+            self.dirty = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -630,8 +650,8 @@ impl AutofillStore {
 
     pub fn add_card(&mut self, input: CardInput) -> Result<String, String> {
         let digits = digits_only(&input.number);
-        if digits.len() < 12 || digits.len() > 19 {
-            return Err("Card number must be 12 to 19 digits".into());
+        if digits.is_empty() {
+            return Err("Enter a card number".into());
         }
         if input.exp_month > 12 {
             return Err("Expiration month must be 1 to 12".into());
@@ -667,8 +687,8 @@ impl AutofillStore {
 
     pub fn update_card(&mut self, id: &str, input: CardInput) -> Result<(), String> {
         let digits = digits_only(&input.number);
-        if digits.len() < 12 || digits.len() > 19 {
-            return Err("Card number must be 12 to 19 digits".into());
+        if digits.is_empty() {
+            return Err("Enter a card number".into());
         }
         if input.exp_month > 12 {
             return Err("Expiration month must be 1 to 12".into());
@@ -914,7 +934,6 @@ impl AutofillStore {
                 });
                 matched
                     .into_iter()
-                    .take(8)
                     .map(|(_, p)| Suggestion {
                         id: p.id.clone(),
                         kind: EntryKind::Password,
@@ -938,7 +957,6 @@ impl AutofillStore {
                         || c.brand.to_ascii_lowercase().contains(&q)
                         || c.last4.contains(&q)
                 })
-                .take(8)
                 .map(|c| {
                     let exp = c.expiry_text();
                     let subtitle = match (c.holder.is_empty(), exp.is_empty()) {
@@ -966,7 +984,6 @@ impl AutofillStore {
                         || a.city.to_ascii_lowercase().contains(&q)
                         || a.country.to_ascii_lowercase().contains(&q)
                 })
-                .take(8)
                 .map(|a| Suggestion {
                     id: a.id.clone(),
                     kind: EntryKind::Address,
@@ -1079,10 +1096,16 @@ impl AutofillStore {
                 }));
             }
         }
-        json!({
+        let mut out = json!({
             "count": items.len(),
             "entries": items,
-        })
+        });
+        if (kind.is_none() || kind == Some(EntryKind::Password))
+            && !self.file.never_save_sites.is_empty()
+        {
+            out["never_save_sites"] = json!(self.never_save_sites());
+        }
+        out
     }
 
     /// Evaluates a login captured from a web page and returns a Save/Update prompt if warranted.
@@ -1293,13 +1316,17 @@ impl AutofillStore {
             let login_data = paths.webview_data().join("Default/Login Data");
             if login_data.is_file() {
                 if let Ok(db) = import::copy_db(&login_data, &scratch, "Login Data") {
-                    report.passwords = self.import_cef_logins(&db, &key);
+                    let (added, failed) = self.import_cef_logins(&db, &key);
+                    report.passwords = added;
+                    report.passwords_failed = failed;
                 }
             }
             let web_data = paths.webview_data().join("Default/Web Data");
             if web_data.is_file() {
                 if let Ok(db) = import::copy_db(&web_data, &scratch, "Web Data") {
-                    report.cards = self.import_cef_cards(&db, &key);
+                    let (added, failed) = self.import_cef_cards(&db, &key);
+                    report.cards = added;
+                    report.cards_failed = failed;
                 }
             }
         }
@@ -1309,14 +1336,14 @@ impl AutofillStore {
         report
     }
 
-    fn import_cef_logins(&mut self, db: &Path, key: &import::crypto::Key) -> usize {
+    fn import_cef_logins(&mut self, db: &Path, key: &import::crypto::Key) -> (usize, usize) {
         let Ok(conn) = rusqlite::Connection::open(db) else {
-            return 0;
+            return (0, 0);
         };
         let Ok(mut stmt) = conn.prepare(
             "SELECT signon_realm, username_value, password_value, blacklisted_by_user FROM logins",
         ) else {
-            return 0;
+            return (0, 0);
         };
         let Ok(rows) = stmt.query_map([], |row| {
             Ok((
@@ -1326,7 +1353,7 @@ impl AutofillStore {
                 row.get::<_, i64>(3).unwrap_or(0),
             ))
         }) else {
-            return 0;
+            return (0, 0);
         };
         let mut seen: BTreeSet<(String, String)> = self
             .file
@@ -1335,16 +1362,22 @@ impl AutofillStore {
             .map(|p| (normalize_host(&p.site), p.username.to_ascii_lowercase()))
             .collect();
         let mut added = 0usize;
+        let mut failed = 0usize;
         for row in rows.flatten() {
             let (realm, username, blob, blacklisted) = row;
             if blacklisted != 0 {
                 self.never_save_site(&realm);
                 continue;
             }
+            if blob.is_empty() {
+                continue;
+            }
             let Some(plain) = import::crypto::decrypt_v10(key, &blob) else {
+                failed += 1;
                 continue;
             };
             let Ok(password) = String::from_utf8(plain) else {
+                failed += 1;
                 continue;
             };
             if password.is_empty() {
@@ -1369,12 +1402,12 @@ impl AutofillStore {
                 added += 1;
             }
         }
-        added
+        (added, failed)
     }
 
-    fn import_cef_cards(&mut self, db: &Path, key: &import::crypto::Key) -> usize {
+    fn import_cef_cards(&mut self, db: &Path, key: &import::crypto::Key) -> (usize, usize) {
         let Ok(conn) = rusqlite::Connection::open(db) else {
-            return 0;
+            return (0, 0);
         };
         let mut cvcs = std::collections::HashMap::<String, String>::new();
         if let Ok(mut stmt) = conn.prepare("SELECT guid, value_encrypted FROM local_stored_cvc") {
@@ -1396,7 +1429,7 @@ impl AutofillStore {
         let Ok(mut stmt) = conn.prepare(
             "SELECT guid, name_on_card, expiration_month, expiration_year, card_number_encrypted, nickname FROM credit_cards",
         ) else {
-            return 0;
+            return (0, 0);
         };
         let Ok(rows) = stmt.query_map([], |row| {
             Ok((
@@ -1408,18 +1441,24 @@ impl AutofillStore {
                 row.get::<_, Option<String>>(5)?.unwrap_or_default(),
             ))
         }) else {
-            return 0;
+            return (0, 0);
         };
         let mut added = 0usize;
+        let mut failed = 0usize;
         for (guid, holder, month, year, blob, nickname) in rows.flatten() {
+            if blob.is_empty() {
+                continue;
+            }
             let Some(plain) = import::crypto::decrypt_v10(key, &blob) else {
+                failed += 1;
                 continue;
             };
             let Ok(number) = String::from_utf8(plain) else {
+                failed += 1;
                 continue;
             };
             let digits = digits_only(&number);
-            if digits.len() < 12 || digits.len() > 19 {
+            if digits.is_empty() {
                 continue;
             }
             if self
@@ -1438,7 +1477,7 @@ impl AutofillStore {
                 added += 1;
             }
         }
-        added
+        (added, failed)
     }
 
     fn sort_passwords(&mut self) {

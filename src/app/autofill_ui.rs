@@ -11,7 +11,8 @@ use super::*;
 use crate::autofill::{
     self, AddressInput, AutofillStore, CardInput, EntryKind, PasswordInput, Suggestion, Tier,
 };
-use crate::mcp::agent::{Identity, APPROVAL_SECONDS};
+use crate::mcp::agent::{Identity, APPROVAL_SECONDS, MAX_WAIT_MS};
+use crate::mcp::guardrails::{self, AUTOFILL_PROTECTED};
 
 #[derive(Clone, Debug)]
 struct FocusRect {
@@ -36,6 +37,7 @@ struct PendingAgentFill {
     entry_id: String,
     kind: &'static str,
     tier: Tier,
+    wait_ms: u64,
     expected: usize,
     received: usize,
     filled: BTreeSet<String>,
@@ -119,6 +121,25 @@ impl App {
                             report.passwords,
                             report.cards,
                             report.addresses
+                        );
+                    }
+                    if report.failed() > 0 {
+                        log!(
+                            "could not decrypt {} CEF autofill entries ({} passwords, {} cards)",
+                            report.failed(),
+                            report.passwords_failed,
+                            report.cards_failed
+                        );
+                        self.show_notice(
+                            notices::Topic::Passwords,
+                            format!(
+                                "Migrated {} saved entries, but {} could not be decrypted ({} passwords, {} cards).",
+                                report.total(),
+                                report.failed(),
+                                report.passwords_failed,
+                                report.cards_failed
+                            ),
+                            None,
                         );
                     }
                     if let Err(e) = store.save_if_dirty(&self.paths) {
@@ -219,6 +240,7 @@ impl App {
         self.models.passwords.set_vec(Vec::new());
         self.models.cards.set_vec(Vec::new());
         self.models.addresses.set_vec(Vec::new());
+        self.models.never_save_sites.set_vec(Vec::new());
     }
 
     pub(super) fn set_autofill_tab(&mut self, tab: i32) {
@@ -242,6 +264,7 @@ impl App {
             self.models.passwords.set_vec(Vec::new());
             self.models.cards.set_vec(Vec::new());
             self.models.addresses.set_vec(Vec::new());
+            self.models.never_save_sites.set_vec(Vec::new());
             return;
         };
         let q = self.autofill.query.trim().to_ascii_lowercase();
@@ -350,6 +373,22 @@ impl App {
             })
             .collect();
         self.models.addresses.set_vec(addr_rows);
+        let never: Vec<SharedString> = store
+            .never_save_sites()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        self.models.never_save_sites.set_vec(never);
+    }
+
+    pub(super) fn remove_never_save_site(&mut self, site: String) {
+        let Some(store) = self.autofill.store.as_mut() else {
+            return;
+        };
+        if store.remove_never_save_site(&site) {
+            self.save_autofill_store();
+            self.refresh_autofill_page();
+        }
     }
 
     pub(super) fn toggle_autofill_reveal(&mut self, id: String) {
@@ -706,7 +745,8 @@ impl App {
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
         match kind {
             "focus" => {
-                if idx != self.active || self.tabs[idx].agent || self.page() != Page::Web {
+                if idx != self.active || self.tabs[idx].work.injecting() || self.page() != Page::Web
+                {
                     return;
                 }
                 let Some(cat) = msg
@@ -1105,6 +1145,28 @@ impl App {
                 .unwrap_or_else(|| "Autofill store unavailable".into()));
         }
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+        let approval_timeout = |args: &Value| -> Result<u64, String> {
+            let max_secs = MAX_WAIT_MS / 1000;
+            match args.get("timeout_seconds") {
+                None | Some(Value::Null) => Ok(APPROVAL_SECONDS),
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&s| (1..=max_secs).contains(&s))
+                    .ok_or_else(|| {
+                        format!("timeout_seconds must be an integer from 1 to {max_secs}")
+                    }),
+            }
+        };
+        let fill_wait_ms = |args: &Value| -> Result<u64, String> {
+            match args.get("wait_ms") {
+                None | Some(Value::Null) => Ok(350),
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&ms| (50..=10_000).contains(&ms))
+                    .ok_or_else(|| "wait_ms must be an integer from 50 to 10000".to_string()),
+            }
+        };
+        let protected_guardrail_on = !guardrails::is_off(&who.session, AUTOFILL_PROTECTED);
         match action {
             "list" => {
                 let kind = args
@@ -1147,12 +1209,8 @@ impl App {
                     .unwrap()
                     .describe(&id)
                     .ok_or_else(|| format!("No autofill entry with id {id}"))?;
-                if tier == Tier::Protected {
-                    let seconds = args
-                        .get("timeout_seconds")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(APPROVAL_SECONDS)
-                        .clamp(1, 300);
+                if tier == Tier::Protected && protected_guardrail_on {
+                    let seconds = approval_timeout(args)?;
                     let reason = format!("{} wants to read protected {desc}", who.name);
                     let tx = answer.clone();
                     self.request_approval_then(who, reason, seconds, move |app, ans| {
@@ -1179,6 +1237,7 @@ impl App {
                     .get("tab")
                     .and_then(Value::as_u64)
                     .ok_or("fill requires tab")?;
+                let wait_ms = fill_wait_ms(args)?;
                 let idx = self.mcp_tab_index(Some(tab_id))?;
                 self.tabs[idx].check_session(Some(who))?;
                 let url = self.tabs[idx].url.clone();
@@ -1215,12 +1274,8 @@ impl App {
                     .unwrap()
                     .describe(&id)
                     .ok_or_else(|| format!("No autofill entry with id {id}"))?;
-                if tier == Tier::Protected {
-                    let seconds = args
-                        .get("timeout_seconds")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(APPROVAL_SECONDS)
-                        .clamp(1, 300);
+                if tier == Tier::Protected && protected_guardrail_on {
+                    let seconds = approval_timeout(args)?;
                     let site = import::login_db::site_of(&url);
                     let reason = if site.is_empty() {
                         format!("{} wants to fill protected {desc}", who.name)
@@ -1234,15 +1289,21 @@ impl App {
                             let _ = tx.send(Ok(ans.reply(seconds)));
                             return;
                         }
-                        if let Err(e) =
-                            app.start_agent_fill(&who_owned, tab_id, &id, kind, tier, tx.clone())
-                        {
+                        if let Err(e) = app.start_agent_fill(
+                            &who_owned,
+                            tab_id,
+                            &id,
+                            kind,
+                            tier,
+                            wait_ms,
+                            tx.clone(),
+                        ) {
                             let _ = tx.send(Err(e));
                         }
                     })?;
                     return Ok(None);
                 }
-                self.start_agent_fill(who, tab_id, &id, kind, tier, answer.clone())?;
+                self.start_agent_fill(who, tab_id, &id, kind, tier, wait_ms, answer.clone())?;
                 Ok(None)
             }
             "save" => {
@@ -1259,101 +1320,215 @@ impl App {
                 let edit_id = args
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty());
-                if let Some(id) = edit_id {
-                    if let Some((_, Tier::Protected, _)) =
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                if let Some(id) = edit_id.as_deref() {
+                    if let Some((_, Tier::Protected, desc)) =
                         self.autofill.store.as_ref().unwrap().describe(id)
                     {
-                        return Err(
-                            "Agents cannot modify a Protected entry; the user can edit it in tachyon://passwords"
-                                .into(),
-                        );
+                        if protected_guardrail_on {
+                            let seconds = approval_timeout(args)?;
+                            let reason = format!("{} wants to update protected {desc}", who.name);
+                            let tx = answer.clone();
+                            let args_owned = args.clone();
+                            let edit_id_owned = edit_id.clone();
+                            self.request_approval_then(who, reason, seconds, move |app, ans| {
+                                if ans != approval::Answer::Allowed {
+                                    let _ = tx.send(Ok(ans.reply(seconds)));
+                                    return;
+                                }
+                                let res = app.apply_agent_save(
+                                    kind,
+                                    requested_tier,
+                                    edit_id_owned.as_deref(),
+                                    &args_owned,
+                                );
+                                let _ = tx.send(res);
+                            })?;
+                            return Ok(None);
+                        }
                     }
                 }
-                let store = self.autofill.store.as_mut().unwrap();
-                let str_arg = |k: &str| {
-                    args.get(k)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                };
-                let id = match kind {
-                    EntryKind::Password => {
-                        let input = PasswordInput {
-                            site: str_arg("site"),
-                            username: str_arg("username"),
-                            password: str_arg("password"),
-                            note: str_arg("note"),
-                            tier: requested_tier.unwrap_or(Tier::Agent),
-                        };
-                        match edit_id {
-                            Some(id) => {
-                                store.update_password(id, input)?;
-                                id.to_string()
+                Ok(Some(self.apply_agent_save(
+                    kind,
+                    requested_tier,
+                    edit_id.as_deref(),
+                    args,
+                )?))
+            }
+            "delete" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                if let Some(id) = id {
+                    let (kind, tier, desc) = self
+                        .autofill
+                        .store
+                        .as_ref()
+                        .unwrap()
+                        .describe(&id)
+                        .ok_or_else(|| format!("No autofill entry with id {id}"))?;
+                    if tier == Tier::Protected && protected_guardrail_on {
+                        let seconds = approval_timeout(args)?;
+                        let reason = format!("{} wants to delete protected {desc}", who.name);
+                        let tx = answer.clone();
+                        let who_name = who.name.clone();
+                        self.request_approval_then(who, reason, seconds, move |app, ans| {
+                            if ans != approval::Answer::Allowed {
+                                let _ = tx.send(Ok(ans.reply(seconds)));
+                                return;
                             }
-                            None => store.add_password(input)?,
-                        }
+                            let res = app.apply_agent_delete(&who_name, &id, kind, &desc);
+                            let _ = tx.send(res);
+                        })?;
+                        return Ok(None);
                     }
-                    EntryKind::Card => {
-                        let input = CardInput {
-                            label: str_arg("label"),
-                            holder: str_arg("holder"),
-                            number: str_arg("number"),
-                            exp_month: args.get("exp_month").and_then(Value::as_u64).unwrap_or(0)
-                                as u8,
-                            exp_year: args.get("exp_year").and_then(Value::as_u64).unwrap_or(0)
-                                as u16,
-                            cvc: str_arg("cvc"),
-                            billing_zip: str_arg("billing_zip"),
-                            // Payment methods default to Protected unless the user changes them.
-                            tier: requested_tier.unwrap_or(Tier::Protected),
-                        };
-                        match edit_id {
-                            Some(id) => {
-                                store.update_card(id, input)?;
-                                id.to_string()
-                            }
-                            None => store.add_card(input)?,
-                        }
-                    }
-                    EntryKind::Address => {
-                        let input = AddressInput {
-                            label: str_arg("label"),
-                            full_name: str_arg("full_name"),
-                            email: str_arg("email"),
-                            phone: str_arg("phone"),
-                            organization: str_arg("organization"),
-                            street: str_arg("street"),
-                            street2: str_arg("street2"),
-                            city: str_arg("city"),
-                            state: str_arg("state"),
-                            postal_code: str_arg("postal_code"),
-                            country: str_arg("country"),
-                            tier: requested_tier.unwrap_or(Tier::Agent),
-                        };
-                        match edit_id {
-                            Some(id) => {
-                                store.update_address(id, input)?;
-                                id.to_string()
-                            }
-                            None => store.add_address(input)?,
-                        }
-                    }
-                };
-                self.save_autofill_store();
-                if self.page() == Page::Passwords {
-                    self.refresh_autofill_page();
+                    return Ok(Some(self.apply_agent_delete(&who.name, &id, kind, &desc)?));
                 }
-                Ok(Some(
-                    json!({ "saved": true, "id": id, "kind": kind.as_str() }),
-                ))
+                if let Some(site) = args
+                    .get("site")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let removed = self
+                        .autofill
+                        .store
+                        .as_mut()
+                        .unwrap()
+                        .remove_never_save_site(site);
+                    if removed {
+                        self.save_autofill_store();
+                        if self.page() == Page::Passwords {
+                            self.refresh_autofill_page();
+                        }
+                    }
+                    return Ok(Some(json!({
+                        "removed_never_save_site": removed,
+                        "site": autofill::normalize_host(site),
+                    })));
+                }
+                Err("delete requires an entry id or a never-save site".into())
             }
             other => Err(format!(
-                "Unknown autofill action \"{other}\": use list, get, fill, or save"
+                "Unknown autofill action \"{other}\": use list, get, fill, save, or delete"
             )),
         }
     }
 
+    fn apply_agent_save(
+        &mut self,
+        kind: EntryKind,
+        requested_tier: Option<Tier>,
+        edit_id: Option<&str>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let store = self
+            .autofill
+            .store
+            .as_mut()
+            .ok_or("Autofill store unavailable")?;
+        let str_arg = |k: &str| {
+            args.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let id = match kind {
+            EntryKind::Password => {
+                let input = PasswordInput {
+                    site: str_arg("site"),
+                    username: str_arg("username"),
+                    password: str_arg("password"),
+                    note: str_arg("note"),
+                    tier: requested_tier.unwrap_or(Tier::Agent),
+                };
+                match edit_id {
+                    Some(id) => {
+                        store.update_password(id, input)?;
+                        id.to_string()
+                    }
+                    None => store.add_password(input)?,
+                }
+            }
+            EntryKind::Card => {
+                let input = CardInput {
+                    label: str_arg("label"),
+                    holder: str_arg("holder"),
+                    number: str_arg("number"),
+                    exp_month: args.get("exp_month").and_then(Value::as_u64).unwrap_or(0) as u8,
+                    exp_year: args.get("exp_year").and_then(Value::as_u64).unwrap_or(0) as u16,
+                    cvc: str_arg("cvc"),
+                    billing_zip: str_arg("billing_zip"),
+                    // Payment methods default to Protected unless the user changes them.
+                    tier: requested_tier.unwrap_or(Tier::Protected),
+                };
+                match edit_id {
+                    Some(id) => {
+                        store.update_card(id, input)?;
+                        id.to_string()
+                    }
+                    None => store.add_card(input)?,
+                }
+            }
+            EntryKind::Address => {
+                let input = AddressInput {
+                    label: str_arg("label"),
+                    full_name: str_arg("full_name"),
+                    email: str_arg("email"),
+                    phone: str_arg("phone"),
+                    organization: str_arg("organization"),
+                    street: str_arg("street"),
+                    street2: str_arg("street2"),
+                    city: str_arg("city"),
+                    state: str_arg("state"),
+                    postal_code: str_arg("postal_code"),
+                    country: str_arg("country"),
+                    tier: requested_tier.unwrap_or(Tier::Agent),
+                };
+                match edit_id {
+                    Some(id) => {
+                        store.update_address(id, input)?;
+                        id.to_string()
+                    }
+                    None => store.add_address(input)?,
+                }
+            }
+        };
+        self.save_autofill_store();
+        if self.page() == Page::Passwords {
+            self.refresh_autofill_page();
+        }
+        Ok(json!({ "saved": true, "id": id, "kind": kind.as_str() }))
+    }
+
+    fn apply_agent_delete(
+        &mut self,
+        who_name: &str,
+        id: &str,
+        kind: EntryKind,
+        desc: &str,
+    ) -> Result<Value, String> {
+        let deleted = self
+            .autofill
+            .store
+            .as_mut()
+            .ok_or("Autofill store unavailable")?
+            .delete(id);
+        if !deleted {
+            return Err(format!("No autofill entry with id {id}"));
+        }
+        log!("{who_name} deleted autofill {desc} ({id})");
+        self.autofill.revealed.remove(id);
+        self.save_autofill_store();
+        if self.page() == Page::Passwords {
+            self.refresh_autofill_page();
+        }
+        Ok(json!({ "deleted": true, "id": id, "kind": kind.as_str() }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start_agent_fill(
         &mut self,
         who: &Identity,
@@ -1361,6 +1536,7 @@ impl App {
         entry_id: &str,
         kind: EntryKind,
         tier: Tier,
+        wait_ms: u64,
         answer: McpAnswer,
     ) -> Result<(), String> {
         let idx = self.mcp_tab_index(Some(tab_id))?;
@@ -1385,6 +1561,8 @@ impl App {
                 "kind": kind.as_str(),
                 "tier": tier,
                 "filled": [],
+                "frames_total": 0,
+                "frames_responded": 0,
                 "note": "No live frame in this tab",
             })));
             return Ok(());
@@ -1392,7 +1570,7 @@ impl App {
         let timeout = Timer::default();
         timeout.start(
             TimerMode::SingleShot,
-            Duration::from_millis(350),
+            Duration::from_millis(wait_ms),
             move || {
                 post(Event::Ui(ANY_WINDOW, UiEvent::AutofillFillTimeout(req_id)));
             },
@@ -1403,6 +1581,7 @@ impl App {
                 entry_id: entry_id.to_string(),
                 kind: kind.as_str(),
                 tier,
+                wait_ms,
                 expected: sent,
                 received: 0,
                 filled: BTreeSet::new(),
@@ -1438,11 +1617,22 @@ impl App {
             return;
         };
         let filled: Vec<String> = pending.filled.into_iter().collect();
-        let _ = pending.answer.send(Ok(json!({
+        let mut out = json!({
             "entry_id": pending.entry_id,
             "kind": pending.kind,
             "tier": pending.tier,
             "filled": filled,
-        })));
+            "frames_total": pending.expected,
+            "frames_responded": pending.received,
+        });
+        if pending.received < pending.expected {
+            let missed = pending.expected - pending.received;
+            out["timed_out_frames"] = json!(missed);
+            out["note"] = json!(format!(
+                "{missed} of {} frames did not answer within {} ms; pass a higher wait_ms to wait longer.",
+                pending.expected, pending.wait_ms
+            ));
+        }
+        let _ = pending.answer.send(Ok(out));
     }
 }

@@ -2131,6 +2131,9 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
         revealed: false,
         protected: true,
     }])));
+    ui.set_never_save_sites(ModelRc::new(VecModel::from(vec![SharedString::from(
+        "bank.example",
+    )])));
     ui.show().unwrap();
     let size = (WIDTH, HEIGHT);
     let pw_shot = draw(&window, 1.0, size);

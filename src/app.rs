@@ -386,6 +386,7 @@ pub enum UiEvent {
     StartAutofillEdit(String),
     SaveAutofillEdit,
     CancelAutofillEdit,
+    RemoveNeverSaveSite(String),
     AutofillPrompt(i32),
     AutofillPopupPick(usize),
     AutofillPopupPlace,
@@ -1003,6 +1004,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_start_autofill_edit(move |id| ui_post(UiEvent::StartAutofillEdit(id.into())));
     ui.on_save_autofill_edit(move || ui_post(UiEvent::SaveAutofillEdit));
     ui.on_cancel_autofill_edit(move || ui_post(UiEvent::CancelAutofillEdit));
+    ui.on_remove_never_save_site(move |site| ui_post(UiEvent::RemoveNeverSaveSite(site.into())));
     // Alt+F4, or "close window" from the taskbar or Task Manager: App closes the window (and
     // quits after the last one), so the window stays up until then.
     ui.window().on_close_requested(move || {
@@ -1043,10 +1045,11 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
             op: mcp::agent::Op::Autofill(args),
             ..
         }) => {
+            let max_secs = mcp::agent::MAX_WAIT_MS / 1000;
             args.get("timeout_seconds")
                 .and_then(serde_json::Value::as_u64)
+                .filter(|&s| (1..=max_secs).contains(&s))
                 .unwrap_or(mcp::agent::APPROVAL_SECONDS)
-                .clamp(1, 300)
                 + 15
         }
         _ => 30,
@@ -1326,6 +1329,7 @@ struct Models {
     passwords: Rc<VecModel<PasswordData>>,
     cards: Rc<VecModel<CardData>>,
     addresses: Rc<VecModel<AddressData>>,
+    never_save_sites: Rc<VecModel<SharedString>>,
     notices: Rc<VecModel<NoticeData>>,
     plugins: Rc<VecModel<PluginData>>,
     notify_sites: Rc<VecModel<SiteData>>,
@@ -1610,6 +1614,7 @@ impl App {
             passwords: Rc::new(VecModel::default()),
             cards: Rc::new(VecModel::default()),
             addresses: Rc::new(VecModel::default()),
+            never_save_sites: Rc::new(VecModel::default()),
             notices: Rc::new(VecModel::default()),
             plugins: Rc::new(VecModel::default()),
             notify_sites: Rc::new(VecModel::default()),
@@ -1639,6 +1644,7 @@ impl App {
         ui.set_password_items(ModelRc::from(models.passwords.clone()));
         ui.set_card_items(ModelRc::from(models.cards.clone()));
         ui.set_address_items(ModelRc::from(models.addresses.clone()));
+        ui.set_never_save_sites(ModelRc::from(models.never_save_sites.clone()));
         ui.set_data_dir(paths.root.display().to_string().into());
         ui.set_app_version(update::VERSION.into());
         ui.set_search_hint(url_input::search_hint(&cfg.search_url).into());
@@ -2168,6 +2174,7 @@ impl App {
         ui.set_password_items(ModelRc::from(m.passwords.clone()));
         ui.set_card_items(ModelRc::from(m.cards.clone()));
         ui.set_address_items(ModelRc::from(m.addresses.clone()));
+        ui.set_never_save_sites(ModelRc::from(m.never_save_sites.clone()));
         let from = &self.ui;
         ui.set_data_dir(from.get_data_dir());
         ui.set_app_version(from.get_app_version());
@@ -3057,6 +3064,7 @@ impl App {
             UiEvent::StartAutofillEdit(id) => self.start_autofill_edit(id),
             UiEvent::SaveAutofillEdit => self.save_autofill_edit(),
             UiEvent::CancelAutofillEdit => self.cancel_autofill_edit(),
+            UiEvent::RemoveNeverSaveSite(site) => self.remove_never_save_site(site),
             UiEvent::AutofillPrompt(answer) => self.answer_autofill_prompt(answer),
             UiEvent::AutofillPopupPick(row) => self.pick_autofill_suggestion(row),
             UiEvent::AutofillPopupPlace => self.place_autofill_popup(),
