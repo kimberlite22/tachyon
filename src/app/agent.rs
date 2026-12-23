@@ -25,6 +25,27 @@ enum PageWork {
 }
 
 #[derive(Default)]
+struct BoostCancels(Vec<crate::memory::RendererBoostCancel>);
+
+impl BoostCancels {
+    fn push(&mut self, cancel: crate::memory::RendererBoostCancel) {
+        self.0.push(cancel);
+    }
+
+    fn release_all(&mut self) {
+        for cancel in std::mem::take(&mut self.0) {
+            cancel.release();
+        }
+    }
+}
+
+impl Drop for BoostCancels {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Activity {
     pub owner: Option<Identity>,
     /// Direct DevTools clients do not bracket work with native Begin/End.
@@ -55,6 +76,7 @@ pub(super) struct Activity {
     pub generation: u64,
     running: usize,
     page_work: PageWork,
+    boost_cancels: BoostCancels,
 }
 
 impl Tab {
@@ -274,12 +296,17 @@ impl Activity {
         format!("{volume}   {age}   {note}")
     }
 
+    pub(super) fn push_boost_cancel(&mut self, cancel: crate::memory::RendererBoostCancel) {
+        self.boost_cancels.push(cancel);
+    }
+
     pub(super) fn interrupt(&mut self) {
         self.generation += 1;
         self.running = 0;
         self.page_work = PageWork::Inspect;
         self.input = None;
         self.action.clear();
+        self.boost_cancels.release_all();
     }
 
     pub fn injecting(&self) -> bool {
@@ -308,6 +335,7 @@ impl Activity {
         if self.busy() {
             return false;
         }
+        self.boost_cancels.release_all();
         self.idle_since = Some(Instant::now());
         std::mem::take(&mut self.page_work) != PageWork::Inspect
     }
@@ -898,7 +926,10 @@ impl App {
             }
             _ => {}
         }
-        let idx = self.mcp_tab_index(Some(tab.ok_or("Provide tab from tabs or open")?))?;
+        let idx = self.mcp_tab_index_for(
+            Some(tab.ok_or("Provide tab from tabs or open")?),
+            Some(&who),
+        )?;
         self.tabs[idx].check_session(Some(&who))?;
         let geometry = if self.tabs[idx].work.canvas
             && self.tabs[idx].work.mine(&who)
@@ -989,6 +1020,7 @@ impl App {
             op => op,
         };
         let batch = matches!(op, Op::BeginBatch(_));
+        let began = matches!(op, Op::Begin(_) | Op::BeginBatch(_));
         let mut ended = false;
         match op {
             Op::Unblock(unblock) => {
@@ -1138,11 +1170,21 @@ impl App {
         }
         let task = self.task_of(&self.tabs[idx]);
         let t = &mut self.tabs[idx];
+        let tab_id = t.id;
         let mut status = t.work.status(t, &who, &task);
         if ended && include_notices && t.agent && t.work.untouched_and_owned_by(&who) {
             t.work.take_tab_notices(&t.url, &mut status);
         }
-        let t = &self.tabs[idx];
+        let background_client = (began && (idx != self.active || self.minimized || self.occluded))
+            .then(|| t.view.as_ref().and_then(|v| v.renderer_clients().0))
+            .flatten();
+        if let Some(client) = background_client {
+            if let Some((op_id, cancel)) = crate::memory::reserve_renderer_boost() {
+                status["background_renderer_client"] = json!(client);
+                status["background_renderer_op"] = json!(op_id);
+                t.work.push_boost_cancel(cancel);
+            }
+        }
         if let Some(geometry) = geometry {
             status["own_canvas"] = json!(true);
             status["window"] = geometry;
@@ -1157,14 +1199,14 @@ impl App {
         }
         let idle_tabs = self
             .all_tabs()
-            .filter(|p| p.id != t.id && p.agent && p.work.cleanup(&who))
+            .filter(|p| p.id != tab_id && p.agent && p.work.cleanup(&who))
             .count();
         if idle_tabs > 0 {
             status["session_idle_tabs"] = json!(idle_tabs);
         }
         status["popups"] = json!(self
             .all_tabs()
-            .filter(|p| p.opener == Some(t.id))
+            .filter(|p| p.opener == Some(tab_id))
             .map(|p| p.id)
             .collect::<Vec<_>>());
         Ok(Some(status))
@@ -1574,5 +1616,17 @@ mod tests {
         assert!(!serialized.contains("querysecret"));
         assert!(!serialized.contains("fragsecret"));
         assert!(!serialized.contains("pwsecret"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn activity_interrupt_cancels_reserved_renderer_boost_and_frees_capacity() {
+        let mut work = Activity::default();
+        let (op_id, cancel) = crate::memory::reserve_renderer_boost().unwrap();
+        work.push_boost_cancel(cancel);
+        assert_eq!(work.boost_cancels.0.len(), 1);
+        work.interrupt();
+        assert_eq!(work.boost_cancels.0.capacity(), 0);
+        assert!(crate::memory::boost_renderer(u32::MAX, op_id).is_none());
     }
 }

@@ -460,8 +460,9 @@ impl App {
         mcp::restored::record(sessions);
     }
 
-    /// Why an agent's command names a tab that is not open, when it may be from before a restart.
-    pub(super) fn missing_tab(&self, id: TabId) -> String {
+    /// Why an agent's command names a tab that is not open: restored under a new ID,
+    /// from before a restart, or already closed in this run.
+    pub(super) fn missing_tab(&self, id: TabId, who: Option<&mcp::agent::Identity>) -> String {
         if let Some(tab) = self.all_tabs().find(|t| t.work.previous_tab == Some(id)) {
             return format!(
                 "Tachyon restarted. Tab {id} is now tab {}. Take a fresh snapshot before continuing.",
@@ -473,6 +474,14 @@ impl App {
             return format!(
                 "Tab {id} not found. It is from before Tachyon restarted {ago}. Tabs that came back have new IDs; tabs lists each one's previous_tab."
             );
+        }
+        let closed_for_caller = who.is_some_and(|caller| {
+            self.closed_tabs
+                .iter()
+                .any(|(closed_id, session)| *closed_id == id && session.as_str() == caller.session)
+        });
+        if closed_for_caller {
+            return format!("Tab {id} not found: it was already closed in this run.");
         }
         format!("Tab {id} not found")
     }

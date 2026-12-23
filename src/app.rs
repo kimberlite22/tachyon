@@ -1445,6 +1445,9 @@ struct App {
     last_run: Option<std::ops::Range<TabId>>,
     /// Closed tabs for Ctrl+Shift+T, and where each was.
     closed: Vec<(SessionTab, usize)>,
+    /// Recently closed agent tab IDs and their owning session, so close/read errors
+    /// distinguish an already-closed tab from a stale pre-restart or unknown ID.
+    closed_tabs: std::collections::VecDeque<(TabId, String)>,
     roblox: roblox::Accounts,
     bookmarks: Bookmarks,
     history: History,
@@ -1666,6 +1669,7 @@ impl App {
             first_id: 0,
             last_run: None,
             closed: Vec::new(),
+            closed_tabs: std::collections::VecDeque::new(),
             suggestions_open: false,
             address_focused: false,
             address_edited: false,
@@ -2401,6 +2405,9 @@ impl App {
         // Hide the native window immediately but keep its handle valid until
         // all of its CEF children have closed or moved into another window.
         self.devtools_view = None;
+        for tab in &self.tabs {
+            Self::record_closed_tab(&mut self.closed_tabs, tab);
+        }
         self.tabs.clear();
         if let Some(hwnd) = self.hwnd {
             use slint::winit_030::WinitWindowAccessor;
@@ -3730,6 +3737,7 @@ impl App {
         let next = if selected { self.successor(idx) } else { None };
         self.plugin_tab_closing(idx);
         let tab = self.tabs.remove(idx);
+        Self::record_closed_tab(&mut self.closed_tabs, &tab);
         log!("tab {}: closed ({})", tab.id, tab.site());
         Self::remember_closed(&mut self.closed, &tab, idx);
         if self.tabs.is_empty() {
@@ -3762,6 +3770,17 @@ impl App {
                 ResumeCause::Activation
             },
         );
+    }
+
+    /// Records a closed agent tab's ID and owning session (capped at 256 entries).
+    fn record_closed_tab(closed_tabs: &mut std::collections::VecDeque<(TabId, String)>, tab: &Tab) {
+        let Some(owner) = &tab.work.owner else {
+            return;
+        };
+        if closed_tabs.len() >= 256 {
+            closed_tabs.pop_front();
+        }
+        closed_tabs.push_back((tab.id, owner.session.clone()));
     }
 
     /// Keeps a closed tab for Ctrl+Shift+T, with the place it had on the strip.
@@ -6576,12 +6595,20 @@ impl App {
     /// Resolves an optional tab id to an index, defaulting to the active tab, and takes up the
     /// tab's window.
     fn mcp_tab_index(&mut self, tab: Option<TabId>) -> Result<usize, String> {
+        self.mcp_tab_index_for(tab, None)
+    }
+
+    fn mcp_tab_index_for(
+        &mut self,
+        tab: Option<TabId>,
+        who: Option<&mcp::agent::Identity>,
+    ) -> Result<usize, String> {
         match tab {
             Some(id) => {
                 if let Some(win) = self.window_of_tab(id) {
                     self.enter(win);
                 }
-                self.index_of(id).ok_or_else(|| self.missing_tab(id))
+                self.index_of(id).ok_or_else(|| self.missing_tab(id, who))
             }
             None => (!self.tabs.is_empty())
                 .then_some(self.active)
@@ -6660,7 +6687,7 @@ impl App {
                 return Ok(())
             }
         };
-        let i = self.mcp_tab_index(tab)?;
+        let i = self.mcp_tab_index_for(tab, owner)?;
         self.tabs[i].check_session(owner)
     }
 
@@ -6770,12 +6797,14 @@ impl App {
             Call::CloseTab { tab } => {
                 // close_page and close_tab never reach a personal tab, another
                 // session's tab or one Tim used.
-                let result = self.mcp_tab_index(Some(tab)).and_then(|idx| {
-                    let who = who.as_ref().ok_or("Use a verified agent session")?;
-                    self.tabs[idx].require_closable(who)?;
-                    self.close_agent_tab(idx);
-                    Ok(serde_json::json!({ "closed": tab }))
-                });
+                let result = self
+                    .mcp_tab_index_for(Some(tab), who.as_ref())
+                    .and_then(|idx| {
+                        let who = who.as_ref().ok_or("Use a verified agent session")?;
+                        self.tabs[idx].require_closable(who)?;
+                        self.close_agent_tab(idx);
+                        Ok(serde_json::json!({ "closed": tab }))
+                    });
                 reply(&answer, result);
             }
             Call::CloseAgentTabs { owner, group } => {
