@@ -3273,7 +3273,15 @@ def check_profiles(executable, root):
 def thread_names(pid):
     """The names a process's threads were given, or None where this cannot be read."""
     if sys.platform == "linux":
-        return [p.read_text().strip() for p in Path(f"/proc/{pid}/task").glob("*/comm")]
+        names = []
+        for p in Path(f"/proc/{pid}/task").glob("*/comm"):
+            try:
+                names.append(p.read_text(errors="replace").strip())
+            except ProcessLookupError:
+                continue  # The thread ended while we read its name.
+            except FileNotFoundError:
+                continue
+        return names
     if sys.platform != "win32":
         return None
     import ctypes
