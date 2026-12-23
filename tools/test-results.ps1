@@ -108,9 +108,23 @@ function Test-CompleteSourcePass {
     if ($Head -cnotmatch '^[0-9a-f]{40}$' -or $Tree -cnotmatch '^[0-9a-f]{40}$' -or
         $Run.headSha -cne $Head -or $Source.tree -cne $Tree -or $Run.status -ne 'completed' -or
         $Run.conclusion -ne 'success' -or $Source.commit -cnotmatch '^[0-9a-f]{40}$') { return $false }
-    foreach ($name in 'lint','test','desktop (ubuntu-latest)','desktop (macos-latest)','summary') {
+    $desktopRequired = $true
+    if ($null -ne $Source.desktop_required) { $desktopRequired = [bool]$Source.desktop_required }
+    foreach ($name in 'lint','test','summary') {
         $job = @($Run.jobs | Where-Object { $_.name -ceq $name })
         if ($job.Count -ne 1 -or $job[0].conclusion -ne 'success') { return $false }
+    }
+    if (-not $desktopRequired) {
+        $gate = @($Run.jobs | Where-Object { $_.name -ceq 'changes' })
+        if ($gate.Count -ne 1 -or $gate[0].conclusion -ne 'success') { return $false }
+    }
+    foreach ($name in 'desktop (ubuntu-latest)','desktop (macos-latest)') {
+        $job = @($Run.jobs | Where-Object { $_.name -ceq $name })
+        if ($desktopRequired) {
+            if ($job.Count -ne 1 -or $job[0].conclusion -ne 'success') { return $false }
+        } elseif ($job.Count -gt 1 -or ($job.Count -eq 1 -and $job[0].conclusion -notin 'success', 'skipped')) {
+            return $false
+        }
     }
     return $true
 }

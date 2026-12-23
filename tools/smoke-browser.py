@@ -987,6 +987,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     if planted:
         (root / "running.json").write_text(json.dumps(
             {"pid": 4242, "started": 1, "version": "0.0.1", "reason": "display_error"}), encoding="utf-8")
+    launch_started = time.monotonic()
     process = subprocess.Popen([executable, *(["--resume-agent-tabs"] if resume else [])],
                                cwd=executable.parent, env={**os.environ, "TACHYON_DATA": str(root)})
 
@@ -1574,8 +1575,13 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     try:
         path = root / "mcp-url.txt"
         wait_for("the native shell", path.is_file)
+        cold_start_ms = round((time.monotonic() - launch_started) * 1000)
         endpoint = path.read_text().strip()
         info = state() if agent_only else sample("Native new tab")
+        weight = {"cold_start_ms": cold_start_ms}
+        if not agent_only:
+            weight["native_new_tab_mib"] = info["browser_bytes"] / 1048576
+            weight["native_new_tab_processes"] = info["processes"]
         if mcp_port:
             bound = urlsplit(endpoint)
             assert bound.hostname == "127.0.0.1" and bound.port and bound.port != mcp_port
@@ -1753,6 +1759,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 call("execute_js", script="window.freezeMarker = 42")
                 assert base64.b64decode(call("screenshot")["data"])[:8] == b"\x89PNG\r\n\x1a\n"
             info = sample("One local page")
+            weight["one_local_page_mib"] = info["browser_bytes"] / 1048576
             if not benchmark:
                 assert info["processes"] > 1
             activate(1)
@@ -1761,6 +1768,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             else:
                 wait_for("freeze", lambda: state()["tabs"][1]["suspended"])
             info = sample("Two pages, one idle")
+            weight["two_pages_mib"] = info["browser_bytes"] / 1048576
             if not benchmark:
                 print("Per-page CEF footprints", [t["task_bytes"] for t in info["tabs"] if t["loaded"]])
             activate(0)
@@ -1770,7 +1778,13 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             activate(2)
             wait_for("discard", lambda: not state()["tabs"][2]["loaded"])
             info = sample("Three pages with two-view limit")
+            weight["three_pages_mib"] = info["browser_bytes"] / 1048576
+            weight["three_pages_processes"] = info["processes"]
             assert len(info["tabs"]) == 4 and sum(t["loaded"] for t in info["tabs"]) == 2
+            if not benchmark and not profile_case and not resume and sys.platform == "win32":
+                import weight_budget
+                enforce = "--no-weight-gate" not in sys.argv and os.environ.get("TACHYON_NO_WEIGHT_GATE") != "1"
+                weight_budget.check(weight, enforce=enforce)
             activate(1)
             assert len(state()["tabs"]) == 4
             print("Discarded page restored successfully", flush=True)

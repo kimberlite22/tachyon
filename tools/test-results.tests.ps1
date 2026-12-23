@@ -17,6 +17,22 @@ if (Test-CompleteSourcePass $full $source $head $tree) { throw 'Accepted cancell
 $full.jobs = @($full.jobs[0..2])
 if (Test-CompleteSourcePass $full $source $head $tree) { throw 'Accepted partial run' }
 
+$gatedSource = @{commit=('c' * 40); tree=$tree; desktop_required=$false}
+$gatedRun = @{status='completed'; conclusion='success'; headSha=$head; jobs=@(
+    @{name='changes'; conclusion='success'},
+    @{name='lint'; conclusion='success'},
+    @{name='test'; conclusion='success'},
+    @{name='desktop (ubuntu-latest)'; conclusion='skipped'},
+    @{name='desktop (macos-latest)'; conclusion='skipped'},
+    @{name='summary'; conclusion='success'}
+)}
+if (!(Test-CompleteSourcePass $gatedRun $gatedSource $head $tree)) { throw 'Rejected path-gated Windows-only pass' }
+$gatedRun.jobs[4].conclusion = 'cancelled'
+if (Test-CompleteSourcePass $gatedRun $gatedSource $head $tree) { throw 'Accepted cancelled macOS job on gated run' }
+$gatedRun.jobs = @($gatedRun.jobs[1..5])
+$gatedRun.jobs[3].conclusion = 'skipped'
+if (Test-CompleteSourcePass $gatedRun $gatedSource $head $tree) { throw 'Accepted skipped desktop without changes gate' }
+
 $summary = "lint PASS 1s`r`ntest PASS 2s`r`nLinux check PASS 3s`r`nDarwin check FAIL 4s"
 foreach ($name in 'lint', 'test', 'Linux') {
     if (-not (Test-PassingLog $summary $name)) { throw "Printed a passing log for $name" }

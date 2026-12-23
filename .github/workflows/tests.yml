@@ -33,6 +33,67 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      desktop: ${{ steps.check.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Check whether desktop targets are affected
+        id: check
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "Running Linux and macOS checks on ${{ github.event_name }}."
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              changed=$(git diff --name-only HEAD^1 HEAD)
+            else
+              git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+              changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD)
+            fi
+          else
+            if git fetch --no-tags --depth=50 origin main && base=$(git merge-base origin/main HEAD 2>/dev/null); then
+              changed=$(git diff --name-only "$base" HEAD)
+            else
+              echo "Could not resolve merge-base with origin/main; running desktop checks."
+              echo "desktop=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if [ -z "$changed" ]; then
+            echo "No file diff detected; running desktop checks."
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          desktop=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              Cargo.toml|Cargo.lock|build.rs|src/*|ui/*|.github/workflows/tests.yml)
+                desktop=true
+                break
+                ;;
+              assets/windows-runtime.txt)
+                ;;
+              assets/*)
+                desktop=true
+                break
+                ;;
+            esac
+          done <<< "$changed"
+          echo "Changed files:"
+          echo "$changed"
+          echo "desktop=$desktop" | tee -a "$GITHUB_OUTPUT"
+
   lint:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
@@ -221,7 +282,9 @@ jobs:
           retention-days: 7
 
   desktop:
+    needs: [changes]
     if: >-
+      needs.changes.outputs.desktop == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint'))
     strategy:
@@ -288,7 +351,7 @@ jobs:
           retention-days: 7
 
   summary:
-    needs: [lint, test, desktop]
+    needs: [changes, lint, test, desktop]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -302,17 +365,31 @@ jobs:
 
       - name: Build summary
         shell: pwsh
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DESKTOP_REQUIRED: ${{ needs.changes.outputs.desktop }}
         run: |
           New-Item -ItemType Directory -Force summary | Out-Null
-          if (Test-Path results/source.json) { Copy-Item results/source.json summary/source.json }
+          if (Test-Path results/source.json) {
+            $source = [IO.File]::ReadAllText('results/source.json') | ConvertFrom-Json
+            $source | Add-Member -NotePropertyName desktop_required -NotePropertyValue ($env:DESKTOP_REQUIRED -eq 'true') -Force
+            $source | ConvertTo-Json -Compress | Set-Content summary/source.json -Encoding utf8
+          }
           $lines = New-Object System.Collections.Generic.List[string]
           $failed = 0
+          if ($env:CHANGES_RESULT -ne 'success') {
+            $lines.Add("changes FAIL ($env:CHANGES_RESULT)")
+            $failed++
+          }
           foreach ($f in (Get-ChildItem -Path results -Filter '*.summary.txt' -ErrorAction SilentlyContinue | Sort-Object Name)) {
             $txt = ([IO.File]::ReadAllText($f.FullName)).Trim()
             if ($txt) {
               $lines.Add($txt)
               if ($txt -match '\bFAIL\b') { $failed++ }
             }
+          }
+          if ($env:DESKTOP_REQUIRED -ne 'true') {
+            $lines.Add('Desktop checks (Linux/macOS): skipped (no Rust, UI, Cargo, desktop asset or tests.yml changes)')
           }
           foreach ($f in (Get-ChildItem -Path results -Filter '*.log' -ErrorAction SilentlyContinue)) {
             Copy-Item -LiteralPath $f.FullName -Destination (Join-Path summary $f.Name)
