@@ -1013,7 +1013,7 @@ test('pricing context stays bounded even during search and never infers region',
 });
 
 test('sections retain headings and article reads can mask emails before filtering', async () => {
-  const main = control({}, {matches:()=>true,innerText:'Owner user@example.com',querySelectorAll:()=>[
+  const main = control({}, {matches:()=>true,innerText:'Owner user@example.com',querySelectorAll:s=>s.startsWith('nav,') ? [] : [
     control({}, {matches:()=>true,id:'billing',innerText:'Billing'}),
     control({}, {matches:s=>s.startsWith('p,'),innerText:'Next payment'})
   ]});
