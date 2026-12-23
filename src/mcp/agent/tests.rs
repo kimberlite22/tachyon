@@ -2380,3 +2380,81 @@ fn click_retries_briefly_while_a_closing_overlay_covers_the_target() {
     assert_eq!(*attempts.lock().unwrap(), 3);
     assert_eq!(*clicks.lock().unwrap(), 3);
 }
+
+#[test]
+fn open_returns_early_when_main_document_is_ready_despite_slow_subresources() {
+    // Subresources keep CEF loading=true, while the main document is already complete.
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":7})),
+            Op::Begin(_) | Op::End => Ok(json!({
+                "tab":7, "mine":true, "loaded":true, "loading":true, "url":"https://inbox.test/"
+            })),
+            Op::Status => Ok(json!({"loaded":true,"loading":true,"url":"https://inbox.test/"})),
+            Op::Target => Ok(json!("T7")),
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                assert_eq!(params["awaitPromise"], json!(false));
+                let val = if expr.contains("document.readyState") {
+                    json!({"state":"complete","url":"https://inbox.test/","title":"Inbox","chars":42})
+                } else {
+                    json!({"view":"Inbox","next":null})
+                };
+                Ok(json!({"result":{"value":val}}))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let reply = call(
+        "open",
+        &json!({"session":"s","url":"https://inbox.test/","timeout":500,"snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+}
+
+#[test]
+fn go_waits_for_new_loader_before_returning_during_subresource_load() {
+    let calls = Arc::new(Mutex::new(0usize));
+    let count = calls.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({
+                "tab":7, "mine":true, "loaded":true, "loading":true, "url":"https://inbox.test/2"
+            })),
+            Op::Status => Ok(json!({"loaded":true,"loading":true,"url":"https://inbox.test/2"})),
+            Op::Cdp(method, _) if method == "Page.getFrameTree" => {
+                let mut n = count.lock().unwrap();
+                *n += 1;
+                // First call captures old loaderId; second is still old; third commits new loaderId.
+                let loader = if *n <= 2 { "old" } else { "new" };
+                Ok(json!({"frameTree":{"frame":{"loaderId":loader}}}))
+            }
+            Op::Cdp(method, _) if method == "Page.navigate" => Ok(json!({"loaderId":"new"})),
+            Op::Cdp(method, _) if method == "Runtime.evaluate" => {
+                assert!(
+                    *count.lock().unwrap() >= 3,
+                    "evaluated before navigation committed"
+                );
+                let val = json!({
+                    "state":"complete", "url":"https://inbox.test/2", "title":"Thread", "chars":18
+                });
+                Ok(json!({"result":{"value":val}}))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let reply = call(
+        "go",
+        &json!({"session":"s","tab":7,"url":"https://inbox.test/2","timeout":2000,"snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(*calls.lock().unwrap(), 3);
+}

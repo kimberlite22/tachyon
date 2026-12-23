@@ -1680,3 +1680,89 @@ test('snapshot changes=true explains when falling back to a full view', async ()
   const changedScope = await inspect('snapshot', doc, { changes: true }, win);
   assert.equal(changedScope.full_view_reason, 'scope_changed');
 });
+
+test('clipped pricing table search includes active heading, columns and full row in plain and table reads', () => {
+  const cells = (tag, ...text) => tree('tr', {}, ...text.map(t => tree(tag, {}, t)));
+  const notes = 'Includes priority support, custom audit logs and team SSO across workspaces.';
+  const body = tree('body', {},
+    tree('section', {},
+      tree('h2', {}, 'Annual Plans'),
+      tree('table', {'aria-label':'Plan comparison'},
+        cells('th', 'Plan', 'Price', 'Units', 'Notes'),
+        cells('td', 'Starter', '$19', 'per seat / month', notes),
+        cells('td', 'Pro', '$49', 'per seat / month', notes))));
+  const tableHit = runTree('read', {view:'tables', find:'$49', context:8}, body).matches[0];
+  assert.equal(tableHit.cut, 'both');
+  assert.equal(tableHit.heading, 'Annual Plans');
+  assert.equal(tableHit.table, 'Plan comparison');
+  assert.deepEqual(tableHit.columns, ['Plan', 'Price', 'Units', 'Notes']);
+  assert.deepEqual(tableHit.row, ['Pro', '$49', 'per seat / month', notes]);
+
+  // Plain read (without view="tables") also attaches the heading, columns and full row when clipped.
+  const plainBody = tree('body', {},
+    tree('section', {},
+      tree('h2', {}, 'Annual Plans'),
+      tree('table', {},
+        cells('th', 'Plan', 'Price', 'Units', 'Notes'),
+        cells('td', 'Pro', '$49', 'per seat / month', notes))));
+  Object.defineProperty(plainBody, 'innerText', {
+    get: () => `Annual Plans\nPlan\tPrice\tUnits\tNotes\nPro\t$49\tper seat / month\t${notes}`,
+  });
+  const plainHit = runTree('read', {find:'$49', context:6}, plainBody).matches[0];
+  assert.equal(plainHit.cut, 'both');
+  assert.equal(plainHit.heading, 'Annual Plans');
+  assert.deepEqual(plainHit.columns, ['Plan', 'Price', 'Units', 'Notes']);
+  assert.deepEqual(plainHit.row, ['Pro', '$49', 'per seat / month', notes]);
+});
+
+test('zero-width skeleton cells do not satisfy ready min_chars or hide visible empty-state text', () => {
+  const panel = {
+    checkVisibility: () => true, getClientRects: () => [{}],
+    getAttribute: () => null, matches: () => false,
+    innerText: '\u200b\n\u200b\n\u200b\n\u200b\n\u200b',
+  };
+  const document = {title:'Approvals', documentElement:{}, readyState:'complete', querySelector:() => panel};
+  const check = runInNewContext('(' + ready + ')', {
+    document, location:{href:'https://app.test/approvals'}, performance:{timeOrigin:1},
+  });
+  const skeleton = check({selector:'#list', min_chars:1});
+  assert.equal(skeleton.matched, false);
+  assert.equal(skeleton.chars, 0);
+  assert.equal(skeleton.reason, 'element empty');
+  panel.innerText = 'Needs your review 0\nNo approval requests found';
+  const loaded = check({selector:'#list', min_chars:1});
+  assert.equal(loaded.matched, true);
+  assert.ok(loaded.chars > 20);
+
+  // An empty/zero-width-space main landmark falls back to visible text elsewhere in root.
+  const body = tree('body', {},
+    tree('main', {}, '\u200b\u200b\u200b\u200b\u200b'),
+    tree('div', {}, tree('h2', {}, 'Needs your review 0'), tree('p', {}, 'No approval requests found')));
+  const article = runTree('read', {view:'article'}, body);
+  assert.match(article.text, /No approval requests found/);
+});
+
+test('snapshot stops cleanly within its time budget and returns a partial view', () => {
+  const items = Array.from({length: 140}, (_, i) => tree('p', {}, `Item ${i}`));
+  const body = tree('body', {}, ...items);
+  let now = 0;
+  const document = {
+    body,
+    createTreeWalker: root => {
+      const nodes = descendants(root);
+      let i = 0;
+      return {nextNode: () => nodes[i++]};
+    },
+  };
+  const code = `(${page})(${JSON.stringify({op:'snapshot', args:{}})},null,null)`;
+  const result = plain(runInNewContext(code, {
+    document, window:{}, crypto:webcrypto, location:{href:'https://heavy.test/'},
+    getComputedStyle: el => ({display: el.display}),
+    performance: {now: () => (now += 3000)},
+  }));
+  assert.equal(result.partial, true);
+  assert.equal(result.stopped_reason, 'time_budget');
+  assert.ok(result.view.includes('Item 0'));
+  assert.equal(typeof result.next, 'number');
+  assert.deepEqual(result.continue_with, {offset: result.next});
+});
