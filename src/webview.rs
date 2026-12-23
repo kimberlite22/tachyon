@@ -118,6 +118,13 @@ pub enum EngineEvent {
     NavigationStarting {
         reload: bool,
     },
+    /// Main-frame HTTP response status code reported when a document finishes loading.
+    HttpStatus(i32),
+    /// Main-frame load failed with `ERR_SOCKET_NOT_CONNECTED`; app may retry once on a fresh socket.
+    SocketNotConnected {
+        url: String,
+        error: String,
+    },
     /// Why the page did not load; None when it did, or when the navigation was superseded.
     NavigationCompleted(Option<String>),
     /// A renderer or helper process for this tab terminated abnormally.
@@ -1271,13 +1278,24 @@ wrap_load_handler! {
             }
         }
 
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            http_status_code: ::std::os::raw::c_int,
+        ) {
+            if frame.is_some_and(|f| f.is_main() != 0) && http_status_code > 0 {
+                post_engine(self.tab, EngineEvent::HttpStatus(http_status_code));
+            }
+        }
+
         fn on_load_error(
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             error_code: Errorcode,
             error_text: Option<&CefString>,
-            _failed_url: Option<&CefString>,
+            failed_url: Option<&CefString>,
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
                 if error_code == Errorcode::ABORTED {return;}
@@ -1285,13 +1303,21 @@ wrap_load_handler! {
                     .map(|t| t.to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "load error".into());
-                post_engine(
-                    self.tab,
-                    EngineEvent::NavigationCompleted(Some(format!(
-                        "{msg} ({})",
-                        error_code.get_raw()
-                    ))),
-                );
+                let raw = error_code.get_raw();
+                let formatted = format!("{msg} ({raw})");
+                if raw == -15 || msg.contains("ERR_SOCKET_NOT_CONNECTED") {
+                    if let Some(url) = failed_url.map(|u| u.to_string()).filter(|s| !s.is_empty()) {
+                        post_engine(
+                            self.tab,
+                            EngineEvent::SocketNotConnected {
+                                url,
+                                error: formatted,
+                            },
+                        );
+                        return;
+                    }
+                }
+                post_engine(self.tab, EngineEvent::NavigationCompleted(Some(formatted)));
             }
         }
     }

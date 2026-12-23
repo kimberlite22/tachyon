@@ -34,6 +34,13 @@ pub(super) struct Activity {
     pub important: bool,
     pub load_error: Option<String>,
     pub previous_tab: Option<TabId>,
+    /// Last site host reported to (or requested by) the owning agent on this tab.
+    last_reported_host: Option<String>,
+    /// Cross-site redirect observed after the requested/last-reported host, cleared on next reply.
+    pending_redirect: Option<Value>,
+    /// Downloads started on this tab since the last reply, cleared once surfaced.
+    pending_downloads: Vec<Value>,
+    pending_downloads_omitted: usize,
     review: Option<Box<str>>,
     /// Where the owner parked this tab, until the tab is used again.
     parked: Option<Value>,
@@ -302,6 +309,64 @@ impl Activity {
         std::mem::take(&mut self.page_work) != PageWork::Inspect
     }
 
+    pub(super) fn note_url_change(&mut self, new_url: &str) {
+        let Some(new_host) = url_input::host_of(new_url) else {
+            return;
+        };
+        let Some(prev_host) = self.last_reported_host.as_deref() else {
+            self.last_reported_host = Some(new_host);
+            return;
+        };
+        if !same_site_host(prev_host, &new_host) {
+            self.pending_redirect = Some(json!({
+                "from_host": prev_host,
+                "to_host": new_host,
+                "to_url": new_url,
+            }));
+        }
+    }
+
+    pub(super) fn note_requested_url(&mut self, url: &str) {
+        self.pending_redirect = None;
+        if let Some(host) = url_input::host_of(url) {
+            self.last_reported_host = Some(host);
+        }
+    }
+
+    pub(super) fn note_download(&mut self, id: u64, path: &str, state: DownloadState, total: i64) {
+        if self.pending_downloads.len() >= 8 {
+            self.pending_downloads_omitted += 1;
+            return;
+        }
+        let filename = std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path);
+        self.pending_downloads.push(json!({
+            "id": id,
+            "filename": filename,
+            "state": state,
+            "total": total,
+        }));
+    }
+
+    fn take_tab_notices(&mut self, current_url: &str, status: &mut Value) {
+        if let Some(redirect) = self.pending_redirect.take() {
+            status["cross_site_redirect"] = redirect;
+        }
+        if !self.pending_downloads.is_empty() {
+            let mut list = json!(std::mem::take(&mut self.pending_downloads));
+            let omitted = std::mem::take(&mut self.pending_downloads_omitted);
+            if omitted > 0 {
+                status["downloads_started_omitted"] = json!(omitted);
+            }
+            status["downloads_started"] = std::mem::take(&mut list);
+        }
+        if let Some(host) = url_input::host_of(current_url) {
+            self.last_reported_host = Some(host);
+        }
+    }
+
     fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
         json!({
             "tab":tab.id, "owner":self.owner(tab.agent), "mine":self.mine(who), "private":tab.private,
@@ -315,6 +380,7 @@ impl Activity {
             "opener":tab.opener, "url":tab.url, "title":tab.title, "muted":tab.muted,
             "speaker_muted":tab.view.as_ref().and_then(WebView::speaker_muted),
             "playing":tab.audible, "loaded":tab.view.is_some(), "loading":tab.loading || tab.creating,
+            "http_status":tab.http_status,
             "dialog":tab.view.as_ref().and_then(WebView::dialog),
             // What the site showed or asked for instead of a notification for Tim.
             "notifications":(!tab.notify_notes.is_empty()).then_some(&tab.notify_notes),
@@ -497,6 +563,7 @@ impl App {
             .iter()
             .position(|d| d.id == id)
             .and_then(|i| self.download_history.remove(i));
+        let is_new = previous.is_none();
         let (owner, mut saved_path) = match previous {
             // A transfer already underway keeps its original owner across takeover.
             Some(d) => (d.owner, d.path),
@@ -514,6 +581,11 @@ impl App {
         };
         if !path.is_empty() && saved_path != path {
             path.clone_into(&mut saved_path);
+        }
+        if is_new {
+            if let Some(t) = self.all_tabs_mut().find(|t| t.id == tab && t.agent) {
+                t.work.note_download(id, &saved_path, state, total);
+            }
         }
         self.download_history.push_front(Download {
             owner,
@@ -764,6 +836,7 @@ impl App {
                 t.work.board = board.map(Box::new);
                 t.work.previous_tab = canvas.as_ref().and_then(|v| v["previous_tab"].as_u64());
                 t.work.started = Some(Instant::now());
+                t.work.note_requested_url(&t.url);
                 let id = t.id;
                 if let Some(unblock) = unblock {
                     self.agent_unblock(idx, &unblock, &who);
@@ -869,6 +942,7 @@ impl App {
             op => op,
         };
         let batch = matches!(op, Op::BeginBatch(_));
+        let mut ended = false;
         match op {
             Op::Unblock(unblock) => {
                 self.agent_unblock(idx, &unblock, &who);
@@ -903,6 +977,7 @@ impl App {
                 self.refresh_agent_activity(idx);
             }
             Op::End => {
+                ended = true;
                 if t.work.end() && t.agent {
                     self.tabs[idx].last_active_ms = self.now_ms();
                 }
@@ -926,6 +1001,7 @@ impl App {
             Op::Status => {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating,
+                    "http_status":t.http_status,
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url.split(['?', '#']).next(),
                     "blocked_page":t.blocked.as_ref().map(BlockedSite::agent_json),
@@ -987,6 +1063,11 @@ impl App {
                 return Ok(None);
             }
             Op::Cdp(method, params) => {
+                if method == "Page.navigate" && params.get("frameId").is_none() {
+                    if let Some(url) = params["url"].as_str() {
+                        t.work.note_requested_url(url);
+                    }
+                }
                 if method.starts_with("Input.") {
                     t.work.input = Some(Instant::now());
                 }
@@ -1005,8 +1086,21 @@ impl App {
             }
             _ => unreachable!(),
         }
+        let mut status = {
+            let t = &mut self.tabs[idx];
+            let task = self
+                .agent_groups
+                .get(&t.group)
+                .map(|g| g.label.as_str())
+                .unwrap_or("");
+            let mut status = t.work.status(t, &who, task);
+            if ended && t.agent {
+                let current_url = t.url.clone();
+                t.work.take_tab_notices(&current_url, &mut status);
+            }
+            status
+        };
         let t = &self.tabs[idx];
-        let mut status = t.work.status(t, &who, &self.task_of(t));
         if let Some(geometry) = geometry {
             status["own_canvas"] = json!(true);
             status["window"] = geometry;
@@ -1026,6 +1120,18 @@ impl App {
             .collect::<Vec<_>>());
         Ok(Some(status))
     }
+}
+
+/// Whether two hostnames belong to the same site (ignoring a leading `www.`).
+fn same_site_host(a: &str, b: &str) -> bool {
+    let strip = |h: &str| {
+        let lower = h.trim().to_ascii_lowercase();
+        lower
+            .strip_prefix("www.")
+            .map(str::to_owned)
+            .unwrap_or(lower)
+    };
+    strip(a) == strip(b)
 }
 
 #[cfg(test)]
@@ -1358,5 +1464,35 @@ mod tests {
         w.important = true;
         assert!(!w.popup().cleanup(&a));
         assert!(id_base() < i32::MAX as u64);
+    }
+
+    #[test]
+    fn cross_site_redirects_and_downloads_surface_once_on_the_next_reply() {
+        let mut work = Activity::default();
+        work.note_requested_url("https://animeadventures.org/shutdown/");
+        // Same-site www redirect is ignored.
+        work.note_url_change("https://www.animeadventures.org/shutdown/");
+        assert!(work.pending_redirect.is_none());
+        // Cross-site redirect and an unrequested download are recorded.
+        work.note_url_change("https://www.opera.com/download/");
+        work.note_download(
+            42,
+            "C:\\Users\\demo\\Downloads\\OperaSetup.exe",
+            DownloadState::InProgress,
+            3_563_288,
+        );
+        let mut status = json!({});
+        work.take_tab_notices("https://www.opera.com/download/", &mut status);
+        assert_eq!(
+            status["cross_site_redirect"]["from_host"],
+            "animeadventures.org"
+        );
+        assert_eq!(status["cross_site_redirect"]["to_host"], "www.opera.com");
+        assert_eq!(status["downloads_started"][0]["filename"], "OperaSetup.exe");
+        // Surfaced once; the following reply has neither field.
+        let mut next = json!({});
+        work.take_tab_notices("https://www.opera.com/download/", &mut next);
+        assert!(next.get("cross_site_redirect").is_none());
+        assert!(next.get("downloads_started").is_none());
     }
 }
