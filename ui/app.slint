@@ -187,6 +187,8 @@ export struct SettingsData {
     memory-budget-mb: int,
     adblock: bool,
     disable-gpu: bool,
+    // Most frames a second pages draw; 0 is the monitor's rate.
+    frame-rate-limit: int,
     restore-session: bool,
     show-bookmarks-bar: bool,
     show-status-bar: bool,
@@ -2197,6 +2199,7 @@ export component AppWindow inherits Window {
     in property <string> desk-error: "Connecting to the desktop…";
     callback desk-action(string, float, float, string);
     in property <bool> pc-access-available;
+    in property <bool> frame-rate-available;
     in property <string> pc-access-error;
     callback pc-allowed(string) -> bool;
     callback set-pc-allowed(string, bool) -> bool;
@@ -4796,6 +4799,23 @@ export component AppWindow inherits Window {
                                                     edited(v) => {
                                                         settings-page.draft.memory-budget-mb = v;
                                                         settings-page.save-soon();
+                                                    }
+                                                }
+                                            }
+
+                                            if root.frame-rate-available: SettingRow {
+                                                label: "Page frame rate";
+                                                status: "Higher rates look smoother and use more CPU.";
+                                                plain: true;
+                                                HorizontalLayout {
+                                                    spacing: 20px;
+                                                    for rate in [30, 60, 0]: Choice {
+                                                        text: rate == 0 ? "Monitor" : rate;
+                                                        selected: settings-page.draft.frame-rate-limit == rate;
+                                                        clicked => {
+                                                            settings-page.draft.frame-rate-limit = rate;
+                                                            settings-page.save();
+                                                        }
                                                     }
                                                 }
                                             }

@@ -256,6 +256,13 @@ pub const FEATURES: &[Feature] = &[
     ),
     listed(
         Off::Always,
+        "Chromium's profiler",
+        "It samples Chromium's own code for reports Tachyon never sends.",
+        &[],
+        &["--disable-stack-profiler"],
+    ),
+    listed(
+        Off::Always,
         "Background performance traces",
         "",
         &["BackgroundTracing"],
@@ -320,6 +327,10 @@ pub struct Config {
     /// Use software rendering for the browser UI and pass `--disable-gpu` to CEF.
     /// Needs a restart.
     pub disable_gpu: bool,
+    /// Most frames a second pages draw on a monitor much faster than that; 0 keeps the monitor's
+    /// rate. Every frame costs CPU in the page, the GPU process and Tachyon. Windows only. Needs a
+    /// restart.
+    pub frame_rate_limit: u32,
     /// Which side of the page DevTools dock on.
     pub devtools_dock: DevtoolsDock,
     /// Check GitHub for a newer release at startup (off by default for custom builds).
@@ -388,6 +399,7 @@ impl Default for Config {
             discard_grace_mins: 1,
             adblock: true,
             disable_gpu: false,
+            frame_rate_limit: 60,
             devtools_dock: DevtoolsDock::Bottom,
             auto_update: false,
             mcp_enabled: true,
@@ -583,6 +595,19 @@ impl Config {
     }
 }
 
+/// The switch that slows Chromium's frame clock to about `limit` frames a second, or `None` when
+/// the fastest monitor runs under 1.5 times that: the clock is a timer, not the monitor's own
+/// refresh, so there it would save little and make motion uneven.
+pub fn frame_rate_switch(limit: u32, monitor_hz: u32) -> Option<String> {
+    if limit == 0 || u64::from(monitor_hz) * 2 < u64::from(limit) * 3 {
+        return None;
+    }
+    // Chromium waits whole milliseconds, rounded up. Asked for 60 it waits 17 ms and drops frames
+    // of 60 fps video, so ask for the 16 ms rate.
+    let ms = (1000 / limit).max(1);
+    Some(format!("--fake-vsync-rate={}", 1000.0 / f64::from(ms)))
+}
+
 /// Raises `value` to `min`, the lowest Tachyon can work with, and says so.
 fn at_least<T: PartialOrd + Copy + std::fmt::Display>(
     changed: &mut Vec<String>,
@@ -647,6 +672,26 @@ mod tests {
             .find_map(|a| a.strip_prefix("--disable-features="))
             .unwrap();
         assert!(disabled.split(',').any(|f| f == "FedCm"));
+    }
+
+    #[test]
+    fn the_frame_rate_limit_only_slows_faster_monitors() {
+        let switch = |limit, hz| frame_rate_switch(limit, hz);
+        assert_eq!(switch(60, 240).as_deref(), Some("--fake-vsync-rate=62.5"));
+        assert_eq!(switch(60, 144), switch(60, 240));
+        assert_eq!(switch(60, 60), None);
+        assert_eq!(switch(60, 75), None);
+        assert_eq!(switch(0, 240), None);
+        // Chromium turns the rate into microseconds and rounds up to milliseconds: each must
+        // come back as the wait it was made from.
+        for limit in 1..=1000 {
+            let switch = switch(limit, u32::MAX).unwrap();
+            let rate: f64 = switch.rsplit('=').next().unwrap().parse().unwrap();
+            let micros = (1_000_000.0 / rate) as u32;
+            assert_eq!(micros.div_ceil(1000), 1000 / limit, "{limit}");
+        }
+        assert!(switch(u32::MAX, u32::MAX).is_some());
+        assert_eq!(Config::default().frame_rate_limit, 60);
     }
 
     #[test]

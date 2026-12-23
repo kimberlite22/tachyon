@@ -1318,6 +1318,43 @@ mod imp {
         }
     }
 
+    /// The refresh rate of the fastest monitor in use, 0 when Windows does not say.
+    pub fn fastest_monitor_hz() -> u32 {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+            DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, ENUM_CURRENT_SETTINGS,
+        };
+        let mut fastest = 0;
+        for index in 0.. {
+            let mut device = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            let mut mode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            unsafe {
+                if !EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0).as_bool() {
+                    break;
+                }
+                if device
+                    .StateFlags
+                    .contains(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)
+                    && EnumDisplaySettingsW(
+                        PCWSTR(device.DeviceName.as_ptr()),
+                        ENUM_CURRENT_SETTINGS,
+                        &mut mode,
+                    )
+                    .as_bool()
+                {
+                    fastest = fastest.max(mode.dmDisplayFrequency);
+                }
+            }
+        }
+        fastest
+    }
+
     /// What decides whether Windows lists the window (taskbar, Alt+Tab, Task Manager's Apps): shown,
     /// minimized, cloaked, owned, tool window, on a monitor. Logged when it changes, so a window that
     /// "disappears" leaves a trace.
