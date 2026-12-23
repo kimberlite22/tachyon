@@ -1,10 +1,10 @@
 //! Agent activity and ownership. A session's tabs stay with that session.
 use super::*;
-use crate::mcp::agent::{CleanupOptions, Command, Identity, Op, TabScope, TAKEN};
+use crate::mcp::agent::{CleanupOptions, Command, Identity, Op, TabScope, STOPPED};
 use serde_json::{json, Value};
 
-/// Bridges match this prefix to keep a tab Tim used without failing the whole close.
-pub(super) const USED_BY_TIM: &str = "Tim used this tab, so it stays open for him";
+pub(super) const CONFIRM_CLOSE: &str =
+    "User tab kept open. Retry with force=true to close it and risk losing unsaved changes";
 
 pub(super) fn id_base() -> u64 {
     // Don't retarget old tool calls after a restart. Keep IDs exact in JavaScript.
@@ -124,7 +124,7 @@ impl Activity {
         }
     }
 
-    /// An agent's tab back after a restart: idle, its owner's, kept for Tim if he had used it,
+    /// An agent's tab back after a restart: idle, its owner's, kept for the user if they had used it,
     /// and remembering the ID it had.
     pub(super) fn restored(saved: storage::AgentTab) -> Self {
         Self {
@@ -156,7 +156,7 @@ impl Activity {
     pub fn owner(&self, agent: bool) -> &str {
         self.owner
             .as_ref()
-            .map_or(if agent { "unassigned" } else { "Tim" }, |o| &o.name)
+            .map_or(if agent { "unassigned" } else { "user" }, |o| &o.name)
     }
 
     pub(super) fn mine(&self, who: &Identity) -> bool {
@@ -202,14 +202,6 @@ impl Activity {
 
     pub(super) fn untouched_and_owned_by(&self, who: &Identity) -> bool {
         self.mine(who) && !self.important
-    }
-
-    fn park(&mut self, who: &Identity, place: Value) -> Result<(), String> {
-        if !self.mine(who) || self.important {
-            return Err(TAKEN.into());
-        }
-        self.parked = Some(place);
-        Ok(())
     }
 
     fn set_review(&mut self, who: &Identity, keep: bool) -> Result<(), String> {
@@ -444,7 +436,7 @@ impl Activity {
             "playing":tab.audible, "loaded":tab.view.is_some(), "loading":tab.loading || tab.creating,
             "http_status":tab.http_status,
             "dialog":tab.view.as_ref().and_then(WebView::dialog),
-            // What the site showed or asked for instead of a notification for Tim.
+            // What the site showed or asked for instead of a notification for the user.
             "notifications":(!tab.notify_notes.is_empty()).then_some(&tab.notify_notes),
             "error":self.load_error, "generation":self.generation, "parked":self.parked,
             "blocked_page":tab.blocked.as_ref().map(BlockedSite::agent_json),
@@ -470,7 +462,7 @@ impl Tab {
         if !self.agent {
             return false;
         }
-        if navigating || (!self.work.important && !self.work.canvas) {
+        if navigating || reason == "user_stopped" || (!self.work.important && !self.work.canvas) {
             if let Some(view) = &self.view {
                 view.cancel_retry();
             }
@@ -484,20 +476,10 @@ impl Tab {
         !std::mem::replace(&mut self.work.important, true)
     }
 
-    /// An explicit close, like cleanup, leaves a tab Tim used. He may have work in it.
-    pub(super) fn require_closable(&self, who: &Identity) -> Result<(), String> {
-        if !self.agent || !self.work.mine(who) {
-            return Err("Use an agent tab opened by this session".into());
-        }
-        if self.work.important {
-            return Err(USED_BY_TIM.into());
-        }
-        Ok(())
-    }
-
-    fn require_untouched_owner(&self, who: &Identity) -> Result<(), String> {
-        if !self.agent || !self.work.untouched_and_owned_by(who) {
-            return Err(TAKEN.into());
+    pub(super) fn require_closable(&self, who: &Identity, force: bool) -> Result<(), String> {
+        self.check_session(Some(who))?;
+        if !force && (!self.agent || self.work.important) {
+            return Err(CONFIRM_CLOSE.into());
         }
         Ok(())
     }
@@ -517,7 +499,7 @@ struct RendererSharing {
 
 impl RendererTabs {
     fn eligible(tab: &Tab, who: &Identity) -> bool {
-        // A tab Tim has taken over still remembers its original agent.
+        // A tab the user has taken over still remembers its original agent.
         tab.agent && tab.work.untouched_and_owned_by(who)
     }
 
@@ -605,7 +587,7 @@ impl App {
             .get_mut(idx)
             .is_some_and(|tab| tab.user_input(navigating, reason))
         {
-            // Tim's use gets the site's own behavior, autoplay included.
+            // User interaction restores the site's own behavior, autoplay included.
             if let Some(view) = &self.tabs[idx].view {
                 view.execute_script("window[Symbol.for('tachyon.ended.v1')]?.off()", |_| {});
             }
@@ -615,7 +597,7 @@ impl App {
     }
 
     /// Agent tabs keep their place between commands: a finished player never hands the
-    /// site its ended event. Tim's tabs, and agent tabs once he uses them, are left alone.
+    /// site its ended event. The user's tabs, and agent tabs once they use them, are left alone.
     pub(super) fn hold_media_end(&self, idx: usize) {
         let tab = &self.tabs[idx];
         if let (true, false, Some(view)) = (tab.agent, tab.work.important, &tab.view) {
@@ -855,7 +837,7 @@ impl App {
                 let Some(t) = self.all_tabs().find(|t| t.id == id) else {
                     return Ok(Some(json!({"closed":false})));
                 };
-                // Tim's use, a review hold or another session's work keeps it.
+                // User interaction, a review hold or another session's work keeps it.
                 if !(t.agent && t.work.cleanup(&who)) {
                     return Ok(Some(json!({"closed":false})));
                 }
@@ -951,7 +933,11 @@ impl App {
         let stopped = generation.is_some_and(|g| g != t.work.generation);
         if let Op::PdfDetach(session) = op {
             // Detach is cleanup only. Never hand a pending result back after takeover.
-            let owner = t.require_untouched_owner(&who);
+            let result = if stopped {
+                Err(STOPPED.to_owned())
+            } else {
+                Ok(())
+            };
             let tx = answer.clone();
             let view = t.view.as_ref().ok_or("PDF frame closed")?;
             view.close_pdf_decoder(Some(&session));
@@ -959,28 +945,22 @@ impl App {
                 "Target.detachFromTarget",
                 json!({"sessionId":session}),
                 move |v| {
-                    let _ = tx.send(owner.and(v));
+                    let _ = tx.send(result.and(v));
                 },
             );
             return Ok(None);
         }
         if stopped {
-            return Err("Stopped by Tim. Observe the tab again before continuing.".into());
+            return Err(STOPPED.into());
         }
-        // Repeat on the UI thread after each wait, including immediately before
-        // evaluating in the plugin. A tab ID or an earlier status is not proof.
         let op = match op {
             Op::HistoryEntry { entry, .. } => Op::Cdp(
                 "Page.navigateToHistoryEntry".into(),
                 json!({"entryId":entry}),
             ),
             Op::ChildNavigate(params) => Op::Cdp("Page.navigate".into(), params),
-            Op::OwnedNavigate(url) => {
-                t.require_untouched_owner(&who)?;
-                Op::Cdp("Page.navigate".into(), json!({"url":url}))
-            }
-            Op::OwnedEval(params, session) => {
-                t.require_untouched_owner(&who)?;
+            Op::VisitorNavigate(url) => Op::Cdp("Page.navigate".into(), json!({"url":url})),
+            Op::PageEval(params, session) => {
                 if let Some(session) = session {
                     let tx = answer.clone();
                     self.mcp_live_view(idx)?
@@ -991,13 +971,7 @@ impl App {
                 }
                 Op::Cdp("Runtime.evaluate".into(), params)
             }
-            // Checked before Begin, so it never resumes or restores the tab.
-            Op::PdfOwner => {
-                t.require_untouched_owner(&who)?;
-                return Ok(Some(json!({})));
-            }
             Op::PdfStart(session, deadline) => {
-                t.require_untouched_owner(&who)?;
                 let tx = answer.clone();
                 self.mcp_live_view(idx)?
                     .start_pdf_decoder(session, deadline, move |v| {
@@ -1006,7 +980,6 @@ impl App {
                 return Ok(None);
             }
             Op::PdfEval(session, script) => {
-                t.require_untouched_owner(&who)?;
                 let tx = answer.clone();
                 self.mcp_live_view(idx)?
                     .eval_pdf(&session, script, move |v| {
@@ -1015,7 +988,6 @@ impl App {
                 return Ok(None);
             }
             Op::PdfCdp(method, params) => {
-                t.require_untouched_owner(&who)?;
                 // The plugin needs to load its child frame even for a text read.
                 t.work.page_work = t.work.page_work.max(PageWork::RunHidden);
                 t.resume(ResumeCause::Agent);
@@ -1032,9 +1004,6 @@ impl App {
                 return Ok(Some(Value::Null));
             }
             Op::Begin(action) | Op::BeginBatch(action) => {
-                if action == "check_existing" && !t.work.mine(&who) {
-                    return Err("Use a tab opened by this session".into());
-                }
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
@@ -1069,9 +1038,9 @@ impl App {
             Op::Mute(muted) => {
                 self.set_tab_muted(idx, muted)?;
             }
-            // Tim may have used the tab since its players paused.
+            // The user may have used the tab since its players paused.
             Op::Park(place, blank) => {
-                t.work.park(&who, place)?;
+                t.work.parked = Some(place);
                 if blank {
                     if let Some(view) = &t.view {
                         view.navigate("about:blank");
@@ -1133,7 +1102,7 @@ impl App {
                 return Ok(None);
             }
             // Check the owner when the frame is taken, not before an earlier
-            // wait: Tim may have navigated this tab to another page meanwhile.
+            // wait: the user may have navigated this tab to another page meanwhile.
             Op::CanvasShot => {
                 if !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
@@ -1199,7 +1168,7 @@ impl App {
             .map(|p| p.id)
             .collect();
         if !important.is_empty() {
-            status["tabs_used_by_tim"] = json!(important);
+            status["tabs_used_by_user"] = json!(important);
         }
         let idle_tabs = self
             .all_tabs()
@@ -1321,36 +1290,28 @@ mod tests {
     }
 
     #[test]
-    fn chart_hover_checks_the_current_owner_and_takeover_at_dispatch() {
-        let who = Identity::new("one", "Codex", "Research");
+    fn interaction_is_visible_without_revoking_access() {
+        let who = Identity::new("one", "Agent", "Research");
         let mut tab = Tab::new(1, String::new(), String::new());
         tab.agent = true;
         tab.work.owner = Some(who.clone());
-        tab.work.begin(who.clone(), "chart_hover".into());
-        assert!(tab.require_untouched_owner(&who).is_ok());
-        tab.work.important = true;
-        assert_eq!(tab.require_untouched_owner(&who).unwrap_err(), TAKEN);
-        tab.work.important = false;
-        tab.work.owner = Some(Identity::new("two", "Codex", "Research"));
-        assert_eq!(tab.require_untouched_owner(&who).unwrap_err(), TAKEN);
-        assert!(tab.work.end());
-        assert!(!tab.work.busy());
+        assert!(tab.user_input(false, "user_input"));
+        tab.check_session(Some(&who)).unwrap();
+        let status = tab.work.status(&tab, &who, "");
+        assert_eq!(status["mine"], true);
+        assert_eq!(status["owner_relation"], "user");
+        assert_eq!(status["takeover_reason"], "user_input");
+        assert!(status["user_interacted_ms_ago"].is_number());
     }
 
     #[test]
-    fn a_parked_place_is_kept_for_its_owner_until_the_tab_is_used_again() {
-        let who = Identity::new("one", "Codex", "Research");
+    fn a_parked_place_is_kept_until_the_tab_is_used_again() {
+        let who = Identity::new("one", "Agent", "Research");
         let place = json!({"url":"http://127.0.0.1/v.html","time":12.5});
         let mut work = Activity {
-            owner: Some(Identity::new("two", "Codex", "Research")),
+            parked: Some(place.clone()),
             ..Default::default()
         };
-        assert!(work.park(&who, place.clone()).is_err());
-        work.owner = Some(who.clone());
-        work.important = true;
-        assert!(work.park(&who, place.clone()).is_err());
-        work.important = false;
-        work.park(&who, place.clone()).unwrap();
         let tab = Tab::new(1, String::new(), String::new());
         assert_eq!(work.status(&tab, &who, "")["parked"], place);
         work.begin(who.clone(), "park".into());
@@ -1397,26 +1358,25 @@ mod tests {
     }
 
     #[test]
-    fn pdf_and_close_require_current_agent_ownership() {
+    fn force_can_close_user_and_interacted_tabs_but_does_not_change_session() {
         let mut tab = Tab::new(1, String::new(), String::new());
-        let who = Identity::new("one", "Agent", "PDF");
-        tab.work.owner = Some(who.clone());
-        assert!(tab.require_closable(&who).is_err());
-        assert!(tab.require_untouched_owner(&who).is_err());
+        let who = Identity::new("one", "Agent", "Research");
+        assert_eq!(
+            tab.require_closable(&who, false).unwrap_err(),
+            CONFIRM_CLOSE
+        );
+        tab.require_closable(&who, true).unwrap();
         tab.agent = true;
-        assert!(tab.require_closable(&who).is_ok());
-        assert!(tab.require_untouched_owner(&who).is_ok());
-        // Tim's click or Keep between open and close keeps the tab for him.
+        tab.work.owner = Some(who.clone());
+        tab.require_closable(&who, false).unwrap();
         assert!(tab.user_input(false, "user_kept"));
-        assert_eq!(tab.work.takeover_reason, Some("user_kept"));
-        assert_eq!(tab.require_closable(&who).unwrap_err(), USED_BY_TIM);
-        assert!(tab.require_untouched_owner(&who).is_err());
-        tab.work.important = false;
-        tab.work.owner = Some(Identity::new("two", "Agent", "PDF"));
-        assert!(tab.require_untouched_owner(&who).is_err());
-        assert!(tab.require_closable(&who).is_err());
-        tab.work.owner = None;
-        assert!(tab.require_closable(&who).is_err());
+        assert_eq!(
+            tab.require_closable(&who, false).unwrap_err(),
+            CONFIRM_CLOSE
+        );
+        tab.require_closable(&who, true).unwrap();
+        tab.work.owner = Some(Identity::new("two", "Agent", "Research"));
+        assert!(tab.require_closable(&who, true).is_err());
     }
 
     #[test]

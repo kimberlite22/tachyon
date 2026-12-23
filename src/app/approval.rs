@@ -1,7 +1,7 @@
-//! Agents may use the browser for anything Tim would. Before something sensitive, one asks him
+//! Agents may use the browser for anything the user would. Before something sensitive, one asks them
 //! first: a notice in the corner of the screen with its reason, Allow and a close button, the way
-//! Tachyon Desk asks before sharing the PC. It never takes the focus, so Tim answers when he looks
-//! up. Several requests share one window, stacked behind each other until he spreads them out.
+//! Tachyon Desk asks before sharing the PC. It never takes the focus, so the user answers when they look
+//! up. Several requests share one window, stacked behind each other until they spread them out.
 //! The window exists only while an agent waits. It grants nothing; it only asks.
 
 use super::*;
@@ -17,7 +17,7 @@ const WAITING: usize = 8;
 const MARGIN: f32 = 16.0;
 const SPACING: f32 = 8.0;
 
-/// What Tim did with a request.
+/// What the user did with a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Allowed,
@@ -37,15 +37,15 @@ impl Answer {
     /// What the agent hears. Without an Allow it skips only this step and keeps working.
     pub(super) fn reply(self, seconds: u64) -> Value {
         let message = match self {
-            Answer::Allowed => "Tim allowed this. Do only what your reason said.".into(),
-            Answer::Declined => "Tim declined. Do not do this or anything with the same effect, \
+            Answer::Allowed => "The user allowed this. Do only what your reason said.".into(),
+            Answer::Declined => "The user declined. Do not do this or anything with the same effect, \
                 and do not ask again. Continue with the rest of your task and mention it in your \
                 final reply."
                 .into(),
             Answer::Unanswered => format!(
-                "Tim did not answer within {seconds} seconds. Do not do this now. Continue with the rest \
-                of your task or a way that does not need it, and ask him in your final reply. If \
-                it is urgent, reach him another way, such as a push notification."
+                "The user did not answer within {seconds} seconds. Do not do this now. Continue with the rest \
+                of your task or a way that does not need it, and ask the user in your final reply. If \
+                it is urgent, reach the user another way, such as a push notification."
             ),
         };
         json!({"approved": self == Answer::Allowed, "answer": self.name(), "timed_out":self == Answer::Unanswered, "timeout_seconds":seconds, "message": message})
@@ -158,7 +158,7 @@ pub(super) struct Approvals {
 }
 
 impl App {
-    /// Shows `who` asking Tim with `reason`. `answer` hears what he did, or that he did not.
+    /// Shows `who` asking the user with `reason`. `answer` hears what they did, or that they did not.
     pub(super) fn request_approval(
         &mut self,
         who: &Identity,
@@ -167,10 +167,10 @@ impl App {
         answer: McpAnswer,
     ) -> Result<(), String> {
         if self.approvals.open.iter().any(|r| r.session == who.session) {
-            return Err("Wait for Tim's answer to your earlier request".into());
+            return Err("Wait for the user's answer to your earlier request".into());
         }
         if self.approvals.open.len() >= WAITING {
-            return Err("Tim has other requests to answer. Try again in a minute".into());
+            return Err("The user has other requests to answer. Try again in a minute".into());
         }
         let notice = match &self.approvals.notice {
             Some(notice) => notice.clone_strong(),
@@ -214,11 +214,11 @@ impl App {
             return Err(self.could_not_ask(who, &reason, format!("Cannot show it: {e}")));
         }
         win::watch_desk_notice(true);
-        log!("{} asks Tim before a browser task", who.name);
+        log!("{} asks the user before a browser task", who.name);
         Ok(())
     }
 
-    /// The request window could not come up: Tim hears that an agent asked, the agent that he
+    /// The request window could not come up: the user hears that an agent asked, the agent that they
     /// did not see it.
     fn could_not_ask(&mut self, who: &Identity, reason: &str, error: String) -> String {
         self.report(Problem::new(
@@ -229,7 +229,7 @@ impl App {
             ),
             format!("Request: {reason}\n{error}"),
         ));
-        "Could not show the request to Tim; he sees a notice that you asked".into()
+        "Could not show the request to the user; they see a notice that you asked".into()
     }
 
     fn make_approval_notice(&mut self) -> Result<ApprovalNotice, String> {
@@ -303,7 +303,7 @@ impl App {
         }
     }
 
-    /// Tim answered request `id`, or it expired: tell its agent, and close the notice once
+    /// The user answered request `id`, or it expired: tell its agent, and close the notice once
     /// nobody waits.
     pub(super) fn approval_answered(&mut self, id: u64, answer: Answer) {
         let Some(i) = self.approvals.open.iter().position(|r| r.id == id) else {

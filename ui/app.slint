@@ -152,7 +152,7 @@ export struct NoticeData {
     details: bool,
 }
 
-// A site Tim answered about notifications: its origin, its name, and whether it may notify.
+// A site the user answered about notifications: its origin, its name, and whether it may notify.
 export struct SiteData {
     origin: string,
     site: string,
@@ -2220,7 +2220,7 @@ export component AppWindow inherits Window {
     in property <[NoticeData]> notices;
     // The site over the active tab that asks to show notifications, or "" when none asks.
     in property <string> site-prompt;
-    // The sites Tim answered about notifications, for Settings.
+    // The sites the user answered about notifications, for Settings.
     in property <[SiteData]> notify-sites;
     // "Search Google or type a URL", or without the engine when it isn't a known one.
     in property <string> search-hint: "Search or type a URL";
@@ -2411,7 +2411,7 @@ export component AppWindow inherits Window {
     callback save-settings(SettingsData);
     // A notice's close button and Copy details, by NoticeData.id.
     callback dismiss-notice(int);
-    // Tim's answer to site-prompt: 1 Allow, 2 Block, 0 its close button (the site may ask again).
+    // The user's answer to site-prompt: 1 Allow, 2 Block, 0 its close button (the site may ask again).
     callback answer-site-prompt(int);
     // A site's switch in Settings, and its Remove (the site asks again next time).
     callback set-site-notifications(string, bool);

@@ -478,9 +478,9 @@ function mount(url, toolbar, colors, content, token) {
       await display(saved.doc,true);
       recover(saved);
     } else if (choose != null) {
-      // Pause means Tim is looking at this version. Never switch it under him.
+      // Pause means the user is looking at this version. Never switch it under them.
       if (busy || !shown) throw Error('Another canvas update is in progress. Retry this choice.');
-      if (paused) throw Error('Tim paused this Canvas. Choose again after he resumes.');
+      if (paused) throw Error('The user paused this Canvas. Choose again after they resume.');
       chosen = await query({choose});
       changed();
     } else if (title || html || changes || marks) {

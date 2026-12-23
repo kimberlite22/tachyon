@@ -24,21 +24,23 @@ const MCP_BIN =
 
 const CLOSE_TOOL = {
   name: 'close_all_pages',
-  description: 'Closes every tab you opened in Tachyon (your tab group). Tim\'s tabs and other agents\' tabs stay open.',
-  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  description: "Close tabs opened by this bridge. Tabs the user interacted with stay open unless force=true.",
+  inputSchema: { type: 'object', properties: {
+    force: { type: 'boolean', default: false, description: 'Also close tabs the user interacted with or kept. Unsaved changes may be lost.' },
+  }, additionalProperties: false },
   annotations: { readOnlyHint: false, destructiveHint: true },
 };
 
 /** Tachyon tab ids this bridge opened with new_page. */
 const ownTabs = new Set();
-// This session's tab group, and the label Tim sees on it.
+// This session's tab group, and the label the user sees on it.
 const GROUP = randomUUID();
 let groupLabel = '';
 const LABEL = {
   type: 'string',
   description:
     'One or two words saying what you are working on, such as "Site deploy" or "Price check". ' +
-    'Tachyon shows it on your tab group so Tim can tell which agent the tabs belong to. Use the same label for all your pages.',
+    'Tachyon shows it on your tab group so the user can tell which agent the tabs belong to. Use the same label for all your pages.',
 };
 
 // Asks for the label on new_page, which this bridge answers itself.
@@ -93,7 +95,7 @@ async function cdpReady(port) {
   }
 }
 
-// Asks the running desktop shell to start Tachyon, as if Tim clicked it: unelevated, and outside
+// Asks the running desktop shell to start Tachyon, as if the user clicked it: unelevated, and outside
 // the agent's process tree and app package. A child of the agent, even one started through
 // explorer.exe, keeps the package of a host that runs its agents inside one (T3 Code does), so
 // Windows showed Tachyon under the host's icon in the taskbar and Task Manager.
@@ -198,35 +200,39 @@ async function openAgentTab(url, background, sign) {
 
 // Several agents can share Tachyon at once, so each bridge closes only the tabs it opened. It
 // never starts Tachyon just to close tabs: if Tachyon is not running, they are already gone.
-async function closeAgentTabs(sign) {
+async function closeAgentTabs(sign, force) {
   const ep = readTachyonEndpoint();
   if (!ownTabs.size || !ep || !(await tachyonHealth(ep.origin))) {
     ownTabs.clear();
     return { content: [{ type: 'text', text: 'You had no open tabs in Tachyon.' }] };
   }
-  let closed = 0, kept = 0;
+  let closed = 0;
+  const kept = [];
   for (const tab_id of [...ownTabs]) {
     const r = await fetch(`${ep.origin}/mcp/${ep.token}`, {
       method: 'POST', redirect: 'error',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: { name: 'close_tab', arguments: { tab_id }, _meta: sign(ep) } }),
+        params: { name: 'close_tab', arguments: { tab_id, force }, _meta: sign(ep) } }),
       signal: AbortSignal.timeout(15_000),
     });
     const body = await r.json();
     if (!r.ok || body.error) {
       throw new Error(body.error?.message || `status ${r.status}`);
     }
-    // Missing tabs are already closed and tabs Tim used stay open for him.
+    // Keep skipped IDs available for a retry with force=true.
     // Never report any other refusal as success.
     const text = body.result?.content?.[0]?.text ?? '';
     if (!body.result?.isError) closed += 1;
-    else if (text.startsWith('Tim used this tab')) kept += 1;
+    else if (!force && text.startsWith('User tab kept open.')) {
+      kept.push(tab_id);
+      continue;
+    }
     else if (!/^Tab \d+ not found\b/.test(text)) throw new Error(text || 'Could not close the tab');
     ownTabs.delete(tab_id);
   }
   const tabs = n => `${n} Tachyon tab${n === 1 ? '' : 's'}`;
-  const text = kept ? `Closed ${tabs(closed)} and kept ${kept} that Tim used.` :
+  const text = kept.length ? "Closed " + tabs(closed) + ". User tabs kept open: " + kept.join(', ') + ". Retry with force=true to close them." :
     closed ? `Closed ${tabs(closed)}.` : 'Your tabs were already closed.';
   return { content: [{ type: 'text', text }] };
 }
@@ -393,7 +399,7 @@ async function fromClient(line) {
     if (link) usedLegacyEndpoint = link.read() ?? usedLegacyEndpoint;
     const name = msg.params?.name;
     if (name === CLOSE_TOOL.name) {
-      closeAgentTabs(sign)
+      closeAgentTabs(sign, msg.params.arguments?.force === true)
         .then((result) => toClient({ jsonrpc: '2.0', id: msg.id, result }))
         .catch((e) => toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } }));
       return;

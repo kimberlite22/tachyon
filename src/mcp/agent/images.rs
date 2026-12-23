@@ -9,13 +9,11 @@ impl Job<'_> {
             + Duration::from_millis(args["timeout"].as_u64().unwrap_or(10000).min(60000));
         let mut start = args.clone();
         start["token"] = json!(token);
-        // Every page step that may scroll is an owned evaluation, so it runs only
-        // while the UI thread still finds this session's untouched tab. When it is
-        // refused, the same step runs again without scrolling.
+        // New input during a pass can stop scrolling without invalidating earlier steps.
         let mut scroll = args["scroll"] != false;
         start["scroll"] = json!(scroll);
         start["scroll_requested"] = json!(scroll);
-        if !scroll || self.owned_page("images_start", &start)?.is_none() {
+        if !scroll || self.interruptible_page("images_start", &start)?.is_none() {
             scroll = false;
             start["scroll"] = json!(false);
             self.page("images_start", &start)?;
@@ -23,10 +21,10 @@ impl Job<'_> {
         let scrolled = scroll;
         let pass = self.image_steps(&token, end, &mut scroll);
         // Always end the pass, also after a failed step. Scroll positions go
-        // back only while Tim still has not used the tab.
+        // back only while the user still has not used the tab.
         let mut finish = json!({"token":token,"restore":scrolled});
         let owned = if scrolled {
-            self.owned_page("images_finish", &finish)
+            self.interruptible_page("images_finish", &finish)
         } else {
             Ok(None)
         };
@@ -52,7 +50,7 @@ impl Job<'_> {
             let mut step = json!({"token":token,"budget":left.min(most).as_millis() as u64,
                 "scroll":*scroll});
             let mut done = if *scroll {
-                self.owned_page("images_step", &step)?
+                self.interruptible_page("images_step", &step)?
             } else {
                 None
             };
@@ -91,7 +89,7 @@ impl Job<'_> {
             }
             Err(e) => Err(e),
         };
-        // A tab Tim switched to in the meantime stays open for him.
+        // A tab used during the inspection stays open.
         let closed = self.send(Op::Close).is_ok_and(|c| c["closed"] == true);
         match inspected {
             Ok((mut info, image)) => {
@@ -111,8 +109,8 @@ impl Job<'_> {
         // Fitting the picture restyles the page, so only while nobody else uses the tab.
         let max = args["max_size"].as_u64().unwrap_or(1600);
         let mut info = self
-            .owned_eval(&format!("({})({max})", include_str!("image.js")))?
-            .ok_or("Tim switched to the inspection tab, so it was left as it is.")?;
+            .page_eval(&format!("({})({max})", include_str!("image.js")))?
+            .ok_or("The user stopped the inspection, so it was left as it is.")?;
         let kind = info["type"].as_str().unwrap_or_default().to_owned();
         if let Some(status) = info["http_status"].as_u64().filter(|s| *s >= 400) {
             return Err(format!("HTTP {status} for this URL: {info}"));

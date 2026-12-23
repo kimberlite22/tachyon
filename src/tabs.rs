@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn sites_allowed_to_notify_keep_running_in_the_background() {
-        // A frozen Gmail could not tell Tim about new mail, and an unloaded one not at all. The
+        // A frozen Gmail could not tell the user about new mail, and an unloaded one not at all. The
         // window may be minimized too.
         let now = 100 * MIN;
         let mail = TabSnapshot {

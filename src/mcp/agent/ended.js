@@ -1,6 +1,6 @@
 // Agent tabs only. A finished player never hands the site its ended event, so the
 // site's autoplay cannot move an idle agent tab on to other videos. Tachyon turns
-// this off for good once Tim uses the tab. Costs one listener, no timers.
+// this off for good once the user uses the tab. Costs one listener, no timers.
 (() => {
   const key = Symbol.for('tachyon.ended.v1');
   if (window[key]) return;

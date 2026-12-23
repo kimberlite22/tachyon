@@ -1,11 +1,11 @@
-//! Site notifications: Gmail, Discord or a calendar telling Tim something while its tab is open.
+//! Site notifications: Gmail, Discord or a calendar telling the user something while its tab is open.
 //!
 //! Chromium's own notifications stay off (`--disable-notifications` in `config.rs`). They would
 //! show through Chrome's Windows setup, which Tachyon cannot point at its tabs, and Chromium's
 //! push messages go through Google's servers. Instead [`page_script`] gives every page the
-//! Notification API and hands what the page asks for and shows to Tachyon: Tachyon asks Tim once
-//! per site, remembers his answer here, and shows a Windows notification ([`toast`]). A site that
-//! tries to subscribe to push messages is refused with the reason, and Tim sees it.
+//! Notification API and hands what the page asks for and shows to Tachyon: Tachyon asks the user once
+//! per site, remembers the answer here, and shows a Windows notification ([`toast`]). A site that
+//! tries to subscribe to push messages is refused with the reason, and the user sees it.
 //!
 //! Nothing here runs until a page uses the API, and toasts start with the first one shown.
 
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 pub mod toast;
 
-/// Tim's answer for one site.
+/// The user's answer for one site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Decision {
@@ -126,7 +126,7 @@ impl Decisions {
 
 /// How long [`Decisions::answers`] may be to go on a page process's command line, which
 /// Windows caps at 32,767 characters with Chromium's own switches: past this a new page sees
-/// its site as not yet answered, until it asks and Tachyon answers from what Tim chose.
+/// its site as not yet answered, until it asks and Tachyon answers from what the user chose.
 pub const LAUNCH_ANSWERS_LIMIT: usize = 16 * 1024;
 
 /// The page script for pages that already know `answers` ([`Decisions::answers`]): a page reads
@@ -158,7 +158,7 @@ pub fn origin_of(url: &str) -> Option<String> {
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
 }
 
-/// How Tim sees a site: its host, with the port when it has one.
+/// How the user sees a site: its host, with the port when it has one.
 pub fn site_label(origin: &str) -> &str {
     origin
         .strip_prefix("https://")
@@ -177,14 +177,14 @@ pub struct Shown {
     /// A newer notification with the same tag replaces the older one.
     pub tag: String,
     pub silent: bool,
-    /// Stays on screen until Tim acts on it (`requireInteraction`).
+    /// Stays on screen until the user acts on it (`requireInteraction`).
     pub sticky: bool,
 }
 
 /// What the page script sent.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
-    /// `Notification.requestPermission()`: the page waits for Tim's answer.
+    /// `Notification.requestPermission()`: the page waits for the user's answer.
     Ask,
     Show(Shown),
     /// The page closed its notification.

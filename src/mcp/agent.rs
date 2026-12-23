@@ -88,7 +88,7 @@ pub struct CleanupOptions {
 }
 
 /// An agent's way past the ad blocker for the site of `url`: once in its tab, or `always`
-/// everywhere from now on, as Tim's Always allow.
+/// everywhere from now on, as the user's Always allow.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Unblock {
     pub url: String,
@@ -135,13 +135,11 @@ pub enum Op {
     Audio(Option<u64>),
     Mute(bool),
     Events(Option<bool>, bool),
-    /// Runtime.evaluate params, sent only while this session owns the tab and Tim has
-    /// not used it. The UI thread checks both as it dispatches, so a takeover during
-    /// an earlier wait is never missed. Refused with [`TAKEN`].
+    /// Evaluate a page step, subject to the current job generation.
     /// The optional child session targets the PDF plugin instead of the main frame.
-    OwnedEval(Value, Option<String>),
-    /// Page.navigate to this URL, checked at dispatch like [`Op::OwnedEval`].
-    OwnedNavigate(String),
+    PageEval(Value, Option<String>),
+    /// Page.navigate to this URL, checked at dispatch like [`Op::PageEval`].
+    VisitorNavigate(String),
     HistoryEntry {
         entry: i64,
         url: String,
@@ -153,8 +151,6 @@ pub enum Op {
     CanvasRead(String),
     /// The composited viewport of this session's own Canvas, checked when taken.
     CanvasShot,
-    /// Refuses a PDF page request before Begin can resume or restore a tab it may not read.
-    PdfOwner,
     PdfCdp(&'static str, Value),
     PdfStart(String, Instant),
     PdfEval(String, String),
@@ -165,16 +161,16 @@ pub enum Op {
     /// Close the tab only if this session opened it and nobody else needs it.
     Close,
     /// The running build, what the updater last found and what a restart would interrupt.
-    /// With `request_restart`, also shows the update notice again for Tim to confirm.
+    /// With `request_restart`, also shows the update notice again for the user to confirm.
     /// `game_running` comes from a process scan on the request thread.
     BrowserStatus {
         request_restart: bool,
         game_running: Option<bool>,
     },
-    /// Record where this session left its own untouched tab, checked at dispatch,
+    /// Record where playback paused,
     /// and optionally replace the page with about:blank.
     Park(Value, bool),
-    /// Show Tim this reason with Allow and a close button, and answer when he picks
+    /// Show the user this reason with Allow and a close button, and answer when they pick
     /// one or the notice expires. Grants nothing: it only asks.
     RequestApproval(String, u64),
     /// List, switch, reload or run Tachyon's plugins.
@@ -223,14 +219,14 @@ impl PluginAction {
 
 /// Characters of a reason for [`Op::RequestApproval`]: three lines on the notice.
 pub const REASON_LIMIT: usize = 120;
-/// How long Tim has to answer a [`Op::RequestApproval`] before the agent hears he did not.
+/// How long the user has to answer a [`Op::RequestApproval`] before the agent hears they did not.
 pub const APPROVAL_SECONDS: u64 = 45;
 /// Maximum single timer in the stdio bridge, less the usual transport allowance.
 const MAX_WAIT_MS: u64 = i32::MAX as u64 - 125_000;
 /// UTF-16 budget for automatic follow-up snapshots returned by open, go, and actions.
 const AUTO_SNAPSHOT_LIMIT: usize = 6000;
 
-/// The reason as Tim reads it: one line of plain text, checked before anything is shown.
+/// The reason as the user reads it: one line of plain text, checked before anything is shown.
 pub fn approval_reason(args: &Value) -> Result<String, String> {
     let reason = string(args, "reason")?
         .split_whitespace()
@@ -249,8 +245,8 @@ pub fn approval_reason(args: &Value) -> Result<String, String> {
 
 type ResultValue = Result<Value, String>;
 
-/// Why an [`Op::OwnedEval`] was refused.
-pub const TAKEN: &str = "Stopped because the tab changed owners or Tim used it";
+/// Interrupts an in-flight job only. New calls use the current generation.
+pub const STOPPED: &str = "Stopped by the user. Observe the tab again before continuing.";
 
 struct Job<'a> {
     dispatch: &'a Dispatcher,
@@ -397,7 +393,7 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
             "session_idle_tabs" => {
                 value.as_u64().is_some_and(|n| n > 0) && (opening || before[key] != *value)
             }
-            "popups" | "tabs_used_by_tim" => {
+            "popups" | "tabs_used_by_user" => {
                 value.as_array().is_some_and(|ids| !ids.is_empty()) || before[key] != *value
             }
             _ => !value.is_null(),
@@ -654,13 +650,6 @@ pub(crate) fn call_as(
         }
         _ => {}
     }
-    // Begin wakes and may reload a discarded tab. Check a PDF page request
-    // first, so a tab this session may not decode is never loaded for it.
-    if matches!(name, "read" | "capture")
-        && (args.get("page").is_some() || args.get("end_page").is_some())
-    {
-        job.send(Op::PdfOwner)?;
-    }
     let existing_check = name == "check" && args.get("tab").is_some();
     let close_after_check = name == "check" && !existing_check && args["keep"] != true;
     let wait_for_content = matches!(
@@ -695,14 +684,7 @@ pub(crate) fn call_as(
     if name != "perform" {
         progress.start(name);
     }
-    let protected = start["mine"] != true || start["important"] == true;
-    let output = if name == "chart_hover" && protected {
-        Err("Only hover charts on an untouched tab opened by this session".into())
-    } else if name == "video_frames" && protected {
-        Err("Only sample video on an untouched tab opened by this session".into())
-    } else if name == "park" && protected {
-        Err("Only park an untouched tab opened by this session".into())
-    } else if !matches!(name, "open" | "check" | "mute")
+    let output = if !matches!(name, "open" | "check" | "mute")
         && !wait_for_content
         && start["loaded"] == false
         && start["loading"] == true
@@ -790,7 +772,16 @@ pub(crate) fn call_as(
             fields.retain(|key, _| {
                 matches!(
                     key.as_str(),
-                    "tab" | "private" | "important" | "loading" | "loaded" | "tool_errors"
+                    "tab"
+                        | "private"
+                        | "important"
+                        | "loading"
+                        | "loaded"
+                        | "tool_errors"
+                        | "mine"
+                        | "owner_relation"
+                        | "takeover_reason"
+                        | "user_interacted_ms_ago"
                 )
             });
         }
@@ -805,8 +796,7 @@ pub(crate) fn call_as(
         info["closed"] = closed["closed"].clone();
     }
     if info["important"] == true {
-        info["notice"] =
-            json!("Tim interacted with this tab. His changes matter. Cleanup will keep it.");
+        info["notice"] = json!("The user interacted with this tab. Cleanup keeps it by default.");
     }
     let mut reply = json!({"isError":!errors.is_empty()});
     if let Some(value) = value {
@@ -898,11 +888,10 @@ impl Job<'_> {
         self.inspect(&expression)
     }
 
-    /// Runs a script that changes what Tim would see, only in an untouched tab of
-    /// this session as the UI thread finds it at dispatch. None when it was refused.
-    fn owned_eval(&self, expression: &str) -> Result<Option<Value>, String> {
-        match self.send(Op::OwnedEval(eval_params(expression), None)) {
-            Err(e) if e == TAKEN => Ok(None),
+    /// A stopped job skips further edits and keeps any partial results.
+    fn page_eval(&self, expression: &str) -> Result<Option<Value>, String> {
+        match self.send(Op::PageEval(eval_params(expression), None)) {
+            Err(e) if e == STOPPED => Ok(None),
             reply => Self::eval_result(reply?).map(Some),
         }
     }
@@ -988,9 +977,9 @@ impl Job<'_> {
         Ok(value)
     }
 
-    /// A page step that changes what Tim would see. See [`Job::owned_eval`].
-    fn owned_page(&self, action: &str, args: &Value) -> Result<Option<Value>, String> {
-        self.owned_eval(&self.script(action, args))
+    /// A page step that changes what the user would see. See [`Job::page_eval`].
+    fn interruptible_page(&self, action: &str, args: &Value) -> Result<Option<Value>, String> {
+        self.page_eval(&self.script(action, args))
     }
 
     fn script(&self, action: &str, args: &Value) -> String {
@@ -1598,7 +1587,7 @@ impl Job<'_> {
         }
     }
 
-    /// Recheck a unique match in this session's untouched tab before focusing it.
+    /// Recheck a unique match before focusing it.
     fn focus(
         &self,
         name: &str,
@@ -1615,15 +1604,14 @@ impl Job<'_> {
             "match_count":first["match_count"],"omitted_matches":first["omitted_matches"]});
         let retry = json!({"element":next,"retry":false,"retry_from":first["target"]["element"],
             "verify":args["verify"]});
-        match self.owned_page(name, &retry)? {
+        match self.interruptible_page(name, &retry)? {
             Some(focused) => {
                 answer["retargeted"] = json!({"from":first["target"],"to":next,
                     "reason":"The requested field was hidden"});
                 Ok(focused["field"].as_str().map(str::to_owned))
             }
             None => Err(format!(
-                "Cannot focus element. The visible match {next} was not tried because another \
-                 session opened this tab or Tim used it: {report}"
+                "Cannot focus element. The visible match {next} was not tried because the job stopped: {report}"
             )),
         }
     }
@@ -1631,11 +1619,11 @@ impl Job<'_> {
     fn verify_edit(&self, field: Option<&str>, text: &str) -> Result<&'static str, &'static str> {
         let field = field.ok_or("Field is protected or unavailable for comparison")?;
         let check = json!({"element":field,"expected":text});
-        match self.owned_page("verify_edit", &check) {
+        match self.interruptible_page("verify_edit", &check) {
             Ok(Some(value)) if value == "matched" => Ok("matched"),
             Ok(Some(value)) if value == "changed" => Ok("changed"),
             Ok(Some(_)) => Err("The original field is no longer available for comparison"),
-            Ok(None) => Err("The tab is no longer owned and untouched"),
+            Ok(None) => Err("The user stopped the edit"),
             Err(_) => Err("The field comparison failed after input was sent"),
         }
     }

@@ -1,5 +1,5 @@
 //! Video frames are taken one decoded frame per page call. Each frame keeps its own
-//! time limit, ownership and Tim's takeover are checked again before every seek, and
+//! time limit, ownership and the user's takeover are checked again before every seek, and
 //! frames already taken survive a later timeout, failure or takeover.
 use super::*;
 
@@ -18,7 +18,7 @@ fn retryable(reason: &str) -> bool {
             | "source changed"
             | "video ID mismatch or unavailable"
             | "player does not permit frame export"
-            | TAKEN
+            | STOPPED
     )
 }
 
@@ -40,9 +40,9 @@ impl Job<'_> {
             if let (Some(options), Value::Object(extra)) = (options.as_object_mut(), extra) {
                 options.extend(extra);
             }
-            self.owned_page("video_frames", &options)
+            self.interruptible_page("video_frames", &options)
         };
-        let mut report = step("prepare", json!({}))?.ok_or(TAKEN)?;
+        let mut report = step("prepare", json!({}))?.ok_or(STOPPED)?;
         let fields = report.as_object_mut().ok_or("Missing video report")?;
         if let Some(reason) = fields.remove("unavailable") {
             // Keep the error, codecs and playback support together with the refusal.
@@ -75,7 +75,7 @@ impl Job<'_> {
                 ) {
                     Ok(Some(frame)) if frame.is_object() => frame,
                     Ok(Some(_)) => json!({"missing":"invalid frame result","stop":true}),
-                    Ok(None) => json!({"missing":TAKEN,"stop":true}),
+                    Ok(None) => json!({"missing":STOPPED,"stop":true}),
                     // Script errors are this tool's own messages or protocol errors.
                     Err(e) => json!({"missing":format!("page call failed: {e}"),"stop":true}),
                 }
@@ -110,8 +110,8 @@ impl Job<'_> {
             fields.insert("requested".into(), time.clone());
             frames.push(frame);
         }
-        // A takeover leaves the player as Tim has it now.
-        if let Some(start) = start.filter(|_| sought && stopped.as_deref() != Some(TAKEN)) {
+        // A takeover leaves the player as the user has it now.
+        if let Some(start) = start.filter(|_| sought && stopped.as_deref() != Some(STOPPED)) {
             if let Ok(Some(done)) = step("restore", json!({"time":start,"expect":expect})) {
                 if done["restored"] == true {
                     report["restored_time"] = start;
@@ -147,16 +147,16 @@ impl Job<'_> {
         Ok(None)
     }
 
-    /// Pause every player in this session's untouched tab and record where it was.
+    /// Pause every player in the tab and record where it was.
     pub(super) fn park(&self, args: &Value) -> ResultValue {
         let expression = format!(
             "({})(null,{})",
             include_str!("video.js"),
             json!({"phase":"park"})
         );
-        let mut place = self.owned_eval(&expression)?.ok_or(TAKEN)?;
+        let mut place = self.page_eval(&expression)?.ok_or(STOPPED)?;
         let blank = args["blank"] == true;
-        // Recorded and blanked only if the tab is still this session's and untouched.
+        // A stop during the pause also cancels blanking.
         self.send(Op::Park(place.clone(), blank))?;
         place["blank"] = json!(blank);
         Ok(place)

@@ -3,7 +3,7 @@
 //! comes back unloaded under a new ID, and its agent hears once which ID it had before.
 //!
 //! Agents can read what a restart would install and interrupt, and bring back the update
-//! notice. Only Tim restarts Tachyon.
+//! notice. Only the user restarts Tachyon.
 use super::notices::Topic;
 use super::*;
 use crate::crash;
@@ -17,7 +17,7 @@ use std::ops::Range;
 use std::process::Command;
 
 /// Tachyon's own Restart passes this to the next run: the agents' tabs come back even when
-/// Tim turned session restore off.
+/// The user turned session restore off.
 const RESUME: &str = "--resume-agent-tabs";
 
 /// The most tab IDs one run hands out, and how many more it may have handed out after it last
@@ -25,7 +25,7 @@ const RESUME: &str = "--resume-agent-tabs";
 const RUN_IDS: u64 = 1 << 20;
 const UNSAVED_IDS: u64 = 1 << 16;
 
-/// After Tim closes the update notice, agents wait this long before showing it again.
+/// After the user closes the update notice, agents wait this long before showing it again.
 const NOTICE_REST: Duration = Duration::from_secs(10 * 60);
 
 /// A run whose interface stops sooner than this closes instead of starting again, so a GPU that
@@ -67,7 +67,7 @@ fn restart_blockers(
     blockers
 }
 
-/// The answer to an agent's request to offer Tim the update restart.
+/// The answer to an agent's request to offer the user the update restart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Prompt {
     NoUpdate,
@@ -80,7 +80,7 @@ enum Prompt {
 
 struct Offer<'a> {
     downloaded: &'a str,
-    /// Tim already clicked Restart; Tachyon restarts when its update check ends.
+    /// The user already clicked Restart; Tachyon restarts when its update check ends.
     restarting: bool,
     blocked: bool,
     closed: Option<Duration>,
@@ -120,11 +120,11 @@ impl Prompt {
 
     fn message(self) -> &'static str {
         match self {
-            Prompt::NoUpdate => "No update is downloaded in this run (see update.status), and agents cannot start a check. Ask Tim in chat to use Restart in the Tachyon menu or Settings; it looks for the newest build first.",
-            Prompt::Restarting => "Tim already asked for a restart. Tachyon restarts when its update check ends.",
-            Prompt::Blocked => "A restart now would interrupt what restart.blocked_by lists. Nothing was shown. Ask Tim in chat when it is safe.",
-            Prompt::ClosedRecently => "Tim closed the update notice less than 10 minutes ago. Nothing was shown. Ask him in chat instead.",
-            Prompt::AlreadyShown | Prompt::Shown => "Tim sees the update notice with Restart now. Nothing restarts until he clicks it.",
+            Prompt::NoUpdate => "No update is downloaded in this run (see update.status), and agents cannot start a check. Ask the user in chat to use Restart in the Tachyon menu or Settings; it looks for the newest build first.",
+            Prompt::Restarting => "The user already asked for a restart. Tachyon restarts when its update check ends.",
+            Prompt::Blocked => "A restart now would interrupt what restart.blocked_by lists. Nothing was shown. Ask the user in chat when it is safe.",
+            Prompt::ClosedRecently => "The user closed the update notice less than 10 minutes ago. Nothing was shown. Ask them in chat instead.",
+            Prompt::AlreadyShown | Prompt::Shown => "The user sees the update notice with Restart now. Nothing restarts until they click it.",
         }
     }
 }
@@ -184,7 +184,7 @@ pub(super) fn last_run(ids: Option<(TabId, TabId)>) -> Option<Range<TabId>> {
 }
 
 /// A new run's first tab ID: random, and clear of every ID the last run handed out, so a
-/// command an agent sent for an old tab never reaches a different one, even Tim's.
+/// command an agent sent for an old tab never reaches a different one, even the user's.
 pub(super) fn first_id(last_run: Option<&Range<TabId>>) -> TabId {
     let clear =
         |base: TabId| last_run.is_none_or(|ids| base + RUN_IDS <= ids.start || base >= ids.end);
@@ -210,7 +210,7 @@ impl Tab {
 
     /// Whether the session keeps this tab for the next run. Private tabs and Canvas pages never
     /// stay (a kept Canvas comes back on its own). An agent's tab stays with its owner when an
-    /// agent can go on with its page, and any page Tim used stays.
+    /// agent can go on with its page, and any page the user interacted with stays.
     pub(super) fn kept(&self) -> bool {
         !self.private
             && !self.work.canvas
@@ -315,7 +315,7 @@ impl App {
     }
 
     /// The running build and what the updater already found: no new check, timer or request.
-    /// An agent can only bring back the update notice; Tim restarts from it himself.
+    /// An agent can only bring back the update notice; the user restarts from it themselves.
     pub(super) fn browser_status(
         &mut self,
         who: &Identity,
@@ -367,7 +367,7 @@ impl App {
         if let Some(last) = &self.previous_run {
             status["last_run"] = last.status();
         }
-        // What Tim sees under the toolbar, so agents never act on something he was told.
+        // What the user sees under the toolbar, so agents never act on something they were told.
         status["notices"] = self.notices.status();
         // Guardrails any agent switched off, with its reason, until Tachyon restarts.
         status["guardrails_off"] = crate::mcp::guardrails::status();
@@ -381,7 +381,7 @@ impl App {
             }
             .decide();
             if prompt == Prompt::Shown {
-                log!("{} asked Tim to restart into {downloaded}", who.name);
+                log!("{} asked the user to restart into {downloaded}", who.name);
                 self.offer_update_restart(&downloaded);
             }
             status["prompt"] = json!(prompt.name());
@@ -690,7 +690,7 @@ mod tests {
             tab.url = url.into();
             assert!(tab.saved().is_none(), "{url}");
         }
-        // ...unless Tim used the tab: then it stays, still the agent's, like his own tabs do.
+        // ...unless the user interacted with the tab: then it stays, still the agent's, like their own tabs do.
         tab.work.important = true;
         assert!(tab.saved().unwrap().agent.unwrap().important);
         tab.url = "about:blank".into();

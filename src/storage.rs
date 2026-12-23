@@ -19,7 +19,7 @@ pub fn now_secs() -> u64 {
 /// never writes over it: it is renamed to `<name>.broken`, or left alone when that fails.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unreadable {
-    /// What the file holds, in Tim's words ("bookmarks").
+    /// What the file holds, in the user's words ("bookmarks").
     pub what: &'static str,
     pub path: PathBuf,
     pub error: String,
@@ -77,7 +77,7 @@ fn set_aside(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Writes `value` to `path`, except over an unreadable file that stayed in place: Tim was told
+/// Writes `value` to `path`, except over an unreadable file that stayed in place: the user was told
 /// it is kept, so it is not saved over this run.
 fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if KEEP
@@ -655,7 +655,7 @@ fn is_default_profile(id: &u64) -> bool {
     *id == 0
 }
 
-/// A damaged record about agents loses only that, never Tim's own tabs with the whole session.
+/// A damaged record about agents loses only that, never the user's own tabs with the whole session.
 fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     input: D,
 ) -> Result<Option<T>, D::Error> {
@@ -687,7 +687,7 @@ pub struct AgentTab {
     pub opener: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub muted: bool,
-    /// Tim used the tab, so it stays until he closes it.
+    /// The user interacted with the tab, so it stays until they close it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub important: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -695,7 +695,7 @@ pub struct AgentTab {
     /// Where the agent parked it, until the tab is used again.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub parked: Value,
-    /// Tim dragged it out of its group: it sits among his tabs, drawn as a plain tab.
+    /// The user dragged it out of its group: it sits among their tabs, drawn as a plain tab.
     #[serde(default, skip_serializing_if = "is_false")]
     pub loose: bool,
 }
@@ -711,7 +711,7 @@ impl AgentTab {
     }
 }
 
-/// An agent tab group's chip: the words its agent gave, and whether Tim folded it.
+/// An agent tab group's chip: the words its agent gave, and whether the user folded it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionGroup {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -776,7 +776,7 @@ impl Session {
         save_json(path, self)
     }
 
-    /// Tim turned session restore off: none of his tabs come back. With `keep_agents` the
+    /// The user turned session restore off: none of their tabs come back. With `keep_agents` the
     /// agents' tabs still do, all in the first window.
     pub fn only_agent_tabs(&mut self, keep_agents: bool) {
         let windows = std::mem::take(&mut self.windows);

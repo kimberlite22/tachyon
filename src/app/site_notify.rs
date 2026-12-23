@@ -1,8 +1,8 @@
-//! Site notifications, the browser's side: the prompt over the tab that asks, Tim's answers per
+//! Site notifications, the browser's side: the prompt over the tab that asks, the user's answers per
 //! site, the Windows notifications, and what agents see instead. The page's side is in
 //! `notifications`.
 //!
-//! Agent tabs never pop anything at Tim: a site there gets the answer Tim already gave, without
+//! Agent tabs never pop anything at the user: a site there gets the answer the user already gave, without
 //! a prompt, and what it shows goes to the agent's tool results.
 
 use super::notices::Topic;
@@ -48,7 +48,7 @@ impl App {
         }
     }
 
-    /// Hands Tim's answers to the page processes that start from now on.
+    /// Hands the user's answers to the page processes that start from now on.
     pub(super) fn publish_notify_answers(&mut self) {
         let (ordinary, private) = (self.notify.answers(), self.notify_private.answers());
         let length = ordinary.len() + private.len();
@@ -116,7 +116,7 @@ impl App {
             tab.note_for_agent(json!({
                 "site": notifications::site_label(&origin), "asked": "notifications",
                 "unix_ms": now_unix_ms(),
-                "note": "Only Tim can allow a site's notifications, from a tab of his own.",
+                "note": "Only the user can allow a site's notifications, from a tab of their own.",
             }));
         }
         if let Some(view) = &tab.view {
@@ -202,7 +202,7 @@ impl App {
         self.ui.set_site_prompt(site.into());
     }
 
-    /// Tim answered the active tab's question: 1 Allow, 2 Block, 0 neither (the close button).
+    /// The user answered the active tab's question: 1 Allow, 2 Block, 0 neither (the close button).
     pub(super) fn answer_site_prompt(&mut self, answer: i32) {
         let idx = self.active;
         let Some(origin) = self.tabs.get_mut(idx).and_then(|t| t.notify_ask.take()) else {
@@ -224,7 +224,7 @@ impl App {
         self.decide_site(&origin, private, Some(decision));
     }
 
-    /// Records Tim's answer about `origin` (`None` forgets it) and passes it to every page of
+    /// Records the user's answer about `origin` (`None` forgets it) and passes it to every page of
     /// that site, in ordinary tabs or in private ones.
     pub(super) fn decide_site(&mut self, origin: &str, private: bool, decision: Option<Decision>) {
         let store = if private {
@@ -280,7 +280,7 @@ impl App {
         self.models.notify_sites.set_vec(rows);
     }
 
-    /// Tim clicked or closed one of the tab's Windows notifications. The event already brought
+    /// The user clicked or closed one of the tab's Windows notifications. The event already brought
     /// this window's state in (`handle`).
     pub(super) fn on_toast(&mut self, feedback: toast::Feedback) {
         let (tab, page_id, kind) = match feedback {

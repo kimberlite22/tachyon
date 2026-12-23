@@ -350,7 +350,7 @@ fn plugins_asks_only_for_what_it_names_and_never_wakes_a_tab() {
 }
 
 #[test]
-fn video_sampling_requires_ownership_and_limits_each_frame() {
+fn video_sampling_limits_each_frame_and_accepts_user_and_interacted_tabs() {
     let args =
         json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":8000});
     assert!(catalog::validate("video_frames", &args).is_ok());
@@ -386,7 +386,12 @@ fn video_sampling_requires_ownership_and_limits_each_frame() {
             let Call::Agent(cmd) = call else { panic!() };
             match cmd.op {
                 Op::Begin(_) | Op::End => Ok(json!({"mine":mine,"important":important})),
-                _ => panic!("sample touched another session or a user tab"),
+                Op::PageEval(_, None) => Ok(json!({"result":{"value":{"time":1,"jpeg":"YQ=="}}})),
+                Op::Park(place, false) => {
+                    assert_eq!(place["time"], 1);
+                    Ok(json!({}))
+                }
+                _ => panic!("unexpected video operation"),
             }
         });
         for (name, args) in [
@@ -394,7 +399,14 @@ fn video_sampling_requires_ownership_and_limits_each_frame() {
             ("park", &json!({"tab":1,"session":"test"})),
         ] {
             let r = call(name, args, &Value::Null, &dispatch).unwrap();
-            assert_eq!(r["isError"], true);
+            assert_eq!(r["isError"], false);
+            let info: Value =
+                serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(info["mine"], mine);
+            if important {
+                assert_eq!(info["important"], true);
+                assert!(info["notice"].is_string());
+            }
         }
     }
 }
@@ -407,8 +419,8 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
         let Call::Agent(cmd) = call else { panic!() };
         let params = match cmd.op {
             Op::Begin(_) | Op::End => return Ok(json!({"mine":true})),
-            Op::OwnedEval(params, None) => params,
-            _ => panic!("video frames must check ownership before every page step"),
+            Op::PageEval(params, None) => params,
+            _ => panic!("unexpected video command"),
         };
         let (phase, time) = video_step(&params);
         seen.lock().unwrap().push((phase.clone(), time.clone()));
@@ -419,7 +431,7 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
             }
             ("frame", Some(3.0)) => json!({"missing":"frame timeout"}),
             ("frame", Some(25.0)) => json!({"missing":"outside duration"}),
-            ("frame", Some(7.0)) => return Err(TAKEN.into()),
+            ("frame", Some(7.0)) => return Err(STOPPED.into()),
             ("frame", Some(t)) => json!({"actual":t - 0.01,"jpeg":"YQ=="}),
             ("restore", Some(2.5)) => json!({"restored":true}),
             other => panic!("unexpected step {other:?}"),
@@ -444,15 +456,15 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
     assert_eq!(r["content"].as_array().unwrap().len(), 4);
     assert_eq!(steps.lock().unwrap().last().unwrap().0, "restore");
 
-    // Tim takes over during the second frame: keep the first, stop, and leave the player alone.
+    // The user takes over during the second frame: keep the first, stop, and leave the player alone.
     steps.lock().unwrap().clear();
     let args = json!({"tab":1,"session":"test","times":[1,7,4],"frame_timeout_ms":100});
     let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
     let report: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(report["frames"][0]["image"], 1);
-    assert_eq!(report["frames"][1]["missing"], TAKEN);
-    assert_eq!(report["frames"][2]["missing"], TAKEN);
-    assert_eq!(report["stopped"], TAKEN);
+    assert_eq!(report["frames"][1]["missing"], STOPPED);
+    assert_eq!(report["frames"][2]["missing"], STOPPED);
+    assert_eq!(report["stopped"], STOPPED);
     assert!(report.get("resume").is_none() && report.get("restored_time").is_none());
     let phases: Vec<_> = steps.lock().unwrap().iter().map(|s| s.0.clone()).collect();
     assert_eq!(phases, ["prepare", "frame", "frame"]);
@@ -464,7 +476,7 @@ fn a_refused_video_still_reports_its_error_and_playback_support() {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
             Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
-            Op::OwnedEval(_, None) => Ok(json!({"result":{"value":{"error_code":4,
+            Op::PageEval(_, None) => Ok(json!({"result":{"value":{"error_code":4,
                 "error":"unsupported source","error_message":"MEDIA_ELEMENT_ERROR: Format error",
                 "support":{"avc":"unsupported"},"unavailable":"Video failed to load"}}})),
             _ => panic!("a failed player must not be sought"),
@@ -484,13 +496,13 @@ fn a_refused_video_still_reports_its_error_and_playback_support() {
 }
 
 #[test]
-fn park_records_the_place_only_while_the_tab_is_still_this_sessions() {
+fn park_on_a_user_tab_respects_stop_before_blanking() {
     for (taken, expected) in [(false, false), (true, true)] {
         let dispatch: Dispatcher = Arc::new(move |call| {
             let Call::Agent(cmd) = call else { panic!() };
             match cmd.op {
-                Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
-                Op::OwnedEval(params, None) => {
+                Op::Begin(_) | Op::End => Ok(json!({"mine":false,"important":true})),
+                Op::PageEval(params, None) => {
                     assert!(params["expression"]
                         .as_str()
                         .unwrap()
@@ -500,7 +512,7 @@ fn park_records_the_place_only_while_the_tab_is_still_this_sessions() {
                 Op::Park(place, blank) => {
                     assert!(blank && place["time"] == 12.5);
                     if taken {
-                        Err(TAKEN.into())
+                        Err(STOPPED.into())
                     } else {
                         Ok(json!({}))
                     }
@@ -724,7 +736,7 @@ fn batch_uses_one_tab_stops_on_failure_and_reports_human_activity() {
     )
     .unwrap();
     assert_eq!(r["isError"], true);
-    assert!(r.to_string().contains("Tim interacted"));
+    assert!(r.to_string().contains("The user interacted"));
     assert!(r.to_string().contains("Step 2"));
     let seen = seen.lock().unwrap();
     assert!(matches!(
@@ -912,8 +924,8 @@ fn tabs_cpu_sampling_is_explicit_and_bounded() {
         assert!(details);
         Ok(json!({"tabs":[
             {"tab":12, "loaded":false, "renderer_client":null, "last_resume":null},
-            {"tab":13, "owner":"Tim", "loaded":true, "private":true},
-            {"tab":14, "owner":"Tim", "loaded":false}
+            {"tab":13, "owner":"user", "loaded":true, "private":true},
+            {"tab":14, "owner":"user", "loaded":false}
         ]}))
     });
     let r = call(
@@ -932,11 +944,11 @@ fn tabs_cpu_sampling_is_explicit_and_bounded() {
     assert!(result.get("cpu_sample_ms").is_none());
     assert_eq!(
         result["tabs"][1],
-        json!({"tab":13, "owner":"Tim", "loaded":true, "private":true})
+        json!({"tab":13, "owner":"user", "loaded":true, "private":true})
     );
     assert_eq!(
         result["tabs"][2],
-        json!({"tab":14, "owner":"Tim", "loaded":false})
+        json!({"tab":14, "owner":"user", "loaded":false})
     );
 }
 
@@ -1074,12 +1086,12 @@ fn routine_reads_keep_ids_and_content_with_optional_full_details() {
 
 #[test]
 fn navigation_ownership_dialogs_and_user_activity_survive_compaction() {
-    let before = json!({"tab":7,"url":"https://example.com","mine":false,"owner_relation":"user","owner":"Tim","muted":true});
+    let before = json!({"tab":7,"url":"https://example.com","mine":false,"owner_relation":"user","owner":"user","muted":true});
     let mut after = before.clone();
     after["url"] = json!("https://example.com/next");
     after["popups"] = json!([8]);
     after["dialog"] = json!({"message":"Continue?"});
-    after["tabs_used_by_tim"] = json!([4, 5]);
+    after["tabs_used_by_user"] = json!([4, 5]);
     after["user_interacted_ms_ago"] = json!(0);
     after["speaker_muted"] = json!(false);
     let expected = after.clone();
@@ -1160,7 +1172,7 @@ fn existing_tab_check_never_opens_navigates_or_closes() {
         assert!(matches!(seen.last(), Some(Op::End)));
         assert!(!seen
             .iter()
-            .any(|op| matches!(op, Op::Open { .. } | Op::Close | Op::OwnedNavigate(_))));
+            .any(|op| matches!(op, Op::Open { .. } | Op::Close | Op::VisitorNavigate(_))));
     }
     assert!(catalog::validate("check", &json!({"url":"https://a.test","muted":false})).is_ok());
     assert!(catalog::validate("read", &json!({"tab":1,"max_matches":0,"find":"a"})).is_err());
@@ -1281,10 +1293,10 @@ fn page_op(params: &Value) -> String {
     .to_owned()
 }
 
-/// Splits a page evaluation into whether it was owned, its method and params.
+/// Splits a page evaluation into whether it was interruptible, its method and params.
 fn evaluation(op: Op) -> Option<(bool, String, Value)> {
     match op {
-        Op::OwnedEval(params, None) => Some((true, "Runtime.evaluate".into(), params)),
+        Op::PageEval(params, None) => Some((true, "Runtime.evaluate".into(), params)),
         Op::Cdp(method, params) => Some((false, method, params)),
         _ => None,
     }
@@ -1294,28 +1306,20 @@ fn evaluation(op: Op) -> Option<(bool, String, Value)> {
 fn covered_element_capture_reports_the_layer_and_restores_hidden_popups() {
     let shots = Arc::new(Mutex::new(0));
     let restores = Arc::new(Mutex::new(0));
-    let used = Arc::new(Mutex::new(false));
-    let (s, r, tim) = (shots.clone(), restores.clone(), used.clone());
+    let (s, r) = (shots.clone(), restores.clone());
     let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
-        let Some((owned, method, params)) = evaluation(cmd.op) else {
-            return Ok(json!({"generation":0,"loaded":true,"mine":true}));
+        let Some((_, method, params)) = evaluation(cmd.op) else {
+            return Ok(json!({"generation":0,"loaded":true,"mine":false,"important":true}));
         };
         if method == "Page.captureScreenshot" {
             *s.lock().unwrap() += 1;
             return Ok(json!({"data":"aW1hZ2U="}));
         }
-        // The UI thread refuses an owned evaluation once Tim used the tab.
-        if owned && *tim.lock().unwrap() {
-            return Err(TAKEN.into());
-        }
         match page_op(&params).as_str() {
-            "capture_prepare" => {
-                assert!(owned, "popups were hidden without the ownership check");
-                Ok(json!({"result":{"value":{
+            "capture_prepare" => Ok(json!({"result":{"value":{
                     "covered":{"element":"a-1","role":"dialog","label":"Cookie choices"},
-                    "hidden":[{"element":"a-2","role":"listbox","label":"#tag"}]}}}))
-            }
+                    "hidden":[{"element":"a-2","role":"listbox","label":"#tag"}]}}})),
             "capture_restore" => {
                 *r.lock().unwrap() += 1;
                 Ok(json!({"result":{"value":{"restored":1}}}))
@@ -1337,18 +1341,6 @@ fn covered_element_capture_reports_the_layer_and_restores_hidden_popups() {
         .unwrap()
         .contains("Cookie choices"));
     assert_eq!(blocks[2]["type"], "image");
-    assert_eq!((*shots.lock().unwrap(), *restores.lock().unwrap()), (1, 2));
-    // Begin still reported an untouched tab. The check at dispatch sees Tim.
-    *used.lock().unwrap() = true;
-    for hide in [json!({"hide_popups":true}), json!({"hide":"#consent"})] {
-        let mut args = json!({"tab":1,"session":"a","allow_blocked":true});
-        args.as_object_mut()
-            .unwrap()
-            .extend(hide.as_object().unwrap().clone());
-        let refused = call("capture", &args, &Value::Null, &dispatch).unwrap();
-        assert_eq!(refused["isError"], true);
-        assert!(refused.to_string().contains("untouched tab"));
-    }
     assert_eq!((*shots.lock().unwrap(), *restores.lock().unwrap()), (1, 2));
 }
 
@@ -1401,13 +1393,13 @@ fn failed_pages_stop_element_captures_and_annotate_page_captures() {
 }
 
 #[test]
-fn image_pass_scrolls_only_while_the_tab_stays_untouched_and_always_finishes() {
-    // Ownership at the start, Tim using the tab after the first step, a failing
+fn image_pass_allows_prior_interaction_and_stops_scrolling_on_new_input() {
+    // Ownership at the start, the user using the tab after the first step, a failing
     // step, then the scroll flag of each step that ran and whether the view is put back.
     for (mine, important, takeover, step_fails, scrolls, restore) in [
         (true, false, false, false, vec![true, true], true),
-        (true, true, false, false, vec![false, false], false),
-        (false, false, false, false, vec![false, false], false),
+        (true, true, false, false, vec![true, true], true),
+        (false, false, false, false, vec![true, true], true),
         (true, false, true, false, vec![true, false], false),
         (true, false, false, true, vec![], true),
     ] {
@@ -1416,34 +1408,34 @@ fn image_pass_scrolls_only_while_the_tab_stays_untouched_and_always_finishes() {
         let (done, seen) = (finished.clone(), steps.clone());
         let dispatch: Dispatcher = Arc::new(move |c| {
             let Call::Agent(cmd) = c else { panic!() };
-            let Some((owned, _, params)) = evaluation(cmd.op) else {
+            let Some((interruptible, _, params)) = evaluation(cmd.op) else {
                 return Ok(json!({"generation":0,"loaded":true,"mine":mine,"important":important}));
             };
             let mut seen = seen.lock().unwrap();
-            let used = !mine || important || (takeover && !seen.is_empty());
-            if owned && used {
-                return Err(TAKEN.into());
+            let used = takeover && !seen.is_empty();
+            if interruptible && used {
+                return Err(STOPPED.into());
             }
             let expr = params["expression"].as_str().unwrap();
             let flag = |key: &str| expr.contains(&format!("\"{key}\":true"));
             match page_op(&params).as_str() {
                 "images_start" => {
-                    assert_eq!(flag("scroll"), owned, "{expr:.200}");
-                    assert_eq!(flag("scroll"), mine && !important);
+                    assert_eq!(flag("scroll"), interruptible, "{expr:.200}");
+                    assert!(flag("scroll"));
                     Ok(json!({"result":{"value":{"images":2}}}))
                 }
                 "images_step" => {
-                    assert_eq!(flag("scroll"), owned);
+                    assert_eq!(flag("scroll"), interruptible);
                     if step_fails {
                         return Ok(
                             json!({"exceptionDetails":{"text":"The page changed during the image pass"}}),
                         );
                     }
-                    seen.push(owned);
+                    seen.push(interruptible);
                     Ok(json!({"result":{"value":{"done":seen.len() == 2}}}))
                 }
                 "images_finish" => {
-                    assert_eq!(flag("restore"), owned);
+                    assert_eq!(flag("restore"), interruptible);
                     *done.lock().unwrap() = Some(flag("restore"));
                     Ok(json!({"result":{"value":{"images":2,
                         "loaded":[{"i":0,"src":"https://example.test/a.jpg"}],
@@ -1483,7 +1475,7 @@ fn image_pass_scrolls_only_while_the_tab_stays_untouched_and_always_finishes() {
 }
 
 #[test]
-fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_it() {
+fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_user_took_it() {
     for (html, used) in [(false, false), (true, false), (false, true)] {
         let closes = Arc::new(Mutex::new(0));
         let count = closes.clone();
@@ -1506,8 +1498,8 @@ fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_
                 Op::Status => {
                     Ok(json!({"loaded":true,"loading":false,"url":"https://x.test/a.png"}))
                 }
-                Op::OwnedEval(_, None) if used => Err(TAKEN.into()),
-                Op::OwnedEval(params, None) => {
+                Op::PageEval(_, None) if used => Err(STOPPED.into()),
+                Op::PageEval(params, None) => {
                     assert_eq!(tab, Some(5));
                     assert!(params["expression"]
                         .as_str()
@@ -1537,14 +1529,14 @@ fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_
                 }
                 _ => Ok(json!({"generation":0,"loaded":true,"loading":false})),
             },
-            _ => panic!("closed a tab without checking Tim's use"),
+            _ => panic!("closed a tab without checking the user's use"),
         });
         let args = json!({"session":"a","url":"https://x.test/a.png"});
         let r = call("image", &args, &Value::Null, &dispatch);
         assert_eq!(*closes.lock().unwrap(), 1);
         if used {
             let e = r.unwrap_err();
-            assert!(e.contains("Tim switched") && e.contains("Tab 5 was left open"));
+            assert!(e.contains("The user stopped") && e.contains("Tab 5 was left open"));
         } else if html {
             let e = r.unwrap_err();
             assert!(e.contains("Not an image") && !e.contains("left open"));
@@ -1574,16 +1566,16 @@ fn image_inspection_uses_a_private_background_tab_and_closes_it_unless_tim_took_
 }
 
 #[test]
-fn a_hidden_fill_target_moves_to_its_visible_match_only_in_an_untouched_own_tab() {
+fn a_hidden_fill_target_moves_to_its_visible_match_unless_stopped() {
     for used in [false, true] {
         let inputs = Arc::new(Mutex::new(Vec::new()));
         let typed = inputs.clone();
         let dispatch: Dispatcher = Arc::new(move |c| {
             let Call::Agent(cmd) = c else { panic!() };
             match cmd.op {
-                // The UI thread refuses the retry once the tab is not this session's own.
-                Op::OwnedEval(_, None) if used => Err(TAKEN.into()),
-                Op::OwnedEval(params, None) => {
+                // Stop between selecting a field and retrying cancels the edit.
+                Op::PageEval(_, None) if used => Err(STOPPED.into()),
+                Op::PageEval(params, None) => {
                     let expr = params["expression"].as_str().unwrap();
                     if expr.contains(r#""op":"verify_edit""#) {
                         assert!(expr.contains(r#""element":"p-2""#));
@@ -1613,7 +1605,7 @@ fn a_hidden_fill_target_moves_to_its_visible_match_only_in_an_untouched_own_tab(
                     Ok(json!({}))
                 }
                 Op::Status => Ok(json!({"loaded":true,"loading":false,"url":"https://a.test/"})),
-                _ => Ok(json!({"generation":0,"loaded":true,"mine":!used})),
+                _ => Ok(json!({"generation":0,"loaded":true,"mine":false,"important":true})),
             }
         });
         let args = json!({"tab":1,"session":"a","selector":"#q","text":"alpha","snapshot":false,"verify":true,
@@ -1710,7 +1702,7 @@ fn page_loads_name_their_reason_and_keep_no_queries() {
 }
 
 /// A fake browser for a visitor check of `target` in new tab 7. `takeover` makes
-/// the UI thread refuse the navigation as if Tim switched to the tab.
+/// the UI thread refuse the navigation as if the user stopped the job.
 fn visitor_browser(
     target: &'static str,
     takeover: bool,
@@ -1767,8 +1759,8 @@ fn visitor_browser(
                 log.push("stop".into());
                 Ok(json!({"events":events.clone(),"enabled":true}))
             }
-            Op::OwnedNavigate(_) if takeover => Err(TAKEN.into()),
-            Op::OwnedNavigate(url) => {
+            Op::VisitorNavigate(_) if takeover => Err(STOPPED.into()),
+            Op::VisitorNavigate(url) => {
                 assert_eq!(url, target);
                 log.push("navigate".into());
                 Ok(json!({"frameId":"F","loaderId":"L2"}))
@@ -1868,12 +1860,12 @@ fn a_visitor_check_records_every_page_load_in_a_closed_private_tab_without_queri
         ]
     );
 
-    // Tim switched to the tab before it loaded: nothing loads, recording stops and it stays.
+    // The user stopped the job before it loaded: nothing loads, recording stops and it stays.
     let log = Arc::new(Mutex::new(Vec::new()));
     let dispatch = visitor_browser(target, true, log.clone());
     let r = call("check", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(r["isError"], true);
-    assert!(r.to_string().contains("Tim used the visitor tab"));
+    assert!(r.to_string().contains("The user stopped the visitor tab"));
     assert!(!r.to_string().contains("secret"), "{r}");
     assert_eq!(
         *log.lock().unwrap(),
@@ -1903,7 +1895,7 @@ fn a_visitor_check_records_every_page_load_in_a_closed_private_tab_without_queri
 
 #[test]
 fn approval_requests_carry_one_plain_reason_name_no_tab_and_cannot_be_batched() {
-    let untouched: Dispatcher = Arc::new(|_| panic!("an invalid request reached Tim"));
+    let untouched: Dispatcher = Arc::new(|_| panic!("an invalid request reached the user"));
     for reason in [
         json!(""),
         json!(" \n "),
@@ -1948,7 +1940,7 @@ fn approval_requests_carry_one_plain_reason_name_no_tab_and_cannot_be_batched() 
             (longest, 75)
         ]
     );
-    // The tool tells agents how long Tim has, as the browser enforces it.
+    // The tool tells agents how long the user has, as the browser enforces it.
     let tool = tools()
         .into_iter()
         .find(|t| t["name"] == "request_approval")

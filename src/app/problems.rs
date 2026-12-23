@@ -1,4 +1,4 @@
-//! Errors that Tim or an agent can act on, which used to reach only tachyon.log. Each kind has
+//! Errors that the user or an agent can act on, which used to reach only tachyon.log. Each kind has
 //! one notice (see `notices`) that says what happened and what to do; Copy details holds the
 //! technical text, and the log keeps it too.
 
@@ -119,7 +119,7 @@ pub(super) fn unreadable_notice(files: &[Unreadable]) -> (String, String) {
     (text, details)
 }
 
-/// What could not be saved, in Tim's words, with the last error, until it saves again.
+/// What could not be saved, in the user's words, with the last error, until it saves again.
 #[derive(Debug, Default)]
 pub(super) struct Unsaved(BTreeMap<&'static str, String>);
 
@@ -221,7 +221,7 @@ impl App {
     }
 
     /// The page in tab `idx` stopped and is being reloaded; `background` when that happened
-    /// out of sight and Tim just opened the tab.
+    /// out of sight and the user just opened the tab.
     pub(super) fn say_crashed(&mut self, idx: usize, background: bool) {
         let tab = &self.tabs[idx];
         let site = (!tab.private).then(|| tab.site());
