@@ -1,4 +1,4 @@
-({op, args: a, cacheKey}, search, view, report, extra) => {
+({op, args: a, cacheKey}, search, view, report, extra, address) => {
   if (op === 'snapshot' && document.contentType === 'application/pdf' && a.within != null)
     throw Error('This scope belongs to an HTML document.');
   if (op === 'snapshot' && document.contentType === 'application/pdf')
@@ -90,11 +90,13 @@
   }
   if (extra) return extra({op, a, target, id, visible, labelOf, resolve});
   if (op === 'wait') {
-    const matched = (a.text == null || document.body?.innerText.includes(a.text)) &&
-      (a.url == null || location.href.includes(a.url)) &&
-      (a.selector == null || visible(target)) &&
-      (a.text != null || a.url != null || a.selector != null || document.readyState === 'complete');
-    return {matched: !!matched, url: location.href.split(/[?#]/)[0]};
+    const missing = [];
+    if (a.text != null && !document.body?.innerText.includes(a.text)) missing.push('text');
+    if (a.url != null && !location.href.includes(a.url)) missing.push('url');
+    if (a.selector != null && !visible(target)) missing.push('selector');
+    if (a.text == null && a.url == null && a.selector == null && document.readyState !== 'complete')
+      missing.push('page load');
+    return {matched: !missing.length, ...(missing.length ? {missing} : {}), ...address(location.href)};
   }
   if (byId && !target?.isConnected)
     throw Error('Element missing or stale. Request a fresh snapshot.');

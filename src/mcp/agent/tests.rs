@@ -1053,7 +1053,10 @@ fn routine_reads_keep_ids_and_content_with_optional_full_details() {
     let mut args = args;
     args["verbose"] = json!(true);
     let full = call("read", &args, &Value::Null, &dispatch).unwrap();
-    assert_eq!(brief["content"][0]["text"], r#"{"tab":842788125}"#);
+    assert_eq!(
+        brief["content"][0]["text"],
+        concat!(r#"{"tab":842788125}"#, "\n")
+    );
     assert_eq!(brief["content"][1], full["content"][1]);
     assert!(brief.get("structuredContent").is_none());
     args["structured"] = json!(true);
@@ -2198,6 +2201,125 @@ fn read_with_ready_preserves_timeout_reason_and_masks_private_errors() {
         ),
         "Requested page content did not settle"
     );
+    let shown =
+        "Timed out waiting for page content (text missing). The tab stays open and shows {\"title\":\"secret (1)\"}";
+    assert_eq!(
+        Job::settle_error(shown.into(), true, "page"),
+        "Timed out waiting for page content (text missing)"
+    );
+    assert_eq!(Job::settle_error(shown.into(), false, "chart"), shown);
+}
+
+/// A loaded page that never shows the awaited text.
+fn unmet(cmd: Command) -> ResultValue {
+    match cmd.op {
+        Op::Begin(_) | Op::End => Ok(json!({"tab":1,"mine":true,"session":"s","title":"Sign in",
+            "url":"https://a.test/","loaded":true,"loading":true,"dialog":null,"error":null})),
+        Op::Status => Ok(json!({"loaded":true,"loading":true,"url":"https://a.test/"})),
+        Op::Cdp(_, params) => {
+            let expr = params["expression"].as_str().unwrap();
+            Ok(if expr.contains("more_headings") {
+                json!({"result":{"value":{"document":"complete","title":"Sign in","headings":["Welcome"]}}})
+            } else {
+                json!({"result":{"value":{"matched":false,"reason":"text missing","missing":["text"]}}})
+            })
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn an_unmet_condition_leads_with_the_error_and_what_the_loaded_page_shows() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        unmet(cmd)
+    });
+    for (args, reason) in [
+        (json!({"ready":{"text":"Total"}}), "(text missing)"),
+        (json!({"text":"Total"}), "(not met: text)"),
+    ] {
+        let mut args = args;
+        args["session"] = json!("s");
+        args["tab"] = json!(1);
+        args["timeout"] = json!(1);
+        let r = call("wait", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(r["isError"], true);
+        let status = r["content"][0]["text"].as_str().unwrap();
+        assert!(
+            status.starts_with(r#"{"tool_errors":["Timed out"#),
+            "{status}"
+        );
+        assert!(
+            status.contains(reason) && status.contains("Welcome"),
+            "{status}"
+        );
+        let info: Value = serde_json::from_str(status).unwrap();
+        assert_eq!(info["tab"], 1);
+        // Loading already says the page is not finished. Its title is known.
+        assert_eq!(info["loading"], true);
+        assert!(info.get("loaded").is_none() && info.get("title_pending").is_none());
+    }
+}
+
+#[test]
+fn a_met_condition_snapshots_at_once_and_every_block_is_its_own_line() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({"tab":1,"mine":true,"loaded":true})),
+            Op::Status => Ok(json!({"loaded":true,"loading":false})),
+            Op::Cdp(_, params) => Ok(match params["expression"].as_str() {
+                Some(e) if e.contains(r#""op":"snapshot""#) => {
+                    json!({"result":{"value":{"view":"ok"}}})
+                }
+                Some(e) if e.contains(r#""op":"point""#) => {
+                    json!({"result":{"value":{"x":1,"y":1}}})
+                }
+                _ => json!({"result":{"value":{"matched":true}}}),
+            }),
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let run = |ready: bool| {
+        let mut args = json!({"session":"s","tab":1,"selector":"button"});
+        if ready {
+            args["ready"] = json!({"text":"Saved"});
+        }
+        let started = Instant::now();
+        let r = call("click", &args, &Value::Null, &dispatch).unwrap();
+        (r, started.elapsed())
+    };
+    let (reply, plain) = run(false);
+    assert!(plain >= Duration::from_millis(100));
+    let joined: String = reply["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(joined.lines().count(), 3);
+    for line in joined.lines() {
+        serde_json::from_str::<Value>(line).unwrap();
+    }
+    // The fastest of a few runs, so a busy machine does not decide this.
+    let quick = (0..5).map(|_| run(true).1).min().unwrap();
+    assert!(quick < Duration::from_millis(100), "{quick:?}");
+}
+
+#[test]
+fn an_unknown_argument_names_the_closest_one_and_the_whole_list() {
+    let refused = |name: &str, args: Value| catalog::validate(name, &args).unwrap_err();
+    let error = refused("click", json!({"tab":1,"selector":"a","timeout_ms":5}));
+    assert!(
+        error.starts_with("Unexpected timeout_ms for click. Closest: timeout."),
+        "{error}"
+    );
+    assert!(error.ends_with("ready, timeout."), "{error}");
+    // The wrong name is reported before the argument it was meant to be.
+    assert!(refused("click", json!({"tab":1,"elemnt":"x"})).contains("Closest: element."));
+    assert!(!refused("click", json!({"tab":1,"colour":"x"})).contains("Closest"));
+    let step = catalog::validate_step("press", &json!({"tab":1,"key":"a"})).unwrap_err();
+    assert!(step.starts_with("Unexpected tab for press.") && !step.contains("Arguments: tab"));
 }
 
 #[test]
