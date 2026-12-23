@@ -522,12 +522,67 @@ fn reports_status(tool: &Tool) -> bool {
     matches!(tool.name, "open" | "check") || tool.fields.split_whitespace().any(|key| key == "tab")
 }
 
+/// Name the closest argument and list all of them, so the next call can be right.
+fn unexpected(key: &str, tool: &Tool, step: bool) -> String {
+    let names: Vec<_> = tool
+        .fields
+        .split_whitespace()
+        .map(|f| f.trim_end_matches('?'))
+        .filter(|f| !step || *f != "tab")
+        .collect();
+    let wanted = key.to_lowercase();
+    let closest = names
+        .iter()
+        .map(|name| {
+            let part = name.len().min(wanted.len()) >= 3
+                && (wanted.contains(name) || name.contains(wanted.as_str()));
+            (if part { 1 } else { distance(&wanted, name) }, name)
+        })
+        .min()
+        .filter(|(edits, name)| *edits <= 2 && *edits < name.len());
+    let hint = closest.map_or(String::new(), |(_, name)| format!(" Closest: {name}."));
+    let list = if names.is_empty() {
+        "It takes no arguments.".to_owned()
+    } else {
+        format!("Arguments: {}.", names.join(", "))
+    };
+    format!("Unexpected {key} for {}.{hint} {list}", tool.name)
+}
+
+/// Single-character edits between two short names.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<_> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let replace = diagonal + usize::from(x != *y);
+            diagonal = row[j + 1];
+            row[j + 1] = replace.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[b.len()]
+}
+
 fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     let tool = TOOLS
         .iter()
         .find(|t| t.name == name)
         .ok_or("Unknown tool")?;
     let fields = || tool.fields.split_whitespace();
+    // A misspelled argument comes first. Otherwise the reply names the argument it replaced.
+    for key in args.as_object().into_iter().flat_map(|o| o.keys()) {
+        let known = fields().any(|f| f.trim_end_matches('?') == key) && !(step && key == "tab");
+        let general = if step {
+            key == "action"
+        } else {
+            key == "session" || (key == "verbose" && reports_status(tool))
+        };
+        if !known && !general {
+            return Err(unexpected(key, tool, step));
+        }
+    }
     if name == "cleanup" && args.get("preview").is_some_and(|v| !v.is_boolean()) {
         return Err("preview must be a boolean".into());
     }
@@ -910,9 +965,6 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         }
         if (step && key == "action") || (!step && key == "session" && v.is_string()) {
             continue;
-        }
-        if (step && key == "tab") || !fields().any(|f| f.trim_end_matches('?') == key) {
-            return Err(format!("Unexpected {key} for {name}"));
         }
         if name == "cleanup" && key == "preview" {
             continue;

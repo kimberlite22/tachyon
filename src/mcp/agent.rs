@@ -324,6 +324,23 @@ fn text(v: Value) -> Value {
 fn text_block(v: &Value) -> Value {
     json!({"type":"text","text":v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string())})
 }
+/// The status block. serde_json sorts keys, so put what went wrong ahead of the tab's details.
+fn status_block(info: &Value) -> Value {
+    let mut rest = info.clone();
+    let mut lead = Vec::new();
+    for key in ["tool_errors", "error", "input"] {
+        if let Some(value) = rest.as_object_mut().and_then(|fields| fields.remove(key)) {
+            lead.push(format!("{}:{value}", json!(key)));
+        }
+    }
+    if info.get("tool_errors").is_none() {
+        return text_block(info);
+    }
+    let rest = rest.to_string();
+    let rest = rest.trim_start_matches('{');
+    let comma = if rest == "}" { "" } else { "," };
+    json!({"type":"text","text":format!("{{{}{comma}{rest}", lead.join(","))})
+}
 fn result(v: Value) -> Value {
     json!({"content":[text(v)]})
 }
@@ -686,8 +703,13 @@ pub(crate) fn call_as(
     }
     let mut info = match status {
         Ok(mut v) => {
-            if args["verbose"] != true && v["error"].is_null() {
+            if args["verbose"] != true {
                 compact_status(name, &start, &mut v);
+                // loaded only says that the tab has a live page. While it still loads
+                // the two read as a contradiction.
+                if v["loading"] == true && v["loaded"] == true {
+                    v.as_object_mut().unwrap().remove("loaded");
+                }
             }
             v
         }
@@ -706,7 +728,7 @@ pub(crate) fn call_as(
             info["url"] = json!(visitor::without_query(url));
         }
     }
-    if info["loading"] == true && info.get("title").is_some() {
+    if info["loading"] == true && info.get("title").is_some_and(|t| t.as_str() == Some("")) {
         info["title_pending"] = json!(true);
     }
     if name == "page_status"
@@ -750,7 +772,15 @@ pub(crate) fn call_as(
         structured["result"] = value;
         reply["structuredContent"] = structured;
     }
-    blocks.insert(0, text(info));
+    blocks.insert(0, status_block(&info));
+    // Some clients join text blocks without a separator. A line end keeps each JSON
+    // value on its own line and changes nothing for a client that parses a block.
+    let last = blocks.len() - 1;
+    for block in &mut blocks[..last] {
+        if let Some(line) = block["text"].as_str().filter(|s| !s.ends_with('\n')) {
+            block["text"] = json!(format!("{line}\n"));
+        }
+    }
     reply["content"] = Value::Array(blocks);
     Ok(reply)
 }
@@ -933,13 +963,18 @@ impl Job<'_> {
             "null"
         };
         format!(
-            "({})({},{},{},{},{})",
+            "({})({},{},{},{},{},{})",
             include_str!("agent/page.js"),
             input,
             search,
             view,
             report,
-            extra
+            extra,
+            if action == "wait" {
+                include_str!("agent/address.js")
+            } else {
+                "null"
+            }
         )
     }
 
@@ -974,7 +1009,7 @@ impl Job<'_> {
             if s["loaded"] != true || s["loading"] == true {
                 return Ok(None);
             }
-            let page = self.eval_sync("({state:document.readyState,url:location.href.split(/[?#]/)[0],title:document.title,language:document.documentElement?.lang})")?;
+            let page = self.eval_sync(&format!("({{state:document.readyState,...({})(location.href),title:document.title,language:document.documentElement?.lang}})", include_str!("agent/address.js")))?;
             Ok((page["state"] != "loading"
                 && (page["url"] != "about:blank" || s["url"] == "about:blank"))
                 .then_some(page))
@@ -984,8 +1019,12 @@ impl Job<'_> {
     /// Keep fixed `ready.js` timeout reasons visible even on masked reads, while keeping private
     /// page/navigation errors out of masked or marker-only responses.
     pub(super) fn settle_error(error: String, private: bool, kind: &str) -> String {
-        if !private || error.starts_with("Timed out waiting for page content (") {
+        if !private {
             error
+        } else if error.starts_with("Timed out waiting for page content (") {
+            // What the page showed instead follows the reason and stays private.
+            let end = error.find(')').map_or(error.len(), |i| i + 1);
+            error[..end].to_owned()
         } else {
             format!("Requested {kind} content did not settle")
         }
@@ -1021,7 +1060,11 @@ impl Job<'_> {
     fn wait_for_view(&self, args: &Value, previous: Option<&str>) -> ResultValue {
         let ready = &args["ready"];
         let stable = Duration::from_millis(ready["stable_ms"].as_u64().unwrap_or(0));
-        let expr = format!("({})({ready})", include_str!("agent/ready.js"));
+        let expr = format!(
+            "({})({ready},{})",
+            include_str!("agent/ready.js"),
+            include_str!("agent/address.js")
+        );
         let mut last = Value::Null;
         let mut since = Instant::now();
         let mut committed = previous.is_none();
@@ -1084,11 +1127,20 @@ impl Job<'_> {
         })
         .map_err(|error| {
             if error == "Timed out waiting for page content" {
-                format!("{error} ({reason})")
+                format!("{error} ({reason}). {}", self.shown_instead())
             } else {
                 error
             }
         })
+    }
+
+    /// What an unmet condition left on screen, so a wrong guess about the page is told
+    /// apart from a page that never loaded. Read once, after the wait has failed.
+    fn shown_instead(&self) -> String {
+        match self.inspect(include_str!("agent/outline.js")) {
+            Ok(page) if page.is_object() => format!("The tab stays open and shows {page}"),
+            _ => "No document could be read".into(),
+        }
     }
 
     fn downloads(&self, args: &Value) -> ResultValue {
@@ -1172,7 +1224,15 @@ impl Job<'_> {
         ) && args["snapshot"] != false
         {
             progress.phase = "snapshot";
-            if name != "open" {
+            // A condition that was just met, or a finished navigation, already is the
+            // page to show. Other input gives the page a moment to react or navigate.
+            let step = args["actions"].as_array().and_then(|steps| steps.last());
+            let observed = matches!(name, "open" | "go")
+                || args.get("ready").is_some()
+                || step.is_some_and(|s| {
+                    s.get("ready").is_some() || s["action"] == "go" || s["action"] == "wait"
+                });
+            if !observed {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let mut state = self.send(Op::Status)?;
@@ -1233,10 +1293,26 @@ impl Job<'_> {
                 Ok(result)
             }
             "page_status" => self.page_markers(args),
-            "wait" => self.until(args, "page condition", || {
-                let v = self.page("wait", args)?;
-                Ok((v["matched"] == true).then_some(v))
-            }),
+            "wait" => {
+                let mut missing = String::new();
+                self.until(args, "page condition", || {
+                    let v = self.page("wait", args)?;
+                    if v["matched"] == true {
+                        return Ok(Some(v));
+                    }
+                    missing = v["missing"].as_array().map_or(String::new(), |keys| {
+                        keys.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+                    });
+                    Ok(None)
+                })
+                .map_err(|e| {
+                    if e.starts_with("Timed out") && !missing.is_empty() {
+                        format!("{e} (not met: {missing}). {}", self.shown_instead())
+                    } else {
+                        e
+                    }
+                })
+            }
             "evaluate" => self.eval(string(args, "script")?),
             "mute" => {
                 let muted=args["muted"].as_bool().ok_or("Provide muted")?;

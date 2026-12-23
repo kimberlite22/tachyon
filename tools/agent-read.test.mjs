@@ -7,7 +7,8 @@ import {runInNewContext} from 'node:vm';
 const source = name => readFileSync(new URL('../src/mcp/agent/' + name, import.meta.url), 'utf8');
 const page = source('page.js');
 const search = source('find.js');
-const ready = source('ready.js');
+const address = source('address.js');
+const ready = `args => (${source('ready.js')})(args, ${address})`;
 const view = source('view.js');
 
 test('chart scales reject conflicting ticks, units, extrapolation and nonlinear intervals', async () => {
@@ -1480,7 +1481,7 @@ test('page.js and chart.js return plain values synchronously for non-async opera
     ['point', {selector:'button'}],
     ['scroll', {y:100}],
   ]) {
-    const out = runPage({op, args, cacheKey:'k'}, null, null, null, null);
+    const out = runPage({op, args, cacheKey:'k'}, null, null, null, null, runInNewContext('(' + address + ')'));
     assert.equal(typeof out?.then, 'undefined', `${op} must not return a Promise`);
   }
   const svg = {...box, localName:'svg', matches:s=>s.includes('svg'), closest:s=>s==='svg' ? svg : null};
@@ -1492,6 +1493,32 @@ test('page.js and chart.js return plain values synchronously for non-async opera
   assert.equal(syncChart.status, 'ok');
   const asyncChart = runChart({selector:'svg'}, async () => ({status:'ok'}));
   assert.equal(typeof asyncChart?.then, 'function', 'async chart projection must preserve its Promise');
+});
+
+test('an address keeps its fragment and says when a query was left out', () => {
+  const read = runInNewContext('(' + address + ')');
+  const of = href => plain(read(href));
+  assert.deepEqual(of('https://a.test/doc#error-handling'), {url:'https://a.test/doc#error-handling'});
+  assert.deepEqual(of('https://a.test/s?token=secret#top'), {url:'https://a.test/s#top', query_removed:true});
+  assert.deepEqual(of('https://a.test/#/route?token=secret'), {url:'https://a.test/#/route', query_removed:true});
+  assert.deepEqual(of('https://a.test/#'), {url:'https://a.test/'});
+});
+
+test('an unmet wait names its open conditions and the page outline stays short', () => {
+  const heading = innerText => ({innerText, checkVisibility:() => true, getClientRects:() => [{}]});
+  const document = {title:'Sign in', readyState:'complete', body:{innerText:'Sign in'}, querySelector:() => null,
+    querySelectorAll:() => [heading('Welcome  back'), {...heading('Hidden'), checkVisibility:() => false},
+      heading('x'.repeat(150)), ...Array.from({length:9}, (_, i) => heading('H' + i))]};
+  const context = {document, window:{}, crypto:webcrypto, location:{href:'https://a.test/login?next=secret'}};
+  const wait = args => plain(runInNewContext(`(${page})(${JSON.stringify({op:'wait',args})},null,null,null,null,${address})`, context));
+  assert.deepEqual(wait({text:'Dashboard',url:'/home',selector:'#done'}).missing, ['text','url','selector']);
+  assert.deepEqual(wait({text:'Sign in',url:'/login'}), {matched:true,url:'https://a.test/login',query_removed:true});
+  const outline = plain(runInNewContext(source('outline.js'), context));
+  assert.equal(outline.document, 'complete');
+  assert.equal(outline.headings[0], 'Welcome back');
+  assert.equal(outline.headings[1].length, 100);
+  assert.equal(outline.headings.length, 8);
+  assert.equal(outline.more_headings, 3);
 });
 
 test('missing CSS selector reports selector mismatch instead of stale snapshot', async () => {

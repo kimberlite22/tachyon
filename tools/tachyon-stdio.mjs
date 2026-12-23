@@ -292,7 +292,8 @@ function reportChanges(content, fields) {
   const first = content[0];
   if (first?.type === 'text' && first.text.startsWith('{')) {
     try {
-      first.text = JSON.stringify({...JSON.parse(first.text),...fields});
+      const end = first.text.endsWith('\n') ? '\n' : '';
+      first.text = JSON.stringify({...JSON.parse(first.text),...fields}) + end;
       return;
     } catch { /* Plain text starting with a brace. */ }
   }
