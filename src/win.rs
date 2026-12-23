@@ -2282,7 +2282,8 @@ pub use imp::set_menu_owner;
 pub use imp::ui_device;
 #[cfg(windows)]
 pub use imp::{
-    cloak_drag, cursor_and_client_rect, never_activate, quiet_notice, set_menu_border, window_below,
+    cloak_drag, cursor_and_client_rect, fastest_monitor_hz, never_activate, quiet_notice,
+    set_menu_border, window_below,
 };
 #[cfg(unix)]
 pub use imp::{our_window_at, watch_window};
