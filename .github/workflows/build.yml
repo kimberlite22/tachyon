@@ -13,6 +13,8 @@ on:
     paths:
       - .github/workflows/build.yml
       - tools/smoke*
+      - tools/weight_budget*.py
+      - tools/weight-budget.json
       - tools/tachyon-stdio.mjs
       - src/mcp.rs
       - src/mcp/**
@@ -34,6 +36,10 @@ on:
         default: false
       desktop:
         description: 'Also package and smoke-test Linux and macOS'
+        type: boolean
+        default: false
+      weight_report_only:
+        description: 'Report Windows resource use without enforcing the budget for this manual branch build'
         type: boolean
         default: false
       run_key:
@@ -201,6 +207,8 @@ jobs:
           Add-Content $env:GITHUB_STEP_SUMMARY $line
 
       - name: Exercise packaged browser and measure process-tree memory
+        env:
+          TACHYON_NO_WEIGHT_GATE: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.weight_report_only && '1' || '0' }}
         timeout-minutes: ${{ fromJSON(env.SMOKE_LIMIT_MINUTES) }}
         run: |
           $sw = [Diagnostics.Stopwatch]::StartNew()
