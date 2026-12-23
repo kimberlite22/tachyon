@@ -194,6 +194,24 @@ static class Checks
 
     static void CheckPc()
     {
+        PcWindow.VerifyDesktop("Default", "default");
+        Refuses(() => PcWindow.VerifyDesktop("Default", "Hidden"));
+        Refuses(() => PcWindow.VerifyDesktop("Winlogon", "Winlogon"));
+        Refuses(() => PcWindow.VerifyDesktop("Default", ""));
+        var pending = PcGrant.Request("observe", "Test");
+        Require(pending.TimeoutReason().Contains("without"));
+        pending.NoticeShown = true;
+        Require(pending.TimeoutReason().Contains("No answer"));
+        pending.End(pending.TimeoutReason(), "timedOut");
+        pending.End("closed");
+        Require(pending.Outcome == "timedOut" && !pending.Active);
+        using (var idle = new Pc())
+        {
+            var state = idle.Call("status", new());
+            Require(state["permission"]!.ToString() == "none" && state["approvedWindow"] == null);
+            Require(state["minimumMode"]!["pc_highlight"]!.ToString() == "guide");
+            Require(idle.Call("click", new())["error"] != null);
+        }
         static object? GuideOnly(string mode) => mode == "guide" ? "Always" : null;
         Require(PcPermissions.Allowed("guide", GuideOnly));
         Require(!PcPermissions.Allowed("observe", GuideOnly));
@@ -239,6 +257,7 @@ static class Checks
         Refuses(() => denied.Allow(true));
         var bounds = new System.Drawing.Rectangle(-1600, 100, 800, 700);
         var view = new PcView(bounds);
+        Require(view.Result()["singleUse"]!.GetValue<bool>() && view.Result()["lifetimeMs"]!.GetValue<int>() == 30000);
         view.Verify(view.Id, bounds);
         Refuses(() => view.Verify("old", bounds));
         Refuses(() => view.Verify(view.Id, new System.Drawing.Rectangle(0, 0, 800, 700)));
