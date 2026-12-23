@@ -28,8 +28,8 @@ class WeightBudgetTests(unittest.TestCase):
         regressed = {**normal, "three_pages_mib": 128.0, "native_new_tab_processes": 2}
         lines, failures = weight_budget.evaluate(regressed, budget)
         self.assertEqual(len(failures), 2)
-        self.assertIn("Three pages (two-view limit) RAM", failures[0])
-        self.assertIn("Native new tab processes", failures[1])
+        self.assertIn("Native new tab processes", failures[0])
+        self.assertIn("Three pages (two-view limit) RAM", failures[1])
         self.assertIn("[FAIL]", "\n".join(lines))
 
     def test_high_variance_metrics_report_without_failing(self):
