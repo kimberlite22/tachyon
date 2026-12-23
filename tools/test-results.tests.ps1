@@ -220,5 +220,20 @@ try {
 } finally {
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }
+# Changed strings in agent-facing files are listed; code, comments and other files are not.
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    'diff --git a/src/mcp/agent/catalog.rs b/src/mcp/agent/catalog.rs'
+    '--- a/src/mcp/agent/catalog.rs'
+    '+++ b/src/mcp/agent/catalog.rs'
+    '@@ -1 +1 @@'
+    '-    "Open a tab and read it",'
+    '+    "Open a tab",'
+    '+    // says "why it is so"'
+    '+    let tab = id("x");'
+}
+$listed = @(Get-AgentTextChanges -RepoRoot . -Base a -Commit b) -join "`n"
+$wanted = @('src/mcp/agent/catalog.rs', '  - "Open a tab and read it",', '  + "Open a tab",') -join "`n"
+if ($listed -cne $wanted) { throw "Listed: $listed" }
 # CI exits with the last native exit code, which is the 1 of the merge that conflicted.
 $global:LASTEXITCODE = 0
