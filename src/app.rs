@@ -38,7 +38,7 @@ use crate::theme::{self, ThemeConfig};
 use crate::url_input;
 use crate::webview::{
     self, CefEnvironment, DownloadState, EngineEvent, ExtensionChange, ExtensionInfo,
-    NewWindowRequest, WebView,
+    NewWindowRequest, RetryOutcome, WebView,
 };
 use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use crate::{crash, crx, devtools, mcp, update};
@@ -1156,6 +1156,8 @@ struct Tab {
     /// The ad blocker's side of this tab: sites opened once, and what its page had blocked.
     /// Outlives its WebView, like its URL.
     blocks: Arc<TabBlocks>,
+    /// Main-frame HTTP status code from the last completed document load.
+    http_status: Option<i32>,
     /// The site the ad blocker kept this tab from opening, shown until the tab moves on.
     blocked: Option<BlockedSite>,
 }
@@ -1200,6 +1202,7 @@ impl Tab {
             notify_notes: VecDeque::new(),
             _toasts: site_notify::TabToasts(id),
             blocks: Arc::default(),
+            http_status: None,
             blocked: None,
         }
     }
@@ -1221,6 +1224,7 @@ impl Tab {
         self.suspended = false;
         self.suspending = false;
         self.loading = false;
+        self.http_status = None;
         self.bytes = 0;
         self.unsaved = false;
         self.audible = false;
@@ -1335,6 +1339,7 @@ struct WindowSlot {
     page_fullscreen: bool,
     user_fullscreen: bool,
     window_state: Option<WindowState>,
+    last_web_bounds: Option<Bounds>,
     logged_window_state: Option<win::WindowStateSnapshot>,
     init_attempts: u32,
     devtools_view: Option<WebView>,
@@ -1368,6 +1373,7 @@ impl WindowSlot {
             page_fullscreen: false,
             user_fullscreen: false,
             window_state: None,
+            last_web_bounds: None,
             logged_window_state: None,
             init_attempts: 0,
             devtools_view: None,
@@ -1480,6 +1486,8 @@ struct App {
     status_window: WinId,
     /// Per window.
     window_state: Option<WindowState>,
+    /// Per window: last non-empty web content viewport so hidden or minimized tabs never shrink to 1x1.
+    last_web_bounds: Option<Bounds>,
     favicons: Rc<RefCell<FaviconCache>>,
     system_memory_free: u64,
     system_memory_total: u64,
@@ -1680,6 +1688,7 @@ impl App {
             status_message_ms: 0,
             status_window: FIRST_WINDOW,
             window_state: None,
+            last_web_bounds: None,
             system_memory_free: 0,
             system_memory_total: 0,
             cpu_percent: None,
@@ -2052,6 +2061,7 @@ impl App {
         swap(&mut self.page_fullscreen, &mut slot.page_fullscreen);
         swap(&mut self.user_fullscreen, &mut slot.user_fullscreen);
         swap(&mut self.window_state, &mut slot.window_state);
+        swap(&mut self.last_web_bounds, &mut slot.last_web_bounds);
         swap(&mut self.logged_window_state, &mut slot.logged_window_state);
         swap(&mut self.init_attempts, &mut slot.init_attempts);
         swap(&mut self.devtools_view, &mut slot.devtools_view);
@@ -3868,7 +3878,7 @@ impl App {
         let profile = webview::Profile::for_tab(tab.private, tab.roblox_profile, &self.paths);
         self.tabs[idx].creating = true;
         self.tabs[idx].loading = true;
-        let bounds = self.web_view_bounds();
+        let bounds = self.effective_web_view_bounds();
         let blocklist = self.cfg.adblock.then(|| self.blocklist.clone());
         let initial_url = if defer_load { "" } else { &self.tabs[idx].url };
         let started = webview::create_view(
@@ -4015,6 +4025,9 @@ impl App {
             PageVisibility::Covered
         };
         let bounds = self.web_view_bounds();
+        if bounds.width() > 1 && bounds.height() > 1 {
+            self.last_web_bounds = Some(bounds);
+        }
         let mut active_host = None;
         for (i, tab) in self.tabs.iter().enumerate() {
             let Some(view) = &tab.view else { continue };
@@ -4088,6 +4101,23 @@ impl App {
             self.ui.get_web_view_width(),
             self.ui.get_web_view_height(),
         )
+    }
+
+    /// Current web viewport when laid out, otherwise the last known non-empty viewport (or a
+    /// standard desktop default) so hidden/minimized tabs are never created at 1x1 px.
+    fn effective_web_view_bounds(&mut self) -> Bounds {
+        let current = self.web_view_bounds();
+        if current.width() > 1 && current.height() > 1 {
+            self.last_web_bounds = Some(current);
+            current
+        } else {
+            self.last_web_bounds.unwrap_or(Bounds {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 800,
+            })
+        }
     }
 
     fn devtools_bounds(&self) -> Bounds {
@@ -4395,6 +4425,9 @@ impl App {
                 let tab = &mut self.tabs[idx];
                 if tab.url != url {
                     tab.canvas_source_changed(&url);
+                    if tab.agent && !tab.work.important {
+                        tab.work.note_url_change(&url);
+                    }
                     tab.url = url;
                     debug!("tab {id}: now on {}", tab.site());
                     tab.favicon = Image::default();
@@ -4426,8 +4459,32 @@ impl App {
                     self.user_touch(idx);
                 }
             }
+            EngineEvent::HttpStatus(code) => {
+                self.tabs[idx].http_status = Some(code);
+            }
+            EngineEvent::SocketNotConnected { ticket, error } => {
+                let Some(view) = self.tabs[idx].view.as_ref() else {
+                    return;
+                };
+                match view.retry_navigation(ticket) {
+                    RetryOutcome::Started => {
+                        log!(
+                            "tab {id}: retrying once after {error} ({})",
+                            self.tabs[idx].site()
+                        );
+                        self.tabs[idx].loading = true;
+                        self.tabs[idx].http_status = None;
+                        self.tabs[idx].work.load_error = None;
+                    }
+                    RetryOutcome::Superseded => {}
+                    RetryOutcome::NoFrame => {
+                        self.handle_engine(id, EngineEvent::NavigationCompleted(Some(error)));
+                    }
+                }
+            }
             EngineEvent::NavigationStarting { reload } => {
                 self.tabs[idx].work.load_error = None;
+                self.tabs[idx].http_status = None;
                 // The page underneath moved on by itself: it is what the tab shows now.
                 if let Some(site) = self.tabs[idx].blocked.take() {
                     let tab = &mut self.tabs[idx];

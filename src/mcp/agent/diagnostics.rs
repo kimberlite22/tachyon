@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 const PATH_LIMIT: usize = 240;
 
 /// A web address without query or fragment, as the scheme, the authority and the path.
-fn parts(value: &Value) -> Option<(&str, &str, &str)> {
-    let raw = value.as_str()?.split(['?', '#']).next()?;
+fn parts(raw: &str) -> Option<(&str, &str, &str)> {
+    let raw = raw.split(['?', '#']).next()?;
     let (scheme, rest) = raw.split_once("://")?;
     if !matches!(scheme, "http" | "https") {
         return None;
@@ -18,7 +18,10 @@ fn parts(value: &Value) -> Option<(&str, &str, &str)> {
 
 /// Two long paths can share their first characters, so say when [`url`] cut one.
 pub(super) fn url_truncated(value: &Value) -> bool {
-    parts(value).is_some_and(|(_, _, path)| path.chars().count() > PATH_LIMIT)
+    value
+        .as_str()
+        .and_then(parts)
+        .is_some_and(|(_, _, path)| path.chars().count() > PATH_LIMIT)
 }
 
 /// The script position of a DevTools call frame or exception, counted from 1 like an editor.
@@ -29,8 +32,8 @@ pub(super) fn place(frame: &Value) -> Option<String> {
 }
 
 // Remove query, fragment and credentials before the event enters the tab's buffer.
-pub(super) fn url(value: &Value) -> Option<String> {
-    let (scheme, authority, path) = parts(value)?;
+pub(crate) fn redact_url(raw: &str) -> Option<String> {
+    let (scheme, authority, path) = parts(raw)?;
     let server = authority.rsplit('@').next()?;
     if server.is_empty() || server.len() > 260 || server.contains('\\') {
         return None;
@@ -41,9 +44,13 @@ pub(super) fn url(value: &Value) -> Option<String> {
     ))
 }
 
+pub(super) fn url(value: &Value) -> Option<String> {
+    redact_url(value.as_str()?)
+}
+
 /// Why a page load went to this URL, where its host, path or query names it.
 /// Read before the query is removed. Only parameter names are inspected.
-pub(super) fn navigation_reason(url: &str) -> Option<&'static str> {
+pub(crate) fn navigation_reason(url: &str) -> Option<&'static str> {
     let lower = url.to_ascii_lowercase();
     let rest = lower.split_once("://")?.1.split('#').next()?;
     let (location, query) = rest.split_once('?').unwrap_or((rest, ""));
