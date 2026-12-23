@@ -950,12 +950,15 @@ impl App {
             Op::Status => {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating,
+                    "speaker_muted":t.view.as_ref().and_then(WebView::speaker_muted),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url.split(['?', '#']).next(),
                     "blocked_page":t.blocked.as_ref().map(BlockedSite::agent_json),
                 })))
             }
-            Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),
+            Op::Audio(max_seconds) => {
+                return self.mcp_live_view(idx)?.audio_clip(max_seconds).map(Some)
+            }
             Op::Events(enabled, clear) => {
                 return Ok(Some(self.mcp_live_view(idx)?.events(enabled, clear)))
             }

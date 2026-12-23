@@ -60,7 +60,28 @@ async (el, options) => {
     mse_support:mse ? Object.fromEntries(Object.entries(types).map(([k,type])=>[k,MediaSource.isTypeSupported(type)])) : null};
   if (names.length > 8) report.declared_codecs_omitted = names.length - 8;
   if (message?.length > 300) report.error_message_truncated = true;
-  if (phase === 'report') return report;
+  if (phase === 'report') {
+    if (!initial.page_id) return report;
+    const pick = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+      ? s => document.querySelector(s) : () => null;
+    const rawExpander = pick('#description-inline-expander, ytd-text-inline-expander, #description');
+    const expander = rawExpander && !(rawExpander instanceof HTMLMediaElement) ? rawExpander : null;
+    const expanded = expander?.querySelector?.('#expanded, .ytd-text-inline-expander[slot="expanded-content"]');
+    const collapsedNode = expander?.querySelector?.('#snippet, #attributed-snippet-text');
+    const fullText = (expanded?.textContent || expander?.textContent || '').trim();
+    const metaDesc = (pick('meta[name="description"]')?.getAttribute?.('content') || '').trim();
+    const collapsed = expander && typeof expander.hasAttribute === 'function'
+      ? Boolean(expander.hasAttribute('is-collapsed') || (collapsedNode && !expander.hasAttribute('is-expanded')))
+      : null;
+    report.description = {
+      loaded: fullText.length > 0,
+      length: fullText.length || null,
+      preview_length: !fullText && metaDesc ? metaDesc.length : undefined,
+      source: fullText ? 'dom' : metaDesc ? 'meta' : null,
+      collapsed,
+    };
+    return report;
+  }
   const expect = options.expect ?? {source:fingerprint(el.currentSrc),duration:el.duration,
     video_id:options.video_id ?? initial.page_id ?? initial.player_id};
   function changed(info) {

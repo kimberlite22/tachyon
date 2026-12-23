@@ -3,12 +3,14 @@
 use super::*;
 
 const RATE: usize = 16000;
-const MAX_SAMPLES: usize = 31 * RATE;
+const MAX_CAPTURE_SECONDS: u64 = 300;
 
 #[derive(Default)]
 pub(super) struct Tap {
     muted: bool,
     streaming: bool,
+    max_samples: usize,
+    dropped_samples: usize,
     samples: Option<Vec<i16>>,
     error: Option<String>,
 }
@@ -20,43 +22,53 @@ impl Tap {
 
     fn append(&mut self, block: &[f32]) {
         if let Some(samples) = self.samples.as_mut() {
+            let room = self.max_samples.saturating_sub(samples.len());
+            let take = block.len().min(room);
+            self.dropped_samples += block.len().saturating_sub(take);
             samples.extend(
-                block
+                block[..take]
                     .iter()
-                    .take(MAX_SAMPLES - samples.len())
                     .map(|x| (x.clamp(-1., 1.) * 32767.) as i16),
             );
         }
     }
 
-    pub(super) fn start(&mut self) -> Result<bool, String> {
+    pub(super) fn start(&mut self, max_seconds: u64) -> Result<bool, String> {
         if self.samples.is_some() {
             return Err("Audio capture already running on this tab".into());
         }
         if !self.streaming {
             return Ok(false);
         }
-        self.samples = Some(Vec::with_capacity(MAX_SAMPLES));
+        let secs = max_seconds.clamp(1, MAX_CAPTURE_SECONDS) as usize;
+        self.max_samples = (secs + 1) * RATE;
+        self.dropped_samples = 0;
+        // Allocate on demand rather than reserving the full multi-minute cap upfront.
+        self.samples = Some(Vec::with_capacity(self.max_samples.min(10 * RATE)));
         self.error = None;
         Ok(true)
     }
 
     pub(super) fn cancel(&mut self) {
         self.samples = None;
+        self.max_samples = 0;
+        self.dropped_samples = 0;
     }
 
-    pub(super) fn finish(&mut self) -> Result<Vec<i16>, String> {
+    pub(super) fn finish(&mut self) -> Result<(Vec<i16>, usize), String> {
         let samples = self
             .samples
             .take()
             .ok_or("Capture ended with the old page")?;
+        let dropped = std::mem::take(&mut self.dropped_samples);
+        self.max_samples = 0;
         if let Some(err) = self.error.take() {
             return Err(err);
         }
         if samples.is_empty() {
             return Err("No audio arrived during capture".into());
         }
-        Ok(samples)
+        Ok((samples, dropped))
     }
 }
 
@@ -106,16 +118,20 @@ mod tests {
     #[test]
     fn tap_is_per_view_on_demand_and_bounded() {
         let mut tap = Tap::default();
-        assert!(!tap.start().unwrap());
+        assert!(!tap.start(5).unwrap());
         tap.streaming = true;
         tap.append(&[0.5]);
-        assert!(tap.start().unwrap());
-        assert!(tap.start().is_err());
+        assert!(tap.start(5).unwrap());
+        assert!(tap.start(5).is_err());
         tap.append(&[-2., 0., 2.]);
-        assert_eq!(tap.finish().unwrap(), [-32767, 0, 32767]);
-        assert!(tap.start().unwrap());
-        tap.append(&vec![0.; MAX_SAMPLES + 1]);
-        assert_eq!(tap.finish().unwrap().len(), MAX_SAMPLES);
+        assert_eq!(tap.finish().unwrap(), (vec![-32767, 0, 32767], 0));
+        // Scales to longer durations (e.g. 60 s) and reports any overflow as dropped samples.
+        assert!(tap.start(60).unwrap());
+        let cap = 61 * RATE;
+        tap.append(&vec![0.; cap + 7]);
+        let (samples, dropped) = tap.finish().unwrap();
+        assert_eq!(samples.len(), cap);
+        assert_eq!(dropped, 7);
         assert!(tap.samples.is_none());
     }
 }
