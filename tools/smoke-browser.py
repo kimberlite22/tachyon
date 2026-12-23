@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import socketserver
 import statistics
 from pathlib import Path
 import subprocess
@@ -15,6 +16,21 @@ import tempfile
 import time
 from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
+
+_report_server_error = socketserver.BaseServer.handle_error
+
+
+def _handle_server_error(server, request, client_address):
+    # The browser may drop a fixture connection before the answer is written.
+    error = sys.exc_info()[1]
+    if isinstance(error, ConnectionError):
+        print(f"Fixture server: the browser dropped a connection ({type(error).__name__})", flush=True)
+    else:
+        _report_server_error(server, request, client_address)
+
+
+# Covers every fixture server here and in smoke_pacing.py.
+socketserver.BaseServer.handle_error = _handle_server_error
 
 
 def check_charts(root, request):
@@ -1136,8 +1152,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                                  "TACHYON_SESSION": thread, "TACHYON_MCP": "native"})
             replies = {r["id"]: r["result"] for r in map(json.loads, run.stdout.splitlines())}
             names = [t["name"] for t in replies[2]["tools"]]
-            assert {"new_page", "list_pages", "perform", "cleanup", "close_page"} <= set(names), names
-            assert not {"open", "tabs", "close_all_pages", "close_tab"}.intersection(names), names
+            expected = json.loads(Path(__file__).with_name("catalog-names.json").read_text(encoding="utf-8"))
+            assert set(expected["listed"]) <= set(names), names
+            assert not set(expected["hidden"]).intersection(names), names
             assert len(names) == len(set(names))
             assert bool(replies[3].get("isError")) == refuse, str(replies[3])[:1000]
             return replies[3]["content"]
@@ -2677,7 +2694,8 @@ def check_page_captures(root):
             assert info["http_status"] == 200 and "tab_left_open" not in info, info
             width, height, pixels = picture(direct)
             assert width == 2 * height and width >= 100, (width, height)
-            assert sum(near(p, blue) for p in pixels) > len(pixels) * .9
+            share = sum(near(p, blue) for p in pixels) / len(pixels)
+            assert share > .9, ("blue share of the direct image", share, width, height, info)
             assert "HTTP 404" in refused("image", url=f"{origin}/nothing.png")
             assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
             print("Failed pages were reported and a direct image URL was inspected in a closed private tab",
@@ -3252,6 +3270,54 @@ def check_profiles(executable, root):
             runner.join()
 
 
+def thread_names(pid):
+    """The names a process's threads were given, or None where this cannot be read."""
+    if sys.platform == "linux":
+        names = []
+        for p in Path(f"/proc/{pid}/task").glob("*/comm"):
+            try:
+                names.append(p.read_text(errors="replace").strip())
+            except ProcessLookupError:
+                continue  # The thread ended while we read its name.
+            except FileNotFoundError:
+                continue
+        return names
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("thread", wintypes.DWORD),
+                    ("process", wintypes.DWORD), ("base", wintypes.LONG), ("delta", wintypes.LONG),
+                    ("flags", wintypes.DWORD)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.OpenThread.restype = wintypes.HANDLE
+    kernel.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    kernel.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    kernel.GetThreadDescription.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = kernel.CreateToolhelp32Snapshot(0x4, 0)  # every thread on the system
+    names = []
+    entry = Entry(size=ctypes.sizeof(Entry))
+    more = kernel.Thread32First(snapshot, ctypes.byref(entry))
+    while more:
+        if entry.process == pid:
+            handle = kernel.OpenThread(0x0800, False, entry.thread)  # query limited information
+            if handle:
+                text = ctypes.c_void_p()
+                if kernel.GetThreadDescription(handle, ctypes.byref(text)) >= 0 and text:
+                    names.append(ctypes.wstring_at(text))
+                    kernel.LocalFree(text)
+                kernel.CloseHandle(handle)
+        more = kernel.Thread32Next(snapshot, ctypes.byref(entry))
+    kernel.CloseHandle(snapshot)
+    return names
+
+
 def check_plugins(executable, root):
     """The example plugin in a fresh profile: its events, its command acting through MCP as
     itself, a broken plugin's notice, and that it ends when Tachyon ends without closing."""
@@ -3329,35 +3395,25 @@ def check_plugins(executable, root):
         assert answer == {"command": "page-title", "tab": tab, "title": "Plugin page"}, answer
         print("Its command read the tab through MCP with the plugin's own session", flush=True)
 
-        def threads():
-            if sys.platform == "win32":
-                out = subprocess.run(["pwsh", "-NoProfile", "-Command",
-                                      f"(Get-Process -Id {process.pid}).Threads.Count"],
-                                     capture_output=True, text=True, timeout=20).stdout
-                return int(out.strip())
-            if sys.platform == "linux":
-                status = Path(f"/proc/{process.pid}/status").read_text().splitlines()
-                return int(next(l for l in status if l.startswith("Threads:")).split()[1])
-            return None
-
-        def settled_threads():
+        def plugin_threads():
+            # Chromium starts and ends threads of its own, so count only Tachyon's plugin threads.
             time.sleep(2)
-            samples = [threads() for _ in range(3)]
-            return None if None in samples else min(samples)
+            names = thread_names(process.pid)
+            return None if names is None else sorted(n for n in names if n.startswith("plugin "))
 
         # What a running plugin costs Tachyon, and how fast a command reaches a stopped one.
         call("plugins", action="reload", plugin="event-log")
         assert not call("plugins")["plugins"][0]["running"]
-        idle = settled_threads()
+        idle = plugin_threads()
         start = time.monotonic()
         call("plugins", action="run", plugin="event-log", command="page-title", tab=tab)
         first = started["started"]
         wait_for("the restarted plugin's answer", lambda: any(l.get("started", first) != first for l in lines())
                  and any(l.get("title") == "Plugin page" for l in lines()))
         answered = (time.monotonic() - start) * 1000
-        running = settled_threads()
+        running = plugin_threads()
         started = next(l for l in lines() if "started" in l)
-        print(f"Plugin cost: Tachyon threads {idle} stopped, {running} running; first command "
+        print(f"Plugin cost: plugin threads {idle} stopped, {running} running; first command "
               f"answered through MCP in {answered:.0f} ms including the plugin's start", flush=True)
 
         broken = root / "plugins" / "broken"
