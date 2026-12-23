@@ -399,6 +399,110 @@ test('long labels, links and fallback text have reachable tails', async()=>{
   }
 });
 
+// A small element tree for the readers: enough selectors, text layout and tree walking to
+// nest wrappers the way documentation sites do.
+function tree(tag, attrs = {}, ...kids) {
+  const el = {nodeType:1, localName:tag, attrs, childNodes:[], parentElement:null, isConnected:true,
+    href:attrs.href?.startsWith('#') ? 'https://docs.test/page' + attrs.href : attrs.href, title:attrs.title ?? '',
+    display:attrs.display ?? (/^(a|span|button|code)$/.test(tag) ? 'inline' : 'block'), ownerDocument:{URL:'https://docs.test/page#top'},
+    getAttribute:key => attrs[key] ?? null, hasAttribute:key => key in attrs,
+    checkVisibility:() => true, getClientRects:() => [{}],
+    matches:selector => selector.split(',').some(part => {
+      const m = part.trim().match(/^([a-z][\w-]*)?((?:\[[^\]]+\]|:not\([^)]*\))*)$/);
+      if (!m || (m[1] && m[1] !== tag)) return false;
+      return [...m[2].matchAll(/\[([\w-]+)(?:=([^\]]+))?\](?!\))/g)].every(([,key,want]) =>
+        want === undefined ? key in attrs : attrs[key] === want);
+    }),
+    contains(node) { for (; node; node = node.parentElement) if (node === el) return true; return false; },
+    closest(selector) { for (let n = el; n; n = n.parentElement) if (n.matches(selector)) return n; return null; },
+    querySelectorAll:selector => descendants(el).filter(n => n.nodeType === 1 && (selector === '*' || n.matches(selector))),
+    querySelector:selector => el.querySelectorAll(selector)[0] ?? null,
+    get innerText() {
+      return el.childNodes.map(n => n.nodeType === 3 ? n.nodeValue : n.display === 'inline' ? n.innerText : '\n' + n.innerText + '\n')
+        .join('').replace(/\n+/g, '\n').trim();
+    },
+  };
+  for (const kid of kids) {
+    const node = typeof kid === 'string' ? {nodeType:3, nodeValue:kid} : kid;
+    node.parentElement = el;
+    el.childNodes.push(node);
+  }
+  return el;
+}
+const descendants = el => (el.childNodes ?? []).flatMap(n => [n, ...descendants(n)]);
+function runTree(op, args, body) {
+  const document = {body, createTreeWalker:root => {
+    const nodes = descendants(root);
+    let i = 0;
+    return {nextNode:() => nodes[i++]};
+  }};
+  const code = `(${page})(${JSON.stringify({op,args})},${args.find ? search : 'null'},${args.view ? view : 'null'})`;
+  return plain(runInNewContext(code, {document, window:{}, crypto:webcrypto, location:{href:'https://docs.test/page'},
+    getComputedStyle:el => ({display:el.display})}));
+}
+const rowsOf = result => result.view.replace(/^\[[^\]]+\] /gm, '').split('\n');
+
+test('nested wrappers, wrapped controls and button words appear once and keep every control', () => {
+  const body = tree('body', {},
+    tree('div', {role:'presentation'}, tree('div', {tabindex:'0'}, tree('div', {role:'presentation'},
+      tree('pre', {}, tree('span', {}, 'uv init'), ' weather')))),
+    tree('ul', {}, tree('li', {}, tree('a', {href:'https://docs.test/intro'}, 'Intro')),
+      tree('li', {}, 'See ', tree('a', {href:'#setup'}, 'setup'), ' first')),
+    tree('button', {'aria-label':'Search the docs','aria-disabled':'false'}, 'Search', tree('span', {}, 'Ctrl K')),
+    tree('div', {role:'alert'}, 'Saved ', tree('button', {}, 'Undo')),
+    tree('a', {href:'https://docs.test/plan'}, tree('h3', {}, 'Annual'), tree('p', {}, '$49')),
+    tree('td', {}, tree('p', {}, 'Only once')));
+  assert.deepEqual(rowsOf(runTree('snapshot', {}, body)), [
+    'div', 'pre uv init weather', 'a Intro https://docs.test/intro', 'li See setup first', 'a setup #setup',
+    'button Search the docs', 'Ctrl K', 'alert', 'Saved', 'button Undo',
+    'a Annual $49 https://docs.test/plan', 'td Only once']);
+});
+
+test('a snapshot that stops early says how to continue and when a row was split', () => {
+  const body = tree('body', {}, tree('p', {}, 'x'.repeat(25)), tree('p', {}, 'last'));
+  const first = runTree('snapshot', {limit:20, selector:undefined}, body);
+  assert.deepEqual(first.continue_with, {offset:1});
+  assert.equal(first.last_row_continues, true);
+  assert.equal(first.first_row_continues_previous, undefined);
+  const second = runTree('snapshot', {limit:20, offset:1}, body);
+  assert.equal(second.first_row_continues_previous, true);
+  assert.equal(second.last_row_continues, undefined);
+  assert.equal(second.continue_with, undefined);
+});
+
+test('article text leaves out menus and contents lists, says so, and keeps warnings and tabs', () => {
+  const link = (href, text, attrs = {}) => tree('li', {}, tree('a', {href, ...attrs}, text));
+  const main = tree('main', {},
+    tree('nav', {}, tree('a', {href:'https://docs.test/'}, 'Home')),
+    tree('h1', {}, 'Install'),
+    tree('div', {}, tree('h2', {}, 'On this page'), tree('ul', {}, link('#a','First'), link('#b','Second'))),
+    tree('aside', {}, 'Caution: back up first. ', tree('a', {href:'https://docs.test/b'}, 'How')),
+    tree('aside', {}, tree('a', {href:'https://docs.test/c'}, 'Related page')),
+    tree('ul', {role:'tablist'}, link('#npm','npm',{role:'tab'}), link('#yarn','Yarn',{role:'tab'})),
+    tree('div', {}, tree('p', {}, 'Run ', tree('code', {}, 'init'), ' now.')));
+  const result = runTree('read', {view:'article'}, tree('body', {}, main));
+  assert.equal(result.text.replace(/\n+/g,'|'), 'Install|Caution: back up first. How|npm|Yarn|Run init now.');
+  assert.equal(result.excluded.navigation_blocks, 3);
+  const hit = runTree('read', {view:'article', find:'Related'}, tree('body', {}, main));
+  assert.equal(hit.matches.length, 0);
+  assert.equal(hit.found_outside_view, true);
+  assert.equal(runTree('read', {view:'article', find:'absent'}, tree('body', {}, main)).found_outside_view, undefined);
+});
+
+test('a table search names the columns of the row it found and marks cut excerpts', () => {
+  const cells = (tag, ...text) => tree('tr', {}, ...text.map(t => tree(tag, {}, t)));
+  const body = tree('body', {}, tree('table', {}, cells('th','Country','VAT'), cells('td','Austria','20%'), cells('td','Germany','19%')));
+  const {matches} = runTree('read', {view:'tables', find:'germany', context:500}, body);
+  assert.deepEqual(matches[0].columns, ['Country','VAT']);
+  const sparse = tree('body', {}, tree('table', {},
+    tree('tr', {}, tree('th', {}, 'Country'), tree('th', {'aria-colindex':'3'}, 'VAT')),
+    cells('td','Germany','','19%')));
+  const masked = runTree('read', {view:'tables', find:'germany', mask:true}, sparse);
+  assert.deepEqual(masked.matches[0].columns, ['Country',null,'VAT']);
+  assert.equal(matches[0].cut, undefined);
+  assert.equal(runTree('read', {find:'germany', context:0}, tree('body', {}, tree('p', {}, 'in Germany today'))).matches[0].cut, 'both');
+});
+
 test('capture padding includes external outlines and checks the final pixel budget', async () => {
   const target = control({}, {getBoundingClientRect:()=>({x:2,y:5,width:30,height:10})});
   const doc = {querySelector:()=>target};
@@ -914,7 +1018,7 @@ test('pricing context stays bounded even during search and never infers region',
 });
 
 test('sections retain headings and article reads can mask emails before filtering', async () => {
-  const main = control({}, {matches:()=>true,innerText:'Owner user@example.com',querySelectorAll:()=>[
+  const main = control({}, {matches:()=>true,innerText:'Owner user@example.com',querySelectorAll:s=>s.startsWith('nav,') ? [] : [
     control({}, {matches:()=>true,id:'billing',innerText:'Billing'}),
     control({}, {matches:s=>s.startsWith('p,'),innerText:'Next payment'})
   ]});
