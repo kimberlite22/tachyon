@@ -191,6 +191,8 @@ if ($script:cleaned) { throw 'A finished or failed wait ran the interrupt cleanu
 
 # The merge check, on a throwaway repository with a main that moved.
 . (Join-Path $PSScriptRoot 'native.ps1')
+# The mocks above left a script variable that would hide the exit codes git sets.
+Remove-Variable -Name LASTEXITCODE -Scope Script -ErrorAction SilentlyContinue
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-merge-' + [guid]::NewGuid().ToString('N'))
 try {
     $origin = Join-Path $fixture 'origin'
@@ -218,3 +220,5 @@ try {
 } finally {
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }
+# CI exits with the last native exit code, which is the 1 of the merge that conflicted.
+$global:LASTEXITCODE = 0
