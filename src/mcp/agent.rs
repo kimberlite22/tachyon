@@ -363,6 +363,16 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
                 opening || *value == true || (!checking && before[key] != *value)
             }
             "loaded" => opening || *value == false || (!checking && before[key] != *value),
+            "http_status" => {
+                !value.is_null()
+                    && (navigating
+                        || before[key] != *value
+                        || value.as_i64().is_some_and(|code| code >= 400))
+            }
+            "cross_site_redirect"
+            | "downloads_started"
+            | "downloads_started_omitted"
+            | "verification_challenge" => !value.is_null(),
             "actor" | "action" => busy || before[key] != *value,
             // What the ad blocker stopped on the page: with a new page, and when it grows.
             "blocked" => !value.is_null() && (navigating || before[key] != *value),
@@ -661,6 +671,14 @@ pub(crate) fn call_as(
     if output.is_ok() {
         progress.phase = "status";
     }
+    let verification_challenge =
+        if output.is_ok() && matches!(name, "open" | "go") && args["wait"] != false {
+            job.eval_sync(include_str!("agent/challenge.js"))
+                .ok()
+                .filter(|v| v["detected"] == true)
+        } else {
+            None
+        };
     if output.is_ok() && name == "snapshot" && args["mask"] != true && start["own_canvas"] == true {
         let board = job.canvas(&json!({"tab":job.tab,"after":9007199254740991u64}));
         if let Ok(board) = board {
@@ -726,6 +744,9 @@ pub(crate) fn call_as(
     }
     if let Some(target) = target {
         info["cdp_target"] = target;
+    }
+    if let Some(challenge) = verification_challenge {
+        info["verification_challenge"] = challenge;
     }
     if let Some(Ok(closed)) = closed {
         info["closed"] = closed["closed"].clone();
@@ -1026,8 +1047,12 @@ impl Job<'_> {
         let mut since = Instant::now();
         let mut committed = previous.is_none();
         let mut reason = "document loading".to_owned();
+        let mut last_http_status: Option<i64> = None;
         self.until(args, "page content", || {
             let status = self.send(Op::Status)?;
+            if let Some(code) = status["http_status"].as_i64() {
+                last_http_status = Some(code);
+            }
             if status["dialog"].is_object() {
                 return Err("A dialog is blocking the requested content".into());
             }
@@ -1084,7 +1109,10 @@ impl Job<'_> {
         })
         .map_err(|error| {
             if error == "Timed out waiting for page content" {
-                format!("{error} ({reason})")
+                match last_http_status.filter(|&code| code >= 400) {
+                    Some(code) => format!("{error} ({reason}, HTTP {code})"),
+                    None => format!("{error} ({reason})"),
+                }
             } else {
                 error
             }
@@ -1434,11 +1462,14 @@ impl Job<'_> {
         if let Some(ms) = args["stable_ms"].as_u64().filter(|n| *n > 0) {
             return self.stable_capture(args, Duration::from_millis(ms));
         }
-        let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":true});
-        if args.get("selector").is_some()
+        let has_clip = args.get("selector").is_some()
             || args.get("element").is_some()
-            || args.get("region").is_some()
-        {
+            || args.get("region").is_some();
+        // Plain viewport captures must not enable captureBeyondViewport, which can trigger a
+        // temporary resize/reflow on hidden tabs.
+        let mut params =
+            json!({"format":"png","fromSurface":true,"captureBeyondViewport":has_clip});
+        if has_clip {
             params["clip"] = self.page("clip", args)?;
         }
         let v = self.cdp("Page.captureScreenshot", params)?;

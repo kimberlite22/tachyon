@@ -2241,3 +2241,113 @@ fn click_retries_briefly_while_a_closing_overlay_covers_the_target() {
     assert_eq!(*attempts.lock().unwrap(), 3);
     assert_eq!(*clicks.lock().unwrap(), 3);
 }
+
+#[test]
+fn open_surfaces_http_error_on_timeout_and_verification_challenges_when_detected() {
+    // 1. Timeout on a 404 page includes HTTP 404 in the error message.
+    let not_found: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":10})),
+            Op::Begin(_) | Op::End => Ok(
+                json!({"tab":10,"mine":true,"http_status":404,"loaded":true,"loading":false,"url":"https://raw.test/missing"}),
+            ),
+            Op::Status => Ok(
+                json!({"loaded":true,"loading":false,"http_status":404,"url":"https://raw.test/missing"}),
+            ),
+            Op::Cdp(method, _) if method == "Runtime.evaluate" => Ok(
+                json!({"result":{"value":{"matched":false,"reason":"text too short","url":"https://raw.test/missing"}}}),
+            ),
+            Op::Target => Ok(json!("T10")),
+            _ => Ok(json!({})),
+        }
+    });
+    let reply = call(
+        "open",
+        &json!({"session":"s","url":"https://raw.test/missing","timeout":50,"snapshot":false,"ready":{"min_chars":200}}),
+        &Value::Null,
+        &not_found,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], true);
+    let info: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        info["tool_errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 404"),
+        "{info}"
+    );
+    assert_eq!(info["http_status"], 404);
+
+    // 2. Successful open surfaces a detected verification challenge and HTTP status.
+    let challenged: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":11})),
+            Op::Begin(_) | Op::End => Ok(
+                json!({"tab":11,"mine":true,"http_status":403,"loaded":true,"loading":false,"url":"https://gated.test/"}),
+            ),
+            Op::Status => Ok(
+                json!({"loaded":true,"loading":false,"http_status":403,"url":"https://gated.test/"}),
+            ),
+            Op::Target => Ok(json!("T11")),
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap();
+                if expr.contains("challenges.cloudflare.com") {
+                    Ok(
+                        json!({"result":{"value":{"detected":true,"kind":"cloudflare","signal":"Just a moment..."}}}),
+                    )
+                } else {
+                    Ok(
+                        json!({"result":{"value":{"state":"complete","url":"https://gated.test/","title":"Just a moment..."}}}),
+                    )
+                }
+            }
+            _ => Ok(json!({})),
+        }
+    });
+    let reply = call(
+        "open",
+        &json!({"session":"s","url":"https://gated.test/","snapshot":false}),
+        &Value::Null,
+        &challenged,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    let info: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info["http_status"], 403);
+    assert_eq!(info["verification_challenge"]["kind"], "cloudflare");
+}
+
+#[test]
+fn plain_viewport_capture_keeps_capture_beyond_viewport_false() {
+    let seen = Arc::new(Mutex::new(None));
+    let capture_flag = seen.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => {
+                Ok(json!({"tab":1,"mine":true,"loaded":true,"loading":false}))
+            }
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let _ = params;
+                Ok(json!({"result":{"value":{}}}))
+            }
+            Op::Cdp(method, params) if method == "Page.captureScreenshot" => {
+                *capture_flag.lock().unwrap() = params["captureBeyondViewport"].as_bool();
+                Ok(json!({"data":"iVBORw0KGgo="}))
+            }
+            _ => Ok(json!({})),
+        }
+    });
+    let reply = call(
+        "capture",
+        &json!({"session":"s","tab":1}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(*seen.lock().unwrap(), Some(false));
+}
