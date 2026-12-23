@@ -963,6 +963,9 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         if !step && key == "verbose" && reports_status(tool) && v.is_boolean() {
             continue;
         }
+        if key == "verbose" {
+            return Err("Invalid verbose, expected boolean".into());
+        }
         if (step && key == "action") || (!step && key == "session" && v.is_string()) {
             continue;
         }
