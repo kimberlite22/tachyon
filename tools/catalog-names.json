@@ -1,0 +1,4 @@
+{
+  "listed": ["new_page", "list_pages", "perform", "cleanup", "close_page"],
+  "hidden": ["open", "tabs", "close_all_pages", "close_tab"]
+}

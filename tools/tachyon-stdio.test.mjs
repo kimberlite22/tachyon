@@ -9,6 +9,9 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { callTimeout, catalog, connection, nativeHandler, translate } from './tachyon-stdio.mjs';
 
+// The packaged smoke test checks the real browser against the same names.
+const names = JSON.parse(fs.readFileSync(new URL('./catalog-names.json', import.meta.url), 'utf8'));
+
 test('long waits extend only the relevant calls and keep the original page timeout', () => {
   const request = (name,args) => ({method:'tools/call',params:{name,arguments:args}});
   assert.equal(callTimeout(request('request_approval',{timeout_seconds:180})),305000);
@@ -60,10 +63,13 @@ test('only the bridge can supply session metadata, including for aliases and old
 });
 
 test('one visible name per tab action, with background and activation flags kept distinct', () => {
-  const raw = ['open','tabs','cleanup','close_page','close_tab'].map(tool);
+  const raw = ['open','tabs','cleanup','close_page','close_tab','perform'].map(tool);
   raw[0].inputSchema.properties = {activate:{type:'boolean'},session:{type:'string'}};
   const shown = catalog(raw);
-  assert.deepEqual(shown.map(t=>t.name),['new_page','list_pages','cleanup','close_page','tool_info','connection_status']);
+  const listed = shown.map(t=>t.name);
+  assert.ok(names.listed.every(name=>listed.includes(name)), listed.join());
+  assert.ok(names.hidden.every(name=>!listed.includes(name)), listed.join());
+  assert.deepEqual(listed,['new_page','list_pages','cleanup','close_page','perform','tool_info','connection_status']);
   assert.deepEqual(shown[0].inputSchema.properties,{background:{type:'boolean',default:true}});
   assert.ok(raw[0].inputSchema.properties.activate && raw[0].inputSchema.properties.session);
   const call = (name,args={})=>translate({method:'tools/call',params:{name,arguments:args}},{}).params;
