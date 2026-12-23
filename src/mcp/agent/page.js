@@ -312,7 +312,7 @@
     const hasDialogs = !a.account_rows && !!root.querySelector?.(dialogs);
     let cutStart = false, cutEnd = false, timedOut = false;
     const budgetMs = 5000;
-    const started = typeof performance?.now === 'function' ? performance.now() : null;
+    const started = typeof performance === 'object' && typeof performance?.now === 'function' ? performance.now() : null;
     let visited = 0;
     const overBudget = () => started != null && (++visited & 63) === 0 && performance.now() - started >= budgetMs;
     const textRows = new WeakMap(), controls = new Map();

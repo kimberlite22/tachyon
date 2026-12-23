@@ -1064,18 +1064,21 @@ impl Job<'_> {
                 settled = None;
                 return Ok(None);
             }
-            let state = page["state"].as_str().unwrap_or("");
             let chars = page["chars"].as_u64().unwrap_or(0);
             if let Some(fields) = page.as_object_mut() {
                 fields.remove("chars");
             }
+            let state = page["state"].as_str().unwrap_or("");
+            let doc_loading = state == "loading";
+            let doc_complete = state == "complete";
+            let doc_interactive = state == "interactive";
             if !loading {
-                return Ok((state != "loading").then_some(page));
+                return Ok((!doc_loading).then_some(page));
             }
-            if state == "complete" {
+            if doc_complete {
                 return Ok(Some(page));
             }
-            if state == "interactive" && chars > 0 {
+            if doc_interactive && chars > 0 {
                 let now = Instant::now();
                 let first = *first_interactive.get_or_insert(now);
                 let url = page["url"].as_str().unwrap_or("").to_owned();
