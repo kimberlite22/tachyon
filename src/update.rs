@@ -231,6 +231,100 @@ mod windows_bundle {
         result
     }
 
+    // A mapped executable can keep even its parent directory from being
+    // renamed. Leave it in place and give the next swap a fresh directory.
+    fn clean_completed(dir: &Path) {
+        let marker = dir.join("complete");
+        if !marker.is_file() {
+            return;
+        }
+        for name in files() {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        if files().all(|name| matches!(dir.join(name).try_exists(), Ok(false))) {
+            let _ = fs::remove_file(marker);
+            let _ = fs::remove_dir(dir.join("locales"));
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
+    fn clean_backups(root: &Path) {
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("swap-")
+                    && entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    clean_completed(&entry.path());
+                }
+            }
+        }
+        clean_completed(root);
+    }
+
+    fn backup_for_swap(root: &Path) -> io::Result<PathBuf> {
+        if root.join("complete").is_file() {
+            return Ok(tempfile::Builder::new()
+                .prefix("swap-")
+                .tempdir_in(root)?
+                .keep());
+        }
+        for name in files() {
+            if root.join(name).try_exists()? {
+                return Err(io::Error::other("Incomplete update backup"));
+            }
+        }
+        Ok(root.to_owned())
+    }
+
+    pub fn apply_staged(data_dir: &Path, exe: &Path) -> Applied {
+        let Some(bin) = exe.parent() else {
+            return Applied::Nothing;
+        };
+        let dir = data_dir.join("update");
+        let marker = dir.join("ready.sha256");
+        let backup = bin.join(".tachyon-previous");
+        clean_backups(&backup);
+        if !marker.is_file() {
+            return;
+        }
+        for name in files() {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        if files().all(|name| matches!(dir.join(name).try_exists(), Ok(false))) {
+            let _ = fs::remove_file(marker);
+            let _ = fs::remove_dir(dir.join("locales"));
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
+    fn clean_backups(root: &Path) {
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("swap-")
+                    && entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    clean_completed(&entry.path());
+                }
+            }
+        }
+        clean_completed(root);
+    }
+
+    fn backup_for_swap(root: &Path) -> io::Result<PathBuf> {
+        if root.join("complete").is_file() {
+            return Ok(tempfile::Builder::new()
+                .prefix("swap-")
+                .tempdir_in(root)?
+                .keep());
+        }
+        for name in files() {
+            if root.join(name).try_exists()? {
+                return Err(io::Error::other("Incomplete update backup"));
+            }
+        }
+        Ok(root.to_owned())
+    }
+
     pub fn apply_staged(data_dir: &Path, exe: &Path) -> Applied {
         let Some(bin) = exe.parent() else {
             return Applied::Nothing;
@@ -257,6 +351,7 @@ mod windows_bundle {
             let digest = fs::read_to_string(&marker)?;
             let incoming = tempfile::tempdir_in(bin)?;
             extract(fs::File::open(&archive)?, &digest, incoming.path())?;
+            let backup = backup_for_swap(&backup)?;
             fs::remove_file(&marker)?;
             install(bin, incoming.path(), &backup)?;
             let _ = fs::write(backup.join("complete"), []);
@@ -298,6 +393,47 @@ mod windows_bundle {
             }
             assert_eq!(apply_staged(root.path(), &exe), Applied::Nothing);
             assert!(!root.path().join(".tachyon-previous/tachyon.exe").exists());
+        }
+
+        #[test]
+        fn a_locked_completed_backup_does_not_block_the_next_upgrade() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path();
+            let backup = bin.join(".tachyon-previous");
+            let next = bin.join("next");
+            for version in [b"one", b"two"] {
+                for name in files() {
+                    let path = next.join(name);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, version).unwrap();
+                }
+                install(bin, &next, &backup).unwrap();
+            }
+            fs::write(backup.join("complete"), []).unwrap();
+            let locked = fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(backup.join("tachyon.exe"))
+                .unwrap();
+            clean_backups(&backup);
+            let fresh = backup_for_swap(&backup).unwrap();
+            assert_ne!(fresh, backup);
+            for name in files() {
+                fs::write(next.join(name), b"three").unwrap();
+            }
+            install(bin, &next, &fresh).unwrap();
+            fs::write(fresh.join("complete"), []).unwrap();
+            assert_eq!(fs::read(bin.join("tachyon.exe")).unwrap(), b"three");
+            assert_eq!(fs::read(fresh.join("tachyon.exe")).unwrap(), b"two");
+            drop(locked);
+            clean_backups(&backup);
+            assert!(!backup.exists());
+            fs::create_dir(&backup).unwrap();
+            fs::write(backup.join("tachyon.exe"), b"keep").unwrap();
+            clean_backups(&backup);
+            assert!(backup_for_swap(&backup).is_err());
+            assert_eq!(fs::read(backup.join("tachyon.exe")).unwrap(), b"keep");
         }
 
         #[test]
