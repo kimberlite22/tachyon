@@ -170,6 +170,14 @@ jobs:
           & ./dist/desk/TachyonDesk.exe check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+      - name: Publish PC notice previews before browser tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: desk-previews
+          path: report/shots/pc-*.png
+          if-no-files-found: error
+          retention-days: 7
+
       - uses: actions/upload-artifact@v7
         with:
           name: desk-companion
