@@ -285,65 +285,6 @@ mod windows_bundle {
         let backup = bin.join(".tachyon-previous");
         clean_backups(&backup);
         if !marker.is_file() {
-            return;
-        }
-        for name in files() {
-            let _ = fs::remove_file(dir.join(name));
-        }
-        if files().all(|name| matches!(dir.join(name).try_exists(), Ok(false))) {
-            let _ = fs::remove_file(marker);
-            let _ = fs::remove_dir(dir.join("locales"));
-            let _ = fs::remove_dir(dir);
-        }
-    }
-
-    fn clean_backups(root: &Path) {
-        if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("swap-")
-                    && entry.file_type().is_ok_and(|t| t.is_dir())
-                {
-                    clean_completed(&entry.path());
-                }
-            }
-        }
-        clean_completed(root);
-    }
-
-    fn backup_for_swap(root: &Path) -> io::Result<PathBuf> {
-        if root.join("complete").is_file() {
-            return Ok(tempfile::Builder::new()
-                .prefix("swap-")
-                .tempdir_in(root)?
-                .keep());
-        }
-        for name in files() {
-            if root.join(name).try_exists()? {
-                return Err(io::Error::other("Incomplete update backup"));
-            }
-        }
-        Ok(root.to_owned())
-    }
-
-    pub fn apply_staged(data_dir: &Path, exe: &Path) -> Applied {
-        let Some(bin) = exe.parent() else {
-            return Applied::Nothing;
-        };
-        let dir = data_dir.join("update");
-        let marker = dir.join("ready.sha256");
-        let backup = bin.join(".tachyon-previous");
-        let done = backup.join("complete");
-        // Mapped Windows DLLs can be renamed, but deleting them has to wait
-        // until the prior process has exited. Never remove an incomplete backup.
-        if done.is_file() {
-            for name in files() {
-                let _ = fs::remove_file(backup.join(name));
-            }
-            if files().all(|name| !backup.join(name).exists()) {
-                let _ = fs::remove_file(done);
-            }
-        }
-        if !marker.is_file() {
             return Applied::Nothing;
         }
         let archive = dir.join(ASSET);
