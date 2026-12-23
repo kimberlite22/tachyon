@@ -507,7 +507,7 @@ pub fn run() {
     early.extend(apply_pending_password_imports(&paths));
 
     #[cfg(windows)]
-    platform::create_singleton_window(|url| {
+    platform::create_singleton_window(&paths.root, |url| {
         post(Event::Ui(
             ANY_WINDOW,
             UiEvent::OpenUrlFromOtherInstance(url),

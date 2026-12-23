@@ -64,8 +64,37 @@ mod imp {
     };
 
     /// A hidden window class/title used to find a running instance. Also the WM_COPYDATA tag.
-    const SINGLETON_CLASS: PCWSTR = windows::core::w!("Tachyon_Singleton");
+    const DEFAULT_MUTEX_NAME: &str = "Local\\Tachyon_SingleInstance";
+    const DEFAULT_SINGLETON_CLASS: &str = "Tachyon_Singleton";
     const WM_COPYDATA_OPEN_URL: usize = 0x4C42; // 'LB'
+
+    pub(super) fn instance_names(root: &std::path::Path) -> (String, String) {
+        let default_root = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|local| std::path::PathBuf::from(local).join("Tachyon"));
+        let normalize = |p: &std::path::Path| -> String {
+            let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let raw = resolved.to_string_lossy();
+            raw.strip_prefix(r"\\?\")
+                .unwrap_or(&raw)
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase()
+        };
+        let norm_root = normalize(root);
+        if default_root.as_deref().map(normalize).as_deref() == Some(norm_root.as_str()) {
+            return (
+                DEFAULT_MUTEX_NAME.to_owned(),
+                DEFAULT_SINGLETON_CLASS.to_owned(),
+            );
+        }
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(norm_root.as_bytes()));
+        let suffix = &digest[..16];
+        (
+            format!("{DEFAULT_MUTEX_NAME}_{suffix}"),
+            format!("{DEFAULT_SINGLETON_CLASS}_{suffix}"),
+        )
+    }
 
     pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
         unsafe {
@@ -418,12 +447,14 @@ mod imp {
     /// gets a few seconds to make its window, and one that is closing a few seconds to go; one
     /// that does neither is an error rather than a wait without end.
     pub fn acquire_single_instance(
-        _root: &std::path::Path,
+        root: &std::path::Path,
         url_to_open: Option<&str>,
     ) -> Result<Option<SingleInstance>, String> {
         const TRIES: u32 = 50;
         const STEP: std::time::Duration = std::time::Duration::from_millis(100);
-        let name = HSTRING::from("Local\\Tachyon_SingleInstance");
+        let (mutex_name, class_name) = instance_names(root);
+        let name = HSTRING::from(mutex_name);
+        let singleton_class = HSTRING::from(class_name);
         for _ in 0..TRIES {
             unsafe {
                 let handle = CreateMutexW(None, true, &name)
@@ -432,7 +463,7 @@ mod imp {
                     return Ok(Some(SingleInstance { _handle: handle }));
                 }
                 let _ = CloseHandle(handle);
-                if let Some(hwnd) = FindWindowW(SINGLETON_CLASS, PCWSTR::null())
+                if let Some(hwnd) = FindWindowW(&singleton_class, PCWSTR::null())
                     .ok()
                     .filter(|h| !h.0.is_null())
                 {
@@ -613,8 +644,10 @@ mod imp {
         static SINGLETON_HWND: RefCell<Option<HWND>> = const { RefCell::new(None) };
     }
 
-    pub fn create_singleton_window(on_url: impl Fn(String) + 'static) {
+    pub fn create_singleton_window(root: &std::path::Path, on_url: impl Fn(String) + 'static) {
         ON_OPEN_URL.with(|c| *c.borrow_mut() = Some(Box::new(on_url)));
+        let (_, class_name) = instance_names(root);
+        let singleton_class = HSTRING::from(class_name);
         unsafe {
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::UI::WindowsAndMessaging::{
@@ -626,13 +659,13 @@ mod imp {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(singleton_proc),
                 hInstance: hinstance,
-                lpszClassName: SINGLETON_CLASS,
+                lpszClassName: PCWSTR(singleton_class.as_ptr()),
                 ..Default::default()
             };
             RegisterClassW(&class);
             if let Ok(hwnd) = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                SINGLETON_CLASS,
+                &singleton_class,
                 PCWSTR::null(),
                 WS_POPUP,
                 0,
@@ -955,6 +988,33 @@ mod tests {
             "",
         ] {
             assert!(!is_game_process(name), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn custom_data_dirs_get_distinct_single_instance_names() {
+        let a = std::path::Path::new(r"C:\Temp\tachyon-profile-a");
+        let b = std::path::Path::new(r"C:\Temp\tachyon-profile-b");
+        let (mutex_a, class_a) = imp::instance_names(a);
+        let (mutex_b, class_b) = imp::instance_names(b);
+        assert_ne!(mutex_a, mutex_b);
+        assert_ne!(class_a, class_b);
+        assert_eq!(
+            imp::instance_names(std::path::Path::new(r"c:\temp\tachyon-profile-a\")),
+            (mutex_a.clone(), class_a.clone())
+        );
+        assert!(mutex_a.starts_with("Local\\Tachyon_SingleInstance_"));
+        assert!(class_a.starts_with("Tachyon_Singleton_"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let default = std::path::PathBuf::from(local).join("Tachyon");
+            assert_eq!(
+                imp::instance_names(&default),
+                (
+                    "Local\\Tachyon_SingleInstance".to_owned(),
+                    "Tachyon_Singleton".to_owned()
+                )
+            );
         }
     }
 }
