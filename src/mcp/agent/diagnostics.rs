@@ -2,9 +2,9 @@ use crate::url_input::host_of;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-// Remove query, fragment and credentials before the event enters the tab's buffer.
-pub(super) fn url(value: &Value) -> Option<String> {
-    let raw = value.as_str()?.split(['?', '#']).next()?;
+// Remove query, fragment and credentials before an address is shared with an agent.
+pub(crate) fn redact_url(raw: &str) -> Option<String> {
+    let raw = raw.split(['?', '#']).next()?;
     let (scheme, rest) = raw.split_once("://")?;
     if !matches!(scheme, "http" | "https") {
         return None;
@@ -20,9 +20,13 @@ pub(super) fn url(value: &Value) -> Option<String> {
     ))
 }
 
+pub(super) fn url(value: &Value) -> Option<String> {
+    redact_url(value.as_str()?)
+}
+
 /// Why a page load went to this URL, where its host, path or query names it.
 /// Read before the query is removed. Only parameter names are inspected.
-pub(super) fn navigation_reason(url: &str) -> Option<&'static str> {
+pub(crate) fn navigation_reason(url: &str) -> Option<&'static str> {
     let lower = url.to_ascii_lowercase();
     let rest = lower.split_once("://")?.1.split('#').next()?;
     let (location, query) = rest.split_once('?').unwrap_or((rest, ""));

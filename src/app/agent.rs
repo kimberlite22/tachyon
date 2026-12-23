@@ -318,11 +318,22 @@ impl Activity {
             return;
         };
         if !same_site_host(prev_host, &new_host) {
-            self.pending_redirect = Some(json!({
+            let mut redirect = json!({
                 "from_host": prev_host,
                 "to_host": new_host,
-                "to_url": new_url,
-            }));
+            });
+            if let Some(to_url) = mcp::agent::diagnostics::redact_url(new_url) {
+                if to_url != new_url {
+                    redirect["url_redacted"] = json!(true);
+                }
+                redirect["to_url"] = json!(to_url);
+            } else {
+                redirect["url_redacted"] = json!(true);
+            }
+            if let Some(reason) = mcp::agent::diagnostics::navigation_reason(new_url) {
+                redirect["reason"] = json!(reason);
+            }
+            self.pending_redirect = Some(redirect);
         }
     }
 
@@ -990,6 +1001,7 @@ impl App {
             Op::Park(place, blank) => {
                 t.work.park(&who, place)?;
                 if blank {
+                    t.socket_retry.cancel_pending();
                     if let Some(view) = &t.view {
                         view.navigate("about:blank");
                     }
@@ -1063,6 +1075,13 @@ impl App {
                 return Ok(None);
             }
             Op::Cdp(method, params) => {
+                if matches!(
+                    method.as_str(),
+                    "Page.navigateToHistoryEntry" | "Page.reload" | "Page.stopLoading"
+                ) || (method == "Page.navigate" && params.get("frameId").is_none())
+                {
+                    t.socket_retry.cancel_pending();
+                }
                 if method == "Page.navigate" && params.get("frameId").is_none() {
                     if let Some(url) = params["url"].as_str() {
                         t.work.note_requested_url(url);
@@ -1488,11 +1507,89 @@ mod tests {
             "animeadventures.org"
         );
         assert_eq!(status["cross_site_redirect"]["to_host"], "www.opera.com");
+        assert_eq!(
+            status["cross_site_redirect"]["to_url"],
+            "https://www.opera.com/download/"
+        );
+        assert!(status["cross_site_redirect"].get("url_redacted").is_none());
         assert_eq!(status["downloads_started"][0]["filename"], "OperaSetup.exe");
         // Surfaced once; the following reply has neither field.
         let mut next = json!({});
         work.take_tab_notices("https://www.opera.com/download/", &mut next);
         assert!(next.get("cross_site_redirect").is_none());
         assert!(next.get("downloads_started").is_none());
+    }
+
+    #[test]
+    fn cross_site_redirect_redacts_tokens_and_credentials_while_keeping_reason() {
+        let mut work = Activity::default();
+        work.note_requested_url("https://app.example.com/settings");
+        work.note_url_change(
+            "https://user:pwsecret@auth.other.test/reset?token=querysecret#access_token=fragsecret",
+        );
+        let mut status = json!({});
+        work.take_tab_notices("https://auth.other.test/reset", &mut status);
+        let redirect = &status["cross_site_redirect"];
+        assert_eq!(redirect["from_host"], "app.example.com");
+        assert_eq!(redirect["to_host"], "auth.other.test");
+        assert_eq!(redirect["to_url"], "https://auth.other.test/reset");
+        assert_eq!(redirect["url_redacted"], true);
+        assert_eq!(redirect["reason"], "sign-in");
+        let serialized = status.to_string();
+        assert!(!serialized.contains("querysecret"));
+        assert!(!serialized.contains("fragsecret"));
+        assert!(!serialized.contains("pwsecret"));
+    }
+
+    #[test]
+    fn socket_retry_does_not_retry_a_sent_form() {
+        let mut retry = SocketRetry::default();
+        retry.on_browse(1, "https://shop.example/checkout".into(), false);
+        assert_eq!(
+            retry.on_socket_not_connected(1, "https://shop.example/checkout"),
+            SocketRetryAction::FailNoRetry
+        );
+    }
+
+    #[test]
+    fn socket_retry_ignores_stale_drop_after_a_newer_navigation() {
+        let mut retry = SocketRetry::default();
+        // A newer browse supersedes the failed load.
+        retry.on_browse(1, "https://old.example/page".into(), true);
+        retry.on_browse(2, "https://new.example/page".into(), true);
+        assert_eq!(
+            retry.on_socket_not_connected(1, "https://old.example/page"),
+            SocketRetryAction::IgnoreStale
+        );
+        // An explicit navigation or stop cancels the pending retry.
+        retry.cancel_pending();
+        assert_eq!(
+            retry.on_socket_not_connected(2, "https://new.example/page"),
+            SocketRetryAction::IgnoreStale
+        );
+        // A same-document URL change cancels a pending load, while chrome-error does not.
+        retry.on_browse(3, "https://site.example/target".into(), true);
+        retry.on_source_changed("chrome-error://chromewebdata/");
+        retry.on_source_changed("https://site.example/other#section");
+        assert_eq!(
+            retry.on_socket_not_connected(3, "https://site.example/target"),
+            SocketRetryAction::IgnoreStale
+        );
+    }
+
+    #[test]
+    fn socket_retry_retries_a_safe_get_load_once() {
+        let mut retry = SocketRetry::default();
+        retry.on_browse(1, "https://example.com/".into(), true);
+        assert_eq!(
+            retry.on_socket_not_connected(1, "https://example.com/"),
+            SocketRetryAction::Retry
+        );
+        // The retry itself arrives with the next sequence number; a second drop stops.
+        retry.on_browse(2, "https://example.com/".into(), true);
+        assert_eq!(
+            retry.on_socket_not_connected(2, "https://example.com/"),
+            SocketRetryAction::FailAfterRetry
+        );
     }
 }

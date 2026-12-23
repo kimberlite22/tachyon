@@ -9,7 +9,7 @@ pub(crate) mod canvas;
 mod capture;
 mod catalog;
 mod chart;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod images;
 mod media;
 mod pdf;
