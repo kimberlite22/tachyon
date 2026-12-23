@@ -2600,3 +2600,34 @@ fn go_waits_for_new_loader_before_returning_during_subresource_load() {
     assert_eq!(reply["isError"], false, "{reply}");
     assert_eq!(*calls.lock().unwrap(), 3);
 }
+
+#[test]
+fn internal_background_renderer_metadata_is_stripped_before_replying() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Begin(_) => Ok(json!({
+                "tab":1,
+                "mine":true,
+                "loaded":true,
+                "background_renderer_client":999_999,
+                "background_renderer_op":777_777
+            })),
+            Op::End => Err("tab closed mid-call".into()),
+            Op::Cdp(..) => Ok(json!({"result":{"value":{"text":"hi","next":null}}})),
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let reply = call(
+        "read",
+        &json!({"session":"s","tab":1,"verbose":true}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    let text = reply.to_string();
+    assert!(!text.contains("background_renderer_client"));
+    assert!(!text.contains("background_renderer_op"));
+    assert!(!text.contains("999999"));
+    assert!(!text.contains("777777"));
+}

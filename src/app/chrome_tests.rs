@@ -2515,8 +2515,64 @@ fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
     // An old ID never reaches a new tab, and says what happened to it.
     let stale = app.mcp_tab_index(Some(opener)).unwrap_err();
     assert!(stale.contains(&format!("is now tab {a}")), "{stale}");
-    let gone = app.missing_tab(private);
+    let gone = app.missing_tab(private, None);
     assert!(gone.contains("from before Tachyon restarted"), "{gone}");
+    // Closing an agent tab distinguishes already-closed only for its verified owning session.
+    app.close_agent_tab(1);
+    let closed_own = app.missing_tab(a, Some(&research));
+    assert!(
+        closed_own.starts_with(&format!("Tab {a} not found"))
+            && closed_own.contains("already closed"),
+        "{closed_own}"
+    );
+    assert_eq!(
+        app.missing_tab(a, Some(&other)),
+        format!("Tab {a} not found")
+    );
+    assert_eq!(app.missing_tab(a, None), format!("Tab {a} not found"));
+
+    // Closing a personal tab never discloses closed-tab detail to legacy or agent callers.
+    let personal_idx = app.push_tab("https://personal.test/".into(), String::new());
+    let personal_id = app.tabs[personal_idx].id;
+    app.close_tab_for(personal_idx, ResumeCause::UserInput);
+    assert_eq!(
+        app.missing_tab(personal_id, None),
+        format!("Tab {personal_id} not found")
+    );
+    assert_eq!(
+        app.missing_tab(personal_id, Some(&research)),
+        format!("Tab {personal_id} not found")
+    );
+
+    // Closing a whole window also records its agent tabs in closed_tabs (scoped to owner).
+    let win2 = AppWindow::new().unwrap();
+    app.init_window_ui(&win2);
+    app.parked.push(WindowSlot::new(2, win2));
+    app.enter(2);
+    let win2_personal_idx = app.push_tab("https://win2.test/".into(), String::new());
+    let win2_personal = app.tabs[win2_personal_idx].id;
+    let win2_agent_idx =
+        app.insert_agent_tab("https://win2-agent.test/".into(), research.clone(), None);
+    let win2_agent = app.tabs[win2_agent_idx].id;
+    app.close_window("test");
+    let win2_closed = app.missing_tab(win2_agent, Some(&research));
+    assert!(
+        win2_closed.starts_with(&format!("Tab {win2_agent} not found"))
+            && win2_closed.contains("already closed"),
+        "{win2_closed}"
+    );
+    assert_eq!(
+        app.missing_tab(win2_agent, Some(&other)),
+        format!("Tab {win2_agent} not found")
+    );
+    assert_eq!(
+        app.missing_tab(win2_agent, None),
+        format!("Tab {win2_agent} not found")
+    );
+    assert_eq!(
+        app.missing_tab(win2_personal, None),
+        format!("Tab {win2_personal} not found")
+    );
     drop(app);
 
     // Without session restore Tim starts on a new tab. Only Tachyon's own Restart brings the

@@ -1,7 +1,9 @@
 //! Process-tree CPU time and memory use for Tachyon and its CEF children.
 
 mod renderer;
-pub use renderer::RendererSample;
+pub use renderer::{
+    boost_renderer, reserve_renderer_boost, RendererBoostCancel, RendererBoostGuard, RendererSample,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Usage {

@@ -493,6 +493,21 @@ fn first_batch_action(args: &Value) -> Result<&str, String> {
     string(&steps[0], "action")
 }
 
+/// Extracts the internal background renderer metadata from an `Op::Begin` reply
+/// (removing both fields so they are never exposed to MCP callers) and acquires a scoped
+/// boost guard tied to the tab's cancellation handle.
+fn take_renderer_boost(start: &mut Value) -> Option<crate::memory::RendererBoostGuard> {
+    let fields = start.as_object_mut()?;
+    let client = fields
+        .remove("background_renderer_client")
+        .and_then(|v| v.as_u64())
+        .and_then(|c| u32::try_from(c).ok());
+    let op = fields
+        .remove("background_renderer_op")
+        .and_then(|v| v.as_u64());
+    crate::memory::boost_renderer(client?, op?)
+}
+
 /// Resolve a multi-step move once. Chromium checks the entry ID again when it navigates.
 pub(super) fn jump(
     who: Identity,
@@ -508,7 +523,8 @@ pub(super) fn jump(
         generation: None,
         deadline: Instant::now() + Duration::from_secs(90),
     };
-    let start = job.send(Op::Begin("history".into()))?;
+    let mut start = job.send(Op::Begin("history".into()))?;
+    let _renderer_boost = take_renderer_boost(&mut start);
     job.generation = start["generation"].as_u64();
     let moved: ResultValue = (|| {
         let history = job.cdp("Page.getNavigationHistory", json!({}))?;
@@ -531,6 +547,7 @@ pub(super) fn jump(
         Ok(json!({"ok":true,"steps":steps}))
     })();
     let end = job.send(Op::End);
+    drop(_renderer_boost);
     let response: Value = moved?;
     end?;
     Ok(result(response))
@@ -666,11 +683,12 @@ pub(crate) fn call_as(
     } else {
         Op::Begin(name.to_owned())
     };
-    let start = job.send(begin).inspect_err(|_| {
+    let mut start = job.send(begin).inspect_err(|_| {
         if close_after_check {
             let _ = job.send(Op::Close);
         }
     })?;
+    let _renderer_boost = take_renderer_boost(&mut start);
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
     let mut progress = Progress::default();
@@ -720,6 +738,7 @@ pub(crate) fn call_as(
         || (matches!(name, "snapshot" | "read") && args["mask"] == true)
         || (name == "diagnostics" && args["summary"] == true);
     let status = job.dispatch_op(Op::End, !masked);
+    drop(_renderer_boost);
     // A raw DevTools client can attach to a tab that stays open.
     let target = (name == "open" || (name == "check" && args["keep"] == true))
         .then(|| job.send(Op::Target).ok())
