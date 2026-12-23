@@ -91,8 +91,16 @@ struct ProcessPriorityState {
 }
 
 #[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ProcessIdentity {
+    pid: u32,
+    started: u64,
+}
+
+#[cfg(any(windows, test))]
 struct Restorable<H> {
     handle: H,
+    identity: ProcessIdentity,
     prev_priority: Option<u32>,
     prev_eco_qos: Option<PowerThrottling>,
 }
@@ -162,6 +170,7 @@ impl<B: PriorityBackend> BoostTable<B> {
     }
 
     fn acquire_client(&mut self, client_id: u32) -> bool {
+        self.prune_exited_failed_restores();
         self.retry_failed_restores(Some(client_id));
         if let Some(entry) = self.active.get_mut(&client_id) {
             entry.refs += 1;
@@ -173,21 +182,48 @@ impl<B: PriorityBackend> BoostTable<B> {
             }
             if self.backend.is_handle_alive(&prior.handle) {
                 if let Some(fresh) = self.backend.acquire_boost(client_id) {
-                    // Preserve the original pre-boost baseline across a prior failed restore.
-                    let saved = Restorable {
-                        handle: fresh.handle,
-                        prev_priority: prior.prev_priority.or(fresh.prev_priority),
-                        prev_eco_qos: prior.prev_eco_qos.or(fresh.prev_eco_qos),
-                    };
+                    if fresh.identity == prior.identity {
+                        // Exact same process: preserve the pre-boost baseline across failed restore.
+                        let saved = Restorable {
+                            handle: fresh.handle,
+                            identity: fresh.identity,
+                            prev_priority: prior.prev_priority.or(fresh.prev_priority),
+                            prev_eco_qos: prior.prev_eco_qos.or(fresh.prev_eco_qos),
+                        };
+                        self.active
+                            .insert(client_id, ActiveBoost { refs: 1, saved });
+                    } else {
+                        // Process was replaced: try a final restore on the old handle and drop it
+                        // without transferring its saved state to the new renderer.
+                        if let RestoreResult::Failed { error, .. } =
+                            self.backend.restore_boost(prior)
+                        {
+                            self.backend.report_restore_failure(client_id, &error);
+                        }
+                        self.active.insert(
+                            client_id,
+                            ActiveBoost {
+                                refs: 1,
+                                saved: fresh,
+                            },
+                        );
+                    }
+                    return true;
+                }
+                if self.backend.is_handle_alive(&prior.handle) {
+                    let saved = prior;
                     self.active
                         .insert(client_id, ActiveBoost { refs: 1, saved });
                     return true;
                 }
-                let saved = prior;
-                self.active
-                    .insert(client_id, ActiveBoost { refs: 1, saved });
-                return true;
             }
+        }
+        if self.failed_restores.len() >= MAX_FAILED_RESTORES {
+            self.backend.report_restore_failure(
+                client_id,
+                "refusing renderer boost: pending failed-restore capacity exhausted by live renderers",
+            );
+            return false;
         }
         let Some(saved) = self.backend.acquire_boost(client_id) else {
             return false;
@@ -240,14 +276,20 @@ impl<B: PriorityBackend> BoostTable<B> {
         }
     }
 
-    fn record_failed_restore(&mut self, client_id: u32, saved: Restorable<B::Handle>) {
-        if self.failed_restores.len() >= MAX_FAILED_RESTORES
-            && !self.failed_restores.contains_key(&client_id)
-        {
-            if let Some(&evict) = self.failed_restores.keys().next() {
-                self.failed_restores.remove(&evict);
-            }
+    fn prune_exited_failed_restores(&mut self) {
+        if self.failed_restores.is_empty() {
+            return;
         }
+        self.failed_restores
+            .retain(|_, saved| self.backend.is_handle_alive(&saved.handle));
+        if self.failed_restores.is_empty() {
+            self.failed_restores = HashMap::new();
+        }
+    }
+
+    fn record_failed_restore(&mut self, client_id: u32, saved: Restorable<B::Handle>) {
+        // Prune already-exited entries first; never silently evict a live pending restoration.
+        self.prune_exited_failed_restores();
         self.failed_restores.insert(client_id, saved);
     }
 
@@ -515,7 +557,7 @@ fn open_verified_renderer(
     root: u32,
     parent_started: u64,
     client_id: u32,
-) -> Option<windows::Win32::Foundation::HANDLE> {
+) -> Option<(windows::Win32::Foundation::HANDLE, ProcessIdentity)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
@@ -530,17 +572,19 @@ fn open_verified_renderer(
         let ids = windows_basic_ids(handle);
         let started = imp::cpu_time(pid, handle).map(|p| p.started);
         let client = windows_client(handle);
-        if is_verified_child(
-            ids.map(|(u, _)| u),
-            pid,
-            ids.map(|(_, p)| p),
-            root,
-            started,
-            parent_started,
-            client,
-            client_id,
-        ) {
-            Some(handle)
+        if let Some(started) = started.filter(|_| {
+            is_verified_child(
+                ids.map(|(u, _)| u),
+                pid,
+                ids.map(|(_, p)| p),
+                root,
+                started,
+                parent_started,
+                client,
+                client_id,
+            )
+        }) {
+            Some((handle, ProcessIdentity { pid, started }))
         } else {
             let _ = CloseHandle(handle);
             None
@@ -558,17 +602,18 @@ impl PriorityBackend for RealBackend {
         };
         let root = std::process::id();
         let parent = imp::cpu_time(root, unsafe { GetCurrentProcess() })?;
-        let mut handle = None;
+        let mut found = None;
         for (pid, ppid) in imp::process_pairs() {
             if ppid != root {
                 continue;
             }
-            if let Some(h) = open_verified_renderer(pid, root, parent.started, client_id) {
-                handle = Some(h);
+            if let Some(pair) = open_verified_renderer(pid, root, parent.started, client_id) {
+                found = Some(pair);
                 break;
             }
         }
-        let handle = OwnedHandle(handle?.0 as usize);
+        let (raw_handle, identity) = found?;
+        let handle = OwnedHandle(raw_handle.0 as usize);
         let raw = handle.raw();
         let priority = match unsafe { GetPriorityClass(raw) } {
             0 => None,
@@ -585,6 +630,7 @@ impl PriorityBackend for RealBackend {
         }
         Some(Restorable {
             handle,
+            identity,
             prev_priority,
             prev_eco_qos,
         })
@@ -899,6 +945,7 @@ mod tests {
 
     #[derive(Clone)]
     struct MockProc {
+        client_id: u32,
         state: ProcessPriorityState,
         alive: bool,
         fail_priority_restore: bool,
@@ -907,37 +954,44 @@ mod tests {
 
     #[derive(Clone)]
     struct MockBackend {
-        processes: Arc<Mutex<HashMap<u32, MockProc>>>,
+        current: Arc<Mutex<HashMap<u32, ProcessIdentity>>>,
+        processes: Arc<Mutex<HashMap<ProcessIdentity, MockProc>>>,
         log: Arc<Mutex<Vec<String>>>,
         failures: Arc<Mutex<Vec<(u32, String)>>>,
     }
 
     impl MockBackend {
         fn with(entries: impl IntoIterator<Item = (u32, ProcessPriorityState)>) -> Self {
+            let mut current = HashMap::new();
+            let mut processes = HashMap::new();
+            for (client_id, state) in entries {
+                let identity = ProcessIdentity {
+                    pid: 1000 + client_id,
+                    started: 100,
+                };
+                current.insert(client_id, identity);
+                processes.insert(
+                    identity,
+                    MockProc {
+                        client_id,
+                        state,
+                        alive: true,
+                        fail_priority_restore: false,
+                        fail_eco_restore: false,
+                    },
+                );
+            }
             Self {
-                processes: Arc::new(Mutex::new(
-                    entries
-                        .into_iter()
-                        .map(|(id, state)| {
-                            (
-                                id,
-                                MockProc {
-                                    state,
-                                    alive: true,
-                                    fail_priority_restore: false,
-                                    fail_eco_restore: false,
-                                },
-                            )
-                        })
-                        .collect(),
-                )),
+                current: Arc::new(Mutex::new(current)),
+                processes: Arc::new(Mutex::new(processes)),
                 log: Arc::new(Mutex::new(Vec::new())),
                 failures: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
         fn state(&self, client_id: u32) -> ProcessPriorityState {
-            self.processes.lock().unwrap()[&client_id].state
+            let identity = self.current.lock().unwrap()[&client_id];
+            self.processes.lock().unwrap()[&identity].state
         }
 
         fn events(&self) -> Vec<String> {
@@ -949,28 +1003,63 @@ mod tests {
         }
 
         fn set_alive(&self, client_id: u32, alive: bool) {
+            let identity = self.current.lock().unwrap()[&client_id];
             self.processes
                 .lock()
                 .unwrap()
-                .get_mut(&client_id)
+                .get_mut(&identity)
                 .unwrap()
                 .alive = alive;
         }
 
         fn set_restore_failures(&self, client_id: u32, priority: bool, eco: bool) {
+            let identity = self.current.lock().unwrap()[&client_id];
             let mut procs = self.processes.lock().unwrap();
-            let proc = procs.get_mut(&client_id).unwrap();
+            let proc = procs.get_mut(&identity).unwrap();
             proc.fail_priority_restore = priority;
             proc.fail_eco_restore = eco;
+        }
+
+        fn replace_process(
+            &self,
+            client_id: u32,
+            new_pid: u32,
+            new_started: u64,
+            new_state: ProcessPriorityState,
+            old_still_alive: bool,
+        ) {
+            let mut cur = self.current.lock().unwrap();
+            let mut procs = self.processes.lock().unwrap();
+            if let Some(old_id) = cur.get(&client_id).copied() {
+                if let Some(old_proc) = procs.get_mut(&old_id) {
+                    old_proc.alive = old_still_alive;
+                }
+            }
+            let new_id = ProcessIdentity {
+                pid: new_pid,
+                started: new_started,
+            };
+            cur.insert(client_id, new_id);
+            procs.insert(
+                new_id,
+                MockProc {
+                    client_id,
+                    state: new_state,
+                    alive: true,
+                    fail_priority_restore: false,
+                    fail_eco_restore: false,
+                },
+            );
         }
     }
 
     impl PriorityBackend for MockBackend {
-        type Handle = u32;
+        type Handle = ProcessIdentity;
 
         fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>> {
+            let identity = self.current.lock().unwrap().get(&client_id).copied()?;
             let mut procs = self.processes.lock().unwrap();
-            let proc = procs.get_mut(&client_id)?;
+            let proc = procs.get_mut(&identity)?;
             if !proc.alive {
                 return None;
             }
@@ -985,7 +1074,8 @@ mod tests {
                 "boost:{client_id}:p={prev_priority:?}:e={prev_eco_qos:?}"
             ));
             Some(Restorable {
-                handle: client_id,
+                handle: identity,
+                identity,
                 prev_priority,
                 prev_eco_qos,
             })
@@ -1023,7 +1113,7 @@ mod tests {
                 self.log
                     .lock()
                     .unwrap()
-                    .push(format!("restore:{}", saved.handle));
+                    .push(format!("restore:{}", proc.client_id));
                 RestoreResult::Restored
             } else {
                 RestoreResult::Failed {
@@ -1351,6 +1441,126 @@ mod tests {
             let t = table.lock().unwrap();
             assert_eq!(t.failed_restores.capacity(), 0);
             assert_eq!(t.active.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_restore_state_never_transfers_to_a_replacement_process() {
+        let old_state = ProcessPriorityState {
+            priority: Some(PRIORITY_IDLE),
+            eco_qos: Some(PowerThrottling {
+                control_mask: THROTTLING_EXECUTION_SPEED,
+                state_mask: THROTTLING_EXECUTION_SPEED,
+            }),
+        };
+        let new_state = ProcessPriorityState {
+            priority: Some(PRIORITY_BELOW_NORMAL),
+            eco_qos: Some(PowerThrottling {
+                control_mask: 0,
+                state_mask: 0,
+            }),
+        };
+        let backend = MockBackend::with([(70, old_state), (71, old_state), (72, old_state)]);
+        let table = Arc::new(Mutex::new(BoostTable::new(backend.clone())));
+
+        // Case 1: old process exited and was replaced by a new PID.
+        {
+            let _g = ScopedGuard::acquire(&table, 70).unwrap();
+            backend.set_restore_failures(70, true, true);
+        }
+        backend.replace_process(70, 2070, 200, new_state, false);
+        {
+            let _g = ScopedGuard::acquire(&table, 70).unwrap();
+            assert_eq!(backend.state(70).priority, Some(0x20));
+            assert_eq!(backend.state(70).eco_qos, new_state.eco_qos);
+        }
+        assert_eq!(backend.state(70), new_state);
+
+        // Case 2: old process is still alive when a replacement PID takes the same client ID.
+        {
+            let _g = ScopedGuard::acquire(&table, 71).unwrap();
+            backend.set_restore_failures(71, true, true);
+        }
+        backend.replace_process(71, 2071, 200, new_state, true);
+        {
+            let _g = ScopedGuard::acquire(&table, 71).unwrap();
+            assert_eq!(backend.state(71).priority, Some(0x20));
+            assert_eq!(backend.state(71).eco_qos, new_state.eco_qos);
+        }
+        assert_eq!(backend.state(71), new_state);
+
+        // Case 3: PID reused with a different creation timestamp never inherits prior state.
+        {
+            let _g = ScopedGuard::acquire(&table, 72).unwrap();
+            backend.set_restore_failures(72, true, true);
+        }
+        backend.replace_process(72, 1072, 200, new_state, true);
+        {
+            let _g = ScopedGuard::acquire(&table, 72).unwrap();
+            assert_eq!(backend.state(72).priority, Some(0x20));
+            assert_eq!(backend.state(72).eco_qos, new_state.eco_qos);
+        }
+        assert_eq!(backend.state(72), new_state);
+        {
+            let t = table.lock().unwrap();
+            assert_eq!(t.failed_restores.capacity(), 0);
+            assert_eq!(t.active.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_restore_cap_prunes_exited_and_refuses_new_boosts_without_evicting_live_entries() {
+        let orig = ProcessPriorityState {
+            priority: Some(PRIORITY_IDLE),
+            eco_qos: Some(PowerThrottling {
+                control_mask: THROTTLING_EXECUTION_SPEED,
+                state_mask: THROTTLING_EXECUTION_SPEED,
+            }),
+        };
+        let total = (MAX_FAILED_RESTORES + 2) as u32;
+        let backend = MockBackend::with((1..=total).map(|id| (id, orig)));
+        let table = Arc::new(Mutex::new(BoostTable::new(backend.clone())));
+
+        // Fill all MAX_FAILED_RESTORES slots with live renderers whose restore fails.
+        for id in 1..=(MAX_FAILED_RESTORES as u32) {
+            let _g = ScopedGuard::acquire(&table, id).unwrap();
+            backend.set_restore_failures(id, true, true);
+        }
+        assert_eq!(
+            table.lock().unwrap().failed_restores.len(),
+            MAX_FAILED_RESTORES
+        );
+
+        // Next client boost is refused explicitly instead of evicting any live pending entry.
+        let overflow_id = (MAX_FAILED_RESTORES + 1) as u32;
+        assert!(ScopedGuard::acquire(&table, overflow_id).is_none());
+        assert_eq!(backend.state(overflow_id), orig);
+        {
+            let t = table.lock().unwrap();
+            assert_eq!(t.failed_restores.len(), MAX_FAILED_RESTORES);
+            for id in 1..=(MAX_FAILED_RESTORES as u32) {
+                assert!(t.failed_restores.contains_key(&id));
+            }
+        }
+        assert!(backend
+            .failures()
+            .iter()
+            .any(|(id, msg)| *id == overflow_id && msg.contains("capacity exhausted")));
+
+        // Once an occupied failed-restore renderer exits, pruning frees capacity without eviction.
+        backend.set_alive(1, false);
+        {
+            let _g = ScopedGuard::acquire(&table, overflow_id).unwrap();
+            assert_eq!(backend.state(overflow_id).priority, Some(0x20));
+        }
+        assert_eq!(backend.state(overflow_id), orig);
+        {
+            let t = table.lock().unwrap();
+            assert_eq!(t.failed_restores.len(), MAX_FAILED_RESTORES - 1);
+            assert!(!t.failed_restores.contains_key(&1));
+            for id in 2..=(MAX_FAILED_RESTORES as u32) {
+                assert!(t.failed_restores.contains_key(&id));
+            }
         }
     }
 }
