@@ -35,8 +35,8 @@ impl Job<'_> {
     ) -> Result<(), String> {
         let seconds = args["seconds"].as_u64().unwrap_or(5);
         let frames = args["frames"].as_u64().unwrap_or(4);
-        if !(1..=MAX_OBSERVE_SECONDS).contains(&seconds) || !(1..=12).contains(&frames) {
-            return Err("Use 1-300 seconds and 1-12 frames".into());
+        if !(1..=30).contains(&seconds) || !(1..=12).contains(&frames) {
+            return Err("Use 1-30 seconds and 1-12 frames".into());
         }
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();
