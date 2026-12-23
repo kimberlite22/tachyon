@@ -237,7 +237,11 @@ impl App {
     pub(super) fn offer_update_restart(&mut self, version: &str) {
         self.show_notice(
             Topic::Update,
-            format!("Downloaded Tachyon {version}. Restart to install."),
+            if version == "unknown" {
+                "Downloaded Tachyon. Restart to install.".to_string()
+            } else {
+                format!("Downloaded Tachyon {version}. Restart to install.")
+            },
             None,
         );
     }
@@ -304,7 +308,7 @@ impl App {
         let tabs: Vec<&Tab> = self.all_tabs().collect();
         let blockers = restart_blockers(&tabs, self.downloads_running.len(), game_running);
         let blocked = !blockers.is_empty();
-        let downloaded = self.ui.get_update_downloaded().to_string();
+        let downloaded = update::pending_version(&self.paths.root).unwrap_or_default();
         let (catalog_count, catalog_hash) = crate::mcp::catalog_summary();
         let (renderer_limit, renderer_clamped) = self.cfg.renderer_process_limit();
         let mut status = json!({
@@ -338,7 +342,7 @@ impl App {
                 "downloaded_commit": self
                     .downloaded_commit
                     .as_deref()
-                    .filter(|_| !downloaded.is_empty()),
+                    .filter(|_| !downloaded.is_empty() && downloaded == self.ui.get_update_downloaded().as_str()),
                 "restart_pending": self.restart_when_checked,
             },
             "restart": {"blocked": blocked, "blocked_by": blockers},
