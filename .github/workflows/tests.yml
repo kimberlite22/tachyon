@@ -161,6 +161,9 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Check companion replacement with a locked transport fixture
+        run: ./tools/desk/install.tests.ps1
+
       - name: Publish and check the isolated desktop companion
         env:
           TACHYON_SHOT_DIR: ${{ github.workspace }}\report\shots
