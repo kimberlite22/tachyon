@@ -1268,7 +1268,7 @@ test('image, player and capture details say when something was cut', async () =>
     picture({currentSrc: 'https://x.test/b.jpg', alt: 'w'.repeat(130)}),
     picture({currentSrc: 'https://x.test/c.jpg', naturalWidth: 9, naturalHeight: 9})], false);
   assert.deepEqual([...report.loaded].map(r => [r.src.length, r.src_truncated, r.src_length]),
-    [[2048, true, 3015], [64, true, 5022], [20, undefined, undefined]]);
+    [[2048, true, 3015], [2048, true, 5022], [20, undefined, undefined]]);
   assert.equal(report.missing[0].alt.length, 120);
   assert.equal(report.missing[0].alt_truncated, true);
 

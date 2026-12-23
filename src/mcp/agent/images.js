@@ -8,7 +8,7 @@ async ({op, a, id, visible, resolve}) => {
   // A page without frames must not stall the pass.
   const frame = () => new Promise(done => { requestAnimationFrame(() => done()); setTimeout(done, 100); });
   const source = img => img.currentSrc || img.getAttribute('src') || '';
-  // Say what a cut field lost. An inline image is its own data, so its start is enough.
+  // Keep the existing source budget and say what a cut field lost.
   const cut = (key, text, max) => text.length <= max ? {[key]: text} :
     {[key]: text.slice(0, max), [key + '_truncated']: true, [key + '_length']: text.length};
   const status = img => {
@@ -34,7 +34,7 @@ async ({op, a, id, visible, resolve}) => {
       const row = {i};
       if (img.isConnected) row.element = id(img);
       if (state === 'loaded') {
-        loaded.push({...row, ...cut('src', source(img), source(img).startsWith('data:') ? 64 : 2048), width: img.naturalWidth, height: img.naturalHeight});
+        loaded.push({...row, ...cut('src', source(img), 2048), width: img.naturalWidth, height: img.naturalHeight});
         continue;
       }
       row.reason = state;
