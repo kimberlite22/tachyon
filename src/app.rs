@@ -5237,14 +5237,14 @@ impl App {
                     self.latest_release = latest;
                     self.latest_release_commit = commit;
                 }
-                if let Some(version) = update::pending_version(&self.paths.root) {
-                    self.set_update_downloaded(version.clone().into());
-                    format!("Downloaded {version}, restart to install")
-                } else {
-                    self.set_update_downloaded("".into());
-                    self.downloaded_commit = None;
-                    "Up to date".to_string()
-                }
+                let version = update::pending_version(&self.paths.root).unwrap_or_default();
+                let status = restart::refreshed_download_status(
+                    self.ui.get_update_downloaded().as_str(),
+                    &version,
+                    &mut self.downloaded_commit,
+                );
+                self.set_update_downloaded(version.into());
+                status
             }
             UpdateStep::Failed(e) => e,
         };

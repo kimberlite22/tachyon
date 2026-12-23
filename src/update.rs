@@ -221,8 +221,10 @@ mod windows_bundle {
     ) -> io::Result<()> {
         use std::io::Write;
         let marker = dir.join("ready.sha256");
-        let prior = match fs::read_to_string(&marker) {
-            Ok(record) => Some(slot(&record)),
+        // Only the slot matters here. Corrupt text cannot authorize an install,
+        // but must not prevent a verified replacement from being published.
+        let prior = match fs::read(&marker) {
+            Ok(record) => Some(slot(&String::from_utf8_lossy(&record))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
@@ -332,12 +334,9 @@ mod windows_bundle {
         if !marker.is_file() {
             return Applied::Nothing;
         }
-        let record = match fs::read_to_string(&marker) {
-            Ok(record) => record,
-            Err(e) => return Applied::Failed(e.to_string()),
-        };
-        let archive = dir.join(slot(&record));
         let result = (|| -> io::Result<()> {
+            let record = fs::read_to_string(&marker)?;
+            let archive = dir.join(slot(&record));
             let digest = record.lines().next().unwrap_or_default();
             let incoming = tempfile::tempdir_in(bin)?;
             extract(fs::File::open(&archive)?, digest, incoming.path())?;
@@ -346,7 +345,12 @@ mod windows_bundle {
             let _ = fs::write(backup.join("complete"), []);
             Ok(())
         })();
-        let _ = fs::remove_file(marker);
+        if let Err(e) = fs::remove_file(marker) {
+            if e.kind() != io::ErrorKind::NotFound {
+                // A locked marker can still reference either archive.
+                return Applied::Failed(format!("Could not clear the staged update marker: {e}"));
+            }
+        }
         let _ = fs::remove_file(dir.join(ASSET));
         let _ = fs::remove_file(dir.join(ALTERNATE));
         match result {
@@ -358,6 +362,42 @@ mod windows_bundle {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn corrupt_marker_fails_once_and_does_not_block_a_new_download() {
+            let root = tempfile::tempdir().unwrap();
+            let exe = root.path().join("tachyon.exe");
+            let dir = root.path().join("update");
+            fs::create_dir(&dir).unwrap();
+            let marker = dir.join("ready.sha256");
+            fs::write(&exe, b"installed").unwrap();
+            fs::write(&marker, [0xff, 0xfe]).unwrap();
+            fs::write(dir.join(ASSET), b"stale").unwrap();
+            fs::write(dir.join(ALTERNATE), b"other").unwrap();
+            assert!(matches!(
+                apply_staged(root.path(), &exe),
+                Applied::Failed(_)
+            ));
+            assert!(!marker.exists());
+            assert!(!dir.join(ASSET).exists());
+            assert!(!dir.join(ALTERNATE).exists());
+            assert_eq!(fs::read(&exe).unwrap(), b"installed");
+            assert_eq!(apply_staged(root.path(), &exe), Applied::Nothing);
+
+            // A marker can also become corrupt after startup, before a refresh.
+            fs::write(&marker, [0xff, 0xfe]).unwrap();
+            let file = tempfile::NamedTempFile::new_in(&dir).unwrap();
+            fs::write(file.path(), b"replacement").unwrap();
+            let digest = format!("{:x}", Sha256::digest(b"replacement"));
+            publish(&dir, file, &digest, "v2").unwrap();
+            assert_eq!(pending_version(root.path()).as_deref(), Some("v2"));
+            let record = fs::read_to_string(marker).unwrap();
+            verify(
+                &mut fs::File::open(dir.join(slot(&record))).unwrap(),
+                &digest,
+            )
+            .unwrap();
+        }
 
         #[test]
         fn refreshing_a_legacy_download_publishes_only_complete_pairs() {
