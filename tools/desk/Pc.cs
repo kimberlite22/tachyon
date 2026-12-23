@@ -35,10 +35,17 @@ static class PcPermissions
 sealed class PcGrant(string mode, string label)
 {
     internal string Mode => mode;
+    internal string WindowId { get; } = Guid.NewGuid().ToString("N")[..12];
     internal string Label => label;
     int approved;
-    string? ended;
-    internal string? Ended => Volatile.Read(ref ended);
+    sealed record Ending(string Reason, string Outcome);
+    Ending? ended;
+    internal volatile bool NoticeShown;
+    internal string? Outcome => Volatile.Read(ref ended)?.Outcome;
+    internal string TimeoutReason() => NoticeShown
+        ? "PC approval was shown on the input desktop. No answer before timeout."
+        : "PC approval timed out without a verified visible notice.";
+    internal string? Ended => Volatile.Read(ref ended)?.Reason;
     internal bool Active => Volatile.Read(ref approved) != 0 && Ended == null;
 
     internal static PcGrant Request(string mode, string label)
@@ -58,13 +65,22 @@ sealed class PcGrant(string mode, string label)
             throw new InvalidOperationException(Ended ?? "This request was already approved.");
     }
 
-    internal void End(string reason) => Interlocked.CompareExchange(ref ended, reason, null);
+    internal void End(string reason, string? outcome = null) =>
+        Interlocked.CompareExchange(ref ended, new Ending(reason, outcome ?? (Active ? "ended" : "unavailable")), null);
 
-    bool Allows(string tool) => tool switch
+    internal static string? MinimumMode(string tool) => tool switch
     {
-        "snapshot" or "capture" => true,
-        "highlight" => mode is "guide" or "steer",
-        "click" or "scroll" or "type" or "press" => mode == "steer",
+        "snapshot" or "capture" => "observe",
+        "highlight" => "guide",
+        "click" or "scroll" or "type" or "press" => "steer",
+        _ => null
+    };
+
+    bool Allows(string tool) => MinimumMode(tool) switch
+    {
+        "observe" => true,
+        "guide" => mode is "guide" or "steer",
+        "steer" => mode == "steer",
         _ => false
     };
 
@@ -103,6 +119,7 @@ sealed class Pc : IDisposable
 
     PcPanel? panel;
     string? reason;
+    PcGrant? lastRequest;
 
     // Validate before asking or sending input. The follow-up always goes through
     // the normal permission, focus and freshness checks and can never be an action.
@@ -122,6 +139,7 @@ sealed class Pc : IDisposable
         try
         {
             var view = read(after);
+            if (view["error"] is { } failure) throw new InvalidOperationException(failure.ToString());
             foreach (var field in outcome) view[field.Key] = field.Value?.DeepClone();
             return view;
         }
@@ -136,10 +154,40 @@ sealed class Pc : IDisposable
 
     internal JsonObject Call(string tool, JsonObject args)
     {
+        var prior = lastRequest;
+        JsonObject result;
+        try { result = Execute(tool, args); }
+        catch (Exception ex) { result = new JsonObject { ["error"] = ex.Message }; }
+        // A rejected request that never reached Ask has no grant or notice
+        // of its own. Leave any existing session intact for status/release.
+        bool rejected = tool == "request" && ReferenceEquals(prior, lastRequest);
+        var active = !rejected && panel?.Grant.Active == true;
+        result["active"] = active;
+        result["permission"] = rejected ? "notRequested" : active ? "granted" : lastRequest?.Outcome ?? "none";
+        result["mode"] = active ? panel!.Grant.Mode : null;
+        // An opaque identifier links observations without reading window titles.
+        result["approvedWindow"] = active ? panel!.Grant.WindowId : null;
+        if (tool == "request")
+        {
+            result["approved"] ??= false;
+            result["noticeShown"] = !rejected && lastRequest?.NoticeShown == true;
+        }
+        if (tool == "status")
+        {
+            var levels = new JsonObject();
+            foreach (var name in Tools.Keys)
+                if (PcGrant.MinimumMode(name) is string mode) levels["pc_" + name] = mode;
+            result["minimumMode"] = levels;
+        }
+        return result;
+    }
+
+    JsonObject Execute(string tool, JsonObject args)
+    {
         string Read(string key) => args[key]?.GetValue<string>() ?? throw new ArgumentException("Missing " + key);
         if (!Tools.ContainsKey(tool)) throw new ArgumentException("Unknown PC tool.");
         var after = ReadAfter(tool, args);
-        JsonObject Observe(string name) => Call(name, new JsonObject());
+        JsonObject Observe(string name) => Execute(name, new JsonObject());
         if (panel != null && !panel.Grant.Active) Dispose();
         if (tool == "release")
         {
@@ -153,9 +201,9 @@ sealed class Pc : IDisposable
             if (panel != null) throw new InvalidOperationException("Finish the current task first.");
             var grant = PcGrant.Request(Read("mode"), Read("label"));
             reason = null;
-            PcWindow.Prepare();
-            try { panel = PcPanel.Ask(grant); }
-            catch { reason = grant.Ended; throw; }
+            lastRequest = grant;
+            try { PcWindow.Prepare(); panel = PcPanel.Ask(grant); }
+            catch (Exception ex) { grant.End(ex.Message); reason = grant.Ended; throw; }
             return WithView(new JsonObject { ["approved"] = true, ["mode"] = grant.Mode,
                 ["windowTools"] = grant.WindowTools() }, after, Observe);
         }

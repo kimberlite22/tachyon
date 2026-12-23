@@ -271,7 +271,7 @@ static class Mcp
             if (response.Remove("png", out var image) && image != null)
                 content.Add(new { type = "image", mimeType = "image/png", data = image.ToString() });
             content.Add(new { type = "text", text = response.ToJsonString() });
-            return new { content, isError = response.ContainsKey("failedStep") };
+            return new { content, isError = response.ContainsKey("failedStep") || response.ContainsKey("error") };
         }
     }
 
