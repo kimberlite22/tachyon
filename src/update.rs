@@ -134,6 +134,37 @@ pub fn download(release: &Available, _data_dir: &Path) -> Result<(), String> {
     ))
 }
 
+// Publish the archive and version together by switching one marker between
+// two fixed slots. A digest-only marker from an older build selects ASSET.
+const ALTERNATE: &str = "pending-bundle.zip";
+
+fn slot(record: &str) -> &'static str {
+    match record.lines().nth(1) {
+        Some("alternate") => ALTERNATE,
+        _ => ASSET,
+    }
+}
+
+pub fn pending_version(data_dir: &Path) -> Option<String> {
+    let dir = data_dir.join("update");
+    let record = std::fs::read_to_string(dir.join("ready.sha256")).ok()?;
+    let digest = record.lines().next()?;
+    if digest.len() != 64
+        || !digest.bytes().all(|c| c.is_ascii_hexdigit())
+        || !dir.join(slot(&record)).is_file()
+    {
+        return None;
+    }
+    Some(
+        record
+            .lines()
+            .nth(2)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_owned(),
+    )
+}
+
 #[cfg(windows)]
 pub use windows_bundle::{apply_staged, download, Applied};
 
@@ -179,9 +210,43 @@ mod windows_bundle {
             temp.as_file_mut(),
         )?;
         verify(temp.as_file_mut(), &release.sha256).map_err(|e| e.to_string())?;
-        temp.persist(dir.join(ASSET)).map_err(|e| e.to_string())?;
-        crate::paths::write_atomic(&dir.join("ready.sha256"), release.sha256.as_bytes())
-            .map_err(|e| e.to_string())
+        publish(&dir, temp, &release.sha256, &release.version).map_err(|e| e.to_string())
+    }
+
+    fn publish(
+        dir: &Path,
+        temp: tempfile::NamedTempFile,
+        digest: &str,
+        version: &str,
+    ) -> io::Result<()> {
+        use std::io::Write;
+        let marker = dir.join("ready.sha256");
+        // Only the slot matters here. Corrupt text cannot authorize an install,
+        // but must not prevent a verified replacement from being published.
+        let prior = match fs::read(&marker) {
+            Ok(record) => Some(slot(&String::from_utf8_lossy(&record))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let (target, key) = if prior == Some(ASSET) {
+            (ALTERNATE, "alternate")
+        } else {
+            (ASSET, "primary")
+        };
+        let mut record = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(record, "{digest}\n{key}\n{version}")?;
+        record.as_file().sync_all()?;
+        temp.as_file().sync_all()?;
+        let path = dir.join(target);
+        drop(temp.persist(&path)?);
+        if let Err(e) = record.persist(marker) {
+            let _ = fs::remove_file(path);
+            return Err(e.error);
+        }
+        if let Some(old) = prior {
+            let _ = fs::remove_file(dir.join(old));
+        }
+        Ok(())
     }
 
     #[derive(Debug, PartialEq)]
@@ -269,18 +334,25 @@ mod windows_bundle {
         if !marker.is_file() {
             return Applied::Nothing;
         }
-        let archive = dir.join(ASSET);
         let result = (|| -> io::Result<()> {
-            let digest = fs::read_to_string(&marker)?;
+            let record = fs::read_to_string(&marker)?;
+            let archive = dir.join(slot(&record));
+            let digest = record.lines().next().unwrap_or_default();
             let incoming = tempfile::tempdir_in(bin)?;
-            extract(fs::File::open(&archive)?, &digest, incoming.path())?;
+            extract(fs::File::open(&archive)?, digest, incoming.path())?;
             fs::remove_file(&marker)?;
             install(bin, incoming.path(), &backup)?;
             let _ = fs::write(backup.join("complete"), []);
             Ok(())
         })();
-        let _ = fs::remove_file(marker);
-        let _ = fs::remove_file(archive);
+        if let Err(e) = fs::remove_file(marker) {
+            if e.kind() != io::ErrorKind::NotFound {
+                // A locked marker can still reference either archive.
+                return Applied::Failed(format!("Could not clear the staged update marker: {e}"));
+            }
+        }
+        let _ = fs::remove_file(dir.join(ASSET));
+        let _ = fs::remove_file(dir.join(ALTERNATE));
         match result {
             Ok(()) => Applied::Replaced,
             Err(e) => Applied::Failed(e.to_string()),
@@ -290,6 +362,68 @@ mod windows_bundle {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn corrupt_marker_fails_once_and_does_not_block_a_new_download() {
+            let root = tempfile::tempdir().unwrap();
+            let exe = root.path().join("tachyon.exe");
+            let dir = root.path().join("update");
+            fs::create_dir(&dir).unwrap();
+            let marker = dir.join("ready.sha256");
+            fs::write(&exe, b"installed").unwrap();
+            fs::write(&marker, [0xff, 0xfe]).unwrap();
+            fs::write(dir.join(ASSET), b"stale").unwrap();
+            fs::write(dir.join(ALTERNATE), b"other").unwrap();
+            assert!(matches!(
+                apply_staged(root.path(), &exe),
+                Applied::Failed(_)
+            ));
+            assert!(!marker.exists());
+            assert!(!dir.join(ASSET).exists());
+            assert!(!dir.join(ALTERNATE).exists());
+            assert_eq!(fs::read(&exe).unwrap(), b"installed");
+            assert_eq!(apply_staged(root.path(), &exe), Applied::Nothing);
+
+            // A marker can also become corrupt after startup, before a refresh.
+            fs::write(&marker, [0xff, 0xfe]).unwrap();
+            let file = tempfile::NamedTempFile::new_in(&dir).unwrap();
+            fs::write(file.path(), b"replacement").unwrap();
+            let digest = format!("{:x}", Sha256::digest(b"replacement"));
+            publish(&dir, file, &digest, "v2").unwrap();
+            assert_eq!(pending_version(root.path()).as_deref(), Some("v2"));
+            let record = fs::read_to_string(marker).unwrap();
+            verify(
+                &mut fs::File::open(dir.join(slot(&record))).unwrap(),
+                &digest,
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn refreshing_a_legacy_download_publishes_only_complete_pairs() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("update");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("ready.sha256"), "0".repeat(64)).unwrap();
+            assert_eq!(pending_version(root.path()), None);
+            fs::write(dir.join(ASSET), b"legacy").unwrap();
+            assert_eq!(pending_version(root.path()).as_deref(), Some("unknown"));
+            // A failed persist must leave the active slot and marker intact.
+            fs::create_dir(dir.join(ALTERNATE)).unwrap();
+            let stage = || tempfile::NamedTempFile::new_in(&dir).unwrap();
+            assert!(publish(&dir, stage(), &"1".repeat(64), "v2").is_err());
+            assert_eq!(fs::read(dir.join(ASSET)).unwrap(), b"legacy");
+            fs::remove_dir(dir.join(ALTERNATE)).unwrap();
+            for (name, version) in [(ALTERNATE, "v2"), (ASSET, "v3")] {
+                let file = stage();
+                fs::write(file.path(), version).unwrap();
+                let digest = format!("{:x}", Sha256::digest(version.as_bytes()));
+                publish(&dir, file, &digest, version).unwrap();
+                assert_eq!(pending_version(root.path()).as_deref(), Some(version));
+                verify(&mut fs::File::open(dir.join(name)).unwrap(), &digest).unwrap();
+            }
+            assert!(!dir.join(ALTERNATE).exists());
+        }
 
         #[test]
         fn a_complete_verified_bundle_replaces_the_app_and_runtime() {

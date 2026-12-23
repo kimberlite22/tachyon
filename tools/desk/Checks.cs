@@ -89,6 +89,36 @@ static class Checks
         Require(state["task"]!.ToString() == "Example" && state["mode"]!.ToString() == "agent" && state["mainAccount"]!.GetValue<bool>());
         Require(state["width"]!.GetValue<int>() == 1280 && state["height"]!.GetValue<int>() == 720 && state["session"] != null);
         Require(state["next"]!.ToString().Contains("desk_release") && state["tab"] == null && state["viewerError"] == null);
+        var batch = JsonNode.Parse("""{"tool":"perform","client":"caller","args":{"actions":[{"tool":"type","text":"first"},{"tool":"click","x":9}]}}""")!.AsObject();
+        var invalid = JsonSerializer.SerializeToNode(worker.Agent(batch, 42))!;
+        Require(invalid["failedStep"]!.GetValue<int>() == 2 && invalid["preflight"]!.GetValue<bool>() &&
+            invalid["completed"]!.AsArray().Count == 0);
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "press", ["key"] = "Ctrl+?" }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "wait", ["text"] = "x", ["ms"] = 10001 }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "snapshot" }));
+        Desktop.ValidateAction(new() { ["tool"] = "fill", ["element"] = "e1", ["text"] = "" });
+        foreach (var tool in new[] { "click", "type", "press", "scroll", "drag", "open" })
+        {
+            Refuses(() => Desktop.Deliver(tool, _ => throw new InvalidOperationException()));
+            var uncertain = (JsonObject)Desktop.Deliver(tool, mark =>
+            {
+                mark();
+                throw new InvalidOperationException("private");
+            });
+            Require(uncertain["delivery"]!.ToString() == "unknown" &&
+                !uncertain["retryInput"]!.GetValue<bool>() && !uncertain.ToJsonString().Contains("private"));
+        }
+        int writes = 0;
+        var mismatch = Desktop.WriteEdit(() => writes++, () => false);
+        var unknown = Desktop.WriteEdit(() => throw new Exception("sensitive"), () => true);
+        var unreadable = Desktop.WriteEdit(() => writes++, () => throw new Exception("sensitive"));
+        var editReply = JsonSerializer.SerializeToNode(Mcp.Invoke(claim, "caller", _ => mismatch))!;
+        Require(!mismatch.ContainsKey("error") && editReply["isError"]!.GetValue<bool>() &&
+            editReply["content"]![0]!["text"]!.ToString().Contains("retryInput"));
+        Require(writes == 2 && mismatch["verification"]!.ToString() == "mismatch");
+        Require(unknown["write"]!.ToString() == "unknown" && unreadable["write"]!.ToString() == "sent");
+        foreach (var failure in new[] { mismatch, unknown, unreadable })
+            Require(!failure["retryInput"]!.GetValue<bool>() && !failure.ToJsonString().Contains("sensitive"));
         var repeated = Claim(Send);
         Require(!repeated["acquired"]!.GetValue<bool>() && repeated["mine"]!.GetValue<bool>());
         var status = (JsonObject)worker.Agent(new JsonObject { ["tool"] = "status", ["client"] = "caller" }, 42);
@@ -202,8 +232,29 @@ static class Checks
         finally { folder.Delete(true); }
     }
 
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
+
     static void CheckPc()
     {
+        PcWindow.VerifyDesktop("Default", "default");
+        Refuses(() => PcWindow.VerifyDesktop("Default", "Hidden"));
+        Refuses(() => PcWindow.VerifyDesktop("Winlogon", "Winlogon"));
+        Refuses(() => PcWindow.VerifyDesktop("Default", ""));
+        var pending = PcGrant.Request("observe", "Test");
+        Require(pending.TimeoutReason().Contains("without"));
+        pending.NoticeShown = true;
+        Require(pending.TimeoutReason().Contains("No answer"));
+        pending.End(pending.TimeoutReason(), "timedOut");
+        pending.End("closed");
+        Require(pending.Outcome == "timedOut" && !pending.Active);
+        using (var idle = new Pc())
+        {
+            var state = idle.Call("status", new());
+            Require(state["permission"]!.ToString() == "none" && state["approvedWindow"] == null);
+            Require(state["minimumMode"]!["pc_highlight"]!.ToString() == "guide");
+            Require(idle.Call("click", new())["error"] != null);
+        }
         static object? GuideOnly(string mode) => mode == "guide" ? "Always" : null;
         Require(PcPermissions.Allowed("guide", GuideOnly));
         Require(!PcPermissions.Allowed("observe", GuideOnly));
@@ -249,6 +300,7 @@ static class Checks
         Refuses(() => denied.Allow(true));
         var bounds = new System.Drawing.Rectangle(-1600, 100, 800, 700);
         var view = new PcView(bounds);
+        Require(view.Result()["singleUse"]!.GetValue<bool>() && view.Result()["lifetimeMs"]!.GetValue<int>() == 30000);
         view.Verify(view.Id, bounds);
         Refuses(() => view.Verify("old", bounds));
         Refuses(() => view.Verify(view.Id, new System.Drawing.Rectangle(0, 0, 800, 700)));
@@ -284,6 +336,13 @@ static class Checks
             closed["observationError"]!.ToString() == "Window closed" && !closed.ContainsKey("view"));
 
         using var pc = new Pc();
+        var missing = Pc.WithView(new JsonObject { ["sent"] = "press" }, "snapshot", name => pc.Call(name, new()));
+        Require(!missing.ContainsKey("error") && missing.ContainsKey("observationError") &&
+            !missing["retryInput"]!.GetValue<bool>() && missing["sent"]!.ToString() == "press");
+        denied.NoticeShown = true;
+        typeof(Pc).GetField("lastRequest", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(pc, denied);
+        var rejected = pc.Call("request", new JsonObject { ["mode"] = "invalid", ["label"] = "Test" });
+        Require(!rejected["noticeShown"]!.GetValue<bool>() && rejected["permission"]!.ToString() == "notRequested");
         int remoteCalls = 0;
         JsonNode Invoke(JsonObject message) => JsonSerializer.SerializeToNode(Mcp.Invoke(message, "agent",
             _ => { remoteCalls++; return new JsonObject(); }, pc: pc))!;
@@ -432,6 +491,67 @@ static class Checks
         Refuses(() => Input.Code("0x10"));
         Refuses(() => Input.Validate(1280, 0));
         Refuses(() => Input.Validate(0, -1));
+        foreach (int total in new[] { 239, 240, 241 })
+        {
+            var walk = new ControlScan();
+            int returned = 0;
+            walk.Walk(() => "0", () => { }, _ => () => returned++, node => node == "2",
+                node => node == "0" ? "1" : null, node => int.Parse(node) + 1 < total ? (int.Parse(node) + 1).ToString() : null);
+            Require(walk.Visited == Math.Min(total, 240) && walk.Limited == (total > 240));
+            Require(returned == walk.Visited - 1);
+        }
+        // Check the context itself, including on 96 DPI runners.
+        bool physical = false;
+        new ControlScan().Run(_ => physical = AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), new IntPtr(-4)));
+        Require(physical);
+        // Assert restoration on the very same worker, even on a provider failure.
+        Task.Run(() =>
+        {
+            var unaware = new IntPtr(-1);
+            var prior = PcWindow.SetDpi(unaware);
+            try
+            {
+                var scan = new ControlScan();
+                scan.RunWorker(_ => Require(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), new IntPtr(-4))));
+                Require(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), unaware));
+                Refuses(() => scan.RunWorker(_ => throw new InvalidOperationException()));
+                Require(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), unaware));
+            }
+            finally { PcWindow.SetDpi(prior); }
+        }).GetAwaiter().GetResult();
+        var oldIds = new System.Collections.Generic.Dictionary<string, (string, string)> { ["key"] = ("e1", "last") };
+        var retained = new System.Collections.Generic.Dictionary<string, string>();
+        var fresh = new System.Collections.Generic.Dictionary<string, (string, string)> { ["new"] = ("e2", "new") };
+        Require(Desktop.KeepUnseen(oldIds, new() { ["e1"] = "control" }, fresh, retained) == 0);
+        Require(fresh["key"].Item1 == "e1" && retained["e1"] == "control");
+        var flaky = new ControlScan();
+        int reads = 0;
+        flaky.Walk(() => "a", () => { }, node => node == "b" ? throw new InvalidOperationException() : () => reads++,
+            _ => false, node => node == "a" ? "b" : null, node => node == "b" ? "c" : null);
+        Require(flaky.ProviderErrors == 1 && reads == 2 && flaky.Partial);
+        var slow = new ControlScan();
+        var unblock = new TaskCompletionSource<bool>();
+        slow.Run(s => { unblock.Task.Wait(); s.Publish(() => reads++); }, 10);
+        unblock.SetResult(true);
+        Require(slow.TimedOut && slow.Partial && reads == 2);
+        foreach (var unavailable in new[] { slow, new ControlScan { Busy = true } })
+        {
+            int attempts = 0;
+            bool found = Desktop.WaitForText(10000, budget =>
+            {
+                Require(++attempts == 1 && budget <= ControlScan.Budget);
+                return (unavailable, false);
+            }, out bool partial);
+            Require(!found && partial && attempts == 1);
+        }
+        int probes = 0;
+        Require(Desktop.WaitForText(5000, _ => ++probes == 1 ? (null, false) : (new ControlScan(), true), out _));
+        Require(probes == 2);
+        var row = new JsonObject();
+        string prefix = new('x', 239);
+        Require(ControlScan.Clip(row, "label", prefix + "\U00010000") == prefix);
+        Require(row["labelTruncated"]!.GetValue<bool>() && row["labelLength"]!.GetValue<int>() == 241);
+        Require(Desktop.Stamp(prefix + "xy") != Desktop.Stamp(prefix + "xz"));
         Exchange.Validate("report.txt");
         Refuses(() => Exchange.Validate(@"..\secret.txt"));
         Refuses(() => Exchange.Validate("NUL.png"));

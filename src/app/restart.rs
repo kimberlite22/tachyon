@@ -129,6 +129,31 @@ impl Prompt {
     }
 }
 
+// A version read from disk may have been staged by another run. Only
+// retain the cached commit when it still identifies this exact version.
+pub(super) fn refreshed_download_status(
+    previous: &str,
+    version: &str,
+    commit: &mut Option<String>,
+) -> String {
+    if previous != version || matches!(version, "" | "unknown") {
+        *commit = None;
+    }
+    match version {
+        "" => "Up to date".to_string(),
+        "unknown" => "Downloaded, restart to install".to_string(),
+        _ => format!("Downloaded {version}, restart to install"),
+    }
+}
+
+fn download_notice(version: &str) -> String {
+    if version == "unknown" {
+        "Downloaded Tachyon. Restart to install.".to_string()
+    } else {
+        format!("Downloaded Tachyon {version}. Restart to install.")
+    }
+}
+
 /// Whether this run was started by Tachyon's own Restart.
 pub(super) fn live_restart() -> bool {
     std::env::args_os().any(|arg| arg == RESUME)
@@ -235,11 +260,7 @@ impl Tab {
 impl App {
     /// The notice with Restart now, as the updater shows it once a download is ready.
     pub(super) fn offer_update_restart(&mut self, version: &str) {
-        self.show_notice(
-            Topic::Update,
-            format!("Downloaded Tachyon {version}. Restart to install."),
-            None,
-        );
+        self.show_notice(Topic::Update, download_notice(version), None);
     }
 
     /// Says why a staged update did not install, and reads how the last run ended when it did
@@ -304,7 +325,7 @@ impl App {
         let tabs: Vec<&Tab> = self.all_tabs().collect();
         let blockers = restart_blockers(&tabs, self.downloads_running.len(), game_running);
         let blocked = !blockers.is_empty();
-        let downloaded = self.ui.get_update_downloaded().to_string();
+        let downloaded = update::pending_version(&self.paths.root).unwrap_or_default();
         let (catalog_count, catalog_hash) = crate::mcp::catalog_summary();
         let (renderer_limit, renderer_clamped) = self.cfg.renderer_process_limit();
         let mut status = json!({
@@ -338,7 +359,7 @@ impl App {
                 "downloaded_commit": self
                     .downloaded_commit
                     .as_deref()
-                    .filter(|_| !downloaded.is_empty()),
+                    .filter(|_| !downloaded.is_empty() && downloaded == self.ui.get_update_downloaded().as_str()),
                 "restart_pending": self.restart_when_checked,
             },
             "restart": {"blocked": blocked, "blocked_by": blockers},
@@ -514,6 +535,41 @@ mod tests {
         );
         let unknown = restart_blockers(&[&quiet], 0, None);
         assert_eq!(unknown["game_running"], "unknown");
+    }
+
+    #[test]
+    fn refreshed_download_keeps_only_the_matching_commit_and_hides_unknown_versions() {
+        let mut commit = Some("old".to_string());
+        assert_eq!(
+            refreshed_download_status("v1", "v1", &mut commit),
+            "Downloaded v1, restart to install"
+        );
+        assert_eq!(commit.as_deref(), Some("old"));
+        assert_eq!(
+            refreshed_download_status("v1", "v2", &mut commit),
+            "Downloaded v2, restart to install"
+        );
+        assert_eq!(commit, None);
+        commit = Some("old".to_string());
+        assert_eq!(
+            refreshed_download_status("v1", "unknown", &mut commit),
+            "Downloaded, restart to install"
+        );
+        assert_eq!(commit, None);
+        assert_eq!(
+            download_notice("unknown"),
+            "Downloaded Tachyon. Restart to install."
+        );
+        assert_eq!(
+            download_notice("v2"),
+            "Downloaded Tachyon v2. Restart to install."
+        );
+        commit = Some("old".to_string());
+        assert_eq!(
+            refreshed_download_status("v1", "", &mut commit),
+            "Up to date"
+        );
+        assert_eq!(commit, None);
     }
 
     #[test]

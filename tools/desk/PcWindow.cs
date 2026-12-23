@@ -31,14 +31,32 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
     [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out SafeAccessTokenHandle token);
     [DllImport("advapi32.dll")] static extern bool GetTokenInformation(SafeAccessTokenHandle token, int info, out int elevated, int size, out int used);
 
+    internal static IntPtr SetDpi(IntPtr context)
+    {
+        var old = SetThreadDpiAwarenessContext(context);
+        if (old == IntPtr.Zero)
+            throw new InvalidOperationException("Physical screen coordinates unavailable.");
+        return old;
+    }
+
     internal static void Prepare()
     {
-        if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero)
-            throw new InvalidOperationException("Physical screen coordinates unavailable.");
+        SetDpi(new IntPtr(-4));
         CheckDesktop();
     }
 
-    static void CheckDesktop()
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
+
+    internal static void VerifyDesktop(string input, string thread)
+    {
+        if (!input.Equals("Default", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Windows is locked or showing a protected desktop.");
+        if (!thread.Equals(input, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("PC notification unavailable. Desk is running on a different Windows desktop.");
+    }
+
+    internal static void CheckDesktop()
     {
         using var current = Process.GetCurrentProcess();
         if (current.SessionId != SessionList.ConsoleId() || current.SessionId == 0)
@@ -46,10 +64,15 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
         var desktop = OpenInputDesktop(0, false, 1); // DESKTOP_READOBJECTS
         try
         {
-            var name = new StringBuilder(128);
-            if (desktop == IntPtr.Zero || !GetUserObjectInformation(desktop, 2, name, 256, out _) ||
-                !name.ToString().Equals("Default", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Windows is locked or showing a protected desktop.");
+            static string Name(IntPtr handle)
+            {
+                var name = new StringBuilder(128);
+                return handle != IntPtr.Zero && GetUserObjectInformation(handle, 2, name, 256, out _)
+                    ? name.ToString() : "";
+            }
+            // The thread handle is borrowed. Opening the input desktop alone says
+            // nothing about where a host launched this process or its forms.
+            VerifyDesktop(Name(desktop), Name(GetThreadDesktop(GetCurrentThreadId())));
         }
         finally { if (desktop != IntPtr.Zero) CloseDesktop(desktop); }
     }
@@ -117,10 +140,12 @@ sealed class PcView(Rectangle bounds)
     readonly Dictionary<string, (AutomationElement control, Rectangle area)> areas = new();
     readonly long taken = Environment.TickCount64;
 
+    const int LifetimeMs = 30000;
+
     internal void Verify(string id, Rectangle current)
     {
-        if (id != Id || current != bounds || Environment.TickCount64 - taken > 30000)
-            throw new InvalidOperationException("Stale view. Read the window again.");
+        if (id != Id || current != bounds || Environment.TickCount64 - taken > LifetimeMs)
+            throw new InvalidOperationException("Stale view. Each view is valid for one action, up to 30 seconds, with unchanged window bounds.");
     }
 
     internal Rectangle Area(JsonObject args, bool highlight)
@@ -143,7 +168,12 @@ sealed class PcView(Rectangle bounds)
         return new Rectangle(bounds.Left + x, bounds.Top + y, width, height);
     }
 
-    JsonObject Result() => new() { ["view"] = Id, ["width"] = bounds.Width, ["height"] = bounds.Height };
+    internal JsonObject Result() => new()
+    {
+        ["view"] = Id, ["width"] = bounds.Width, ["height"] = bounds.Height,
+        ["singleUse"] = true, ["lifetimeMs"] = LifetimeMs,
+        ["remainingMs"] = Math.Max(0, LifetimeMs - (Environment.TickCount64 - taken))
+    };
 
     Rectangle Visible(System.Windows.Rect r) => r.IsEmpty ? Rectangle.Empty :
         Rectangle.Intersect(bounds, Rectangle.FromLTRB((int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom));
@@ -151,24 +181,30 @@ sealed class PcView(Rectangle bounds)
     internal JsonObject Snapshot(PcWindow window, Action check)
     {
         var controls = new JsonArray();
-        foreach (var control in Desktop.Controls(AutomationElement.FromHandle(window.Handle)))
+        var scan = new ControlScan();
+        scan.Read(window.Handle, check, control =>
         {
-            check();
             var info = control.Current;
-            if (info.IsPassword || info.IsOffscreen) continue;
+            if (info.IsPassword || info.IsOffscreen) return null;
             var area = Visible(info.BoundingRectangle);
-            if (area.Width <= 0 || area.Height <= 0) continue;
-            var id = "e" + (controls.Count + 1);
-            areas.Add(id, (control, area));
-            string label = info.Name;
-            controls.Add(new JsonObject
+            if (area.Width <= 0 || area.Height <= 0) return null;
+            var row = new JsonObject
             {
-                ["element"] = id, ["role"] = info.LocalizedControlType, ["label"] = label.Length > 240 ? label[..240] : label,
+                ["role"] = info.LocalizedControlType,
                 ["focused"] = info.HasKeyboardFocus, ["enabled"] = info.IsEnabled,
                 ["x"] = area.X - bounds.X, ["y"] = area.Y - bounds.Y, ["width"] = area.Width, ["height"] = area.Height
-            });
-        }
+            };
+            row["label"] = ControlScan.Clip(row, "label", info.Name);
+            return () =>
+            {
+                var id = "e" + (controls.Count + 1);
+                areas.Add(id, (control, area));
+                row["element"] = id;
+                controls.Add(row);
+            };
+        });
         var result = Result();
+        result["coverage"] = System.Text.Json.JsonSerializer.SerializeToNode(scan.Coverage);
         result["controls"] = controls;
         return result;
     }

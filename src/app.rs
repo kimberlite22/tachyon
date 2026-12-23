@@ -110,6 +110,25 @@ fn whole(value: u64) -> i32 {
     value.min(i32::MAX as u64) as i32
 }
 
+// Section order follows the native settings sidebar. Recognize only exact
+// navigation targets, never arbitrary keys or values from a URL.
+const SETTINGS_SECTIONS: [&str; 9] = [
+    "general",
+    "appearance",
+    "performance",
+    "agents",
+    "plugins",
+    "developer",
+    "data",
+    "updates",
+    "chromium",
+];
+
+fn settings_section(url: &str) -> Option<usize> {
+    let name = url.strip_prefix("tachyon://settings/")?;
+    SETTINGS_SECTIONS.iter().position(|&s| s == name)
+}
+
 /// What a tab with this URL shows.
 fn page_of(url: &str) -> Page {
     if url.is_empty() {
@@ -117,6 +136,9 @@ fn page_of(url: &str) -> Page {
     }
     if desk::slot(url).is_some() {
         return Page::Desk;
+    }
+    if settings_section(url).is_some() {
+        return Page::Settings;
     }
     INTERNAL_PAGES
         .iter()
@@ -1090,6 +1112,8 @@ fn describe(event: &impl std::fmt::Debug, full: bool) -> String {
 
 struct Tab {
     id: TabId,
+    // Apply the URL selection once. Switching away saves the user's selection.
+    pending_section: Option<u8>,
     url: String,
     title: String,
     pinned: bool,
@@ -1166,6 +1190,7 @@ impl Tab {
     fn new(id: TabId, url: String, title: String) -> Self {
         Self {
             id,
+            pending_section: settings_section(&url).map(|i| i as u8),
             url,
             title,
             pinned: false,
@@ -2983,10 +3008,7 @@ impl App {
                 }
             }
             UiEvent::SaveSettings(s) => self.save_settings(s),
-            UiEvent::RestartToUpdate => {
-                self.restart_now("restarting to install the downloaded update");
-            }
-            UiEvent::RestartApp => self.restart_app(),
+            UiEvent::RestartToUpdate | UiEvent::RestartApp => self.restart_app(),
             UiEvent::CheckUpdate => self.check_for_update(),
             UiEvent::DismissNotice(id) => {
                 let closed = self.notices.close(id);
@@ -3596,6 +3618,9 @@ impl App {
             self.remember_zoom(self.active);
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.last_active_ms = now;
+                if page_of(&old.url) == Page::Settings && self.ui.get_page() == Page::Settings {
+                    old.pending_section = Some(self.ui.get_settings_section() as u8);
+                }
                 if std::mem::take(&mut old.opener_until_switch) {
                     old.strip_opener = None;
                 }
@@ -3629,6 +3654,11 @@ impl App {
         tab.resume(cause);
         // An internal page loads its data as it comes on screen, when its fields start out empty.
         let desk_slot = desk::slot(&tab.url);
+        if page == Page::Settings {
+            if let Some(section) = tab.pending_section.take() {
+                self.ui.set_settings_section(i32::from(section));
+            }
+        }
         if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
             self.release_page_list();
             if self.ui.get_page() == Page::Passwords {
@@ -3841,6 +3871,7 @@ impl App {
             tab.work.load_error = None;
             tab.title = site.title().to_string();
         }
+        tab.pending_section = settings_section(&url).map(|i| i as u8);
         tab.url = url;
         self.session_dirty = true;
         if page != Page::Web {
@@ -4960,7 +4991,10 @@ impl App {
         let Some(&(_, url, _)) = INTERNAL_PAGES.iter().find(|p| p.0 == page) else {
             return;
         };
-        let idx = match self.tabs.iter().position(|t| t.url == url) {
+        let existing = self.tabs.iter().position(|t| {
+            t.url == url || (page == Page::Settings && settings_section(&t.url).is_some())
+        });
+        let idx = match existing {
             Some(idx) => idx,
             None => {
                 let idx = self.push_tab(String::new(), String::new());
@@ -5180,8 +5214,7 @@ impl App {
     /// Looks for a newer release in the background and stages it for the next start: at startup
     /// when auto_update is on, and whenever the settings page asks.
     fn check_for_update(&mut self) {
-        // One at a time; and once a build is staged, the next step is a restart, not another download.
-        if self.update_checking || !self.ui.get_update_downloaded().is_empty() {
+        if self.update_checking {
             return;
         }
         self.update_checking = true;
@@ -5192,7 +5225,12 @@ impl App {
             let report = |step: UpdateStep| {
                 let _ = slint::invoke_from_event_loop(move || post(Event::Update(step)));
             };
-            match update::check(update::VERSION) {
+            let pending = update::pending_version(&root);
+            let current = pending
+                .as_deref()
+                .filter(|v| update::is_newer(v, update::VERSION))
+                .unwrap_or(update::VERSION);
+            match update::check(current) {
                 Ok(update::Checked {
                     update: Some(release),
                     ..
@@ -5239,7 +5277,7 @@ impl App {
     /// already downloaded is installed as it starts; otherwise it looks for one first, and
     /// restarts whatever the check finds, so a failed check still restarts the build that runs.
     fn restart_app(&mut self) {
-        if !self.ui.get_update_downloaded().is_empty() {
+        if !self.update_checking && update::pending_version(&self.paths.root).is_some() {
             self.restart_now("restarting to install the downloaded update");
             return;
         }
@@ -5275,7 +5313,14 @@ impl App {
                     self.latest_release = latest;
                     self.latest_release_commit = commit;
                 }
-                "Up to date".to_string()
+                let version = update::pending_version(&self.paths.root).unwrap_or_default();
+                let status = restart::refreshed_download_status(
+                    self.ui.get_update_downloaded().as_str(),
+                    &version,
+                    &mut self.downloaded_commit,
+                );
+                self.set_update_downloaded(version.into());
+                status
             }
             UpdateStep::Failed(e) => e,
         };

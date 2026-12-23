@@ -18,7 +18,7 @@ sealed class PcPanel : Form
     readonly ForegroundChanged onFocus;
     readonly PcCard card;
     readonly bool automatic;
-    bool showingStop, painted;
+    bool showingStop, painted, approvalPainted;
     IntPtr notice;
     IntPtr focusHook;
     bool input, hotkey, notifications, physicalDown, physicalClick;
@@ -54,7 +54,7 @@ sealed class PcPanel : Form
                 }
                 finally { owner.ReleaseMutex(); }
             }
-            catch (Exception e) { answer.TrySetException(e); }
+            catch (Exception e) { grant.End(e.Message); answer.TrySetException(e); }
             finally
             {
                 grant.End("PC sharing stopped.");
@@ -64,6 +64,11 @@ sealed class PcPanel : Form
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         try { return answer.Task.WaitAsync(TimeSpan.FromSeconds(50)).GetAwaiter().GetResult(); }
+        catch (TimeoutException)
+        {
+            grant.End(grant.TimeoutReason(), "timedOut");
+            throw new TimeoutException(grant.Ended);
+        }
         catch { grant.End("PC permission was not granted."); throw; }
     }
 
@@ -86,7 +91,7 @@ sealed class PcPanel : Form
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
         DoubleBuffered = true;
-        approvalTimeout.Tick += (_, _) => End("PC access was not approved within 45 seconds.");
+        approvalTimeout.Tick += (_, _) => End(Grant.TimeoutReason(), "timedOut");
         fade.Tick += (_, _) => { fade.Stop(); marker?.Hide(); };
         Location = Screen.PrimaryScreen!.WorkingArea.Location;
     }
@@ -128,7 +133,18 @@ sealed class PcPanel : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        if (automatic && !IsDisposed && Grant.Ended == null) StartSharing();
+        if (IsDisposed) return;
+        if (Grant.Ended != null) { Close(); return; }
+        if (automatic) { StartSharing(); return; }
+        try
+        {
+            Refresh();
+            PcWindow.CheckDesktop();
+            if (!approvalPainted || !ButtonVisible(Handle, card.Allow))
+                throw new InvalidOperationException("PC approval button could not be verified on screen.");
+            Grant.NoticeShown = true;
+        }
+        catch (Exception ex) { End(ex.Message); }
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -142,6 +158,7 @@ sealed class PcPanel : Form
         e.Graphics.ScaleTransform(scale, scale);
         card.Paint(e.Graphics, showingStop, hovered, hovered.Contains(pressed));
         painted = showingStop;
+        approvalPainted = !showingStop;
     }
 
     Point Logical(MouseEventArgs e) => new((int)(e.X / scale), (int)(e.Y / scale));
@@ -182,10 +199,10 @@ sealed class PcPanel : Form
         bool Clicked(Rectangle rect) => e.Button == MouseButtons.Left && rect.Contains(down) && rect.Contains(Logical(e));
         if (showingStop)
         {
-            if (Clicked(card.Stop)) End("The user stopped PC sharing.");
+            if (Clicked(card.Stop)) End("The user stopped PC sharing.", "takeover");
             return;
         }
-        if (Clicked(card.Deny)) { End("The user declined PC access."); return; }
+        if (Clicked(card.Deny)) { End("The user declined PC access.", "denied"); return; }
         if (!Clicked(card.Allow)) return;
         if (!physicalClick) { End("Permission requires a physical click on this PC."); return; }
         StartSharing();
@@ -215,17 +232,18 @@ sealed class PcPanel : Form
         catch (Exception ex) { End(ex.Message); }
     }
 
-    void End(string reason)
+    void End(string reason, string? outcome = null)
     {
-        Grant.End(reason);
+        Grant.End(reason, outcome);
         Close();
     }
 
     // Measure against the real Stop button, including after MoveAside and
     // across DPI scales. A hidden, minimized or covered Stop must fail closed.
-    bool NoticeVisible()
+    bool NoticeVisible() => ButtonVisible(notice, card.Stop);
+
+    bool ButtonVisible(IntPtr notice, Rectangle stop)
     {
-        var stop = card.Stop;
         var center = new Point((int)((stop.Left + stop.Width / 2) * scale),
             (int)((stop.Top + stop.Height / 2) * scale));
         return notice != IntPtr.Zero && IsWindowVisible(notice) && !IsIconic(notice) &&
@@ -308,7 +326,7 @@ sealed class PcPanel : Form
         }
         bool stop = m.Msg is 0x312 or 0x2b1 or 0x7e || (m.Msg == 0xff && input && PhysicalInput(m.LParam));
         base.WndProc(ref m);
-        if (stop && !IsDisposed) End("The user reclaimed the PC or the desktop changed.");
+        if (stop && !IsDisposed) End("The user reclaimed the PC or the desktop changed.", "takeover");
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
