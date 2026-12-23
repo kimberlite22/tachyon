@@ -5,8 +5,10 @@ Guarded local Rust compile and lint check (cargo fmt --check + cargo check or ca
 .DESCRIPTION
 Runs fast local Rust checks without freezing Windows or filling C:\:
 - Serialized via a local named mutex (at most one agent checks Rust at a time).
-- Capped to -Jobs 4 (max 6) and BelowNormal CPU priority.
+- Capped to -Jobs 4 (max 6) and BelowNormal CPU priority for check/clippy (Normal priority for rustfmt).
 - Uses one shared Cargo target folder (%USERPROFILE%\.cargo-target\tachyon) across worktrees.
+- Records passing check/clippy runs for the current code tree so tools\test.ps1 and
+  tools\build-cloud.ps1 can tell when a Rust change has not been checked locally yet.
 - Never runs cargo test or cargo build --release (use tools\test.ps1 and tools\build-cloud.ps1).
 - -CloudIfBusy: when another check or another cargo holds a lock this one would wait on, runs
   GitHub's lint (tools\test.ps1 -Only lint, which includes the format check and the Linux and
@@ -30,6 +32,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'native.ps1')
+. (Join-Path $PSScriptRoot 'test-results.ps1')
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $cefToolchain = ''
 
@@ -43,6 +47,7 @@ $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
 if (-not $cargoCmd) {
     $fallback = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
     if (Test-Path -LiteralPath $fallback) { $cargoPath = $fallback }
+    elseif ($DryRun) { $cargoPath = 'cargo' }
     else { Write-Host 'cargo is not installed (https://rustup.rs).' -ForegroundColor Red; exit 1 }
 } else {
     $cargoPath = $cargoCmd.Source
@@ -92,11 +97,13 @@ function Invoke-CargoStep {
     param(
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string[]]$Args,
-        [switch]$SetTarget
+        [switch]$SetTarget,
+        [switch]$NormalPriority
     )
+    $priority = if ($NormalPriority) { [Diagnostics.ProcessPriorityClass]::Normal } else { [Diagnostics.ProcessPriorityClass]::BelowNormal }
     $display = "cargo $($Args -join ' ')"
     if ($DryRun) {
-        Write-Host "[DryRun] $Name : $display"
+        Write-Host "[DryRun] $Name ($priority): $display"
         return 0
     }
     Write-Host "== $Name ==" -ForegroundColor Cyan
@@ -115,7 +122,7 @@ function Invoke-CargoStep {
         }
     }
     $proc = [Diagnostics.Process]::Start($psi)
-    try { $proc.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
+    try { $proc.PriorityClass = $priority } catch {}
     $proc.WaitForExit()
     $sw.Stop()
     $code = $proc.ExitCode
@@ -129,10 +136,10 @@ function Invoke-CargoStep {
 $fmtOnly = ($Fmt -or $FmtCheck) -and (-not $Clippy)
 
 if ($Fmt) {
-    $code = Invoke-CargoStep -Name 'rust fmt' -Args @('fmt', '--all')
+    $code = Invoke-CargoStep -Name 'rust fmt' -Args @('fmt', '--all') -NormalPriority
     if ($code -ne 0) { exit $code }
 } elseif (-not $NoFmt) {
-    $code = Invoke-CargoStep -Name 'rust fmt --check' -Args @('fmt', '--all', '--', '--check')
+    $code = Invoke-CargoStep -Name 'rust fmt --check' -Args @('fmt', '--all', '--', '--check') -NormalPriority
     if ($code -ne 0) { exit $code }
 }
 
@@ -169,6 +176,15 @@ if ($env:OS -eq 'Windows_NT') {
     }
 }
 
+if ($DryRun) {
+    if ($Clippy) {
+        $code = Invoke-CargoStep -Name 'rust clippy' -Args @('clippy', '--all-targets', '-j', "$Jobs", '--', '-D', 'warnings') -SetTarget
+    } else {
+        $code = Invoke-CargoStep -Name 'rust check' -Args @('check', '--all-targets', '-j', "$Jobs") -SetTarget
+    }
+    exit $code
+}
+
 $mutex = [Threading.Mutex]::new($false, 'Local\TachyonRustCheck')
 $acquired = $false
 try {
@@ -177,10 +193,22 @@ try {
         Write-Host 'Timed out waiting for another Tachyon Rust check to finish.' -ForegroundColor Red
         exit 1
     }
+    $before = $null
+    try { $before = Get-CodeTreeHash -RepoRoot $repoRoot }
+    catch { Write-Host "Could not identify source before checking: $_" -ForegroundColor Yellow }
     if ($Clippy) {
         $code = Invoke-CargoStep -Name 'rust clippy' -Args @('clippy', '--all-targets', '-j', "$Jobs", '--', '-D', 'warnings') -SetTarget
     } else {
         $code = Invoke-CargoStep -Name 'rust check' -Args @('check', '--all-targets', '-j', "$Jobs") -SetTarget
+    }
+    if ($code -eq 0 -and $before) {
+        try {
+            $tree = Get-CodeTreeHash -RepoRoot $repoRoot
+            if ($tree -ceq $before) { Add-PassingRustCheck -RepoRoot $repoRoot -Tree $tree }
+            else { Write-Host 'Source changed during the check. No local pass recorded.' -ForegroundColor Yellow }
+        } catch {
+            Write-Host "Could not compute code tree to record passing check: $_" -ForegroundColor Yellow
+        }
     }
     exit $code
 } finally {

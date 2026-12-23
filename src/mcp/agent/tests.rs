@@ -599,6 +599,7 @@ fn settled_page_status_keeps_readiness_details_private_and_does_not_scroll() {
         "checkbox_label":"Setting","sections":".section","timeout":5000});
     let dispatch: Dispatcher = Arc::new(|c| {
         let Call::Agent(cmd) = c else { panic!() };
+        assert!(!cmd.include_notices);
         match cmd.op {
             Op::Cdp(_, params) => {
                 let expr = params["expression"].as_str().unwrap();
@@ -2379,4 +2380,223 @@ fn click_retries_briefly_while_a_closing_overlay_covers_the_target() {
     assert_eq!(reply["isError"], false, "{reply}");
     assert_eq!(*attempts.lock().unwrap(), 3);
     assert_eq!(*clicks.lock().unwrap(), 3);
+}
+
+#[test]
+fn open_surfaces_http_error_on_timeout_and_verification_challenges_when_detected() {
+    // 1. Timeout on a 404 page includes HTTP 404 in the error message.
+    let not_found: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        assert_eq!(cmd.include_notices, matches!(cmd.op, Op::End));
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":10})),
+            Op::Begin(_) | Op::End => Ok(
+                json!({"tab":10,"mine":true,"http_status":404,"loaded":true,"loading":false,"url":"https://raw.test/missing"}),
+            ),
+            Op::Status => Ok(
+                json!({"loaded":true,"loading":false,"http_status":404,"url":"https://raw.test/missing"}),
+            ),
+            Op::Cdp(method, _) if method == "Runtime.evaluate" => Ok(
+                json!({"result":{"value":{"matched":false,"reason":"text too short","url":"https://raw.test/missing"}}}),
+            ),
+            Op::Target => Ok(json!("T10")),
+            _ => Ok(json!({})),
+        }
+    });
+    let reply = call(
+        "open",
+        &json!({"session":"s","url":"https://raw.test/missing","timeout":50,"snapshot":false,"ready":{"min_chars":200}}),
+        &Value::Null,
+        &not_found,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], true);
+    let info: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        info["tool_errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 404"),
+        "{info}"
+    );
+    assert_eq!(info["http_status"], 404);
+    assert!(info["tool_errors"][0]
+        .as_str()
+        .unwrap()
+        .contains("The tab stays open"));
+
+    // 2. Successful open surfaces a detected verification challenge and HTTP status.
+    let challenged: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":11})),
+            Op::Begin(_) | Op::End => Ok(
+                json!({"tab":11,"mine":true,"http_status":403,"loaded":true,"loading":false,"url":"https://gated.test/"}),
+            ),
+            Op::Status => Ok(
+                json!({"loaded":true,"loading":false,"http_status":403,"url":"https://gated.test/"}),
+            ),
+            Op::Target => Ok(json!("T11")),
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap();
+                if expr.contains("challenges.cloudflare.com") {
+                    Ok(
+                        json!({"result":{"value":{"detected":true,"kind":"cloudflare","signal":"Just a moment..."}}}),
+                    )
+                } else {
+                    Ok(
+                        json!({"result":{"value":{"state":"complete","url":"https://gated.test/","title":"Just a moment..."}}}),
+                    )
+                }
+            }
+            _ => Ok(json!({})),
+        }
+    });
+    let reply = call(
+        "open",
+        &json!({"session":"s","url":"https://gated.test/","snapshot":false}),
+        &Value::Null,
+        &challenged,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    let info: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info["http_status"], 403);
+    assert_eq!(info["verification_challenge"]["kind"], "cloudflare");
+}
+
+#[test]
+fn plain_viewport_capture_keeps_capture_beyond_viewport_false() {
+    let seen = Arc::new(Mutex::new(None));
+    let capture_flag = seen.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => {
+                Ok(json!({"tab":1,"mine":true,"loaded":true,"loading":false}))
+            }
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let _ = params;
+                Ok(json!({"result":{"value":{}}}))
+            }
+            Op::Cdp(method, params) if method == "Page.captureScreenshot" => {
+                *capture_flag.lock().unwrap() = params["captureBeyondViewport"].as_bool();
+                Ok(json!({"data":"iVBORw0KGgo="}))
+            }
+            _ => Ok(json!({})),
+        }
+    });
+    let reply = call(
+        "capture",
+        &json!({"session":"s","tab":1}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(*seen.lock().unwrap(), Some(false));
+}
+
+#[test]
+fn a_blocking_dialog_on_open_does_not_run_the_challenge_probe() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":10})),
+            Op::Begin(_) | Op::Status | Op::End => Ok(json!({
+                "tab":10,"mine":true,"loaded":true,"dialog":{"type":"alert"}
+            })),
+            Op::Target => Ok(json!("T10")),
+            other => panic!("unexpected operation with a dialog: {other:?}"),
+        }
+    });
+    let reply = call(
+        "open",
+        &json!({"session":"s","url":"https://example.test/","snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false);
+}
+
+#[test]
+fn open_returns_early_when_main_document_is_ready_despite_slow_subresources() {
+    // Subresources keep CEF loading=true, while the main document is already complete.
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":7})),
+            Op::Begin(_) | Op::End => Ok(json!({
+                "tab":7, "mine":true, "loaded":true, "loading":true, "url":"https://inbox.test/"
+            })),
+            Op::Status => Ok(json!({"loaded":true,"loading":true,"url":"https://inbox.test/"})),
+            Op::Target => Ok(json!("T7")),
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                assert_eq!(params["awaitPromise"], json!(false));
+                let val = if expr.contains("document.readyState") {
+                    json!({"state":"complete","url":"https://inbox.test/","title":"Inbox","chars":42})
+                } else {
+                    json!({"view":"Inbox","next":null})
+                };
+                Ok(json!({"result":{"value":val}}))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let reply = call(
+        "open",
+        &json!({"session":"s","url":"https://inbox.test/","timeout":500,"snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+}
+
+#[test]
+fn go_waits_for_new_loader_before_returning_during_subresource_load() {
+    let calls = Arc::new(Mutex::new(0usize));
+    let count = calls.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({
+                "tab":7, "mine":true, "loaded":true, "loading":true, "url":"https://inbox.test/2"
+            })),
+            // The first status can arrive before CEF reports the new load.
+            Op::Status => Ok(
+                json!({"loaded":true,"loading":*count.lock().unwrap() > 1,"url":"https://inbox.test/2"}),
+            ),
+            Op::Cdp(method, _) if method == "Page.getFrameTree" => {
+                let mut n = count.lock().unwrap();
+                *n += 1;
+                // First call captures old loaderId; second is still old; third commits new loaderId.
+                let loader = if *n <= 2 { "old" } else { "new" };
+                Ok(json!({"frameTree":{"frame":{"loaderId":loader}}}))
+            }
+            Op::Cdp(method, _) if method == "Page.navigate" => Ok(json!({"loaderId":"new"})),
+            Op::Cdp(method, _) if method == "Runtime.evaluate" => {
+                assert!(
+                    *count.lock().unwrap() >= 3,
+                    "evaluated before navigation committed"
+                );
+                let val = json!({
+                    "state":"complete", "url":"https://inbox.test/2", "title":"Thread", "chars":18
+                });
+                Ok(json!({"result":{"value":val}}))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let reply = call(
+        "go",
+        &json!({"session":"s","tab":7,"url":"https://inbox.test/2","timeout":2000,"snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(*calls.lock().unwrap(), 3);
 }

@@ -2407,6 +2407,7 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
         who: who.clone(),
         tab: None,
         generation: None,
+        include_notices: false,
         op: mcp::agent::Op::Cleanup(Default::default()),
     });
     assert_eq!(

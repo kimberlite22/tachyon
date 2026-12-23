@@ -12,6 +12,8 @@ if (!(Test-CompleteSourcePass $full $source $head $tree)) { throw 'Matching merg
 if (Test-CompleteSourcePass $full $source ('d' * 40) $tree) { throw 'Accepted different head' }
 if (Test-CompleteSourcePass $full $source $head ('e' * 40)) { throw 'Accepted different tree' }
 if (Test-CompleteSourcePass $full $null $head $tree) { throw 'Accepted missing source' }
+$full.jobs[3].conclusion = 'skipped'
+if (Test-CompleteSourcePass $full $source $head $tree) { throw 'Accepted skipped macOS job' }
 $full.jobs[3].conclusion = 'cancelled'
 if (Test-CompleteSourcePass $full $source $head $tree) { throw 'Accepted cancelled macOS job' }
 $full.jobs = @($full.jobs[0..2])
@@ -27,7 +29,7 @@ foreach ($name in 'Darwin', 'unknown', 'Linux-download') {
 if (Test-PassingLog '' 'test') { throw 'Lost log without a summary' }
 
 function Invoke-Native($Exe, $Arguments) {
-    $script:LASTEXITCODE = 0
+    $global:LASTEXITCODE = 0
     switch ($Arguments[1]) {
         'repos/org/repo/actions/runs/10/jobs?per_page=100' {
             return '{"jobs":[
@@ -41,7 +43,7 @@ function Invoke-Native($Exe, $Arguments) {
             return '[{"annotation_level":"failure","message":"Job not acquired"},{"annotation_level":"notice","message":"Capacity constraints"}]'
         }
         'repos/org/repo/check-runs/4/annotations' {
-            $script:LASTEXITCODE = 1
+            $global:LASTEXITCODE = 1
             $script:NativeStderr = 'permission denied'
             return
         }
@@ -73,7 +75,7 @@ if ((@(Get-RecheckedTestNames $failedCases $passedCases) -join ',') -cne 'bookma
 }
 
 function Invoke-Native($Exe, $Arguments) {
-    $script:LASTEXITCODE = 0
+    $global:LASTEXITCODE = 0
     switch ($Arguments[1]) {
         'list' {
             if (($Arguments -join ' ') -notlike '*--event push --branch main --status success*') { throw 'Wrong scope' }
@@ -122,7 +124,7 @@ try {
 # A job GitHub never handed to a runner is told apart from a failed or a cancelled one.
 $script:notes = @{ '1' = 'The job was not acquired by Runner of type hosted even after multiple attempts'; '2' = 'The operation was canceled.' }
 function Invoke-Native($Exe, $Arguments) {
-    $script:LASTEXITCODE = 0
+    $global:LASTEXITCODE = 0
     if ($Arguments[1] -notmatch 'check-runs/(\d+)/annotations') { throw "Unexpected request $Arguments" }
     return (ConvertTo-Json @(@{message=$script:notes[$Matches[1]]}))
 }
@@ -191,8 +193,10 @@ if ($script:cleaned) { throw 'A finished or failed wait ran the interrupt cleanu
 
 # The merge check, on a throwaway repository with a main that moved.
 . (Join-Path $PSScriptRoot 'native.ps1')
-# The mocks above left a script variable that would hide the exit codes git sets.
-Remove-Variable -Name LASTEXITCODE -Scope Script -ErrorAction SilentlyContinue
+# Earlier mocks must not shadow the global LASTEXITCODE that git updates.
+if (Get-Variable -Name LASTEXITCODE -Scope Script -ErrorAction SilentlyContinue) {
+    throw 'A mock leaked script:LASTEXITCODE into later tests'
+}
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-merge-' + [guid]::NewGuid().ToString('N'))
 try {
     $origin = Join-Path $fixture 'origin'
@@ -235,5 +239,233 @@ function Invoke-Native($Exe, $Arguments) {
 $listed = @(Get-AgentTextChanges -RepoRoot . -Base a -Commit b) -join "`n"
 $wanted = @('src/mcp/agent/catalog.rs', '  - "Open a tab and read it",', '  + "Open a tab",') -join "`n"
 if ($listed -cne $wanted) { throw "Listed: $listed" }
+
+# Rate-limit and transient network detection.
+foreach ($msg in @(
+    'gh: You have exceeded a secondary rate limit (HTTP 403)',
+    'gh: API rate limit exceeded for user ID 1 (HTTP 403)',
+    'gh: HTTP 429: Too Many Requests',
+    'HTTP 403: abuse detection mechanism triggered'
+)) {
+    if (-not (Test-GitHubRateLimit $msg)) { throw "Missed rate limit: $msg" }
+}
+foreach ($msg in @(
+    'HTTP 403: Resource not accessible by integration',
+    'HTTP 403: Must have admin rights to Repository',
+    'permission denied',
+    'HTTP 404: Not Found'
+)) {
+    if (Test-GitHubRateLimit $msg) { throw "False rate limit: $msg" }
+}
+foreach ($msg in @(
+    'Post "https://api.github.com/": net/http: TLS handshake timeout',
+    'unexpected EOF',
+    'HTTP 502: Bad Gateway',
+    'HTTP 503: Service Unavailable',
+    'read tcp: connection reset by peer'
+)) {
+    if (-not (Test-TransientGitHubError $msg)) { throw "Missed transient error: $msg" }
+}
+if (Test-TransientGitHubError 'could not find workflow file') { throw 'False transient error' }
+if (Test-AmbiguousDispatchError 'net/http: TLS handshake timeout') { throw 'TLS timeout cannot reach the server' }
+if (-not (Test-AmbiguousDispatchError 'unexpected EOF')) { throw 'EOF after send is ambiguous' }
+
+$now = [datetimeoffset]::Parse('2026-12-23T01:30:00Z')
+$resetEpoch = $now.AddMinutes(12).ToUnixTimeSeconds()
+if ((Get-GitHubRetryAfterSeconds 'Retry-After: 45' -Now $now) -ne 45) { throw 'Missed Retry-After header' }
+if ((Get-GitHubRetryAfterSeconds "x-ratelimit-reset: $resetEpoch" -Now $now) -ne 720) { throw 'Missed reset header' }
+
+$script:mockRateJson = @{ resources = @{ core = @{ remaining = 0; limit = 5000; reset = $resetEpoch } } } | ConvertTo-Json -Depth 4
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    if ($Arguments -join ' ' -eq 'api rate_limit') { return $script:mockRateJson }
+    throw "Unexpected call: $Exe $Arguments"
+}
+$primary = Get-GitHubRateLimitStatus -Stderr 'HTTP 403: API rate limit exceeded' -Now $now
+if ($primary.IsSecondary -or $primary.Remaining -ne 0) { throw "Bad primary limit: $($primary | ConvertTo-Json -Compress)" }
+$primaryWait = Get-RateLimitWaitSeconds -Info $primary -Now $now -NoJitter
+if ($primaryWait -ne 722) { throw "Wrong primary wait: $primaryWait" }
+$primaryMsg = Format-RateLimitMessage -Info $primary -Action 'dispatching tests' -WaitSeconds $primaryWait -Now $now
+if ($primaryMsg -notmatch '0/5000 left' -or $primaryMsg -notmatch '01:42:00 UTC') { throw "Bad primary message: $primaryMsg" }
+
+$script:mockRateJson = @{ resources = @{ core = @{ remaining = 4294; limit = 5000; reset = $resetEpoch } } } | ConvertTo-Json -Depth 4
+$secondary = Get-GitHubRateLimitStatus -Stderr 'HTTP 403: rate limit exceeded' -Now $now
+if (-not $secondary.IsSecondary -or $secondary.Remaining -ne 4294) { throw "Bad secondary limit: $($secondary | ConvertTo-Json -Compress)" }
+$secondaryMsg = Format-RateLimitMessage -Info $secondary -Action 'dispatching tests' -WaitSeconds 60 -Now $now
+if ($secondaryMsg -notmatch 'secondary rate limit' -or $secondaryMsg -notmatch '4294/5000 left') { throw "Bad secondary message: $secondaryMsg" }
+
+# Poll interval backoff and per-job queue time.
+$runningJobs = @([pscustomobject]@{ name = 'test'; status = 'in_progress' }, [pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'queued' })
+$queuedOnly = @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' }, [pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'queued' })
+if ((Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 1 -BaseSeconds 0) -ne 0) { throw 'Base 0 must not sleep' }
+if ((Get-CloudPollInterval -Jobs $runningJobs -ElapsedMinutes 1 -BaseSeconds 30 -NoJitter) -ne 30) { throw 'Running poll changed' }
+if ((Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 1 -BaseSeconds 30 -NoJitter) -ne 60) { throw 'Queued-only poll must be 60s' }
+if ((Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 12 -BaseSeconds 30 -NoJitter) -ne 90) { throw '12m queued poll must be 90s' }
+if ((Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 25 -BaseSeconds 30 -NoJitter) -ne 120) { throw '25m queued poll must be 120s' }
+$jittered = Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 1 -BaseSeconds 30
+if ($jittered -lt 48 -or $jittered -gt 72) { throw "Jitter out of range: $jittered" }
+
+$queuedWithTime = @(
+    [pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' },
+    [pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'queued'; created_at = $now.AddMinutes(-12).ToString('o') }
+)
+$stateWithTime = Format-JobState -Jobs $queuedWithTime -Now $now
+if ($stateWithTime -cne 'done: lint success; waiting for a runner: desktop (macos-latest) (12m)') { throw "Bad queue time: $stateWithTime" }
+
+# Invoke-GitHubNative retries transient TLS errors and recovers ambiguous dispatch drops via BeforeRetry.
+$script:calls = 0
+function Invoke-Native($Exe, $Arguments) {
+    $script:calls++
+    if ($script:calls -eq 1) {
+        $global:LASTEXITCODE = 1
+        $script:NativeStderr = 'net/http: TLS handshake timeout'
+        return ''
+    }
+    $global:LASTEXITCODE = 0
+    $script:NativeStderr = ''
+    return 'ok'
+}
+$retryRes = Invoke-GitHubNative -Arguments @('workflow', 'run', 'tests.yml') -Action 'dispatch' -NoSleep 6>$null
+if ($retryRes.ExitCode -ne 0 -or $script:calls -ne 2 -or $retryRes.Output -ne 'ok') { throw 'Did not retry TLS timeout' }
+
+$script:calls = 0
+function Invoke-Native($Exe, $Arguments) {
+    $script:calls++
+    $global:LASTEXITCODE = 1
+    $script:NativeStderr = 'unexpected EOF'
+    return ''
+}
+$ambiguous = Invoke-GitHubNative -Arguments @('workflow', 'run', 'tests.yml') -Action 'dispatch' -NoSleep -BeforeRetry {
+    [pscustomobject]@{ RunId = '555'; Url = 'https://example/555' }
+} 6>$null
+if ($ambiguous.ExitCode -ne 0 -or $script:calls -ne 1 -or $ambiguous.Recovered.RunId -ne '555') { throw 'Ambiguous drop did not recover existing run' }
+
+$script:calls = 0
+function Invoke-Native($Exe, $Arguments) {
+    $script:calls++
+    $global:LASTEXITCODE = 1
+    $script:NativeStderr = 'HTTP 404: Not Found'
+    return ''
+}
+$permErr = Invoke-GitHubNative -Arguments @('run', 'view', '1') -Action 'view' -NoSleep 6>$null
+if ($permErr.ExitCode -ne 1 -or $script:calls -ne 1) { throw 'Retried a non-transient error' }
+
+# Wait-CloudRun reports rate-limit reset immediately instead of staying silent for 8 polls.
+$script:calls = 0
+function Get-CloudRun($Repo, $RunId) {
+    $script:calls++
+    if ($script:calls -eq 1) {
+        $script:LastCloudRateLimit = $true
+        $script:LastCloudError = 'HTTP 403: API rate limit exceeded'
+        return $null
+    }
+    $script:LastCloudRateLimit = $false
+    $script:LastCloudError = ''
+    [pscustomobject]@{ status = 'completed'; run_attempt = 1; conclusion = 'success'; html_url = 'https://example/1' }
+}
+function Get-CloudJobs($Repo, $RunId) { @() }
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    $futureReset = [datetimeoffset]::UtcNow.AddMinutes(12).ToUnixTimeSeconds()
+    return (@{ resources = @{ core = @{ remaining = 0; limit = 5000; reset = $futureReset } } } | ConvertTo-Json -Depth 4)
+}
+$waitOut = (Wait-CloudRun -Repo org/repo -RunId 1 -PollSeconds 0 6>&1) -join "`n"
+if ($waitOut -notmatch 'rate limit exhausted' -or $waitOut -notmatch 'UTC') { throw "Wait-CloudRun hid rate limit: $waitOut" }
+
+# Active PR/push run reuse and main build status.
+$sha = 'a' * 40
+$candidateRuns = @(
+    [pscustomobject]@{ databaseId = 1; event = 'workflow_dispatch'; headSha = $sha; status = 'in_progress'; createdAt = '2026-12-23T01:02:00Z'; url = 'https://example/1' },
+    [pscustomobject]@{ databaseId = 2; event = 'pull_request'; headSha = $sha; status = 'completed'; createdAt = '2026-12-23T01:01:00Z'; url = 'https://example/2' },
+    [pscustomobject]@{ databaseId = 3; event = 'push'; headSha = $sha; status = 'queued'; createdAt = '2026-12-23T01:00:00Z'; url = 'https://example/3' },
+    [pscustomobject]@{ databaseId = 4; event = 'pull_request'; headSha = $sha; status = 'in_progress'; createdAt = '2026-12-23T01:00:00Z'; url = 'https://example/4' },
+    [pscustomobject]@{ databaseId = 5; event = 'pull_request'; headSha = ('b' * 40); status = 'in_progress'; createdAt = '2026-12-23T01:03:00Z'; url = 'https://example/5' }
+)
+$picked = Find-ActiveRunForCommit -Repo org/repo -Commit $sha -Runs $candidateRuns
+if (-not $picked -or $picked.databaseId -ne 4) { throw "Wrong active run selected: $($picked | ConvertTo-Json -Compress)" }
+
+$mainBuilds = @(
+    [pscustomobject]@{ databaseId = 20; status = 'in_progress'; conclusion = ''; headSha = ('9' * 40); url = 'https://example/20' },
+    [pscustomobject]@{ databaseId = 19; status = 'completed'; conclusion = 'failure'; headSha = ('8' * 40); url = 'https://example/19' }
+)
+$mainOut = (Show-MainBuildStatus -Repo org/repo -Runs $mainBuilds 6>&1) -join "`n"
+if ($mainOut -notmatch 'WARNING: latest completed main build \(88888888\) is failure' -or $mainOut -notmatch '99999999.*in_progress') {
+    throw "Bad main build output: $mainOut"
+}
+
+# Multi-run table formatting and Watch-CloudRuns exit codes.
+$table = (Format-RunTable @(
+    [pscustomobject]@{ Id = '101'; State = 'success'; JobsText = 'done: lint success' },
+    [pscustomobject]@{ Id = '102'; State = 'queued'; JobsText = 'waiting for a runner: desktop (macos-latest) (5m)' }
+)) -join "`n"
+if ($table -notmatch '101\s+success\s+done: lint success' -or $table -notmatch '102\s+queued\s+waiting for a runner: desktop \(macos-latest\) \(5m\)') {
+    throw "Bad table output: $table"
+}
+$script:LastCloudRateLimit = $false
+function Get-CloudRun($Repo, $RunId) {
+    if ($RunId -eq '101') {
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/101' }
+    }
+    return [pscustomobject]@{ status = 'queued'; conclusion = ''; html_url = 'https://example/102' }
+}
+function Get-CloudJobs($Repo, $RunId) { @() }
+$watchCode = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -NoWait -PollSeconds 0 6>$null
+if ($watchCode -ne 2) { throw "Expected exit 2 while 102 is queued, got $watchCode" }
+
+# A successful draft workflow may have skipped every suite. Missing runs must not hang.
+function Get-CloudRun($Repo, $RunId) {
+    $script:LastCloudRateLimit = $false
+    $script:LastCloudError = 'HTTP 404: Not Found'
+    return $null
+}
+if ((Watch-CloudRuns -Repo org/repo -RunIds @('101','102') -NoWait -PollSeconds 0 6>$null) -ne 1) {
+    throw 'Missing runs counted as still pending'
+}
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    return '[{"databaseId":1,"displayTitle":"other"},{"databaseId":2,"displayTitle":"expected"}]'
+}
+$found = Find-RunIdByKey -Repo org/repo -Workflow tests.yml -RunKey expected -Branch fixture -MaxAttempts 1 -NoSleep
+if ($found.RunId -ne '2') { throw 'Did not find exact dispatch key' }
+$absent = Find-RunIdByKey -Repo org/repo -Workflow tests.yml -RunKey missing -Branch fixture -MaxAttempts 1 -NoSleep
+if ($absent.RunId) { throw 'Adopted a different dispatch' }
+
+# Local check-rust.ps1 pass recording and missing-check warning.
+. (Join-Path $PSScriptRoot 'native.ps1')
+$rustFixture = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-rustcheck-' + [guid]::NewGuid().ToString('N'))
+try {
+    $null = New-Item -ItemType Directory -Path $rustFixture
+    function GitStep($Dir) {
+        Invoke-Native git (@('-C', $Dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false') + $args) | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "git $args failed: $script:NativeStderr" }
+    }
+    GitStep $rustFixture init --quiet --initial-branch=main
+    New-Item -ItemType Directory -Path (Join-Path $rustFixture 'src') | Out-Null
+    Set-Content (Join-Path $rustFixture 'src/lib.rs') 'pub fn a() {}'
+    GitStep $rustFixture add src/lib.rs
+    GitStep $rustFixture commit --quiet -m base
+    GitStep $rustFixture update-ref refs/remotes/origin/main HEAD
+    Set-Content (Join-Path $rustFixture 'src/lib.rs') 'pub fn b() {}'
+    GitStep $rustFixture commit --quiet -am change
+    $commitSha = "$(Invoke-Native git @('-C', $rustFixture, 'rev-parse', 'HEAD'))".Trim()
+    $treeSha = Get-CodeTreeHash -RepoRoot $rustFixture -Head $commitSha
+    if (-not (Test-HasRustChanges -RepoRoot $rustFixture -Commit $commitSha)) { throw 'Missed Rust change' }
+    if (Test-PassingRustCheck -RepoRoot $rustFixture -Tree $treeSha) { throw 'False passing check' }
+    $warnOut = (Show-MissingRustCheckWarning -RepoRoot $rustFixture -Commit $commitSha -Tree $treeSha 6>&1) -join "`n"
+    if ($warnOut -notmatch 'no passing local check-rust\.ps1 run') { throw "Missing warning: $warnOut" }
+    Add-PassingRustCheck -RepoRoot $rustFixture -Tree $treeSha
+    if (-not (Test-PassingRustCheck -RepoRoot $rustFixture -Tree $treeSha)) { throw 'Did not record passing check' }
+    $afterOut = (Show-MissingRustCheckWarning -RepoRoot $rustFixture -Commit $commitSha -Tree $treeSha 6>&1) -join "`n"
+    if ($afterOut) { throw "Warned after pass was recorded: $afterOut" }
+} finally {
+    if (Test-Path -LiteralPath $rustFixture) { Remove-Item -LiteralPath $rustFixture -Recurse -Force }
+}
+
+# check-rust.ps1 runs rustfmt at Normal priority and check/clippy at BelowNormal.
+$fmtDry = (& (Join-Path $PSScriptRoot 'check-rust.ps1') -FmtCheck -DryRun 6>&1) -join "`n"
+if ($fmtDry -notmatch 'rust fmt --check \(Normal\)') { throw "rustfmt must run at Normal priority: $fmtDry" }
+$checkDry = (& (Join-Path $PSScriptRoot 'check-rust.ps1') -NoFmt -DryRun 6>&1) -join "`n"
+if ($checkDry -notmatch 'rust check \(BelowNormal\)') { throw "rust check must stay at BelowNormal priority: $checkDry" }
+
 # CI exits with the last native exit code, which is the 1 of the merge that conflicted.
 $global:LASTEXITCODE = 0

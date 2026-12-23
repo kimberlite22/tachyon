@@ -9,7 +9,7 @@ pub(crate) mod canvas;
 mod capture;
 mod catalog;
 mod chart;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod images;
 mod media;
 mod pdf;
@@ -53,6 +53,7 @@ pub struct Command {
     pub tab: Option<u64>,
     pub generation: Option<u64>,
     pub op: Op,
+    pub include_notices: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -380,6 +381,16 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
                 opening || *value == true || (!checking && before[key] != *value)
             }
             "loaded" => opening || *value == false || (!checking && before[key] != *value),
+            "http_status" => {
+                !value.is_null()
+                    && (navigating
+                        || before[key] != *value
+                        || value.as_i64().is_some_and(|code| code >= 400))
+            }
+            "cross_site_redirect"
+            | "downloads_started"
+            | "downloads_started_omitted"
+            | "verification_challenge" => !value.is_null(),
             "actor" | "action" => busy || before[key] != *value,
             // What the ad blocker stopped on the page: with a new page, and when it grows.
             "blocked" => !value.is_null() && (navigating || before[key] != *value),
@@ -686,6 +697,17 @@ pub(crate) fn call_as(
     if output.is_ok() {
         progress.phase = "status";
     }
+    let verification_challenge = if output.is_ok()
+        && matches!(name, "open" | "go")
+        && args["wait"] != false
+        && job.send(Op::Status).is_ok_and(|s| !s["dialog"].is_object())
+    {
+        job.eval_sync(include_str!("agent/challenge.js"))
+            .ok()
+            .filter(|v| v["detected"] == true)
+    } else {
+        None
+    };
     if output.is_ok() && name == "snapshot" && args["mask"] != true && start["own_canvas"] == true {
         let board = job.canvas(&json!({"tab":job.tab,"after":9007199254740991u64}));
         if let Ok(board) = board {
@@ -694,7 +716,10 @@ pub(crate) fn call_as(
             ));
         }
     }
-    let status = job.send(Op::End);
+    let masked = name == "page_status"
+        || (matches!(name, "snapshot" | "read") && args["mask"] == true)
+        || (name == "diagnostics" && args["summary"] == true);
+    let status = job.dispatch_op(Op::End, !masked);
     // A raw DevTools client can attach to a tab that stays open.
     let target = (name == "open" || (name == "check" && args["keep"] == true))
         .then(|| job.send(Op::Target).ok())
@@ -739,10 +764,7 @@ pub(crate) fn call_as(
     if info["loading"] == true && info.get("title").is_some_and(|t| t.as_str() == Some("")) {
         info["title_pending"] = json!(true);
     }
-    if name == "page_status"
-        || (matches!(name, "snapshot" | "read") && args["mask"] == true)
-        || (name == "diagnostics" && args["summary"] == true)
-    {
+    if masked {
         // A navigation during the request must not bring a personal URL, page title
         // or dialog back into a masked report.
         if let Some(fields) = info.as_object_mut() {
@@ -756,6 +778,9 @@ pub(crate) fn call_as(
     }
     if let Some(target) = target {
         info["cdp_target"] = target;
+    }
+    if let Some(challenge) = verification_challenge {
+        info["verification_challenge"] = challenge;
     }
     if let Some(Ok(closed)) = closed {
         info["closed"] = closed["closed"].clone();
@@ -801,7 +826,12 @@ impl Job<'_> {
         {
             return Err("Operation timed out".into());
         }
+        self.dispatch_op(op, false)
+    }
+
+    fn dispatch_op(&self, op: Op, include_notices: bool) -> ResultValue {
         (self.dispatch)(Call::Agent(Command {
+            include_notices,
             who: self.who.clone(),
             tab: self.tab,
             generation: self.generation,
@@ -1013,6 +1043,26 @@ impl Job<'_> {
     }
 
     fn ready(&self, args: &Value) -> ResultValue {
+        self.ready_after(args, None, false)
+    }
+
+    fn ready_after(
+        &self,
+        args: &Value,
+        previous: Option<&str>,
+        allow_interactive: bool,
+    ) -> ResultValue {
+        const INTERACTIVE_SETTLE: Duration = Duration::from_millis(1200);
+        const INTERACTIVE_MAX_WAIT: Duration = Duration::from_millis(2500);
+        let expr = format!(
+            "({{state:document.readyState,...({})(location.href),title:document.title,\
+            language:document.documentElement?.lang,\
+            chars:document.readyState==='interactive'?(document.body?.innerText??'').replace(/[\\s\\u200b-\\u200d\\u2060\\ufeff\\u00ad]+/g,'').length:0}})",
+            include_str!("agent/address.js")
+        );
+        let mut committed = previous.is_none();
+        let mut first_interactive: Option<Instant> = None;
+        let mut settled: Option<(String, u64, Instant)> = None;
         self.until(args, "page load", || {
             let s = self.send(Op::Status)?;
             if s["dialog"].is_object() {
@@ -1021,13 +1071,77 @@ impl Job<'_> {
             if let Some(e) = s["error"].as_str() {
                 return Err(e.into());
             }
-            if s["loaded"] != true || s["loading"] == true {
+            if s["loaded"] != true {
                 return Ok(None);
             }
-            let page = self.eval_sync(&format!("({{state:document.readyState,...({})(location.href),title:document.title,language:document.documentElement?.lang}})", include_str!("agent/address.js")))?;
-            Ok((page["state"] != "loading"
-                && (page["url"] != "about:blank" || s["url"] == "about:blank"))
-                .then_some(page))
+            let loading = s["loading"] == true;
+            if loading && !allow_interactive {
+                return Ok(None);
+            }
+            if !committed {
+                let tree = self.cdp("Page.getFrameTree", json!({}))?;
+                if tree["frameTree"]["frame"]["loaderId"].as_str() == previous {
+                    return Ok(None);
+                }
+                committed = true;
+            }
+            let mut page = match self.eval_sync(&expr) {
+                Err(e)
+                    if loading
+                        && (e.contains("Execution context was destroyed")
+                            || e.contains("Cannot find context")) =>
+                {
+                    first_interactive = None;
+                    settled = None;
+                    return Ok(None);
+                }
+                value => value?,
+            };
+            if page["url"] == "about:blank" && s["url"] != "about:blank" {
+                first_interactive = None;
+                settled = None;
+                return Ok(None);
+            }
+            let chars = page["chars"].as_u64().unwrap_or(0);
+            if let Some(fields) = page.as_object_mut() {
+                fields.remove("chars");
+            }
+            let state = page["state"].as_str().unwrap_or("");
+            let doc_loading = state == "loading";
+            let doc_complete = state == "complete";
+            let doc_interactive = state == "interactive";
+            if !loading {
+                return Ok((!doc_loading).then_some(page));
+            }
+            if doc_complete {
+                return Ok(Some(page));
+            }
+            if doc_interactive && chars > 0 {
+                let now = Instant::now();
+                let url = page["url"].as_str().unwrap_or("").to_owned();
+                if settled.as_ref().is_some_and(|(last, _, _)| last != &url) {
+                    first_interactive = None;
+                }
+                let first = *first_interactive.get_or_insert(now);
+                let done = match &settled {
+                    Some((prev_url, prev_chars, since))
+                        if *prev_url == url && *prev_chars == chars =>
+                    {
+                        since.elapsed() >= INTERACTIVE_SETTLE
+                    }
+                    _ => {
+                        settled = Some((url, chars, now));
+                        false
+                    }
+                };
+                if done || first.elapsed() >= INTERACTIVE_MAX_WAIT {
+                    return Ok(Some(page));
+                }
+            } else {
+                first_interactive = None;
+                settled = None;
+            }
+            Ok(None)
         })
     }
 
@@ -1084,8 +1198,10 @@ impl Job<'_> {
         let mut since = Instant::now();
         let mut committed = previous.is_none();
         let mut reason = "document loading".to_owned();
+        let mut last_http_status: Option<i64> = None;
         self.until(args, "page content", || {
             let status = self.send(Op::Status)?;
+            last_http_status = status["http_status"].as_i64();
             if status["dialog"].is_object() {
                 return Err("A dialog is blocking the requested content".into());
             }
@@ -1142,7 +1258,11 @@ impl Job<'_> {
         })
         .map_err(|error| {
             if error == "Timed out waiting for page content" {
-                format!("{error} ({reason}). {}", self.shown_instead())
+                let http = last_http_status
+                    .filter(|&code| code >= 400)
+                    .map(|code| format!(", HTTP {code}"))
+                    .unwrap_or_default();
+                format!("{error} ({reason}{http}). {}", self.shown_instead())
             } else {
                 error
             }
@@ -1251,7 +1371,10 @@ impl Job<'_> {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let mut state = self.send(Op::Status)?;
-            if name != "open" && state["loading"] == true && args.get("ready").is_none() {
+            if !matches!(name, "open" | "go")
+                && state["loading"] == true
+                && args.get("ready").is_none()
+            {
                 self.ready(args)?;
                 state = self.send(Op::Status)?;
             }
@@ -1271,7 +1394,7 @@ impl Job<'_> {
         match name {
             "open" | "wait" if args.get("ready").is_some() => self.wait_for_view(args, None),
             "open" => {
-                self.ready(args)?;
+                self.ready_after(args, None, true)?;
                 Ok(Value::Null)
             }
             "go" => {
@@ -1279,20 +1402,19 @@ impl Job<'_> {
                 if let Some(unblock) = Unblock::asked(args, url) {
                     self.send(Op::Unblock(unblock))?;
                 }
-                let previous = if args.get("ready").is_some() {
-                    self.cdp("Page.getFrameTree", json!({}))?["frameTree"]["frame"]["loaderId"].as_str().map(str::to_owned)
-                } else {
-                    None
-                };
+                let tree = self.cdp("Page.getFrameTree", json!({}))?;
+                let previous = tree["frameTree"]["frame"]["loaderId"]
+                    .as_str()
+                    .map(str::to_owned);
                 let response = self.cdp("Page.navigate", json!({"url":url}))?;
                 if let Some(e) = response["errorText"].as_str() {
                     return Err(self.blocked_error(url).unwrap_or_else(|| e.into()));
                 }
+                let old = previous.as_deref().filter(|_| response["loaderId"].is_string());
                 if args.get("ready").is_some() {
-                    let old = previous.as_deref().filter(|_| response["loaderId"].is_string());
                     self.wait_for_view(args, old)
                 } else {
-                    self.ready(args)
+                    self.ready_after(args, old, true)
                 }
             }
             "read" if args.get("ready").is_some() => {
@@ -1525,11 +1647,14 @@ impl Job<'_> {
         if let Some(ms) = args["stable_ms"].as_u64().filter(|n| *n > 0) {
             return self.stable_capture(args, Duration::from_millis(ms));
         }
-        let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":true});
-        if args.get("selector").is_some()
+        let has_clip = args.get("selector").is_some()
             || args.get("element").is_some()
-            || args.get("region").is_some()
-        {
+            || args.get("region").is_some();
+        // Plain viewport captures must not enable captureBeyondViewport, which can trigger a
+        // temporary resize/reflow on hidden tabs.
+        let mut params =
+            json!({"format":"png","fromSurface":true,"captureBeyondViewport":has_clip});
+        if has_clip {
             params["clip"] = self.page("clip", args)?;
         }
         let v = self.cdp("Page.captureScreenshot", params)?;

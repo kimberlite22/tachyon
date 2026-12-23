@@ -14,9 +14,11 @@
       return {...status, reason:'control not selected'};
   }
   const content = (root.innerText ?? root.textContent ?? '').trim();
-  status.chars = content.length;
-  if (min_chars && content.length < min_chars)
-    return {...status, reason:content ? 'text too short' : 'element empty'};
+  // Skeleton tables often fill cells with zero-width spaces that should not satisfy min_chars.
+  const visibleContent = content.replace(/[\u200b-\u200d\u2060\ufeff\u00ad]+/g, '').trim();
+  status.chars = visibleContent.length;
+  if (min_chars && visibleContent.length < min_chars)
+    return {...status, reason:visibleContent ? 'text too short' : 'element empty'};
   if (text && !content.includes(text)) return {...status, reason:'text missing'};
   if (absent && content.includes(absent)) return {...status, reason:'old text still visible'};
   if (label) {

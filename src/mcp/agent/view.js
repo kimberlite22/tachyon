@@ -1,6 +1,8 @@
 // Optional read projections. Never expand a control or navigate the page.
 (root, options, visible, labelOf, shadowText, walk, notes = {}) => {
   const clean = s => (s || '').replace(/\s+/g,' ').trim();
+  const hasVisibleText = el =>
+    (el?.innerText ?? el?.textContent ?? '').replace(/[\s\u200b-\u200d\u2060\ufeff\u00ad]+/g, '').length > 0;
   const lines = [];
   if (options.view === 'links') {
     const links = new Map();
@@ -18,12 +20,13 @@
     const rowSelector = 'tr,[role=row]';
     const tableSelector = 'table,[role=table],[role=grid],[role=treegrid]';
     const cellSelector = 'th,td,[role=cell],[role=gridcell],[role=rowheader],[role=columnheader]';
-    const headings = options.report && new Map();
+    const trackHeadings = !!(options.report || options.find);
+    const headings = trackHeadings && new Map();
     const headingSelector = 'h1,h2,h3,h4,h5,h6,[role=heading]';
     const headers = new Map();
     const scope = el => el.closest('section,article,[role=tabpanel],[role=region]') ?? root;
-    for (const row of root.querySelectorAll(headings ? rowSelector + ',' + headingSelector : rowSelector)) {
-      if (headings && row.matches(headingSelector)) {
+    for (const row of root.querySelectorAll(trackHeadings ? rowSelector + ',' + headingSelector : rowSelector)) {
+      if (trackHeadings && row.matches(headingSelector)) {
         if (visible(row)) headings.set(scope(row), clean(row.innerText));
         continue;
       }
@@ -44,11 +47,16 @@
         if (!visible(cell) && !options.collapsed) cells.push(null);
         else cells.push(clean(cell.innerText || cell.textContent));
       }
-      const heading = headings ? headings.get(scope(row)) || null : undefined;
-      // A search returns single rows, so remember which column titles belong to each.
-      if (options.find && table && cells.length) {
-        if (header && cells.length > 1) headers.set(table, cells);
-        else if (headers.has(table)) (notes.columns ??= {})[lines.length] = headers.get(table);
+      const activeHeading = trackHeadings ? headings.get(scope(row)) || null : null;
+      const heading = options.report ? activeHeading : undefined;
+      // A search returns clipped excerpts, so remember column titles, heading and full row cells.
+      if (options.find && cells.length) {
+        if (table) {
+          if (header && cells.length > 1) headers.set(table, cells);
+          else if (headers.has(table)) (notes.columns ??= {})[lines.length] = headers.get(table);
+        }
+        if (activeHeading || name) (notes.headings ??= {})[lines.length] = activeHeading || name;
+        (notes.rows ??= {})[lines.length] = {table:name || undefined, cells};
       }
       if (cells.length) lines.push(JSON.stringify({table:name,id:row.id || row.getAttribute('aria-rowindex'),heading,hidden,cells}));
     }
@@ -111,8 +119,11 @@
     visit(main);
     return out.trim();
   }
-  const main = root.matches?.('main,article,[role=main]') ? root :
-    Array.from(root.querySelectorAll('main,article,[role=main]')).find(visible) ?? root;
+  const candidates = root.matches?.('main,article,[role=main]') ? [root] :
+    Array.from(root.querySelectorAll('main,article,[role=main]')).filter(visible);
+  // Skip a placeholder landmark containing only zero-width skeleton cells when visible text exists elsewhere.
+  const main = candidates.find(hasVisibleText) ??
+    (candidates.length && !hasVisibleText(root) ? candidates[0] : root);
   if (options.view === 'article') {
     if (!visible(main)) return '';
     if (main.nodeType === 11) return shadowText();

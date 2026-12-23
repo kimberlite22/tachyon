@@ -14,14 +14,24 @@ Never runs cargo test locally on your PC. Instead:
 Before dispatching it lists the changed lines with quoted phrases in the files whose strings
 agents read (tool descriptions, refusals).
 
--CheckRun waits for that run too; add -NoWait to only look.
+-CheckRun waits for that run too; add -NoWait to only look. Pass multiple run IDs separated by
+commas to wait on them together and print one status table (without automatic reruns).
+
+Before dispatching, it reuses an active pull request or push run of the same clean commit instead
+of queueing a duplicate (-NewRun dispatches a separate snapshot run), warns if a Rust change has
+no passing local check-rust.ps1 run recorded for that tree, and prints the conclusion of the
+newest completed main build.
+
+Polling backs off with jitter (60s or longer when only queued jobs remain) and waits on GitHub
+rate limits while reporting the next reset time. Transient network errors and rate limits during
+dispatch and lookup are retried; if dispatch still fails, the snapshot branch is deleted.
 
 GitHub cancels a job that no hosted runner takes within about 15 minutes (mostly macOS). When
 that is all that went wrong, the job is rerun once and passed jobs are kept (-NoRetry turns this
 off). -CheckRun <id> -Rerun reruns the failed and cancelled jobs of a finished run.
 
 Stopping a waiting run with Ctrl+C cancels the run this call started and deletes its branch.
-A killed process leaves both behind.
+A killed process leaves both behind. Stopping a wait on a reused run leaves that run untouched.
 
 Exit codes: 0 passed, 1 failed, 2 still running or no matching pass, 3 a job got no runner and
 nothing else failed.
@@ -30,7 +40,9 @@ nothing else failed.
 powershell -ExecutionPolicy Bypass -File tools\test.ps1
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -Only lint
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -NoWait
+powershell -ExecutionPolicy Bypass -File tools\test.ps1 -NewRun
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890
+powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890,1234567891
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890 -NoWait
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890 -Rerun
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -DownloadShots C:\temp\shots
@@ -42,8 +54,9 @@ param(
     [string[]]$Only = @('lint', 'test'),
     [switch]$NoCache,
     [switch]$NoWait,
-    [string]$CheckRun = '',
-    # With -CheckRun: rerun the failed and cancelled jobs of the finished run.
+    [switch]$NewRun,
+    [string[]]$CheckRun = @(),
+    # With a single -CheckRun: rerun the failed and cancelled jobs of the finished run.
     [switch]$Rerun,
     [switch]$NoRetry,
     # Save the screenshots the headless UI tests drew into this folder.
@@ -87,26 +100,55 @@ function Get-OriginRepo {
 function Remove-RemoteBranch([string]$Branch) {
     if ([string]::IsNullOrWhiteSpace($Branch)) { return }
     if (-not $Branch.StartsWith($branchPrefix)) { throw "Unexpected snapshot branch: $Branch" }
-    Invoke-Native git @('-C', $repoRoot, 'push', 'origin', '--delete', $Branch) | Out-Null
-    # An earlier look at this run may have deleted it already.
-    if ($LASTEXITCODE -ne 0 -and $script:NativeStderr -notmatch 'remote ref does not exist') {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Invoke-Native git @('-C', $repoRoot, 'push', 'origin', '--delete', $Branch) | Out-Null
+        # An earlier look at this run may have deleted it already.
+        if ($LASTEXITCODE -eq 0 -or $script:NativeStderr -match 'remote ref does not exist') { return }
+        if ($attempt -lt 3 -and ((Test-TransientGitHubError $script:NativeStderr) -or (Test-GitHubRateLimit $script:NativeStderr))) {
+            Start-Sleep -Seconds (2 * $attempt)
+            continue
+        }
         Write-Host "Could not delete the throwaway branch $Branch : $script:NativeStderr" -ForegroundColor Yellow
+        Write-Host "Delete it manually with: git push origin --delete $Branch" -ForegroundColor Yellow
+        return
+    }
+}
+
+function Get-CloudJobsWithWait([string]$Repo, [string]$RunId) {
+    $hits = 0
+    while ($true) {
+        $jobs = @(Get-CloudJobs $Repo $RunId)
+        if ($jobs.Count -gt 0 -or -not $script:LastCloudRateLimit) { return $jobs }
+        $hits++
+        $info = Get-GitHubRateLimitStatus -Stderr $script:LastCloudError
+        $wait = if ($hits -le 4) { Get-RateLimitWaitSeconds -Info $info -Attempt $hits -MaxWaitSeconds 1200 } else { $null }
+        if ($null -eq $wait) {
+            Write-Host (Format-RateLimitMessage -Info $info -Action "reading jobs for run $RunId" -WaitSeconds 0) -ForegroundColor Yellow
+            return @()
+        }
+        Write-Host (Format-RateLimitMessage -Info $info -Action "reading jobs for run $RunId" -WaitSeconds $wait) -ForegroundColor Yellow
+        Start-Sleep -Seconds $wait
     }
 }
 
 function Show-RunResult {
     param(
         [Parameter(Mandatory)][string]$RunId,
-        [Parameter(Mandatory)][string]$Repo
+        [Parameter(Mandatory)][string]$Repo,
+        [string]$ExpectedHead = '',
+        [string]$ExpectedTree = ''
     )
-    $metaJson = Invoke-Native gh @('run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,headSha,url,number')
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Could not query run $RunId : $script:NativeStderr" -ForegroundColor Red
+    $metaRes = Invoke-GitHubNative -Action "reading run $RunId" -Arguments @(
+        'run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,headSha,url,number,jobs'
+    )
+    if ($metaRes.ExitCode -ne 0 -or -not $metaRes.Output) {
+        if ($metaRes.RateLimitMessage) { Write-Host $metaRes.RateLimitMessage -ForegroundColor Red }
+        else { Write-Host "Could not query run $RunId : $($metaRes.Stderr)" -ForegroundColor Red }
         exit 1
     }
-    $meta = $metaJson | ConvertFrom-Json
+    $meta = ($metaRes.Output -join "`n") | ConvertFrom-Json
     if ($meta.status -ne 'completed') {
-        $state = Format-JobState @(Get-CloudJobs $Repo $RunId)
+        $state = Format-JobState @(Get-CloudJobsWithWait $Repo $RunId)
         Write-Host "Run $RunId is still $($meta.status): $($meta.url)"
         if ($state) { Write-Host "  $state" }
         exit 2
@@ -114,26 +156,36 @@ function Show-RunResult {
     $jobs = @()
     $missed = @()
     if ($meta.conclusion -ne 'success') {
-        $jobs = @(Get-CloudJobs $Repo $RunId)
+        $jobs = @(Get-CloudJobsWithWait $Repo $RunId)
         $missed = @(Get-NoRunnerJobs -Repo $Repo -Jobs $jobs)
     }
     $incomplete = $missed.Count -gt 0 -and @(Get-BrokenJobs -Jobs $jobs -NoRunner $missed).Count -eq 0
     $missedNames = ($missed | ForEach-Object { $_.name }) -join ', '
 
-    $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("tachyon-test-" + $RunId)
+    $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("tachyon-test-$RunId-" + [guid]::NewGuid().ToString('N'))
     if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-    Invoke-Native gh @('run', 'download', $RunId, '--repo', $Repo, '--name', 'test-report', '--dir', $tmpDir) | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Could not download the report of run $RunId : $script:NativeStderr" -ForegroundColor Yellow
+    $dlRes = Invoke-GitHubNative -Action "downloading report for run $RunId" -MaxAttempts 3 -Arguments @(
+        'run', 'download', $RunId, '--repo', $Repo, '--name', 'test-report', '--dir', $tmpDir
+    )
+    if ($dlRes.ExitCode -ne 0) {
+        if ($dlRes.RateLimitMessage) { Write-Host $dlRes.RateLimitMessage -ForegroundColor Yellow }
+        else { Write-Host "Could not download the report of run $RunId : $($dlRes.Stderr)" -ForegroundColor Yellow }
     }
 
     $summary = ''
+    $source = $null
     $sourcePath = Join-Path $tmpDir 'source.json'
     if (Test-Path -LiteralPath $sourcePath -PathType Leaf) {
         $source = [IO.File]::ReadAllText($sourcePath) | ConvertFrom-Json
         Write-Host "Tested commit $($source.commit), tree $($source.tree)"
         if ($source.base) { Write-Host "Merge preview base $($source.base)" }
+    }
+    if ($ExpectedHead -and $meta.conclusion -eq 'success' -and
+        !(Test-CompleteSourcePass $meta $source $ExpectedHead $ExpectedTree)) {
+        Write-Host "Run $RunId does not confirm all checks on tree $ExpectedTree. Dispatching the snapshot." -ForegroundColor Yellow
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force
+        return
     }
     $summaryPath = Join-Path $tmpDir 'summary.txt'
     if (Test-Path -LiteralPath $summaryPath) {
@@ -170,9 +222,10 @@ function Show-RunResult {
 }
 
 $repo = Get-OriginRepo
+$checkRuns = @($CheckRun | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
 
 if ($MatchHead) {
-    if ($CheckRun -or $NoWait -or $NoCache -or $DryRun -or $PSBoundParameters.ContainsKey('Only')) {
+    if ($checkRuns.Count -or $NoWait -or $NoCache -or $NewRun -or $DryRun -or $PSBoundParameters.ContainsKey('Only')) {
         throw 'Use -MatchHead alone.'
     }
     $dirty = & git -C $repoRoot status --porcelain
@@ -195,29 +248,41 @@ if ($MatchHead) {
     exit 0
 }
 
-if ($Rerun -and -not $CheckRun) { throw 'Use -Rerun with -CheckRun <id>.' }
-if ($CheckRun) {
+if ($Rerun -and $checkRuns.Count -ne 1) { throw 'Use -Rerun with one -CheckRun <id>.' }
+if ($DownloadShots -and $checkRuns.Count -gt 1) { throw 'Use -DownloadShots with one -CheckRun <id>.' }
+if ($checkRuns.Count -gt 1) {
+    $badIds = @($checkRuns | Where-Object { $_ -notmatch '^\d+$' })
+    if ($badIds.Count) { throw "Invalid run ID(s): $($badIds -join ', ')" }
+    $watchCode = Watch-CloudRuns -Repo $repo -RunIds $checkRuns -NoWait:$NoWait
+    exit $watchCode
+}
+if ($checkRuns.Count -eq 1) {
+    $singleRun = $checkRuns[0]
     if ($Rerun) {
-        $before = Get-CloudRun $repo $CheckRun
+        $before = Get-CloudRun $repo $singleRun
+        if (!$before -and $script:LastCloudRateLimit) {
+            $info = Get-GitHubRateLimitStatus -Stderr $script:LastCloudError
+            throw (Format-RateLimitMessage -Info $info -Action "querying run $singleRun" -WaitSeconds 0)
+        }
         if (!$before -or $before.status -ne 'completed' -or $before.conclusion -eq 'success') {
-            Write-Host "Run $CheckRun has nothing to rerun: it must be finished with a job that did not pass." -ForegroundColor Red
+            Write-Host "Run $singleRun has nothing to rerun: it must be finished with a job that did not pass." -ForegroundColor Red
             exit 1
         }
         # The rerun checks the snapshot out again, and an earlier look deleted its branch.
         if ($before.head_branch -and $before.head_branch.StartsWith($branchPrefix)) {
             Invoke-Native git @('-C', $repoRoot, 'push', 'origin', "$($before.head_sha):refs/heads/$($before.head_branch)") | Out-Null
         }
-        if (!(Start-CloudRerun $repo $CheckRun)) { exit 1 }
-        Write-Host "Rerunning the jobs of run $CheckRun that did not pass: $($before.html_url)"
+        if (!(Start-CloudRerun $repo $singleRun)) { exit 1 }
+        Write-Host "Rerunning the jobs of run $singleRun that did not pass: $($before.html_url)"
         if ($NoWait) { exit 0 }
-        Wait-CloudRun -Repo $repo -RunId $CheckRun -Attempt ([int]$before.run_attempt + 1)
+        Wait-CloudRun -Repo $repo -RunId $singleRun -Attempt ([int]$before.run_attempt + 1)
     } elseif (-not $NoWait) {
-        if (!(Get-CloudRun $repo $CheckRun)) {
-            throw "Could not query run $CheckRun : $script:NativeStderr"
+        if (!(Get-CloudRun $repo $singleRun) -and -not $script:LastCloudRateLimit -and -not (Test-TransientGitHubError $script:LastCloudError)) {
+            throw "Could not query run $singleRun : $script:LastCloudError"
         }
-        Complete-CloudRun -Repo $repo -RunId $CheckRun -NoRetry:$NoRetry
+        Complete-CloudRun -Repo $repo -RunId $singleRun -NoRetry:$NoRetry
     }
-    Show-RunResult -RunId $CheckRun -Repo $repo
+    Show-RunResult -RunId $singleRun -Repo $repo
 }
 
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
@@ -246,47 +311,31 @@ if (-not $PSBoundParameters.ContainsKey('Only')) {
 }
 
 function New-SnapshotCommit {
-    $status = & git -C $repoRoot status --porcelain
-    if ($LASTEXITCODE -ne 0) { throw 'git status failed.' }
     $head = (& git -C $repoRoot rev-parse HEAD).Trim()
-    if (-not $status) {
-        return $head
+    $tree = Get-CodeTreeHash -RepoRoot $repoRoot -Head $head
+    $headTree = (& git -C $repoRoot rev-parse "$head^{tree}").Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $headTree) { throw 'git rev-parse tree failed.' }
+    if ($tree -ceq $headTree) {
+        return [pscustomobject]@{ Commit = $head; Tree = $tree; Clean = $true }
     }
-    $tmpIndex = Join-Path ([IO.Path]::GetTempPath()) ("tachyon-idx-" + [Guid]::NewGuid().ToString('N'))
-    $prevIndex = $env:GIT_INDEX_FILE
-    try {
-        $env:GIT_INDEX_FILE = $tmpIndex
-        & git -C $repoRoot read-tree $head
-        if ($LASTEXITCODE -ne 0) { throw 'git read-tree failed.' }
-        & git -C $repoRoot add -u
-        if ($LASTEXITCODE -ne 0) { throw 'git add -u failed.' }
-        $codeRoots = @('src', 'ui', 'assets', 'tools', '.github', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'README.md', 'AGENTS.md')
-        foreach ($r in $codeRoots) {
-            if (Test-Path -LiteralPath (Join-Path $repoRoot $r)) {
-                & git -C $repoRoot add -- $r
-            }
-        }
-        $tree = (& git -C $repoRoot write-tree).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $tree) { throw 'git write-tree failed.' }
-        $commit = (& git -C $repoRoot commit-tree $tree -p $head -m 'cloud test snapshot').Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $commit) { throw 'git commit-tree failed.' }
-        return $commit
-    } finally {
-        if ($null -eq $prevIndex) { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }
-        else { $env:GIT_INDEX_FILE = $prevIndex }
-        if (Test-Path -LiteralPath $tmpIndex) { Remove-Item -LiteralPath $tmpIndex -Force -ErrorAction SilentlyContinue }
-    }
+    $commit = (& git -C $repoRoot commit-tree $tree -p $head -m 'cloud test snapshot').Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $commit) { throw 'git commit-tree failed.' }
+    return [pscustomobject]@{ Commit = $commit; Tree = $tree; Clean = $false }
 }
 
 $runKey = "tachyon-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-" + ([Guid]::NewGuid().ToString('N').Substring(0, 6))
 $branch = "$branchPrefix$runKey"
 
 if ($DryRun) {
-    Write-Host "[DryRun] repo=$repo suites=$suitesCsv no_cache=$([bool]$NoCache) branch=$branch"
+    Write-Host "[DryRun] repo=$repo suites=$suitesCsv no_cache=$([bool]$NoCache) new_run=$([bool]$NewRun) branch=$branch"
     exit 0
 }
 
-$commit = New-SnapshotCommit
+$snapshot = New-SnapshotCommit
+$commit = $snapshot.Commit
+$snapshotTree = $snapshot.Tree
+$sourceCommit = $commit
+
 $main = Get-MainMerge -RepoRoot $repoRoot -Commit $commit
 if ($Merged) {
     if (!$main) { Write-Host '-Merged needs a clean merge with origin/main.' -ForegroundColor Red; exit 1 }
@@ -307,6 +356,30 @@ if ($main) {
         }
     }
 }
+if ($suitesCsv -ne 'lint') {
+    Show-MissingRustCheckWarning -RepoRoot $repoRoot -Commit $sourceCommit -Tree $snapshotTree
+}
+Show-MainBuildStatus -Repo $repo
+
+if ($snapshot.Clean -and -not $Merged -and -not $NoCache -and -not $NewRun) {
+    $existing = Find-ActiveRunForCommit -Repo $repo -Commit $commit
+    if ($existing) {
+        $existingId = "$($existing.databaseId)"
+        Write-Host "Reusing active $($existing.event) run $existingId ($($existing.status)) for $($commit.Substring(0, 8)): $($existing.url)"
+        if ($existing.event -eq 'pull_request') {
+            Write-Host 'Note: a pull request run tests GitHub merge preview with main. Pass -NewRun to dispatch a separate snapshot run.'
+        } else {
+            Write-Host 'Pass -NewRun to dispatch a separate snapshot run.'
+        }
+        if ($NoWait) {
+            Write-Host "Check later with: powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun $existingId"
+            exit 0
+        }
+        Wait-CloudRun -Repo $repo -RunId $existingId
+        Show-RunResult -RunId $existingId -Repo $repo -ExpectedHead $commit -ExpectedTree $snapshotTree
+    }
+}
+
 Write-Host "Pushing snapshot $($commit.Substring(0, 8)) to $branch..."
 & git -C $repoRoot push origin "${commit}:refs/heads/$branch" --quiet
 if ($LASTEXITCODE -ne 0) {
@@ -322,32 +395,31 @@ $dispatchArgs = @(
     '-f', "no_cache=$(if ($NoCache) { 'true' } else { 'false' })",
     '-f', "run_key=$runKey"
 )
-& gh @dispatchArgs
-if ($LASTEXITCODE -ne 0) {
+$dispatchRes = Invoke-GitHubNative -Action "dispatching $workflow on $branch" -MaxAttempts 5 -MaxRateLimitWaitSeconds 1200 -Arguments $dispatchArgs -BeforeRetry {
+    $check = Find-RunIdByKey -Repo $repo -Workflow $workflow -RunKey $runKey -Branch $branch -Limit 5 -MaxAttempts 2
+    if ($check.RunId) { return $check }
+    return $null
+}
+if ($dispatchRes.ExitCode -ne 0) {
     Remove-RemoteBranch $branch
-    Write-Host 'Failed to dispatch GitHub Actions workflow.' -ForegroundColor Red
+    if ($dispatchRes.RateLimitMessage) { Write-Host $dispatchRes.RateLimitMessage -ForegroundColor Red }
+    else { Write-Host "Failed to dispatch GitHub Actions workflow: $($dispatchRes.Stderr)" -ForegroundColor Red }
     exit 1
 }
 
-$runId = ''
-$runUrl = ''
-for ($attempt = 0; $attempt -lt 20; $attempt++) {
-    Start-Sleep -Seconds 3
-    $listJson = Invoke-Native gh @('run', 'list', '--repo', $repo, '--workflow', $workflow, '--branch', $branch, '--limit', '5', '--json', 'databaseId,displayTitle,url')
-    if ($LASTEXITCODE -eq 0 -and $listJson) {
-        $runs = $listJson | ConvertFrom-Json
-        $match = $runs | Where-Object { $_.displayTitle -eq $runKey } | Select-Object -First 1
-        if (-not $match) { $match = $runs | Select-Object -First 1 }
-        if ($match) {
-            $runId = "$($match.databaseId)"
-            $runUrl = "$($match.url)"
-            break
-        }
-    }
+$found = if ($dispatchRes.Recovered) {
+    $dispatchRes.Recovered
+} else {
+    Find-RunIdByKey -Repo $repo -Workflow $workflow -RunKey $runKey -Branch $branch -Limit 5 -MaxAttempts 12
 }
+$runId = $found.RunId
+$runUrl = $found.Url
 
 if (-not $runId) {
     Write-Host "Workflow dispatched on $branch, but could not find run ID yet." -ForegroundColor Yellow
+    if ($found.RateLimitMessage) { Write-Host $found.RateLimitMessage -ForegroundColor Yellow }
+    elseif ($found.Stderr) { Write-Host "Last lookup error: $($found.Stderr)" -ForegroundColor Yellow }
+    Write-Host "Check with: gh run list --repo $repo --workflow $workflow --branch $branch" -ForegroundColor Yellow
     exit 1
 }
 

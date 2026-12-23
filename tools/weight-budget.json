@@ -1,0 +1,62 @@
+{
+  "measured_on": "windows-latest",
+  "runs_sampled": 12,
+  "note": "Baselines from 12 successful Windows build.yml runs on GitHub Actions. Hard limits apply only to low-variance metrics; high-variance metrics print old vs new without failing the build.",
+  "metrics": {
+    "native_new_tab_mib": {
+      "label": "Native new tab RAM",
+      "unit": "MiB",
+      "baseline": 12.5,
+      "max_increase": 10.0,
+      "observed_range": [12.4, 12.6],
+      "enforce": true
+    },
+    "native_new_tab_processes": {
+      "label": "Native new tab processes",
+      "unit": "processes",
+      "baseline": 1,
+      "max_increase": 0,
+      "observed_range": [1, 1],
+      "enforce": true
+    },
+    "three_pages_mib": {
+      "label": "Three pages (two-view limit) RAM",
+      "unit": "MiB",
+      "baseline": 78.0,
+      "max_increase": 20.0,
+      "observed_range": [75.8, 81.6],
+      "enforce": true
+    },
+    "three_pages_processes": {
+      "label": "Three pages (two-view limit) processes",
+      "unit": "processes",
+      "baseline": 6,
+      "max_increase": 1,
+      "observed_range": [6, 6],
+      "enforce": true
+    },
+    "one_local_page_mib": {
+      "label": "One local page RAM",
+      "unit": "MiB",
+      "baseline": 69.0,
+      "observed_range": [61.7, 75.8],
+      "enforce": false,
+      "reason": "5 or 6 Chromium processes at the 2.5s mark (14.1 MiB spread)"
+    },
+    "two_pages_mib": {
+      "label": "Two pages, one idle RAM",
+      "unit": "MiB",
+      "baseline": 77.5,
+      "observed_range": [73.9, 87.9],
+      "enforce": false,
+      "reason": "occasional transient 7th process (14.0 MiB spread)"
+    },
+    "cold_start_ms": {
+      "label": "Cold start to MCP ready",
+      "unit": "ms",
+      "baseline": null,
+      "enforce": false,
+      "reason": "shared runner disk I/O jitter; report-only until runner variance is measured"
+    }
+  }
+}

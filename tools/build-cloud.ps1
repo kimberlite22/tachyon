@@ -41,6 +41,7 @@ $ErrorActionPreference = 'Stop'
 if ($Benchmark -and $AgentBenchmark) { throw 'Choose -Benchmark for the full run or -AgentBenchmark for repeated reads.' }
 if ($NoDownload -and $Symbols) { throw 'Pass either -NoDownload or -Symbols, not both.' }
 . (Join-Path $PSScriptRoot 'native.ps1')
+. (Join-Path $PSScriptRoot 'test-results.ps1')
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $workflow = 'build.yml'
 
@@ -58,35 +59,84 @@ if ($url -notmatch 'github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$') {
 $repo = $Matches[1]
 
 function Get-BuildJobs([string]$Id) {
-    $json = Invoke-Native gh @('api', "repos/$repo/actions/runs/$Id/jobs?per_page=100")
-    if ($LASTEXITCODE -ne 0) { return }
-    ($json | ConvertFrom-Json).jobs
+    @(Get-CloudJobs -Repo $repo -RunId $Id)
 }
 
-# Waits for the run, saying once a minute which step each job is on.
+# Waits for the run, saying once a minute which step each job is on, backing off with jitter
+# when only queued jobs remain and waiting on GitHub rate limits.
 function Wait-CloudBuild([string]$Id) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $lastMinute = -1
+    $errors = 0
+    $rateLimitHits = 0
+    $lastJobs = @()
     while ($true) {
         $json = Invoke-Native gh @('run', 'view', $Id, '--repo', $repo, '--json', 'status,url')
-        if ($lastMinute -lt 0 -and ($LASTEXITCODE -ne 0 -or !$json)) {
-            throw "Could not query build $Id : $script:NativeStderr"
-        }
-        if ($LASTEXITCODE -eq 0 -and $json) {
-            $meta = $json | ConvertFrom-Json
-            if ($meta.status -eq 'completed') { return }
-            $min = [int][Math]::Floor($sw.Elapsed.TotalMinutes)
-            if ($min -gt $lastMinute) {
-                $lastMinute = $min
-                $state = @(Get-BuildJobs $Id | ForEach-Object {
-                    $step = $_.steps | Where-Object { $_.status -eq 'in_progress' } | Select-Object -First 1
-                    if ($step) { "$($_.name): $($step.name)" } elseif ($_.status -eq 'completed') { "$($_.name) $($_.conclusion)" } else { "$($_.name) $($_.status)" }
-                }) -join '; '
-                if (-not $state) { $state = "status=$($meta.status)" }
-                Write-Host ("  [{0}m] {1} ({2})" -f $min, $state, $meta.url)
+        if ($LASTEXITCODE -ne 0 -or !$json) {
+            $errText = $script:NativeStderr
+            if (Test-GitHubRateLimit $errText) {
+                $rateLimitHits++
+                $info = Get-GitHubRateLimitStatus -Stderr $errText
+                $wait = Get-RateLimitWaitSeconds -Info $info -Attempt $rateLimitHits -MaxWaitSeconds 3600
+                if ($null -eq $wait) {
+                    throw (Format-RateLimitMessage -Info $info -Action "polling build $Id" -WaitSeconds 0)
+                }
+                Write-Host (Format-RateLimitMessage -Info $info -Action "polling build $Id" -WaitSeconds $wait) -ForegroundColor Yellow
+                Start-Sleep -Seconds $wait
+                continue
             }
+            if ($lastMinute -lt 0 -and -not (Test-TransientGitHubError $errText)) {
+                throw "Could not query build $Id : $errText"
+            }
+            $errors++
+            if ($errors -eq 1 -or $errors % 4 -eq 0) {
+                Write-Host "  Still cannot query build $Id : $errText" -ForegroundColor Yellow
+            }
+            $sleep = Get-CloudPollInterval -ElapsedMinutes $sw.Elapsed.TotalMinutes -BaseSeconds ([Math]::Min(60, 20 * [Math]::Pow(2, [Math]::Min(2, $errors - 1))))
+            Start-Sleep -Seconds $sleep
+            continue
         }
-        Start-Sleep -Seconds 20
+        $errors = 0
+        $rateLimitHits = 0
+        $meta = ($json -join "`n") | ConvertFrom-Json
+        if ($meta.status -eq 'completed') { return }
+        $min = [int][Math]::Floor($sw.Elapsed.TotalMinutes)
+        $sleep = Get-CloudPollInterval -Jobs $lastJobs -ElapsedMinutes $sw.Elapsed.TotalMinutes -BaseSeconds 30
+        if ($min -gt $lastMinute) {
+            $lastMinute = $min
+            $fetched = @(Get-BuildJobs $Id)
+            if ($fetched.Count -gt 0) {
+                $lastJobs = $fetched
+                $sleep = Get-CloudPollInterval -Jobs $lastJobs -ElapsedMinutes $sw.Elapsed.TotalMinutes -BaseSeconds 30
+            } elseif ($script:LastCloudRateLimit) {
+                $info = Get-GitHubRateLimitStatus -Stderr $script:LastCloudError
+                $wait = Get-RateLimitWaitSeconds -Info $info -Attempt 1 -MaxWaitSeconds 3600
+                if ($null -ne $wait) {
+                    Write-Host (Format-RateLimitMessage -Info $info -Action "reading jobs for build $Id" -WaitSeconds $wait) -ForegroundColor Yellow
+                    Start-Sleep -Seconds $wait
+                    continue
+                }
+            }
+            $now = [datetimeoffset]::UtcNow
+            $state = @($lastJobs | ForEach-Object {
+                $step = $_.steps | Where-Object { $_.status -eq 'in_progress' } | Select-Object -First 1
+                if ($step) { "$($_.name): $($step.name)" }
+                elseif ($_.status -eq 'completed') { "$($_.name) $($_.conclusion)" }
+                else {
+                    $label = "$($_.name) $($_.status)"
+                    $created = [datetimeoffset]::MinValue
+                    if ($_.created_at -and [datetimeoffset]::TryParse([string]$_.created_at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$created)) {
+                        $mins = [int][Math]::Floor([Math]::Max(0, ($now - $created).TotalSeconds) / 60)
+                        if ($mins -ge 1) { $label = "$label (${mins}m)" }
+                    }
+                    $label
+                }
+            }) -join '; '
+            if (-not $state) { $state = "status=$($meta.status)" }
+            $nextNote = if ($sleep -ge 45) { ", next check in ${sleep}s" } else { '' }
+            Write-Host ("  [{0}m] {1}{2} ({3})" -f $min, $state, $nextNote, $meta.url)
+        }
+        Start-Sleep -Seconds $sleep
     }
 }
 
@@ -94,11 +144,13 @@ function Wait-CloudBuild([string]$Id) {
 function Show-BuildSizes([object[]]$Jobs) {
     foreach ($job in $Jobs) {
         if (-not $job -or $job.name -ne 'windows' -or $job.status -ne 'completed') { continue }
-        $log = @(Invoke-Native gh @('api', "repos/$repo/actions/jobs/$($job.id)/logs"))
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Could not read the build log for sizes: $script:NativeStderr" -ForegroundColor Yellow
+        $logRes = Invoke-GitHubNative -Action "reading build log for $($job.name)" -MaxAttempts 2 -Arguments @('api', "repos/$repo/actions/jobs/$($job.id)/logs")
+        if ($logRes.ExitCode -ne 0) {
+            if ($logRes.RateLimitMessage) { Write-Host $logRes.RateLimitMessage -ForegroundColor Yellow }
+            else { Write-Host "Could not read the build log for sizes: $($logRes.Stderr)" -ForegroundColor Yellow }
             continue
         }
+        $log = @($logRes.Output)
         # The digit after each name keeps out the log's echo of the script that prints the line.
         $log | Select-String -Pattern '(Built tachyon\.exe \(\d|tachyon\.dll is \d|tachyon\.pdb \d|Size against v\d).*' |
             ForEach-Object { Write-Host $_.Matches[0].Value }
@@ -107,12 +159,13 @@ function Show-BuildSizes([object[]]$Jobs) {
 
 function Receive-CloudBuild([string]$Id) {
     if (-not $NoWait) { Wait-CloudBuild $Id }
-    $json = Invoke-Native gh @('run', 'view', $Id, '--repo', $repo, '--json', 'status,conclusion,url')
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Could not query run $Id : $script:NativeStderr" -ForegroundColor Red
+    $metaRes = Invoke-GitHubNative -Action "reading build $Id" -Arguments @('run', 'view', $Id, '--repo', $repo, '--json', 'status,conclusion,url')
+    if ($metaRes.ExitCode -ne 0 -or -not $metaRes.Output) {
+        if ($metaRes.RateLimitMessage) { Write-Host $metaRes.RateLimitMessage -ForegroundColor Red }
+        else { Write-Host "Could not query run $Id : $($metaRes.Stderr)" -ForegroundColor Red }
         exit 1
     }
-    $meta = $json | ConvertFrom-Json
+    $meta = ($metaRes.Output -join "`n") | ConvertFrom-Json
     if ($meta.status -ne 'completed') {
         Write-Host "Build run $Id is still $($meta.status): $($meta.url)"
         exit 2
@@ -141,9 +194,12 @@ function Receive-CloudBuild([string]$Id) {
     if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-    & gh run download $Id --repo $repo --name tachyon-windows-x64 --dir $outDir
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "Failed to download build artifact from run $Id." -ForegroundColor Red
+    $dlRes = Invoke-GitHubNative -Action "downloading build artifact from run $Id" -MaxAttempts 3 -Arguments @(
+        'run', 'download', $Id, '--repo', $repo, '--name', 'tachyon-windows-x64', '--dir', $outDir
+    )
+    if ($dlRes.ExitCode -ne 0) {
+        if ($dlRes.RateLimitMessage) { Write-Host $dlRes.RateLimitMessage -ForegroundColor Red }
+        else { Write-Host "Failed to download build artifact from run $Id : $($dlRes.Stderr)" -ForegroundColor Red }
         exit 1
     }
 
@@ -159,9 +215,12 @@ function Receive-CloudBuild([string]$Id) {
     if ($Symbols) {
         $symbolDir = Join-Path $repoRoot 'dist\cloud-symbols'
         if (Test-Path -LiteralPath $symbolDir) { Remove-Item -LiteralPath $symbolDir -Recurse -Force }
-        & gh run download $Id --repo $repo --name tachyon-windows-x64-symbols --dir $symbolDir
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Failed to download the symbols of run $Id." -ForegroundColor Red
+        $symRes = Invoke-GitHubNative -Action "downloading symbols from run $Id" -MaxAttempts 3 -Arguments @(
+            'run', 'download', $Id, '--repo', $repo, '--name', 'tachyon-windows-x64-symbols', '--dir', $symbolDir
+        )
+        if ($symRes.ExitCode -ne 0) {
+            if ($symRes.RateLimitMessage) { Write-Host $symRes.RateLimitMessage -ForegroundColor Red }
+            else { Write-Host "Failed to download the symbols of run $Id : $($symRes.Stderr)" -ForegroundColor Red }
             exit 1
         }
         Write-Host "Debug symbols ready in $symbolDir"
@@ -173,36 +232,43 @@ if ($RunId) {
     Receive-CloudBuild -Id $RunId
 }
 
+$refCommit = "$(Invoke-Native git @('-C', $repoRoot, 'rev-parse', '--verify', '--quiet', "$Ref^{commit}"))".Trim()
+if ($LASTEXITCODE -eq 0 -and $refCommit) {
+    $refTree = "$(Invoke-Native git @('-C', $repoRoot, 'rev-parse', '--verify', '--quiet', "$refCommit^{tree}"))".Trim()
+    if ($LASTEXITCODE -eq 0 -and $refTree) {
+        Show-MissingRustCheckWarning -RepoRoot $repoRoot -Commit $refCommit -Tree $refTree
+    }
+}
+
 $runKey = "build-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-" + ([Guid]::NewGuid().ToString('N').Substring(0, 6))
 $dispatch = @('workflow', 'run', $workflow, '--repo', $repo, '--ref', $Ref, '-f', "run_key=$runKey")
 if ($Desktop) { $dispatch += @('-f', 'desktop=true') }
 if ($Benchmark) { $dispatch += @('-f', 'benchmark=true') }
 if ($AgentBenchmark) { $dispatch += @('-f', 'agent_benchmark=true') }
 if ($NotifyBenchmark) { $dispatch += @('-f', 'notify_benchmark=true') }
-& gh @dispatch
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Failed to dispatch $workflow on ref $Ref." -ForegroundColor Red
+$dispatchRes = Invoke-GitHubNative -Action "dispatching $workflow on $Ref" -MaxAttempts 5 -MaxRateLimitWaitSeconds 1200 -Arguments $dispatch -BeforeRetry {
+    $check = Find-RunIdByKey -Repo $repo -Workflow $workflow -RunKey $runKey -Limit 10 -MaxAttempts 2
+    if ($check.RunId) { return $check }
+    return $null
+}
+if ($dispatchRes.ExitCode -ne 0) {
+    if ($dispatchRes.RateLimitMessage) { Write-Host $dispatchRes.RateLimitMessage -ForegroundColor Red }
+    else { Write-Host "Failed to dispatch $workflow on ref $Ref : $($dispatchRes.Stderr)" -ForegroundColor Red }
     exit 1
 }
 
-$foundId = ''
-$foundUrl = ''
-for ($attempt = 0; $attempt -lt 20; $attempt++) {
-    Start-Sleep -Seconds 3
-    $listJson = Invoke-Native gh @('run', 'list', '--repo', $repo, '--workflow', $workflow, '--limit', '10', '--json', 'databaseId,displayTitle,url')
-    if ($LASTEXITCODE -eq 0 -and $listJson) {
-        $runs = $listJson | ConvertFrom-Json
-        $match = $runs | Where-Object { $_.displayTitle -eq $runKey } | Select-Object -First 1
-        if ($match) {
-            $foundId = "$($match.databaseId)"
-            $foundUrl = "$($match.url)"
-            break
-        }
-    }
+$found = if ($dispatchRes.Recovered) {
+    $dispatchRes.Recovered
+} else {
+    Find-RunIdByKey -Repo $repo -Workflow $workflow -RunKey $runKey -Limit 10 -MaxAttempts 12
 }
+$foundId = $found.RunId
+$foundUrl = $found.Url
 
 if (-not $foundId) {
     Write-Host 'Build workflow dispatched, but could not find run ID yet.' -ForegroundColor Yellow
+    if ($found.RateLimitMessage) { Write-Host $found.RateLimitMessage -ForegroundColor Yellow }
+    elseif ($found.Stderr) { Write-Host "Last lookup error: $($found.Stderr)" -ForegroundColor Yellow }
     exit 1
 }
 
