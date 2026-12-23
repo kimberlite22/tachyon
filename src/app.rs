@@ -110,6 +110,25 @@ fn whole(value: u64) -> i32 {
     value.min(i32::MAX as u64) as i32
 }
 
+// Section order follows the native settings sidebar. Recognize only exact
+// navigation targets, never arbitrary keys or values from a URL.
+const SETTINGS_SECTIONS: [&str; 9] = [
+    "general",
+    "appearance",
+    "performance",
+    "agents",
+    "plugins",
+    "developer",
+    "data",
+    "updates",
+    "chromium",
+];
+
+fn settings_section(url: &str) -> Option<usize> {
+    let name = url.strip_prefix("tachyon://settings/")?;
+    SETTINGS_SECTIONS.iter().position(|&s| s == name)
+}
+
 /// What a tab with this URL shows.
 fn page_of(url: &str) -> Page {
     if url.is_empty() {
@@ -117,6 +136,9 @@ fn page_of(url: &str) -> Page {
     }
     if desk::slot(url).is_some() {
         return Page::Desk;
+    }
+    if settings_section(url).is_some() {
+        return Page::Settings;
     }
     INTERNAL_PAGES
         .iter()
@@ -3598,6 +3620,9 @@ impl App {
         tab.resume(cause);
         // An internal page loads its data as it comes on screen, when its fields start out empty.
         let desk_slot = desk::slot(&tab.url);
+        if let Some(section) = settings_section(&tab.url) {
+            self.ui.set_settings_section(section as i32);
+        }
         if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
             self.release_page_list();
             if self.ui.get_page() == Page::Passwords {
