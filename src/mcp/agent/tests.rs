@@ -1053,7 +1053,10 @@ fn routine_reads_keep_ids_and_content_with_optional_full_details() {
     let mut args = args;
     args["verbose"] = json!(true);
     let full = call("read", &args, &Value::Null, &dispatch).unwrap();
-    assert_eq!(brief["content"][0]["text"], concat!(r#"{"tab":842788125}"#, "\n"));
+    assert_eq!(
+        brief["content"][0]["text"],
+        concat!(r#"{"tab":842788125}"#, "\n")
+    );
     assert_eq!(brief["content"][1], full["content"][1]);
     assert!(brief.get("structuredContent").is_none());
     args["structured"] = json!(true);
@@ -2242,8 +2245,14 @@ fn an_unmet_condition_leads_with_the_error_and_what_the_loaded_page_shows() {
         let r = call("wait", &args, &Value::Null, &dispatch).unwrap();
         assert_eq!(r["isError"], true);
         let status = r["content"][0]["text"].as_str().unwrap();
-        assert!(status.starts_with(r#"{"tool_errors":["Timed out"#), "{status}");
-        assert!(status.contains(reason) && status.contains("Welcome"), "{status}");
+        assert!(
+            status.starts_with(r#"{"tool_errors":["Timed out"#),
+            "{status}"
+        );
+        assert!(
+            status.contains(reason) && status.contains("Welcome"),
+            "{status}"
+        );
         let info: Value = serde_json::from_str(status).unwrap();
         assert_eq!(info["tab"], 1);
         // Loading already says the page is not finished. Its title is known.
@@ -2301,7 +2310,10 @@ fn a_met_condition_snapshots_at_once_and_every_block_is_its_own_line() {
 fn an_unknown_argument_names_the_closest_one_and_the_whole_list() {
     let refused = |name: &str, args: Value| catalog::validate(name, &args).unwrap_err();
     let error = refused("click", json!({"tab":1,"selector":"a","timeout_ms":5}));
-    assert!(error.starts_with("Unexpected timeout_ms for click. Closest: timeout."), "{error}");
+    assert!(
+        error.starts_with("Unexpected timeout_ms for click. Closest: timeout."),
+        "{error}"
+    );
     assert!(error.ends_with("ready, timeout."), "{error}");
     // The wrong name is reported before the argument it was meant to be.
     assert!(refused("click", json!({"tab":1,"elemnt":"x"})).contains("Closest: element."));
