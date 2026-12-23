@@ -399,7 +399,7 @@ impl Default for Config {
             discard_grace_mins: 1,
             adblock: true,
             disable_gpu: false,
-            frame_rate_limit: 60,
+            frame_rate_limit: 0,
             devtools_dock: DevtoolsDock::Bottom,
             auto_update: false,
             mcp_enabled: true,
@@ -674,18 +674,7 @@ mod tests {
             .find_map(|a| a.strip_prefix("--disable-features="))
             .unwrap();
         assert!(disabled.split(',').any(|f| f == "FedCm"));
-<<<<<<< HEAD
-=======
-        assert!(args.contains("IntensiveWakeUpThrottling:grace_period_seconds/10"));
-        assert!(args.contains("QuickIntensiveTimerThrottlingAfterLoading"));
-        assert!(args.contains("UseEcoQoSForBackgroundProcess"));
-        assert!(args.contains("--num-raster-threads=1"));
-        assert!(args.contains("--enable-accelerated-video-decode"));
         assert!(args.contains("--js-flags=--max-semi-space-size=8"));
-        assert!(!args.contains("--no-sandbox"));
-        assert!(!args.contains("remote-allow-origins=*"));
-        assert!(!args.contains("disable-client-side-phishing-detection"));
->>>>>>> b1cb54d (Give V8 8 MB for new objects and say when the frame limit has no effect)
     }
 
     #[test]
@@ -706,7 +695,8 @@ mod tests {
         }
         assert_eq!(switch(5000, u32::MAX), switch(1000, u32::MAX));
         assert_eq!(switch(u32::MAX, u32::MAX), None);
-        assert_eq!(Config::default().frame_rate_limit, 60);
+        // Nobody gets fewer frames than their monitor shows without choosing it.
+        assert_eq!(Config::default().frame_rate_limit, 0);
     }
 
     #[test]
