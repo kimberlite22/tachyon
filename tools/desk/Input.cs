@@ -211,10 +211,15 @@ static class Input
         vk = code,
         keyboard = (up ? 2u : 0u) | (code is >= 33 and <= 40 or 45 or 46 or 91 or 92 ? 1u : 0u)
     };
-    internal static void Chord(string key, int ms)
+    internal static ushort[] ChordCodes(string key, int ms)
     {
         var codes = key.Split('+').Select(Code).ToArray();
         if (codes.Length > 5 || ms is < 0 or > 2000) throw new ArgumentException("Chord or hold too long.");
+        return codes;
+    }
+    internal static void Chord(string key, int ms)
+    {
+        var codes = ChordCodes(key, ms);
         try
         {
             Send(codes.Select(k => Key(k, false)).ToArray());

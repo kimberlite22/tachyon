@@ -210,6 +210,7 @@ sealed partial class Desktop(Pair pair)
             if (tool != "perform")
             {
                 var outcome = Step(client, revision, tool, args);
+                if (outcome is JsonObject failure && Failure(failure) != null) return failure;
                 if (Mcp.BatchTools.Contains(tool))
                     return WithChanges(client, revision, outcome);
                 return outcome;
@@ -217,6 +218,11 @@ sealed partial class Desktop(Pair pair)
             var actions = args["actions"]?.AsArray() ?? throw new ArgumentException("Missing actions.");
             if (actions.Count is < 1 or > 20) throw new ArgumentException("Supply 1 to 20 actions.");
             var completed = new List<object>();
+            for (int i = 0; i < actions.Count; i++)
+            {
+                try { ValidateAction(actions[i]?.AsObject() ?? throw new ArgumentException("Missing action.")); }
+                catch (Exception e) { return new { completed, failedStep = i + 1, reason = e.Message, preflight = true }; }
+            }
             var clock = Stopwatch.StartNew();
             foreach (var item in actions)
             {
@@ -224,17 +230,20 @@ sealed partial class Desktop(Pair pair)
                 {
                     var step = item!.AsObject();
                     var key = step["tool"]!.ToString();
-                    if (!Mcp.BatchTools.Contains(key))
-                        throw new ArgumentException($"Unsupported batch action. Use {string.Join(", ", Mcp.BatchTools)}.");
                     if (clock.ElapsedMilliseconds > 15000)
                         throw new InvalidOperationException("The 15-second limit for starting another action has passed.");
                     var done = Step(client, revision, key, step);
+                    if (done is JsonObject failed && Failure(failed) is { } problem)
+                        return new { completed, failedStep = completed.Count + 1, reason = problem,
+                            outcome = failed, retryInput = false };
                     completed.Add(done);
                     // Later steps would act on whatever window happens to be in front.
                     if (done is JsonObject opened && opened["ready"]?.GetValue<bool>() == false)
-                        return new { completed, failedStep = completed.Count, reason = opened["detail"]?.ToString() };
+                        return new { completed, failedStep = completed.Count, reason = opened["detail"]?.ToString(),
+                            delivery = "sent", retryInput = false };
                 }
-                catch (Exception e) { return new { completed, failedStep = completed.Count + 1, reason = e.Message }; }
+                catch (Exception e) { return new { completed, failedStep = completed.Count + 1, reason = e.Message,
+                    delivery = "notAttempted", retryInput = false }; }
             }
             return WithChanges(client, revision, new { completed });
         }
@@ -260,7 +269,12 @@ sealed partial class Desktop(Pair pair)
         }
     }
 
-    object Step(string client, int revision, string tool, JsonObject a)
+    static string? Failure(JsonObject result) => (result["editError"] ?? result["inputError"])?.ToString();
+
+    object Step(string client, int revision, string tool, JsonObject a) =>
+        Deliver(tool, mark => DispatchStep(client, revision, tool, a, mark));
+
+    object DispatchStep(string client, int revision, string tool, JsonObject a, Action mark)
     {
         string Text(string key) => a[key]?.GetValue<string>() ?? throw new ArgumentException("Missing " + key);
         int Number(string key) => a[key]?.GetValue<int>() ?? throw new ArgumentException("Missing " + key);
@@ -270,11 +284,9 @@ sealed partial class Desktop(Pair pair)
         {
             string app = Text("app");
             if (ms is < 1 or > 15000) throw new ArgumentException("Wait 1 to 15000 ms for the app's window.");
-            if (IsSystemCalculator(app)) return OpenCalculator(client, revision, ms);
-            if (!app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || app.StartsWith(@"\\") ||
-                (!Path.IsPathFullyQualified(app) && Path.GetFileName(app) != app))
-                throw new ArgumentException("Use an executable name or local absolute path.");
-            return OpenApp(client, revision, app, ms);
+            if (IsSystemCalculator(app)) return OpenCalculator(client, revision, ms, mark);
+            ValidateApp(app);
+            return OpenApp(client, revision, app, ms, mark);
         }
         if (tool == "wait")
         {
@@ -354,17 +366,38 @@ sealed partial class Desktop(Pair pair)
                     throw new InvalidOperationException("Control unavailable. Refresh snapshot.");
                 if (tool == "fill")
                 {
-                    var value = (ValuePattern)c.GetCurrentPattern(ValuePattern.Pattern);
-                    value.SetValue(Text("text"));
-                    if (!MatchesEdit(Text("text"), value.Current.Value, c.Current.ClassName))
-                        throw new InvalidOperationException("Value did not match.");
-                    return new { verified = true };
+                    string text = Text("text");
+                    if (!c.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) ||
+                        pattern is not ValuePattern value || value.Current.IsReadOnly)
+                        throw new InvalidOperationException("This control does not support editable values.");
+                    CheckTarget();
+                    return WriteEdit(() => value.SetValue(text), () =>
+                    {
+                        try { CheckTarget(); }
+                        catch (Exception) { throw new TargetLost(); }
+                        return MatchesEdit(text, value.Current.Value, c.Current.ClassName);
+                    });
                 }
                 if (tool != "click") throw new ArgumentException("Unsupported element action.");
-                ((InvokePattern)c.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+                if (!c.TryGetCurrentPattern(InvokePattern.Pattern, out var action) || action is not InvokePattern invoke)
+                    throw new InvalidOperationException("This control does not support invocation.");
+                CheckTarget();
+                mark();
+                invoke.Invoke();
+
+                void CheckTarget()
+                {
+                    turn.Check(client, revision);
+                    CheckSession(pair);
+                    if (c.Current.IsPassword || !c.Current.IsEnabled || c.Current.IsOffscreen ||
+                        !Inside(c, observed) || observed != GetForegroundWindow())
+                        throw new InvalidOperationException("Control unavailable. Refresh snapshot.");
+                }
             }
             else
             {
+                ValidateAction(a, tool);
+                mark();
                 switch (tool)
                 {
                     case "press": Input.Chord(Text("key"), ms); break;

@@ -89,6 +89,36 @@ static class Checks
         Require(state["task"]!.ToString() == "Example" && state["mode"]!.ToString() == "agent" && state["mainAccount"]!.GetValue<bool>());
         Require(state["width"]!.GetValue<int>() == 1280 && state["height"]!.GetValue<int>() == 720 && state["session"] != null);
         Require(state["next"]!.ToString().Contains("desk_release") && state["tab"] == null && state["viewerError"] == null);
+        var batch = JsonNode.Parse("""{"tool":"perform","client":"caller","args":{"actions":[{"tool":"type","text":"first"},{"tool":"click","x":9}]}}""")!.AsObject();
+        var invalid = JsonSerializer.SerializeToNode(worker.Agent(batch, 42))!;
+        Require(invalid["failedStep"]!.GetValue<int>() == 2 && invalid["preflight"]!.GetValue<bool>() &&
+            invalid["completed"]!.AsArray().Count == 0);
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "press", ["key"] = "Ctrl+?" }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "wait", ["text"] = "x", ["ms"] = 10001 }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "snapshot" }));
+        Desktop.ValidateAction(new() { ["tool"] = "fill", ["element"] = "e1", ["text"] = "" });
+        foreach (var tool in new[] { "click", "type", "press", "scroll", "drag", "open" })
+        {
+            Refuses(() => Desktop.Deliver(tool, _ => throw new InvalidOperationException()));
+            var uncertain = (JsonObject)Desktop.Deliver(tool, mark =>
+            {
+                mark();
+                throw new InvalidOperationException("private");
+            });
+            Require(uncertain["delivery"]!.ToString() == "unknown" &&
+                !uncertain["retryInput"]!.GetValue<bool>() && !uncertain.ToJsonString().Contains("private"));
+        }
+        int writes = 0;
+        var mismatch = Desktop.WriteEdit(() => writes++, () => false);
+        var unknown = Desktop.WriteEdit(() => throw new Exception("sensitive"), () => true);
+        var unreadable = Desktop.WriteEdit(() => writes++, () => throw new Exception("sensitive"));
+        var editReply = JsonSerializer.SerializeToNode(Mcp.Invoke(claim, "caller", _ => mismatch))!;
+        Require(!mismatch.ContainsKey("error") && editReply["isError"]!.GetValue<bool>() &&
+            editReply["content"]![0]!["text"]!.ToString().Contains("retryInput"));
+        Require(writes == 2 && mismatch["verification"]!.ToString() == "mismatch");
+        Require(unknown["write"]!.ToString() == "unknown" && unreadable["write"]!.ToString() == "sent");
+        foreach (var failure in new[] { mismatch, unknown, unreadable })
+            Require(!failure["retryInput"]!.GetValue<bool>() && !failure.ToJsonString().Contains("sensitive"));
         var repeated = Claim(Send);
         Require(!repeated["acquired"]!.GetValue<bool>() && repeated["mine"]!.GetValue<bool>());
         var status = (JsonObject)worker.Agent(new JsonObject { ["tool"] = "status", ["client"] = "caller" }, 42);

@@ -96,7 +96,7 @@ sealed partial class Desktop
         var result = new JsonObject
         {
             ["started"] = launcher.Id,
-            ["ready"] = false,
+            ["ready"] = false, ["attempted"] = true, ["delivery"] = "sent", ["retryInput"] = false,
             ["verified"] = false,
             ["state"] = "launched_no_window",
             ["detail"] = $"{Path.GetFileName(app)} launched as process {launcher.Id}, but no visible window of it appeared within {patience} ms.",
@@ -112,7 +112,7 @@ sealed partial class Desktop
 
     // Wake on window and focus events. The half-second recheck covers windows that appear
     // without either event, and only runs while an open call waits.
-    object OpenApp(string client, int revision, string app, int patience)
+    object OpenApp(string client, int revision, string app, int patience, Action mark)
     {
         using var changed = new AutoResetEvent(false);
         AutomationFocusChangedEventHandler focus = (_, _) => Wake(changed);
@@ -130,6 +130,7 @@ sealed partial class Desktop
                 CheckSession(pair);
                 before = ShownWindows().ToHashSet();
                 previous = GetForegroundWindow();
+                mark();
                 launcher = StartLocal(app);
             }
             int started = launcher.Id;

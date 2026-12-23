@@ -117,7 +117,7 @@ sealed partial class Desktop
 
     // The Desk worker is the session's shell. The Windows Calculator launcher
     // starts a process but its packaged app cannot activate without Explorer.
-    object OpenCalculator(string client, int revision, int patience)
+    object OpenCalculator(string client, int revision, int patience, Action mark)
     {
         // Explorer's first input idle can precede its desktop window. Subscribe
         // before launch and recheck the actual window after each focus event.
@@ -145,6 +145,7 @@ sealed partial class Desktop
                 CheckSession(pair);
                 previous = GetForegroundWindow();
                 before = ShownWindows().ToHashSet();
+                mark();
                 launcher = StartLocal(CalculatorPath);
                 started = launcher.Id;
             }
