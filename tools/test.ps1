@@ -209,6 +209,9 @@ if ($CheckRun) {
         if ($NoWait) { exit 0 }
         Wait-CloudRun -Repo $repo -RunId $CheckRun -Attempt ([int]$before.run_attempt + 1)
     } elseif (-not $NoWait) {
+        if (!(Get-CloudRun $repo $CheckRun)) {
+            throw "Could not query run $CheckRun : $script:NativeStderr"
+        }
         Complete-CloudRun -Repo $repo -RunId $CheckRun -NoRetry:$NoRetry
     }
     Show-RunResult -RunId $CheckRun -Repo $repo
