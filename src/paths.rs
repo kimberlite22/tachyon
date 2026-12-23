@@ -81,6 +81,14 @@ impl Paths {
     }
 }
 
+/// `%LOCALAPPDATA%\Tachyon`, where an installed Tachyon keeps its data.
+#[cfg(windows)]
+pub fn installed_data_root() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|local| PathBuf::from(local).join("Tachyon"))
+}
+
 fn data_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("TACHYON_DATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
@@ -95,8 +103,8 @@ fn data_root() -> PathBuf {
         }
     }
     #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return PathBuf::from(local).join("Tachyon");
+    if let Some(installed) = installed_data_root() {
+        return installed;
     }
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
