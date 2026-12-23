@@ -177,7 +177,7 @@
     if (search && notes.columns) for (const match of result.matches) {
       // Masking never adds or removes a line, so the row number still fits.
       const columns = notes.columns[value.slice(0, match.offset).split('\n').length - 1];
-      if (columns) match.columns = a.mask ? columns.map(mask) : columns;
+      if (columns) match.columns = a.mask ? columns.map(cell => cell == null ? null : mask(cell)) : columns;
     }
     // An empty search of a projection is not an empty search of the page.
     if (search && view && !offset && !result.matches.length && result.next == null) {

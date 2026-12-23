@@ -494,6 +494,11 @@ test('a table search names the columns of the row it found and marks cut excerpt
   const body = tree('body', {}, tree('table', {}, cells('th','Country','VAT'), cells('td','Austria','20%'), cells('td','Germany','19%')));
   const {matches} = runTree('read', {view:'tables', find:'germany', context:500}, body);
   assert.deepEqual(matches[0].columns, ['Country','VAT']);
+  const sparse = tree('body', {}, tree('table', {},
+    tree('tr', {}, tree('th', {}, 'Country'), tree('th', {'aria-colindex':'3'}, 'VAT')),
+    cells('td','Germany','','19%')));
+  const masked = runTree('read', {view:'tables', find:'germany', mask:true}, sparse);
+  assert.deepEqual(masked.matches[0].columns, ['Country',null,'VAT']);
   assert.equal(matches[0].cut, undefined);
   assert.equal(runTree('read', {find:'germany', context:0}, tree('body', {}, tree('p', {}, 'in Germany today'))).matches[0].cut, 'both');
 });
