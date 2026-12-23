@@ -633,7 +633,7 @@ def check_canvas(call, state, wait_for, pid):
     click("#keep")
     wait_for("forget saved review",lambda: not canvas(recent=True)["recent"],5)
     # Choices are listed by their linked label and picked by name or ID. An
-    # agent's choice runs the page's handlers and is never Tim's feedback.
+    # agent's choice runs the page's handlers and is never the user's feedback.
     branches = canvas(tab=tab, html="<fieldset>" + "".join(
         f'<label data-canvas-id="b{i}"><input type="radio" name="branch" value="{i}"'
         f'{" checked" if i == 1 else ""}> Branch {i}</label>' for i in range(1, 9)) +
@@ -814,16 +814,17 @@ def check_pdf(call, personal, root):
                 else:
                     raise AssertionError(f"{name} unexpectedly succeeded")
 
-            # Only the signed session that opened the tab can close, read or capture it.
+            # Other sessions stay isolated. User tabs support inspection and explicit close.
             for name in ("close_tab", "close_page"):
                 refused(name, "opened by this session", session="other", tab_id=tab)
-                refused(name, "opened by this session", session="pdf", tab_id=personal)
+                refused(name, "force=true", session="pdf", tab_id=personal)
                 refused(name, "sessionKey", tab_id=tab)
             for name in ("read", "capture"):
                 refused(name, "opened by this session", session="other", tab=tab, page=1)
                 refused(name, "Invalid session proof", tab=tab, page=1)
             refused("read", "opened by this session", session="other", tab=tab)
-            refused("capture", "tab changed owners or Tim used it", session="pdf", tab=personal, page=1)
+            checked = json.loads(call("check", session="pdf", tab=personal, all_blocks=True)[0]["text"])
+            assert checked["owner_relation"] == "user" and not checked["mine"], checked
             assert json.loads(call("close_agent_tabs", session="pdf-other")["text"])["closed"] == 0
 
             def read(**args):
@@ -1891,7 +1892,6 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
 
 def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
     from concurrent.futures import ThreadPoolExecutor
-    from smoke_pacing import close_as_tim
 
     # Separate private contexts need different renderers despite identical
     # URLs. Two ordinary tabs in one session can report their shared process.
@@ -2012,11 +2012,9 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
         wait_for("unmute from the tab menu", lambda: not details()[menu]["muted"], 5)
         assert not sampling.done()
         taken = sampling.result()
-    assert taken[menu]["important"] and not taken[menu]["suspended"], taken[menu]
-    protected(taken[menu])
-    hidden(taken[first])
-    hidden(taken[second])
-    print("Menu unmute during sampling withheld the process and wake details", flush=True)
+    assert not taken[menu]["important"] and not taken[menu]["suspended"], taken[menu]
+    assert taken[menu]["owner_relation"] == "mine" and taken[menu]["renderer_pid"], taken[menu]
+    print("Menu unmute preserved ownership and renderer visibility", flush=True)
     # The blank tab focuses its empty address bar. Search is first, the open
     # tab with the unique query is second.
     call("activate_tab", session="cpu", tab_id=personal[0])
@@ -2032,19 +2030,20 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
     # Viewing a tab is not a takeover. Hold it explicitly for the check below.
     preview = agent("cpu", "cleanup", preview=True)
     assert not preview["closed"] and suggest in preview["would_close"], preview
-    assert any(row["tab"] == menu and row["reason"] == "user_interacted" for row in preview["kept"]), preview
+    assert menu in preview["would_close"], preview
+    agent("cpu", "review_tab", tab=menu, keep=True)
     agent("cpu", "review_tab", tab=suggest, keep=True)
     for tab in (first, second):
         agent("cpu", "review_tab", tab=tab, keep=True)
     kept = agent("cpu", "cleanup")
     assert set(kept["kept_important_or_busy"]) == {first, second, suggest, menu}, kept
-    assert {r["tab"] for r in kept["kept_for_review"]} == {first, second, suggest}, kept
+    assert {r["tab"] for r in kept["kept_for_review"]} == {first, second, suggest, menu}, kept
     for tab in (first, second):
         agent("cpu", "review_tab", tab=tab, keep=False)
     print("Viewing preserved agent ownership and the cleanup preview left tabs open", flush=True)
     call("activate_tab", session="cpu", tab_id=personal[0])
     call("close_page", session="cpu", tab_id=suggest)
-    close_as_tim(call, "cpu", menu, root, wait_for)
+    call("close_page", session="cpu", tab_id=menu)
     assert details()[first]["renderer_shared_with_tabs"] == 1
 
     # A busy personal page joins the idle agent pair. Even a full inventory
@@ -2515,8 +2514,8 @@ def check_takeover_download(pid, pages, call, wait_for, root):
     wait_for("personal file saved", saved, 15)
     assert personal.read_bytes() == b"personal file"
     assert owner("downloads", tab=tab) == [before]
-    from smoke_pacing import close_as_tim
-    close_as_tim(call, "transfer", tab, root, wait_for)
+    from smoke_pacing import close_after_input
+    close_after_input(call, "transfer", tab, wait_for)
     print("Transfer kept its owner and the file downloaded after takeover stayed private", flush=True)
 
 
@@ -2884,7 +2883,7 @@ def check_fill_and_visitor(root):
             runner.join()
 
 
-def check_video(root, tim_page):
+def check_video(root, user_page):
     # A synthetic local site only: it records its own short clip and, like a video site's
     # autoplay, opens the next video when one ends.
     from functools import partial
@@ -2968,7 +2967,7 @@ def check_video(root, tim_page):
             tab = json.loads(call("open", url=page, label="Video")[0]["text"])["tab"]
             guard = "Symbol.for('tachyon.ended.v1') in window"
             assert js(tab, guard) is True
-            assert tim_page(guard) == "false", "Tim's tab got the agent autoplay guard"
+            assert user_page(guard) == "false", "The user's tab got the agent autoplay guard"
             duration = js(tab, "record()")
             assert 1.5 < duration < 4, duration
             blocks = call("video_frames", tab=tab, times=[0.5, 1.2, duration + 1], frame_timeout_ms=3000)
@@ -2986,7 +2985,7 @@ def check_video(root, tim_page):
             place = json.loads(call("park", tab=tab)[1]["text"])
             assert place["url"] == page and abs(place["time"] - duration) < .1 and not place["blank"], place
             assert listed(tab)["parked"]["url"] == page
-            # The same site does move on once the guard is gone, as in a tab Tim used.
+            # The same site does move on once the guard is gone, as in a tab the user interacted with.
             js(tab, "window[Symbol.for('tachyon.ended.v1')].off(); true")
             assert js(tab, "playToEnd()") == ["?v=next", "Video 2", 1, True]
             call("park", tab=tab, blank=True)
@@ -3003,7 +3002,7 @@ def check_video(root, tim_page):
 
 def check_notifications(executable, root, benchmark=False):
     """Site notifications in a real build: the page API, an allowed site's notification, the
-    question in Tim's tab, quiet agent tabs, refused push messages, and allowed sites kept
+    question in the user's tab, quiet agent tabs, refused push messages, and allowed sites kept
     running in the background. With benchmark, measures what keeping one running costs."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
@@ -3202,7 +3201,7 @@ def check_notifications(executable, root, benchmark=False):
             status = json.loads(call("browser_status")[0]["text"])
             notices = [n["text"] for n in status.get("notices", [])]
             if shown == "error":
-                # A runner without a desktop session may refuse toasts; Tim must hear why.
+                # A runner without a desktop session may refuse toasts; the user must hear why.
                 assert any("Could not show a notification" in n for n in notices), notices
             print(f"An allowed site's notification answered {shown!r}", notices, flush=True)
             # Blink adds service workers after Tachyon's script starts; the script waits for them.
@@ -3218,9 +3217,9 @@ def check_notifications(executable, root, benchmark=False):
             assert pushed.startswith("AbortError") and "Google" in pushed, pushed
             notices = [n["text"] for n in json.loads(call("browser_status")[0]["text"])["notices"]]
             assert any("push messages" in n for n in notices), notices
-            print("A push subscription was refused with its reason, and Tim was told", flush=True)
+            print("A push subscription was refused with its reason, and the user was told", flush=True)
 
-            # An undecided site in Tim's tab waits for his answer.
+            # An undecided site in the user's tab waits for their answer.
             call("activate_tab", tab_id=ask_tab)
             wait_for("the asking page", lambda: js(ask_tab, "typeof Notification") == "function")
             assert js(ask_tab, "Notification.permission") == "default"
@@ -3228,7 +3227,7 @@ def check_notifications(executable, root, benchmark=False):
             wait_for("the question", lambda: tab_of(asking)["notification_question"] == f"localhost:{server.server_port}")
             time.sleep(1)
             assert js(ask_tab, "window.answer") == "waiting"
-            print("An undecided site's question waits for Tim over its tab", flush=True)
+            print("An undecided site's question waits for the user over its tab", flush=True)
 
             # The allowed chat keeps running in the background; the other page freezes.
             time.sleep(9)
@@ -3239,7 +3238,7 @@ def check_notifications(executable, root, benchmark=False):
             assert tab_of(asking)["suspended"], tab_of(asking)
             print("The allowed site kept running in the background while the other page froze", flush=True)
 
-            # An agent's tab never notifies Tim: the agent hears it instead.
+            # An agent's tab never notifies the user: the agent hears it instead.
             agent_tab = json.loads(call("open", url=f"{allowed}/ask.html")[0]["text"])["tab"]
             reply = call("evaluate", tab=agent_tab, script="""new Promise(done => {
                 const note = new Notification('For the agent', {body: 'Quiet'});
@@ -3252,7 +3251,7 @@ def check_notifications(executable, root, benchmark=False):
             listed = {t["tab"]: t for t in json.loads(call("tabs", mine=True)[0]["text"])["tabs"]}
             assert listed[agent_tab]["notifications"][0]["title"] == "For the agent", listed[agent_tab]
             assert listed[other]["notifications"][0]["asked"] == "notifications", listed[other]
-            print("Agent tabs' notifications and questions went to the agent, not to Tim", flush=True)
+            print("Agent tabs' notifications and questions went to the agent, not to the user", flush=True)
         except Exception:
             show_log(data)
             raise
@@ -3465,7 +3464,7 @@ def check_plugins(executable, root):
         assert any(n["topic"] == "plugin" and "broken" in n["text"] for n in notices), notices
         still = next(p for p in call("plugins")["plugins"] if p["id"] == "event-log")
         assert still["running"], still
-        print("A broken plugin.toml shows Tim a notice and leaves the others running", flush=True)
+        print("A broken plugin.toml shows the user a notice and leaves the others running", flush=True)
 
         pid = started["started"]
         process.kill()

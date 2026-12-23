@@ -112,7 +112,7 @@ impl App {
         let tab = &self.tabs[idx];
         tab.blocks.allow_once(&host);
         log!(
-            "tab {}: Tim opened {} once past the ad blocker",
+            "tab {}: the user opened {} once past the ad blocker",
             tab.id,
             tab.host_for_log(&host)
         );
@@ -125,7 +125,7 @@ impl App {
         let Some((idx, host, url)) = self.blocked_site() else {
             return;
         };
-        self.allow_always(self.tabs[idx].id, adblock::site_domain(&host), "Tim");
+        self.allow_always(self.tabs[idx].id, adblock::site_domain(&host), "user");
         self.user_navigation(idx);
         self.navigate_active(url);
     }
@@ -223,14 +223,14 @@ impl App {
         };
         if self.blocklist.is_allowed(&host) {
             match self.blocklist.disallow(&host) {
-                Ok(()) => log!("tab {tab}: Tim blocks {host} again"),
+                Ok(()) => log!("tab {tab}: the user blocks {host} again"),
                 Err(e) => {
                     log!("tab {tab}: {e}");
                     self.show_notice(notices::Topic::Blocklist, e, None);
                 }
             }
         } else {
-            self.allow_always(tab, &host, "Tim");
+            self.allow_always(tab, &host, "user");
         }
         self.menu.set_checked(id, !self.blocklist.is_allowed(&host));
         true

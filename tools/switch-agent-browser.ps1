@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Switches Tim's global agent browser bridge (~/.browser-bridge/config.json) between Tachyon and Vivaldi.
+Switches the user's global agent browser bridge (~/.browser-bridge/config.json) between Tachyon and Vivaldi.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\switch-agent-browser.ps1 -Browser tachyon

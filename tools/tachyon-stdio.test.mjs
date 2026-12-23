@@ -149,16 +149,22 @@ test('one visible name per tab action, with background and activation flags kept
 });
 
 test('only a browser with close_page advertises a single close action', () => {
-  // Before close_page, a browser's close_tab could close any tab, even Tim's.
+  // Before close_page, a browser's close_tab could close any tab, even the user's.
   const old = catalog(['tabs','cleanup','close_tab'].map(tool)).map(t => t.name);
   assert.ok(!old.includes('close_page') && !old.includes('close_tab') && old.includes('cleanup'));
-  const tools = catalog(['close_page','close_tab'].map(tool));
+  const raw = ['close_page','close_tab'].map(tool);
+  const force = {type:'boolean',default:false};
+  for (const t of raw) t.inputSchema.properties.force = force;
+  const tools = catalog(raw);
+  assert.deepEqual(tools.find(t=>t.name==='close_page').inputSchema.properties.force, force);
   assert.deepEqual(tools.find(t=>t.name==='close_page').inputSchema.required,['tab']);
   assert.ok(!tools.some(t=>t.name==='close_tab'));
   for (const name of ['close_page','close_tab']) {
     const send = tab => translate({method:'tools/call', params:{name,arguments:{tab}}}, {}).params;
     assert.equal(send(19).name, name);
     assert.deepEqual(send(19).arguments, {tab_id:19});
+    const forced = translate({method:'tools/call', params:{name,arguments:{tab:19,force:true}}}, {});
+    assert.deepEqual(forced.params.arguments, {tab_id:19,force:true});
     assert.throws(() => send(undefined));
   }
 });

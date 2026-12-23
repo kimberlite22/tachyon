@@ -9,12 +9,9 @@ impl Job<'_> {
         let token = super::super::generate_token();
         let mut prepare = args.clone();
         prepare["token"] = json!(token);
-        // Hiding changes what Tim would see, so it runs as an owned evaluation.
         let check = if args["hide_popups"] == true || args.get("hide").is_some() {
-            self.owned_page("capture_prepare", &prepare)?.ok_or(
-                "Popups and layers are hidden only in an untouched tab opened by this session. \
-                Capture without hide_popups and hide.",
-            )?
+            self.interruptible_page("capture_prepare", &prepare)?
+                .ok_or(super::STOPPED)?
         } else {
             self.page("capture_prepare", &prepare)?
         };

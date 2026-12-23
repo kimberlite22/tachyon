@@ -26,9 +26,10 @@ pub enum Call {
     As(agent::Identity, Box<Call>),
     ListTabs,
     NewTab(NewTab),
-    /// Only an agent tab of the verified caller given by [`Call::As`].
+    /// Explicit close by the verified caller given by [`Call::As`].
     CloseTab {
         tab: u64,
+        force: bool,
     },
     CloseAgentTabs {
         owner: agent::Identity,
@@ -398,11 +399,13 @@ fn call_tool(
             };
             legacy_tabs(owner, &args, name == "new_tab")
         }
-        // Both names close only the verified caller's own agent tab.
         "close_page" | "close_tab" => match tab {
             None => return Ok(tool_error(&format!("{name} needs tab_id"))),
             Some(_) if who.is_none() => return Ok(tool_error(session::REQUIRED)),
-            Some(tab) => Call::CloseTab { tab },
+            Some(tab) => Call::CloseTab {
+                tab,
+                force: args["force"] == true,
+            },
         },
         "activate_tab" => match tab {
             Some(tab) => Call::ActivateTab { tab },
@@ -489,6 +492,13 @@ pub fn catalog_summary() -> (usize, &'static str) {
 /// Tool list. `tab_id` is optional everywhere it appears: the active tab is used when omitted.
 pub fn tool_definitions() -> Vec<Value> {
     let tab_id = json!({ "type": "integer", "description": "Tab id from list_tabs; the active tab when omitted" });
+    let close_schema = json!({
+        "type":"object", "required":["tab_id"],
+        "properties":{
+            "tab_id":{"type":"integer","description":"Tab ID from list_tabs"},
+            "force":{"type":"boolean","default":false,"description":"Also close a user tab or a tab the user interacted with or kept. Unsaved changes may be lost."}
+        }
+    });
     let no_args = |name: &str, description: &str, with_tab: bool| {
         let properties = if with_tab {
             json!({ "tab_id": tab_id })
@@ -518,15 +528,15 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "close_page",
-            "description": "Close this session's tab unless the user took it over by interacting with the page or choosing Keep.",
-            "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
+            "description": "Close one tab. User tabs and tabs the user interacted with require force=true. Other sessions' tabs stay open.",
+            "inputSchema": close_schema,
         }),
         json!({
             "name": "close_tab",
-            "description": "Alias for close_page. Only closes this session's agent tabs.",
-            "inputSchema": { "type": "object", "properties": { "tab_id": tab_id }, "required": ["tab_id"] },
+            "description": "Alias for close_page, including force.",
+            "inputSchema": close_schema,
         }),
-        no_args("close_agent_tabs", "Close this session's idle tabs, keeping Canvases, review tabs and tabs Tim used.", false),
+        no_args("close_agent_tabs", "Close this session's idle tabs, keeping Canvases, review tabs and tabs the user interacted with.", false),
         json!({
             "name": "activate_tab",
             "description": "Bring the tab to the foreground.",
@@ -772,14 +782,19 @@ mod tests {
                 let reply = handle_message(&call(name, args), &dispatch).unwrap();
                 assert_eq!(reply["result"]["isError"], true);
             }
-            let reply = handle_message(&http_call(name, json!({"tab_id":7})), &dispatch).unwrap();
-            assert_ne!(reply["result"]["isError"], true);
+            for args in [json!({"tab_id":7}), json!({"tab_id":7,"force":true})] {
+                let reply = handle_message(&http_call(name, args), &dispatch).unwrap();
+                assert_ne!(reply["result"]["isError"], true);
+            }
         }
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert!(seen.iter().all(|c| matches!(c,
-            Call::As(who, call) if who.session.starts_with("http-")
-                && **call == Call::CloseTab { tab: 7 })));
+        assert_eq!(seen.len(), 4);
+        for (i, c) in seen.iter().enumerate() {
+            assert!(
+                matches!(c, Call::As(who, call) if who.session.starts_with("http-")
+                && **call == Call::CloseTab { tab: 7, force: i % 2 == 1 })
+            );
+        }
     }
 
     #[test]

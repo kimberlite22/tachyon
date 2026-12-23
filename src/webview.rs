@@ -64,7 +64,7 @@ thread_local! {
     static EARLY_ARGS: RefCell<Option<cef::args::Args>> = const { RefCell::new(None) };
     /// The page script that gives pages notifications (see `notifications`), for ordinary tabs
     /// and for private ones.
-    /// Tim's notification answers for ordinary and private tabs, as page processes take them.
+    /// The user's notification answers for ordinary and private tabs, as page processes take them.
     static NOTIFY_ANSWERS: RefCell<[String; 2]> = RefCell::default();
     #[cfg(target_os = "macos")]
     static CEF_LIBRARY: RefCell<Option<cef::library_loader::LibraryLoader>> =
@@ -79,7 +79,7 @@ pub fn blocked_requests() -> u64 {
     BLOCKED_REQUESTS.load(Ordering::Relaxed)
 }
 
-/// Tim's notification answers ([`crate::notifications::Decisions::answers`]) for ordinary and
+/// The user's notification answers ([`crate::notifications::Decisions::answers`]) for ordinary and
 /// private tabs, which page processes started from now on take. Running ones take them with
 /// [`WebView::send_notify_answers`].
 pub fn set_notify_answers(ordinary: String, private: String) {
@@ -624,8 +624,8 @@ wrap_browser_process_handler! {
     }
 }
 
-/// Puts Tim's notification answers on a new page process's command line, unless they are too
-/// long for it ([`crate::notifications::LAUNCH_ANSWERS_LIMIT`]; Tachyon tells Tim then).
+/// Puts the user's notification answers on a new page process's command line, unless they are too
+/// long for it ([`crate::notifications::LAUNCH_ANSWERS_LIMIT`]; Tachyon tells the user then).
 fn hand_notify_answers(cmd: &mut CommandLine) {
     NOTIFY_ANSWERS.with_borrow(|[ordinary, private]| {
         if ordinary.len() + private.len() > crate::notifications::LAUNCH_ANSWERS_LIMIT {
@@ -2251,7 +2251,7 @@ impl WebView {
         }
     }
 
-    /// Gives the page process of this tab's page Tim's current notification answers, for the
+    /// Gives the page process of this tab's page the user's current notification answers, for the
     /// pages it starts next.
     pub fn send_notify_answers(&self) {
         let (Some(frame), Some(mut message)) = (
@@ -2885,8 +2885,8 @@ fn extension_folders(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, String>
     Ok(folders)
 }
 
-/// The extensions to load: the ones Tim left on. When their switches cannot be read, none load,
-/// since any of them may be one he turned off.
+/// The extensions to load: the ones the user left on. When their switches cannot be read, none load,
+/// since any of them may be one the user turned off.
 pub fn enabled_extension_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(extension_folders(dir)?
         .into_iter()

@@ -388,7 +388,7 @@ mod imp {
         made
     }
 
-    /// Makes a notice window with `make`, for Tim to answer while he works in another app: owned
+    /// Makes a notice window with `make`, for the user to answer while they work in another app: owned
     /// by no browser window, so it shows while they are minimized, with no taskbar button, and
     /// shown without taking the focus. `quiet_notice` finishes it once it exists and
     /// `shape_notice` gives it its outline, as Tachyon Desk cuts its own.
@@ -540,7 +540,7 @@ mod imp {
         }
     }
 
-    /// Keeps a notice out of Alt+Tab, and a click on it from taking the focus from Tim's app.
+    /// Keeps a notice out of Alt+Tab, and a click on it from taking the focus from the user's app.
     pub fn quiet_notice(win: NativeWindow) {
         use windows::Win32::UI::WindowsAndMessaging::{
             GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,

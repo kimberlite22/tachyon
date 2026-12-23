@@ -88,14 +88,14 @@ fn events_show_a_plugin_what_an_agent_may_see() {
     assert!(session.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_ne!(session, session_of("other"));
     let line = |event: Event| -> Value { serde_json::from_str(&event.line(&session)).unwrap() };
-    let tim = TabInfo {
+    let user = TabInfo {
         tab: 7,
         url: "https://example.com/".into(),
         title: "Example".into(),
         ..Default::default()
     };
     assert_eq!(
-        line(Event::PageLoaded(tim.clone())),
+        line(Event::PageLoaded(user.clone())),
         json!({"type":"page_loaded","tab":7,"url":"https://example.com/","title":"Example"})
     );
     assert_eq!(
@@ -106,13 +106,13 @@ fn events_show_a_plugin_what_an_agent_may_see() {
         json!({"type":"tab_opened","tab":8,"url":"","title":""})
     );
     assert_eq!(
-        line(Event::TabClosed(tim.clone()))["type"],
+        line(Event::TabClosed(user.clone()))["type"],
         json!("tab_closed")
     );
     // A private tab, and another agent's, only as such.
     let private = TabInfo {
         private: true,
-        ..tim.clone()
+        ..user.clone()
     };
     assert_eq!(
         line(Event::PageLoaded(private.clone())),
@@ -120,7 +120,7 @@ fn events_show_a_plugin_what_an_agent_may_see() {
     );
     let theirs = TabInfo {
         agent: Some(session_of("other")),
-        ..tim.clone()
+        ..user.clone()
     };
     assert_eq!(
         line(Event::TabClosed(theirs.clone())),
@@ -128,20 +128,20 @@ fn events_show_a_plugin_what_an_agent_may_see() {
     );
     let own = TabInfo {
         agent: Some(session.clone()),
-        ..tim.clone()
+        ..user.clone()
     };
     assert_eq!(line(Event::PageLoaded(own))["mine"], json!(true));
 
     let download = |tab: TabInfo| Event::DownloadFinished {
         download: 3,
         end: DownloadEnd::Completed,
-        path: r"C:\Users\Tim\Downloads\a.zip".into(),
+        path: r"C:\Users\user\Downloads\a.zip".into(),
         tab,
     };
     assert_eq!(
-        line(download(tim)),
+        line(download(user)),
         json!({"type":"download_finished","tab":7,"download":3,"state":"completed",
-               "path":r"C:\Users\Tim\Downloads\a.zip"})
+               "path":r"C:\Users\user\Downloads\a.zip"})
     );
     assert_eq!(
         line(download(private)),

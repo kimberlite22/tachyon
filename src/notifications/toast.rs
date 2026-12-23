@@ -1,4 +1,4 @@
-//! Windows notifications (toasts) for the sites Tim allowed.
+//! Windows notifications (toasts) for the sites the user allowed.
 //!
 //! Nothing loads until the first one. Windows shows a toast under an app ID that has a name: the
 //! first time, Tachyon writes its name and icon under
@@ -29,11 +29,11 @@ pub struct Note<'a> {
     pub icon: Option<PathBuf>,
 }
 
-/// What Tim did with a toast, by the tab and the page's number for it.
+/// What the user did with a toast, by the tab and the page's number for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feedback {
     Clicked(TabId, u64),
-    /// Closed by Tim; one that timed out waits in the notification center.
+    /// Closed by the user; one that timed out waits in the notification center.
     Closed(TabId, u64),
 }
 

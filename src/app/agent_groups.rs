@@ -1,17 +1,17 @@
 //! Agent tab groups: the unpinned tabs one agent session opened sit side by side behind a chip
-//! with the few words the agent gave: what it is doing, or what Tim should do in its tabs. The
+//! with the few words the agent gave: what it is doing, or what the user should do in its tabs. The
 //! agent can change them at any time or clear them; a group without words shows no chip. A group
 //! starts open, as in Chrome; clicking the chip folds it to its tabs' icons and opens it again.
 //!
 //! A group is one of Chrome's tab groups among the user's tabs: it opens where Chrome opens a new
-//! tab, stays where it is, and no other tab is dropped into it. Tim can drag an agent's tab out
-//! of its group; it stays the agent's tab, drawn as a plain one, until he drops it back beside
+//! tab, stays where it is, and no other tab is dropped into it. The user can drag an agent's tab out
+//! of its group; it stays the agent's tab, drawn as a plain one, until they drop it back beside
 //! the group.
 
 use super::menu::GroupAction;
 use super::*;
 
-/// The most characters a label keeps: a short task, or a short note to Tim.
+/// The most characters a label keeps: a short task, or a short note to the user.
 const LABEL_MAX: usize = 32;
 /// A chip's slot besides its label's text, in logical pixels, as app.slint's AgentGroup lays it
 /// out: 3px to the band's edge, 4px into the band, 8px padding, the label, 8px padding, and 4px

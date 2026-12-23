@@ -61,7 +61,7 @@ impl App {
         self.after_plugins();
     }
 
-    /// Shows Tim what went wrong, each plugin in a notice of its own, and puts the plugins'
+    /// Shows the user what went wrong, each plugin in a notice of its own, and puts the plugins'
     /// state where Settings reads it. Returns what went wrong, for an agent that asked.
     fn after_plugins(&mut self) -> Vec<String> {
         let problems = self.plugins.take_problems();
@@ -286,7 +286,7 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Agents
 
-    /// The `plugins` tool. Whatever went wrong also shows to Tim.
+    /// The `plugins` tool. Whatever went wrong also shows to the user.
     pub(super) fn plugins_op(
         &mut self,
         action: PluginAction,

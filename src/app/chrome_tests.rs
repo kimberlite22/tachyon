@@ -566,7 +566,7 @@ fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
         "Delete the Upload API key on create.roblox.com",
         "Buy the Roblox Premium 1000 monthly plan with the saved card, then turn on \
             two-step verification for the account",
-        "Post the release notes in #announcements as Tim",
+        "Post the release notes in #announcements as the user",
         "Remove the old payment card from the Steam account",
     ];
     assert!(reasons
@@ -839,7 +839,7 @@ fn notices_stack_each_with_its_own_buttons() {
 }
 
 /// `shot` with a 2-pixel frame in the review blue around rows `top..=bottom`, columns
-/// `left..=right`: what changed, for the screenshots Tim reviews.
+/// `left..=right`: what changed, for the screenshots the user reviews.
 fn framed(shot: &Shot, [left, top, right, bottom]: [usize; 4]) -> Shot {
     let mut out = Shot {
         width: shot.width,
@@ -1473,7 +1473,7 @@ fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
     let label = "Book a table";
     ui.set_chip_probe(label.into());
     let chip = ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA;
-    // A pinned tab, one of Tim's tabs, an agent's group of two, and two more of Tim's tabs
+    // A pinned tab, one of the user's tabs, an agent's group of two, and two more of the user's tabs
     // opened after it, the first of them on screen.
     let lanes = [Pinned, Free, Group("a"), Group("a"), Free, Free];
     let titles = ["", "Docs", "Table for two", "Opening hours", "Mail", "News"];
@@ -1547,7 +1547,7 @@ fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
         render();
         moved.take()
     };
-    // Tim's last tab, held over the group's first tab, goes before the group, chip and all.
+    // The user's last tab, held over the group's first tab, goes before the group, chip and all.
     let over_group = ui.invoke_tab_slot_x(2) - ui.invoke_tab_slot_x(5);
     assert_eq!(drag(5, over_group, "tab-passing-group"), Some((5, 2)));
     // Held over the group's second tab, it goes after the group, never between its tabs.
@@ -1556,7 +1556,7 @@ fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
         drag(5, into_group, "tab-held-over-group"),
         Some((5, 4)) | None
     ));
-    // The group's second tab, dragged onto Tim's first tab, leaves the group.
+    // The group's second tab, dragged onto the user's first tab, leaves the group.
     let out = ui.invoke_tab_slot_x(1) - ui.invoke_tab_slot_x(3);
     assert_eq!(drag(3, out, "agent-tab-leaving-group"), Some((3, 1)));
 }
@@ -2216,7 +2216,7 @@ fn selecting_an_agent_tab_wakes_it_without_taking_over() {
     let (i, id) = sleeper(&mut app);
     app.tab_menu_picked(id, TabAction::Mute);
     assert!(!app.tabs[i].muted);
-    taken(&app, i);
+    viewed(&app, i);
     let (i, id) = sleeper(&mut app);
     app.tab_menu_picked(id, TabAction::Reload);
     taken(&app, i);
@@ -2234,7 +2234,7 @@ fn selecting_an_agent_tab_wakes_it_without_taking_over() {
     app.run_shortcut(Shortcut::CloseTab);
     assert_eq!(app.tabs[app.active].id, id);
     viewed(&app, app.active);
-    // Alt+Enter and View Source open Tim's own tab and leave the agent's tab untouched.
+    // Alt+Enter and View Source open the user's own tab and leave the agent's tab untouched.
     let enter = |text: &str, ctrl, alt| UiEvent::NavigateWith {
         text: text.into(),
         ctrl,
@@ -2276,7 +2276,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
         Horizon::default(),
         false,
     );
-    // The new tab the window starts with, and two more of Tim's tabs; the first is on screen.
+    // The new tab the window starts with, and two more of the user's tabs; the first is on screen.
     app.push_tab("https://example.test/2".into(), String::new());
     app.push_tab("https://example.test/3".into(), String::new());
     app.activate(0);
@@ -2287,7 +2287,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
     assert_eq!(app.active, 3);
     app.run_shortcut(Shortcut::CloseTab);
     assert_eq!(app.tabs[app.active].id, first);
-    // Once Tim went to another tab, it hands over to its neighbour instead.
+    // Once the user went to another tab, it hands over to its neighbour instead.
     app.run_shortcut(Shortcut::NewTab);
     app.handle_ui(UiEvent::SelectTab(1));
     app.handle_ui(UiEvent::SelectTab(3));
@@ -2314,7 +2314,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
     app.run_shortcut(Shortcut::CloseTab);
     assert_eq!(app.tabs[app.active].url, "https://example.test/link3");
 
-    // An agent's group opens at the end of the strip and stays there: Tim's next tab opens
+    // An agent's group opens at the end of the strip and stays there: The user's next tab opens
     // after it, and the agent's next tab joins it.
     let who = mcp::agent::Identity::new("test", "Agent", "Testing");
     let a = app.insert_agent_tab("https://example.test/a".into(), who.clone(), None);
@@ -2327,7 +2327,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
     let b_id = app.tabs[b].id;
     assert_eq!(app.tabs.last().map(|t| t.id), Some(mine));
 
-    // Tim's tab never lands inside the group; in front of it, it does.
+    // The user's tab never lands inside the group; in front of it, it does.
     let last = app.tabs.len() - 1;
     app.handle_ui(UiEvent::MoveTab(last, b));
     assert_eq!(app.tabs.last().map(|t| t.id), Some(mine));
@@ -2339,6 +2339,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
     let key = app.tabs[app.index_of(b_id).unwrap()].group.clone();
     app.handle_ui(UiEvent::MoveTab(app.index_of(b_id).unwrap(), 0));
     assert!(app.tabs[0].agent && app.tabs[0].loose && app.tabs[0].lane() == Lane::Free);
+    assert!(!app.tabs[0].work.important);
     let at = app.index_of(a_id).unwrap();
     assert_eq!(app.run_of(&key), Some(at..at + 1));
     app.handle_ui(UiEvent::MoveTab(0, at));
@@ -2353,7 +2354,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
 
 #[test]
 #[cfg(windows)]
-fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
+fn agent_closes_keep_tabs_user_used_and_never_quit_the_browser() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::new(
@@ -2379,15 +2380,20 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
             _ => panic!("a close answers at once"),
         }
     };
-    let close = |app: &mut App, tab| {
-        let call = mcp::Call::As(who.clone(), Box::new(mcp::Call::CloseTab { tab }));
+    let close = |app: &mut App, tab, force| {
+        let call = mcp::Call::As(who.clone(), Box::new(mcp::Call::CloseTab { tab, force }));
         run(app, call)
     };
-    // Tim keeps the tab between the agent opening and closing it.
+    // The user keeps the tab between the agent opening and closing it.
     let kept = open(&mut app);
     app.tab_menu_picked(kept, TabAction::KeepTab);
-    assert_eq!(close(&mut app, kept).unwrap_err(), agent::USED_BY_TIM);
+    assert_eq!(
+        close(&mut app, kept, false).unwrap_err(),
+        agent::CONFIRM_CLOSE
+    );
     assert!(app.index_of(kept).is_some());
+    assert_eq!(close(&mut app, kept, true).unwrap()["closed"], kept);
+    assert!(app.index_of(kept).is_none());
 
     // The agent's own last tab closes, but the window stays with a blank tab.
     let last = open(&mut app);
@@ -2395,7 +2401,7 @@ fn agent_closes_keep_tabs_tim_used_and_never_quit_the_browser() {
         let other = app.tabs.iter().position(|t| t.id != last).unwrap();
         app.close_tab(other);
     }
-    assert_eq!(close(&mut app, last).unwrap()["closed"], last);
+    assert_eq!(close(&mut app, last, false).unwrap()["closed"], last);
     assert!(!app.forget_session, "an agent close must not quit Tachyon");
     assert_eq!(app.tabs.len(), 1);
     assert!(!app.tabs[0].agent && app.tabs[0].id != last);
@@ -2491,13 +2497,13 @@ fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
         ],
         "in place, and never the private tab"
     );
-    assert_eq!(app.active, 0, "Tim's own tab stays in front");
+    assert_eq!(app.active, 0, "The user's own tab stays in front");
     assert!(app.tabs.iter().all(|t| !last_run.contains(&t.id)));
     let (a, b, c) = (app.tabs[1].id, app.tabs[2].id, app.tabs[3].id);
     assert_eq!(app.tabs[1].work.owner.as_ref(), Some(&research));
     assert_eq!(app.tabs[1].group, "restart-one");
     assert_eq!(app.tabs[2].opener, Some(a));
-    assert!(app.tabs[3].work.important, "Tim's use still counts");
+    assert!(app.tabs[3].work.important, "The user's use still counts");
     assert_eq!(app.tabs[3].work.owner.as_ref(), Some(&other));
     let group = &app.agent_groups["restart-one"];
     assert!(group.folded && group.label == "Research");
@@ -2575,7 +2581,7 @@ fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
     );
     drop(app);
 
-    // Without session restore Tim starts on a new tab. Only Tachyon's own Restart brings the
+    // Without session restore the user starts on a new tab. Only Tachyon's own Restart brings the
     // agents' tabs back, behind it.
     let fresh = start(false, false);
     assert_eq!(fresh.tabs.len(), 1);
@@ -2614,7 +2620,7 @@ fn an_agent_tab_dragged_out_of_its_group_comes_back_out_of_it() {
     let mut app = start();
     app.insert_agent_tab("https://a.test/".into(), who.clone(), None);
     let b = app.insert_agent_tab("https://b.test/".into(), who.clone(), None);
-    // Tim drags the agent's second tab in front of his own.
+    // The user drags the agent's second tab in front of their own.
     app.handle_ui(UiEvent::MoveTab(b, 0));
     let strip = |app: &App| {
         app.tabs

@@ -1,7 +1,7 @@
 // Evaluated only for an explicit image pass. Lazy images load in place. An
 // image waiting for the site's own loader is scrolled into view only when the
 // caller may scroll, and every moved scroll position is put back at the end.
-// Input from Tim stops the scrolling at once and keeps his view as it is.
+// Input from the user stops the scrolling at once and keeps their view as it is.
 async ({op, a, id, visible, resolve}) => {
   const key = Symbol.for('tachyon.images.v1');
   const sleep = ms => new Promise(done => setTimeout(done, Math.max(0, ms)));
@@ -52,12 +52,12 @@ async ({op, a, id, visible, resolve}) => {
       for (const [box, [x, y]] of held.saved) box.scrollTo({left: x, top: y, behavior: 'instant'});
       report.scrolled_and_restored = true;
     } else if (held.saved.size) {
-      report.left_scrolled = 'Tim used the tab during the pass, so its scroll position stays as it is';
+      report.left_scrolled = 'User input interrupted the pass, so the scroll position stays as it is';
     }
     if (missing.some(m => m.reason === 'no source')) {
       if (!held.requested) report.not_scrolled = 'Scrolling disabled by scroll=false';
-      else if (!held.scroll) report.not_scrolled = 'Images are scrolled into view only in untouched tabs opened by this session';
-      else if (held.stopped) report.not_scrolled = 'Scrolling stopped because Tim used the tab';
+      else if (!held.scroll) report.not_scrolled = 'Scrolling was interrupted before the pass started';
+      else if (held.stopped) report.not_scrolled = 'Scrolling stopped on user input';
     }
     return report;
   };

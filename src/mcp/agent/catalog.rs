@@ -11,7 +11,7 @@ struct Tool {
 const TOOLS:&[Tool]=&[
     Tool{name:"guardrails",desc:"List limits, reasons, defaults and current settings. Use off or on with IDs to change this session until restart.",fields:"off? on? reason?"},
     Tool{name:"canvas",desc:"Show or update a visual draft on a chosen display. A title alone opens a sketch. Reuse its tab for edits, feedback and selections. Current state and events are returned separately.",fields:"tab? title? html? patch? marks? label? activate? display? recent? restore? crop? preview? choose? after? wait_ms?"},
-    Tool{name:"tabs",desc:"List tabs and stable IDs without waking them. Set mine=true for this session or details=true for window position, review labels, unsaved input and restart status. Sites in agent tabs never notify Tim: what they showed or asked for is in notifications.",fields:"scope? mine? details? cpu_seconds?"},
+    Tool{name:"tabs",desc:"List tabs and stable IDs without waking them. Set mine=true for this session or details=true for window position, review labels, unsaved input and restart status. Sites in agent tabs never notify the user: what they showed or asked for is in notifications.",fields:"scope? mine? details? cpu_seconds?"},
     Tool{name:"review_tab",desc:"Keep your tab out of cleanup with keep=true. Release it with keep=false. This does not save edits, prevent manual closure or survive every restart.",fields:"tab keep label?"},
     Tool{name:"open",desc:"Open a tab. Return its ID, status and snapshot.",fields:"url label? activate? private? muted? wait? timeout? snapshot? ready? unblock? always_allow?"},
     Tool{name:"label",desc:"Set your tab group's label, up to 32 characters. An empty label clears it.",fields:"label"},
@@ -24,7 +24,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"read",desc:"Read page or element text. Continue with the same arguments plus continue_with. A changed HTML revision returns a restart position. PDF scan size is adjustable.",fields:"tab selector? element? within? scan_limit? revision? offset? limit? find? max_matches? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
     Tool{name:"snapshot",desc:"List visible text and controls with stable IDs. When controls share a label, context_rows maps each ID to its unique nearby text row index (or null). Set changes=true for differences since the last snapshot of the same scope; full_view_reason explains when a full view is returned instead. Use within to inspect marked open components and same-origin frames.",fields:"tab selector? element? within? changes? offset? limit? mask? account_rows?"},
     Tool{name:"page_status",desc:"Check visible sign-in, confirmation and blocker indicators without returning page text, names or URLs. Missing or conflicting account indicators return unknown.",fields:"tab signed_in? signed_out? sections? current_handle? expected_handle? confirmation? consent? verification? checkbox_label? ready? timeout?"},
-    Tool{name:"check",desc:"Check a URL in a new tab or inspect a tab you opened. Return the final URL, title, available HTTP status and optional first match. Existing tabs stay open.",fields:"url? tab? selector? ready? keep? private? muted? label? timeout? visitor? sections? signed_in? signed_out? consent? unblock? always_allow?"},
+    Tool{name:"check",desc:"Check a URL in a new tab or inspect an existing tab. Return the final URL, title, available HTTP status and optional first match. Existing tabs stay open.",fields:"url? tab? selector? ready? keep? private? muted? label? timeout? visitor? sections? signed_in? signed_out? consent? unblock? always_allow?"},
     Tool{name:"capture",desc:"Capture a tab, element, region or PDF page as a PNG.",fields:"tab selector? element? region? padding? stable_ms? timeout? hide_popups? hide? allow_blocked? page?"},
     Tool{name:"images",desc:"Load images by selector or snapshot ID. Report which loaded and why others are missing.",fields:"tab selector? elements? limit? scroll? timeout?"},
     Tool{name:"image",desc:"Inspect one public image URL in a temporary private tab. Return its type, dimensions, HTTP status and capture, then close the tab.",fields:"url max_size? timeout?"},
@@ -32,7 +32,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"hover",desc:"Hover an element or viewport position.",fields:"tab selector? element? x? y? snapshot?"},
     Tool{name:"chart",desc:"Read an SVG chart's axes, series and data points. Distinguishes exact and estimated values.",fields:"tab selector? element? plot? x_ticks? y_ticks? points? report? ready? timeout?"},
     Tool{name:"chart_hover",desc:"Sample chart tooltips at specified positions on SVG or canvas charts.",fields:"tab selector? element? plot? x_ticks? count? positions? x_values? y? tooltip? tooltip_x? report? ready? timeout?"},
-    Tool{name:"fill",desc:"Replace an editable field's contents. In your tab, a hidden field can switch to one unambiguous match. Otherwise, report up to 8 candidates without typing. Set verify=true to check the edit.",fields:"tab selector? element? text snapshot? ready? timeout? verify?"},
+    Tool{name:"fill",desc:"Replace an editable field's contents. A hidden field can switch to one unambiguous match. Otherwise, report up to 8 candidates without typing. Set verify=true to check the edit.",fields:"tab selector? element? text snapshot? ready? timeout? verify?"},
     Tool{name:"type_text",desc:"Insert text at the caret, optionally focusing an element first.",fields:"tab selector? element? text snapshot?"},
     Tool{name:"press",desc:"Press a key.",fields:"tab key? keys? hold_ms? repeat? interval_ms? snapshot?"},
     Tool{name:"select",desc:"Choose an option by its HTML value.",fields:"tab selector? element? value snapshot?"},
@@ -42,8 +42,8 @@ const TOOLS:&[Tool]=&[
     Tool{name:"listen",desc:"Capture playing audio as WAV. A selector limits capture to one player.",fields:"tab seconds? selector?"},
     Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector?"},
     Tool{name:"media",desc:"Inspect playback, captions, player bounds, media ID, codecs and errors. Optionally play, pause, seek in seconds, set speed or select a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
-    Tool{name:"video_frames",desc:"Pause a finite video in your tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms?"},
-    Tool{name:"park",desc:"Pause playback in your tab. Record the URL, media time and YouTube ID in list_pages. Set blank=true to unload it. Resume with go, then set seek on media.",fields:"tab blank?"},
+    Tool{name:"video_frames",desc:"Pause a finite video in the tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms?"},
+    Tool{name:"park",desc:"Pause playback in the tab. Record the URL, media time and YouTube ID in list_pages. Set blank=true to unload it. Resume with go, then set seek on media.",fields:"tab blank?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the result. structuredContent separates the type, metadata and result, including null.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to collect up to 150 events or false to stop. Omit enabled to read 30 rows by default, up to 150. Set summary=true to group requests by host and outcome.",fields:"tab enabled? clear? summary? host? limit? offset?"},
     Tool{name:"dialog",desc:"Accept or dismiss a JavaScript dialog. Optionally enter text for a prompt.",fields:"tab accept text?"},
@@ -156,16 +156,16 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"string","description":"Exact request host. Leaves out console messages and other domains."})
             }
             "hide_popups" => {
-                json!({"type":"boolean","description":"Make open suggestion lists, autocomplete dropdowns, menus, tooltips and popovers transparent for this capture only. Focus, field values and layout stay unchanged. Only in an untouched tab opened by this session."})
+                json!({"type":"boolean","description":"Make open suggestion lists, autocomplete dropdowns, menus, tooltips and popovers transparent for this capture only. Focus, field values and layout stay unchanged."})
             }
             "hide" => {
-                json!({"type":"string","description":"CSS selector of more elements to make transparent for this capture only, such as a layer named in an earlier result. Nothing is clicked or dismissed. Only in an untouched tab opened by this session."})
+                json!({"type":"string","description":"CSS selector of more elements to make transparent for this capture only, such as a layer named in an earlier result. Nothing is clicked or dismissed."})
             }
             "unblock" => {
                 json!({"type":"boolean","default":false,"description":"Open the site even though Tachyon's ad blocker blocks it, once and only in this tab, until the tab leaves the site. Logged. Without it a blocked site fails with the blocking list and host. Status blocked lists hosts the page could not load from, with counts; those stay blocked."})
             }
             "always_allow" => {
-                json!({"type":"boolean","default":false,"description":"Let the site through Tachyon's ad blocker everywhere from now on, as Tim's Always allow does: adds @@<site> to blocklist.txt. Logged with your name. The site's switch in the page info menu, or removing the line, blocks it again."})
+                json!({"type":"boolean","default":false,"description":"Let the site through Tachyon's ad blocker everywhere from now on, as the user's Always allow does: adds @@<site> to blocklist.txt. Logged with your name. The site's switch in the page info menu, or removing the line, blocks it again."})
             }
             "allow_blocked" => {
                 json!({"type":"boolean","description":"Capture an element even when the page failed to load or a layer covers it. The result still names the problem."})
@@ -180,7 +180,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"integer","minimum":1,"maximum":200,"default":60,"description":"Most images to check, in page order for a selector."})
             }
             "scroll" => {
-                json!({"type":"boolean","default":true,"description":"Allow scrolling images into view. Has no effect in tabs Tim used or that another session opened, and stops when Tim uses the tab."})
+                json!({"type":"boolean","default":true,"description":"Allow scrolling images into view. Scrolling stops on user input during the pass."})
             }
             "url" if tool.name == "image" => {
                 json!({"type":"string","description":"Absolute http or https URL of the image itself."})
@@ -216,7 +216,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"integer","minimum":100,"maximum":super::video::FRAME_LIMIT_MS,"default":super::video::FRAME_DEFAULT_MS,"description":"Wait for each frame on its own."})
             }
             "page" => {
-                json!({"type":"integer","minimum":1,"description":"One-based PDF page number in your own untouched tab. Reads default to the first 10 pages."})
+                json!({"type":"integer","minimum":1,"description":"One-based PDF page number. Reads default to the first 10 pages."})
             }
             "scan_limit" => {
                 json!({"type":"integer","minimum":1,"default":50000,"description":"PDF text to scan in UTF-16 units, independent of the reply size."})
@@ -254,7 +254,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"string","description":"CSS selector for a visible account indicator outside of dialogs. Missing or conflicting indicators return unknown."})
             }
             "tab" if tool.name == "check" => {
-                json!({"type":"integer","description":"An existing tab from this session. Omit url to inspect it in place."})
+                json!({"type":"integer","description":"A user tab or a tab from this session. Omit url to inspect it in place."})
             }
             "url" if tool.name == "check" => {
                 json!({"type":"string","description":"Open a new tab and close it after checking unless keep=true."})
@@ -345,7 +345,7 @@ fn describe(tool: &Tool) -> Value {
             }
             "keep_canvas" | "keep_review" => json!({"type":"boolean","default":true}),
             "keep_user_modified" => {
-                json!({"type":"boolean","default":true,"description":"Keep tabs the user interacted with. Unsaved user input and explicit Keep or Stop remain protected."})
+                json!({"type":"boolean","default":true,"description":"Keep tabs the user interacted with. For unsaved input or explicit Keep or Stop, use close_page with force=true on the specific tab."})
             }
             "idle_seconds" => {
                 json!({"type":"integer","minimum":0,"default":0,"description":"Minimum idle time since the last action. Zero includes all idle tabs."})
@@ -355,7 +355,7 @@ fn describe(tool: &Tool) -> Value {
             }
             "preview" => preview_schema(),
             "choose" => {
-                json!({"type":"string","minLength":1,"maxLength":200,"description":"Select one radio, checkbox, switch or tab by its data-canvas-id or exact label from health.choices. Runs the page's own handlers without recording feedback. Refused while Tim has paused the Canvas."})
+                json!({"type":"string","minLength":1,"maxLength":200,"description":"Select one radio, checkbox, switch or tab by its data-canvas-id or exact label from health.choices. Runs the page's own handlers without recording feedback. Refused while the user has paused the Canvas."})
             }
             "patch" => {
                 json!({"type":"object","additionalProperties":{"type":"string"},"description":"Element ID to inner HTML. Use disjoint targets. For scripts send a full html document."})
@@ -374,7 +374,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"integer","maximum":60000,"minimum":0,"description":"Wait up to this long for a new event on a read."})
             }
             "reason" if tool.name == "request_approval" => {
-                json!({"type":"string","minLength":1,"maxLength":super::REASON_LIMIT,"description":"What you will do and where, as Tim reads it on the notice, like \"Delete the Upload API key on create.roblox.com\"."})
+                json!({"type":"string","minLength":1,"maxLength":super::REASON_LIMIT,"description":"What you will do and where, as the user reads it on the notice, like \"Delete the Upload API key on create.roblox.com\"."})
             }
             "action" if tool.name == "plugins" => {
                 json!({"type":"string","enum":["list","enable","disable","reload","run"],"default":"list"})
@@ -389,7 +389,7 @@ fn describe(tool: &Tool) -> Value {
                 json!({"type":"string","description":"Short handoff label shown by tabs with details. Does not rename the site or tab group."})
             }
             "label" => {
-                json!({"type":"string","description":"Up to 32 characters Tim sees on your tab group and its hover card: your task, or what he should do there, like \"Switch card to Revolut\"."})
+                json!({"type":"string","description":"Up to 32 characters the user sees on your tab group and its hover card: your task, or what the user should do there, like \"Switch card to Revolut\"."})
             }
             "actions" => {
                 json!({"type":"array","minItems":1,"maxItems":40,"items":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":TOOLS.iter().filter(|t|batchable(t.name)).map(|t|t.name).collect::<Vec<_>>()}}}})

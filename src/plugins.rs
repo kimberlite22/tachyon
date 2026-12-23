@@ -259,7 +259,7 @@ pub fn split_command_line(line: &str) -> Result<Vec<String>, String> {
 }
 
 /// A tab as an event names it. What a plugin may see of it is decided per plugin: like an agent,
-/// it sees Tim's tabs and its own agent tabs in full, and of a private tab or another agent's
+/// it sees the user's tabs and its own agent tabs in full, and of a private tab or another agent's
 /// tab only that it is one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabInfo {
@@ -365,7 +365,7 @@ pub fn command_line(command: &str, tab: Option<u64>) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Exit {
     pub success: bool,
-    /// "exit code 3", as Tim reads it.
+    /// "exit code 3", as the user reads it.
     pub status: String,
 }
 
@@ -401,7 +401,7 @@ impl Exit {
     }
 }
 
-/// Something Tim must see: a notice about plugin `id`, with Copy details.
+/// Something the user must see: a notice about plugin `id`, with Copy details.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Problem {
     pub id: String,
@@ -929,7 +929,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// What a plugin puts in `params._meta` of its MCP requests: its session, signed with this run's
-/// key, and the name agents and Tim see.
+/// key, and the name agents and the user see.
 pub fn mcp_meta(key: &[u8; 32], session: &str, name: &str) -> Value {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use hmac::{Hmac, Mac};

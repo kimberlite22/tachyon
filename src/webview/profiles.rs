@@ -156,7 +156,7 @@ fn purge(root: &Path, path: &Path) -> io::Result<()> {
 }
 
 /// Run only before CEF starts or after it stops. Keep a failed marker for retry. Returns what
-/// could not be removed, for Tim.
+/// could not be removed, for the user.
 pub fn purge_removed_profiles(root: &Path) -> Vec<String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,

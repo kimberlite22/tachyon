@@ -1,5 +1,5 @@
 //! A first visit without cookies or sign-in, in the new private tab of a check.
-use super::{json, string, Job, Op, ResultValue, Value, TAKEN};
+use super::{json, string, Job, Op, ResultValue, Value, STOPPED};
 
 /// The address without its query or fragment.
 pub(super) fn without_query(url: &str) -> &str {
@@ -81,11 +81,12 @@ impl Job<'_> {
         let main = frame["id"].as_str().unwrap_or_default();
         self.send(Op::Events(Some(true), true))?;
         let navigated = self.cdp("Network.enable", json!({})).and_then(|_| {
-            // Checked as it is sent: Tim may have switched to the tab meanwhile.
-            match self.send(Op::OwnedNavigate(url.into())) {
-                Err(e) if e == TAKEN => {
-                    Err("Tim used the visitor tab before it loaded, so it was left as it is".into())
-                }
+            // Checked as it is sent: the user may have stopped the job meanwhile.
+            match self.send(Op::VisitorNavigate(url.into())) {
+                Err(e) if e == STOPPED => Err(
+                    "The user stopped the visitor tab before it loaded, so it was left as it is"
+                        .into(),
+                ),
                 reply => reply,
             }
         });

@@ -118,7 +118,7 @@ impl Job<'_> {
             let block = format!("({})({offset},{size})", include_str!("pdf-block.js"));
             let params =
                 json!({"expression":block,"awaitPromise":true,"returnByValue":true,"timeout":3000});
-            let chunk = Self::eval_result(self.send(Op::OwnedEval(params, Some(session.into())))?)?;
+            let chunk = Self::eval_result(self.send(Op::PageEval(params, Some(session.into())))?)?;
             let total = chunk["size"].as_u64().ok_or("Missing PDF size")?;
             let length = chunk["length"].as_u64().ok_or("Missing PDF range")?;
             if total > 64 * 1024 * 1024
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn viewer_wait_rechecks_ownership_before_attaching() {
+    fn viewer_wait_respects_stop_before_attaching_on_user_tabs() {
         use super::super::{call, Call, Dispatcher};
         use std::sync::{Arc, Mutex};
 
@@ -175,8 +175,9 @@ mod tests {
                 panic!("unexpected bridge call")
             };
             match cmd.op {
-                Op::PdfOwner => Ok(json!({})),
-                Op::Begin(_) | Op::End => Ok(json!({"generation":1})),
+                Op::Begin(_) | Op::End => {
+                    Ok(json!({"generation":1,"mine":false,"owner_relation":"user"}))
+                }
                 Op::PdfCdp("Page.getFrameTree", _) => Ok(json!({
                     "frameTree":{"frame":{"id":"root","mimeType":"application/pdf"}}
                 })),
@@ -186,15 +187,15 @@ mod tests {
                     if *n == 1 {
                         return Ok(json!({"targetInfos":[]}));
                     }
-                    Err("ownership changed".into())
+                    Err("stopped by the user".into())
                 }
-                _ => panic!("must not attach or evaluate after takeover"),
+                _ => panic!("must not attach or evaluate after Stop"),
             }
         });
         let args = json!({"tab":1,"session":"one","page":1});
         let reply = call("capture", &args, &Value::Null, &dispatch).unwrap();
         assert_eq!(reply["isError"], true);
-        assert!(reply.to_string().contains("ownership changed"));
+        assert!(reply.to_string().contains("stopped by the user"));
         assert_eq!(*attempts.lock().unwrap(), 2);
     }
 
@@ -213,8 +214,10 @@ mod tests {
                     panic!("unexpected bridge call")
                 };
                 match cmd.op {
-                    Op::PdfOwner | Op::PdfStart(..) => Ok(json!({})),
-                    Op::Begin(_) | Op::End => Ok(json!({"generation":1})),
+                    Op::PdfStart(..) => Ok(json!({})),
+                    Op::Begin(_) | Op::End => {
+                        Ok(json!({"generation":1,"mine":false,"owner_relation":"user"}))
+                    }
                     Op::PdfCdp("Page.getFrameTree", _) => Ok(json!({
                         "frameTree":{"frame":{"id":"root","mimeType":"application/pdf"}}
                     })),
@@ -223,10 +226,10 @@ mod tests {
                         {"targetId":"file","url":"https://site/doc","parentFrameId":"viewer"},
                     ]})),
                     Op::PdfCdp("Target.attachToTarget", _) => Ok(json!({"sessionId":"plugin"})),
-                    Op::OwnedEval(_, Some(_)) if plugin_stalls => {
+                    Op::PageEval(_, Some(_)) if plugin_stalls => {
                         Err("PDF decoding timed out".into())
                     }
-                    Op::OwnedEval(_, Some(_)) => Ok(json!({"result":{"value":{
+                    Op::PageEval(_, Some(_)) => Ok(json!({"result":{"value":{
                         "size":1,"length":1,"bytes":"JQ=="
                     }}})),
                     Op::PdfEval(..) if !plugin_stalls => Err("PDF decoding timed out".into()),
@@ -242,36 +245,6 @@ mod tests {
             assert_eq!(reply["isError"], true);
             assert!(reply.to_string().contains("PDF decoding timed out"));
             assert_eq!(*detached.lock().unwrap(), ["plugin"]);
-        }
-    }
-
-    #[test]
-    fn pdf_pages_check_ownership_before_waking_or_restoring_the_tab() {
-        use super::super::{call, Call, Dispatcher, TAKEN};
-        use std::sync::Arc;
-
-        let dispatch: Dispatcher = Arc::new(|cmd| {
-            let Call::Agent(cmd) = cmd else {
-                panic!("unexpected bridge call")
-            };
-            match cmd.op {
-                Op::PdfOwner => Err(TAKEN.into()),
-                op => panic!("{op:?} ran before the ownership check"),
-            }
-        });
-        for (name, pages) in [
-            ("read", json!({"page":2})),
-            ("read", json!({"page":1,"end_page":3})),
-            ("capture", json!({"page":2})),
-        ] {
-            let mut args = json!({"tab":1,"session":"one"});
-            args.as_object_mut()
-                .unwrap()
-                .extend(pages.as_object().unwrap().clone());
-            assert_eq!(
-                call(name, &args, &Value::Null, &dispatch).unwrap_err(),
-                TAKEN
-            );
         }
     }
 

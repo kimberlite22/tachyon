@@ -1,6 +1,6 @@
 //! Limits Tachyon puts on agents, and each agent's switch to turn one off for its own session.
 //! A switch-off lasts until Tachyon restarts, is logged with the agent's reason and shows in
-//! browser_status, so Tim and other agents can see it.
+//! browser_status, so the user and other agents can see it.
 
 use super::agent::Identity;
 use crate::logging::log;

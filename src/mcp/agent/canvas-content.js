@@ -80,7 +80,7 @@ function content(replay, live, saved, editors) {
       [b.x,b.y,b.width,b.height].map(Math.round) : null;
   };
   function choose(name) {
-    if (held) throw Error('Tim is holding a comparison. Choose again after he lets go.');
+    if (held) throw Error('The user is holding a comparison. Choose again after they let go.');
     const options = choiceList(scopes().all);
     const byId = options.filter(n => choiceId(n) === name);
     const wanted = words(name).toLowerCase();
@@ -91,7 +91,7 @@ function content(replay, live, saved, editors) {
     }
     const n = found[0];
     if (disabled(n)) throw Error('Choice ' + words(name,80) + ' is disabled');
-    // An untrusted click runs the page's own handlers and never counts as Tim's feedback.
+    // An untrusted click runs the page's own handlers and never counts as the user's feedback.
     if (!selected(n)) n.click();
     return {...listedId(n),label:choiceLabel(n),selected:!!selected(n)};
   }

@@ -5,7 +5,7 @@
 //! tab's first page. The DevTools route cannot reach that page: Chromium holds DevTools messages
 //! while a page loads, and a new tab has no page process before its first load.
 //!
-//! A page process learns Tim's answers from its command line when it starts
+//! A page process learns the user's answers from its command line when it starts
 //! ([`ANSWERS_SWITCH`]) and from a message when they change ([`ANSWERS_MESSAGE`]). It knows a tab
 //! from the extra information Tachyon gives each tab's browser ([`TAB_KEY`]): DevTools and other
 //! views get nothing.

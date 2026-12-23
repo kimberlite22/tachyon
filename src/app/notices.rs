@@ -25,11 +25,11 @@ pub(super) enum Topic {
     Passwords,
     /// Registering Tachyon as the default browser failed.
     DefaultBrowser,
-    /// An agent's request could not be shown to Tim.
+    /// An agent's request could not be shown to the user.
     Approval,
     /// DevTools could not dock into the window.
     DevTools,
-    /// A Desk may still hold input after Tim left it.
+    /// A Desk may still hold input after the user left it.
     Desk,
     /// A page stopped working and was reloaded.
     PageCrash,
@@ -55,7 +55,7 @@ pub(super) enum Topic {
     Notifications,
     /// A site tried to turn on push messages, which Tachyon turns off.
     Push,
-    /// Tim answered for more sites than new pages can be told up front.
+    /// The user answered for more sites than new pages can be told up front.
     NotifyAnswers,
     /// An allow line could not be written to or removed from blocklist.txt.
     Blocklist,
@@ -183,7 +183,7 @@ impl Notices {
         self.list.iter()
     }
 
-    /// What Tim sees, for agents.
+    /// What the user sees, for agents.
     pub fn status(&self) -> Value {
         self.list
             .iter()

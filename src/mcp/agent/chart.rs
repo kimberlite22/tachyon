@@ -24,7 +24,7 @@ impl Job<'_> {
             "userGesture":false, "timeout":10000
         });
         Self::eval_result(if hover {
-            self.send(Op::OwnedEval(params, None))?
+            self.send(Op::PageEval(params, None))?
         } else {
             self.cdp("Runtime.evaluate", params)?
         })
@@ -126,13 +126,13 @@ mod tests {
     }
 
     #[test]
-    fn chart_hover_uses_one_unprivileged_script_only_in_an_untouched_owned_tab() {
+    fn chart_hover_runs_without_user_gesture_on_user_and_interacted_tabs() {
         for (mine, important) in [(false, false), (true, true), (true, false)] {
             let dispatch: Dispatcher = Arc::new(move |call| {
                 let Call::Agent(cmd) = call else { panic!() };
                 match cmd.op {
                     Op::Begin(_) | Op::End => Ok(json!({"mine":mine,"important":important})),
-                    Op::OwnedEval(params, None) if mine && !important => {
+                    Op::PageEval(params, None) => {
                         assert_eq!(params["userGesture"], false);
                         let script = params["expression"].as_str().unwrap();
                         assert!(script.contains("actual_x"));
@@ -144,15 +144,13 @@ mod tests {
             });
             let args = json!({"tab":1,"session":"a","selector":"svg","x_values":[1,"0:10"]});
             let reply = call("chart_hover", &args, &Value::Null, &dispatch).unwrap();
-            assert_eq!(reply["isError"], !mine || important);
-            if mine && !important {
-                assert_eq!(reply["structuredContent"]["result"]["samples"], json!([]));
-            }
+            assert_eq!(reply["isError"], false);
+            assert_eq!(reply["structuredContent"]["result"]["samples"], json!([]));
         }
     }
 
     #[test]
-    fn takeover_during_readiness_rejects_the_hover_and_ends_the_job() {
+    fn stop_during_readiness_cancels_the_hover_and_ends_the_job() {
         let dispatch: Dispatcher = Arc::new(move |call| {
             let Call::Agent(cmd) = call else { panic!() };
             match cmd.op {
@@ -165,7 +163,7 @@ mod tests {
                         .contains("dispatchEvent"));
                     Ok(json!({"result":{"value":{"matched":true}}}))
                 }
-                Op::OwnedEval(_, None) => Err("Tim used the tab".into()),
+                Op::PageEval(_, None) => Err("Stopped by the user".into()),
                 Op::End => Ok(json!({"important":true})),
                 _ => panic!(),
             }
@@ -177,7 +175,7 @@ mod tests {
         let info: Value =
             serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(info["important"], true);
-        assert_eq!(info["tool_errors"], json!(["Tim used the tab"]));
+        assert_eq!(info["tool_errors"], json!(["Stopped by the user"]));
     }
 
     #[test]

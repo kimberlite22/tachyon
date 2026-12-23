@@ -28,7 +28,7 @@ impl Job<'_> {
                 );
             }
         }
-        // A read can wait for a minute. Check the owner and Tim's Stop again
+        // A read can wait for a minute. Check the owner and the user's Stop again
         // right before each frame is taken.
         let start = self.send(Op::Begin("canvas-capture".into()))?;
         self.generation = start["generation"].as_u64();

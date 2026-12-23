@@ -29,20 +29,18 @@ def synthetic_proxy():
             server.shutdown()
 
 
-def close_as_tim(call, session, tab, root, wait_for):
-    """Agent closes leave a tab Tim used. Close it the way his own tab close does."""
+def close_after_input(call, session, tab, wait_for):
+    """Closing a tab the user interacted with needs an explicit override."""
     try:
         call("close_tab", session=session, tab_id=tab)
-        raise AssertionError("An agent closed a tab Tim used")
+        raise AssertionError("A tab the user interacted with closed without force")
     except RuntimeError as err:
-        assert "Tim used this tab" in str(err), err
+        assert "force=true" in str(err), err
     row = next(t for t in json.loads(call("tabs", session=session, mine=True)["text"])["tabs"]
                if t["tab"] == tab)
-    # The page target closes as with window.close, outside any agent command.
-    port = (root / "cdp-port.txt").read_text().strip()
-    with urlopen(f"http://127.0.0.1:{port}/json/close/{row['cdp_target']}", timeout=5) as response:
-        assert response.status == 200
-    wait_for("Tim's tab close", lambda: all(
+    assert row["important"] and row["user_interacted_ms_ago"] is not None, row
+    call("close_tab", session=session, tab_id=tab, force=True)
+    wait_for("explicit tab close", lambda: all(
         t["tab_id"] != tab for t in json.loads(call("list_tabs", session=session)["text"])["tabs"]), 5)
 
 

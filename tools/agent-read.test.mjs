@@ -300,7 +300,7 @@ test('park pauses every player and records the exact place', async () => {
   assert.equal(el.paused,true);
 });
 
-test('an agent tab keeps a finished video from opening the next one until Tim uses it', () => {
+test('an agent tab keeps a finished video from opening the next one until the user uses it', () => {
   const listeners = new Map();
   class Media { pause() { this.paused = true; } }
   const page = {HTMLMediaElement:Media,
@@ -1358,11 +1358,11 @@ test('an image pass loads lazy images in place and scrolls only when allowed, th
   assert.deepEqual([...held.report.loaded].map(r => r.i), [0, 1]);
   assert.deepEqual([...held.report.missing].map(r => [r.i, r.reason, r.alt]),
     [[2, 'no source', 'Short 3'], [3, 'failed', undefined], [4, 'no image', undefined]]);
-  assert.match(held.report.not_scrolled, /untouched tabs/);
+  assert.match(held.report.not_scrolled, /Scrolling was interrupted/);
   assert.deepEqual(held.moves, []);
   const withdrawn = await runPass(imageFixture(), true, {restore: false});
   assert.equal(withdrawn.report.scrolled_and_restored, undefined);
-  assert.match(withdrawn.report.left_scrolled, /Tim used the tab/);
+  assert.match(withdrawn.report.left_scrolled, /user input/i);
   assert.deepEqual(withdrawn.moves, []);
 });
 
@@ -1395,10 +1395,10 @@ test('image, player and capture details say when something was cut', async () =>
   assert.equal(shot.hidden[1].label_truncated, undefined);
 });
 
-test('input from Tim stops an image pass at once and keeps his view', async () => {
+test('input from the user stops an image pass at once and keeps their view', async () => {
   const list = imageFixture();
   let wheel;
-  const later = picture({alt: 'Short 4', scrollIntoView() { throw Error('scrolled after Tim used the tab'); }});
+  const later = picture({alt: 'Short 4', scrollIntoView() { throw Error('scrolled after the user interacted with the tab'); }});
   const first = list[2];
   const scrolled = first.scrollIntoView;
   first.scrollIntoView = () => { scrolled(); wheel('wheel'); };
@@ -1407,9 +1407,9 @@ test('input from Tim stops an image pass at once and keeps his view', async () =
   assert.deepEqual([...pass.report.missing].map(r => [r.i, r.reason]), [[3, 'failed'], [4, 'no image'], [5, 'no source']]);
   assert.equal(pass.report.scroll_status,'left_in_place');
   assert.equal(pass.report.interrupted_by,'user');
-  assert.match(pass.report.left_scrolled, /Tim used the tab/);
-  assert.match(pass.report.not_scrolled, /Tim used the tab/);
-  assert.deepEqual(pass.moves, [], 'the view Tim scrolled stays where he left it');
+  assert.match(pass.report.left_scrolled, /user input/i);
+  assert.match(pass.report.not_scrolled, /user input/i);
+  assert.deepEqual(pass.moves, [], 'the view the user scrolled stays where they left it');
 });
 
 test('direct image inspection reports the original size and fits the capture within the cap', async () => {
@@ -1634,6 +1634,14 @@ test('an address keeps its fragment and says when a query was left out', () => {
   assert.deepEqual(of('https://a.test/doc#error-handling'), {url:'https://a.test/doc#error-handling'});
   assert.deepEqual(of('https://a.test/s?token=secret#top'), {url:'https://a.test/s#top', query_removed:true});
   assert.deepEqual(of('https://a.test/#/route?token=secret'), {url:'https://a.test/#/route', query_removed:true});
+  const search = 'https://a.test/s?q=red%20shoes&page=2&sort=asc&sort=new#/items?view=grid';
+  assert.deepEqual(of(search), {url:search});
+  assert.deepEqual(of('https://a.test/?page=2&access%5Ftoken=s&Code=secret&next=private#top'),
+    {url:'https://a.test/?page=2#top',query_removed:true});
+  assert.deepEqual(of('https://a.test/?sort=date#access_token%3Dsecret'),
+    {url:'https://a.test/?sort=date',fragment_removed:true});
+  assert.deepEqual(of('https://a.test/#/items?view=grid&api-key=s&x=%zz'),
+    {url:'https://a.test/#/items?view=grid',query_removed:true});
   assert.deepEqual(of('https://a.test/#'), {url:'https://a.test/'});
   assert.deepEqual(of('https://a.test/#access_token=secret&state=x'), {url:'https://a.test/', fragment_removed:true});
 });

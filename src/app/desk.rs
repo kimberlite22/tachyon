@@ -291,7 +291,7 @@ fn stream(ui: slint::Weak<AppWindow>, number: i32) -> Viewer {
             }
         }
         // If the operator left mid-drag, release the pointer and leave the agent paused. Should
-        // that fail, a button may still be held down there, so Tim hears how to let go.
+        // that fail, a button may still be held down there, so the user hears how to let go.
         if let (Some((mode, _)), Ok(path)) = (last, pipe) {
             if mode == "human" {
                 if let Err(error) = call(&path, r#"{"viewer":"leave"}"#) {

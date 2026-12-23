@@ -198,7 +198,7 @@ pub enum Event {
     Update(UpdateStep),
     /// How the last run ended, read from Windows' records when it did not close.
     LastRun(Option<crash::LastRun>),
-    /// Something went wrong off the UI thread that Tim should hear about.
+    /// Something went wrong off the UI thread that the user should hear about.
     Problem(Problem),
     /// Windows asked to paint a part of a window that something had covered.
     RepaintAll(NativeWindow),
@@ -211,7 +211,7 @@ pub enum Event {
     PluginTabsOpened,
     /// A plugin's process ended: its ID, which start of it, and how.
     PluginExited(String, u64, crate::plugins::Exit),
-    /// Tim clicked or closed a site's Windows notification.
+    /// The user clicked or closed a site's Windows notification.
     Toast(crate::notifications::toast::Feedback),
     Tick,
 }
@@ -333,7 +333,7 @@ pub enum UiEvent {
     DismissNotice(i32),
     /// A notice's Copy details, by notice ID.
     CopyNoticeDetails(i32),
-    /// Tim answered the active tab's notification question: 1 Allow, 2 Block, 0 neither.
+    /// The user answered the active tab's notification question: 1 Allow, 2 Block, 0 neither.
     SitePrompt(i32),
     /// A site's row in Settings: allow or block its notifications, or `None` to ask again.
     SiteNotifications(String, Option<bool>),
@@ -348,7 +348,7 @@ pub enum UiEvent {
     MainMenu(f32, f32),
     /// What an open menu's window heard.
     Menu(menu::MenuInput),
-    /// Tim answered an agent's request to use the browser, or it expired: its number.
+    /// The user answered an agent's request to use the browser, or it expired: its number.
     Approval(u64, approval::Answer),
     /// Tachyon Desk's PC notice showed or hid: agents' notices move clear of it.
     PlaceApprovals,
@@ -676,7 +676,7 @@ pub fn run() {
 }
 
 /// Starts the MCP endpoint when it is enabled, and records the URL an LLM client should use.
-/// When agents cannot reach it, Tim hears so.
+/// When agents cannot reach it, the user hears so.
 fn start_mcp_server() {
     let (enabled, host, port, paths) = APP.with(|cell| {
         let app = cell.borrow();
@@ -1063,7 +1063,7 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
             op: mcp::agent::Op::CanvasRead(_),
             ..
         }) => 70,
-        // Tim has this long to answer, and the agent then hears that he did not.
+        // The user has this long to answer, and the agent then hears that they did not.
         mcp::Call::Agent(mcp::agent::Command {
             op: mcp::agent::Op::RequestApproval(_, seconds),
             ..
@@ -1151,7 +1151,7 @@ struct Tab {
     /// The agent session that opened it, which its tab group is keyed by; empty for an agent that
     /// gave none.
     group: String,
-    /// An agent's tab Tim dragged out of its group: still the agent's, drawn as a plain tab.
+    /// An agent's tab the user dragged out of its group: still the agent's, drawn as a plain tab.
     loose: bool,
     /// Memory of the renderers running this tab, from the last measurement; 0 when unknown.
     bytes: u64,
@@ -1172,7 +1172,7 @@ struct Tab {
     /// Matches found so far (-1 before anything was looked for) and the selected one, from 1.
     find_count: i32,
     find_active: i32,
-    /// The site in this tab asked to show notifications and waits for Tim's answer: its origin.
+    /// The site in this tab asked to show notifications and waits for the user's answer: its origin.
     notify_ask: Option<String>,
     /// What the site in an agent's tab notified or asked for, for the agent's tool results.
     notify_notes: VecDeque<serde_json::Value>,
@@ -1554,7 +1554,7 @@ struct App {
     editing_bookmark: Option<(usize, String)>,
     /// The ⋮ menu's window.
     menu: Menu,
-    /// Agents' requests to use the browser, waiting for Tim on screen.
+    /// Agents' requests to use the browser, waiting for the user on screen.
     approvals: approval::Approvals,
     launch_url: Option<String>,
     /// The MCP endpoint URL, when the server is running.
@@ -1574,7 +1574,7 @@ struct App {
     latest_release_commit: Option<String>,
     /// Commit of the downloaded release staged for the next restart, when known.
     downloaded_commit: Option<String>,
-    /// When Tim last closed the notice that offered "Restart now".
+    /// When the user last closed the notice that offered "Restart now".
     update_notice_closed: Option<Instant>,
     /// How the last run ended, when it did not close.
     previous_run: Option<crash::LastRun>,
@@ -1582,10 +1582,10 @@ struct App {
     notices: notices::Notices,
     /// What could not be saved, until it saves again.
     unsaved: problems::Unsaved,
-    /// Tim's answers about site notifications, and those from private tabs, kept only in memory.
+    /// The user's answers about site notifications, and those from private tabs, kept only in memory.
     notify: crate::notifications::Decisions,
     notify_private: crate::notifications::Decisions,
-    /// Sites whose push messages Tim heard about this run.
+    /// Sites whose push messages the user heard about this run.
     push_told: HashSet<String>,
     /// Why the last notification could not be shown, said once a run.
     toast_error: Option<String>,
@@ -1791,7 +1791,7 @@ impl App {
         app.next_id = app.first_id;
         let fresh = !app.cfg.restore_session;
         if fresh {
-            // Tim starts on a new tab. Tachyon's own Restart still brings back agents' tabs.
+            // The user starts on a new tab. Tachyon's own Restart still brings back agents' tabs.
             session.only_agent_tabs(live_restart);
         } else if app.cfg.mcp_enabled {
             app.pending_canvases = std::mem::take(&mut session.canvases);
@@ -2780,12 +2780,10 @@ impl App {
     fn handle_ui(&mut self, event: UiEvent) {
         self.log_ui_event(&event);
         match &event {
-            // Selecting a tab only views it. Explicit input and navigation still take it over.
-            UiEvent::MoveTab(i, _) | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
+            // Viewing or arranging tabs and changing sound leave page ownership alone.
             UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
             UiEvent::AddressEdited(_) => self.user_touch_reason(self.active, "address_edited"),
             UiEvent::Stop => self.user_touch_reason(self.active, "user_stopped"),
-            UiEvent::Command(_) => self.user_touch(self.active),
             _ => {}
         }
         match event {
@@ -3088,7 +3086,9 @@ impl App {
             Shortcut::Back | Shortcut::Forward | Shortcut::Reload | Shortcut::HardReload => {
                 self.user_navigation(self.active)
             }
-            Shortcut::Stop | Shortcut::Escape => self.user_touch(self.active),
+            Shortcut::Stop | Shortcut::Escape => {
+                self.user_touch_reason(self.active, "user_stopped")
+            }
             _ => {}
         }
         match shortcut {
@@ -3229,7 +3229,7 @@ impl App {
                     let url = format!("view-source:{url}");
                     self.forget_openers();
                     let idx = self.insert_tab(self.active + 1, url, String::new(), Some(id));
-                    // Like Alt+Enter: Tim's own tab, even beside an agent's.
+                    // Like Alt+Enter: The user's own tab, even beside an agent's.
                     self.user_touch(idx);
                     self.activate(idx);
                 }
@@ -3292,7 +3292,7 @@ impl App {
             self.open_window(url, private);
         } else {
             // At the end of the strip, as Chrome's Alt+Enter, or of the group of the agent tab it
-            // was typed in: it joins that group, but Tim opened it.
+            // was typed in: it joins that group, but the user opened it.
             let opener = self.tabs[self.active].id;
             self.forget_openers();
             let idx = self.insert_tab(self.tabs.len(), url, String::new(), Some(opener));
@@ -3513,7 +3513,7 @@ impl App {
         self.insert_tab(at, url, title, None)
     }
 
-    /// A new tab of Tim's at the end of the strip, as Ctrl+T opens it. Like Chrome it remembers
+    /// A new tab of the user's at the end of the strip, as Ctrl+T opens it. Like Chrome it remembers
     /// the tab it came from until another tab comes up, so closing it right away goes back.
     fn open_at_end(&mut self, url: String) -> usize {
         let from = self.tabs.get(self.active).map(|t| t.id);
@@ -4688,7 +4688,7 @@ impl App {
                     self.say_crashed(idx, false);
                     self.ensure_view(idx);
                 } else {
-                    // Marked, not brought forward: Tim hears when he opens it.
+                    // Marked, not brought forward: the user hears when they open it.
                     self.tabs[idx].crashed = true;
                 }
                 self.refresh_all();
@@ -5898,7 +5898,6 @@ impl App {
                             view.stop();
                         }
                     }
-                    tab.work.interrupt();
                     self.refresh_agent_activity(idx);
                 }
             }
@@ -5959,7 +5958,7 @@ impl App {
                 .tabs
                 .iter()
                 .filter(|t| {
-                    // Tim's "Close group" closes the tabs in the group; an agent closing its
+                    // The user's "Close group" closes the tabs in the group; an agent closing its
                     // group closes its tabs dragged out of it too.
                     t.agent
                         && who.is_none_or(|owner| t.work.cleanup(owner))
@@ -5994,7 +5993,6 @@ impl App {
     }
 
     fn toggle_mute(&mut self, idx: usize) {
-        self.user_touch(idx);
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
@@ -6718,7 +6716,7 @@ impl App {
                     Some(&cmd.who),
                 ),
             },
-            Call::CloseTab { tab } | Call::ActivateTab { tab } => (Some(*tab), who),
+            Call::CloseTab { tab, .. } | Call::ActivateTab { tab } => (Some(*tab), who),
             Call::Navigate { tab, .. }
             | Call::Back { tab }
             | Call::Forward { tab }
@@ -6798,7 +6796,7 @@ impl App {
                                 "loaded": t.view.is_some(),
                                 "suspended": t.suspended,
                                 "task_bytes": t.bytes,
-                                // The site asks Tim about notifications, and waits for him.
+                                // The site asks the user about notifications, and waits for them.
                                 "notification_question": t.notify_ask.as_deref()
                                     .map(crate::notifications::site_label),
                             })
@@ -6839,14 +6837,12 @@ impl App {
                     Ok(serde_json::json!({ "tab_id": id, "agent": true, "group": label })),
                 );
             }
-            Call::CloseTab { tab } => {
-                // close_page and close_tab never reach a personal tab, another
-                // session's tab or one Tim used.
+            Call::CloseTab { tab, force } => {
                 let result = self
                     .mcp_tab_index_for(Some(tab), who.as_ref())
                     .and_then(|idx| {
                         let who = who.as_ref().ok_or("Use a verified agent session")?;
-                        self.tabs[idx].require_closable(who)?;
+                        self.tabs[idx].require_closable(who, force)?;
                         self.close_agent_tab(idx);
                         Ok(serde_json::json!({ "closed": tab }))
                     });
