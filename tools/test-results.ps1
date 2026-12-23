@@ -227,7 +227,10 @@ function Wait-CloudRun {
             $minute = [int][Math]::Floor($watch.Elapsed.TotalMinutes)
             if ($minute -gt $lastMinute) {
                 $lastMinute = $minute
-                Write-Host ("  [{0}m] {1} ({2})" -f $minute, (Format-JobState $jobs), $run.html_url)
+                $state = Format-JobState $jobs
+                # The job list can fail to load for a moment while the run itself answers.
+                if (!$state) { $state = "status=$($run.status)" }
+                Write-Host ("  [{0}m] {1} ({2})" -f $minute, $state, $run.html_url)
             }
         }
         Start-Sleep -Seconds $PollSeconds
