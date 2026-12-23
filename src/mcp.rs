@@ -9,9 +9,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 pub(crate) mod agent;
 pub(crate) mod guardrails;
@@ -150,8 +151,18 @@ fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &
     };
     let clean_path = request.path.trim_end_matches('/');
     if clean_path == "/health" {
-        let body = serde_json::to_vec(&json!({ "ok": true, "browser": "tachyon", "agent_mcp": 1 }))
-            .unwrap_or_else(|_| b"{}".to_vec());
+        let (catalog_count, catalog_hash) = catalog_summary();
+        let body = serde_json::to_vec(&json!({
+            "ok": true,
+            "browser": "tachyon",
+            "agent_mcp": 1,
+            "version": crate::update::VERSION,
+            "commit": crate::update::COMMIT,
+            "cef": crate::update::CEF_VERSION,
+            "catalog_count": catalog_count,
+            "catalog_hash": catalog_hash,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
         let _ = write_response(&mut out, 200, "application/json", &body);
         return;
     }
@@ -302,9 +313,18 @@ fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Opt
                 session::identity(&params["_meta"], &Value::Null, key),
                 Ok(Some(_))
             );
-            Ok(
-                json!({ "tools": tool_definitions(), "_meta": {"tachyon/sessionVerified":verified} }),
-            )
+            let (catalog_count, catalog_hash) = catalog_summary();
+            Ok(json!({
+                "tools": tool_definitions(),
+                "_meta": {
+                    "tachyon/sessionVerified": verified,
+                    "tachyon/version": crate::update::VERSION,
+                    "tachyon/commit": crate::update::COMMIT,
+                    "tachyon/cef": crate::update::CEF_VERSION,
+                    "tachyon/catalogCount": catalog_count,
+                    "tachyon/catalogHash": catalog_hash,
+                }
+            }))
         }
         "tools/call" => {
             let mut caller = None;
@@ -462,6 +482,18 @@ fn call_tool(
 
 fn tool_error(message: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": message }], "isError": true })
+}
+
+/// Tool count and short SHA-256 fingerprint of the active MCP catalog.
+pub fn catalog_summary() -> (usize, &'static str) {
+    static SUMMARY: OnceLock<(usize, String)> = OnceLock::new();
+    let (count, hash) = SUMMARY.get_or_init(|| {
+        let defs = tool_definitions();
+        let bytes = serde_json::to_vec(&defs).unwrap_or_default();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        (defs.len(), digest[..16].to_owned())
+    });
+    (*count, hash.as_str())
 }
 
 /// Tool list. `tab_id` is optional everywhere it appears: the active tab is used when omitted.
@@ -892,6 +924,8 @@ mod tests {
         let good = post(&format!("/mcp/{token}"), body);
         assert!(good.starts_with("HTTP/1.1 200"), "{good}");
         assert!(good.contains("list_tabs"));
+        assert!(good.contains("tachyon/catalogHash"));
+        assert!(good.contains("tachyon/cef"));
 
         let bad = post("/mcp/wrong-token", body);
         assert!(bad.starts_with("HTTP/1.1 404"), "{bad}");

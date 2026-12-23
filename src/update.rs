@@ -18,10 +18,14 @@ pub const VERSION: &str = env!("TACHYON_VERSION");
 /// The commit GitHub built this from; `None` for builds made anywhere else.
 pub const COMMIT: Option<&str> = option_env!("TACHYON_COMMIT");
 
-/// What one check found: the newest published tag, and its bundle when that is newer.
+/// Pinned Chromium Embedded Framework crate version compiled into this binary.
+pub const CEF_VERSION: &str = env!("TACHYON_CEF_VERSION");
+
+/// What one check found: the newest published tag, its commit when known, and its bundle when newer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checked {
     pub latest: Option<String>,
+    pub latest_commit: Option<String>,
     pub update: Option<Available>,
 }
 
@@ -29,6 +33,7 @@ pub struct Checked {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Available {
     pub version: String,
+    pub commit: Option<String>,
     pub url: String,
     pub sha256: String,
 }
@@ -67,13 +72,24 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     false
 }
 
+fn release_commit(value: &serde_json::Value) -> Option<String> {
+    value["target_commitish"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())
+}
+
 fn parse_checked(json: &str, current: &str) -> Checked {
     let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let latest = value["tag_name"]
+        .as_str()
+        .filter(|tag| !tag.is_empty() && value["draft"] != true)
+        .map(str::to_owned);
+    let latest_commit = latest.as_ref().and_then(|_| release_commit(&value));
     Checked {
-        latest: value["tag_name"]
-            .as_str()
-            .filter(|tag| !tag.is_empty() && value["draft"] != true)
-            .map(str::to_owned),
+        latest,
+        latest_commit,
         update: parse_release(&value, current),
     }
 }
@@ -99,6 +115,7 @@ fn parse_release(value: &serde_json::Value, current: &str) -> Option<Available> 
     }
     Some(Available {
         version: version.into(),
+        commit: release_commit(value),
         url: url.into(),
         sha256: digest.to_ascii_lowercase(),
     })
@@ -358,7 +375,7 @@ mod tests {
     }
 
     fn release() -> serde_json::Value {
-        serde_json::json!({"tag_name": "v0.3.0", "draft": false, "assets": [{
+        serde_json::json!({"tag_name": "v0.3.0", "target_commitish": "0123456789abcdef0123456789abcdef01234567", "draft": false, "assets": [{
             "name": ASSET,
             "browser_download_url": format!("https://github.com/kimberlite22/tachyon/releases/download/v0.3.0/{ASSET}"),
             "digest": format!("sha256:{}", "a".repeat(64))
@@ -370,7 +387,13 @@ mod tests {
         let mut r = release();
         let found = parse_release(&r, "0.1.0").unwrap();
         assert_eq!(found.version, "v0.3.0");
+        assert_eq!(
+            found.commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
         assert_eq!(found.sha256, "a".repeat(64));
+        r["target_commitish"] = "main".into();
+        assert_eq!(parse_release(&r, "0.1.0").unwrap().commit, None);
         assert!(parse_release(&r, "0.3.0").is_none());
         r["assets"][0]["name"] = "tachyon.exe".into();
         assert!(parse_release(&r, "0.1.0").is_none());
@@ -391,9 +414,17 @@ mod tests {
         let r = release().to_string();
         let newer = parse_checked(&r, "0.1.0");
         assert_eq!(newer.latest.as_deref(), Some("v0.3.0"));
+        assert_eq!(
+            newer.latest_commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
         assert_eq!(newer.update.unwrap().version, "v0.3.0");
         let same = parse_checked(&r, "0.3.0");
         assert_eq!(same.latest.as_deref(), Some("v0.3.0"));
+        assert_eq!(
+            same.latest_commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
         assert!(same.update.is_none());
         let mut draft = release();
         draft["draft"] = true.into();
@@ -402,6 +433,7 @@ mod tests {
             parse_checked("not json", "0.1.0"),
             Checked {
                 latest: None,
+                latest_commit: None,
                 update: None
             }
         );
