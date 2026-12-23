@@ -151,18 +151,8 @@ fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &
     };
     let clean_path = request.path.trim_end_matches('/');
     if clean_path == "/health" {
-        let (catalog_count, catalog_hash) = catalog_summary();
-        let body = serde_json::to_vec(&json!({
-            "ok": true,
-            "browser": "tachyon",
-            "agent_mcp": 1,
-            "version": crate::update::VERSION,
-            "commit": crate::update::COMMIT,
-            "cef": crate::update::CEF_VERSION,
-            "catalog_count": catalog_count,
-            "catalog_hash": catalog_hash,
-        }))
-        .unwrap_or_else(|_| b"{}".to_vec());
+        let body = serde_json::to_vec(&json!({ "ok": true, "browser": "tachyon", "agent_mcp": 1 }))
+            .unwrap_or_else(|_| b"{}".to_vec());
         let _ = write_response(&mut out, 200, "application/json", &body);
         return;
     }
@@ -927,6 +917,9 @@ mod tests {
         assert!(good.contains("tachyon/catalogHash"));
         assert!(good.contains("tachyon/cef"));
 
+        let health = post("/health", "");
+        assert!(!health.contains("catalog_hash"));
+        assert!(!health.contains("commit"));
         let bad = post("/mcp/wrong-token", body);
         assert!(bad.starts_with("HTTP/1.1 404"), "{bad}");
     }

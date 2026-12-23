@@ -315,7 +315,7 @@ export function classifyTransportError(error) {
   const text = String(error?.cause?.message ?? error?.message ?? '');
   if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET' || code === 'EPIPE' ||
       code === 'ERR_SOCKET_CLOSED' || /reset|socket|other side closed/i.test(text)) {
-    return {state:'connection_reset',code:code ? String(code) : 'ECONNRESET',
+    return {state:'connection_reset',code:['ECONNRESET','UND_ERR_SOCKET','EPIPE','ERR_SOCKET_CLOSED'].includes(code) ? code : 'ECONNRESET',
       reason:'The published agent server reset the connection.',
       recovery:'Tachyon may be restarting or rotating to a new port. Wait a moment and call connection_status again before retrying.'};
   }
@@ -325,28 +325,30 @@ export function classifyTransportError(error) {
       recovery:'The endpoint file may be stale from an exited Tachyon instance. Check whether Tachyon is running, then call connection_status.'};
   }
   if (code === 'TimeoutError' || code === 'AbortError' || code === 'ETIMEDOUT' || /timed out/i.test(text)) {
-    return {state:'timeout',code:code ? String(code) : 'ETIMEDOUT',
+    return {state:'timeout',code:['TimeoutError','AbortError','ETIMEDOUT'].includes(code) ? code : 'ETIMEDOUT',
       reason:'The published agent server did not reply in time.',
       recovery:'Tachyon may be busy or stuck. Call connection_status again before retrying.'};
   }
-  return {state:'unreachable',code:typeof code === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : null,
+  return {state:'unreachable',code:null,
     reason:'The published agent server did not respond.',recovery:null};
 }
 
 export function nativeHandler(link, cache, output, caller = identity(process.env, 'Agent', path.dirname(cache)),
-                              running = processRunning) {
+                              running = processRunning, priorEndpoint = null) {
   const {who,sign} = caller;
   let last, pending, notice, discoveryFailed = false, canvasRequested = false;
   let lastSuccess = null, warnedGeneration;
   // Track which endpoint this session actually ran browser work on, so a brand-new
   // session that never held tabs does not get a stale browser_restart notice on its first call.
-  let usedEndpoint = null;
+  let usedEndpoint = priorEndpoint;
   function status(state, verified, explicit = false) {
     const info = {state, integration:'native', bridge:'tachyon-stdio',
       generation:link.generation, last_success:lastSuccess,
       session:who['tachyon/session'], client:who['tachyon/agent'].replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,64)};
-    if (last?.catalog) info.catalog = last.catalog;
-    if (last?.browser) info.browser = last.browser;
+    if (last?.catalog && sameEndpoint(last.endpoint, link.read())) {
+      info.catalog = last.catalog;
+      if (last.browser) info.browser = last.browser;
+    }
     if (state === 'connected' && verified === false) {
       info.state = 'session_error';
       info.message = "Tachyon could not verify this session. Ask the user to restart this session's browser MCP server (or start a new session), then call tabs to recover your pages. Restarting Tachyon alone does not update the bridge.";
@@ -637,7 +639,7 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     }
     if (call && request.params.name === 'canvas') trackCanvas(endpoint, request, reply.result,message.params.arguments?.follow);
     respond(reply.result);
-    if (call && !local) usedEndpoint = endpoint;
+    if (call && !local && sameEndpoint(endpoint, link.read())) usedEndpoint = endpoint;
   }
   return message => handle(message).catch(error => {
     const failure = message.method === 'tools/call'

@@ -5195,8 +5195,10 @@ impl App {
                 format!("Downloaded {version}, restart to install")
             }
             UpdateStep::UpToDate { latest, commit } => {
-                self.latest_release = latest.or(self.latest_release.take());
-                self.latest_release_commit = commit.or(self.latest_release_commit.take());
+                if latest.is_some() {
+                    self.latest_release = latest;
+                    self.latest_release_commit = commit;
+                }
                 "Up to date".to_string()
             }
             UpdateStep::Failed(e) => e,

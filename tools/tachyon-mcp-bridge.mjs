@@ -243,10 +243,8 @@ async function healthOf(ep) {
   }).then(r => r.json()).catch(() => null);
 }
 const health = automatic && await healthOf(endpoint);
-// Prefer the native server unless TACHYON_MCP=devtools or a live browser explicitly
-// reports an older non-native build. That avoids serving a legacy catalog when Tachyon
-// starts after the bridge and then swapping catalogs mid-session.
-if (automatic && (!health || health.agent_mcp >= 1)) {
+if (automatic && (health?.agent_mcp >= 1 ||
+    (!health && (fs.existsSync(cache) || process.env.TACHYON_MCP === 'native' || !fs.existsSync(MCP_BIN))))) {
   await nativeServer(readTachyonEndpoint, cache, TACHYON_DATA, endpoint);
 } else if (process.env.TACHYON_MCP === 'native') {
   throw Error('This Tachyon version does not expose native agent tools.');
@@ -261,7 +259,7 @@ if (!fs.existsSync(MCP_BIN)) {
 }
 
 let child = null;
-let upgraded = null;
+let upgraded = null, usedLegacyEndpoint = null;
 const caller = identity(process.env, 'Agent', TACHYON_DATA);
 const {who, sign} = caller;
 const link = automatic && connection(TACHYON_DATA,readTachyonEndpoint,endpoint,toClient);
@@ -380,7 +378,7 @@ async function fromClient(line) {
       child = null;
       previous.stdin.end();
       // Even hosts without a thread ID keep their connection's random owner.
-      upgraded = nativeHandler(link,cache,toClient,caller);
+      upgraded = nativeHandler(link,cache,toClient,caller,undefined,usedLegacyEndpoint);
       void upgraded(msg);
       return;
     }
@@ -392,6 +390,7 @@ async function fromClient(line) {
   if (msg.method === 'notifications/initialized') initialized = msg;
   if (msg.method === 'tools/list' && msg.id !== undefined) listIds.add(msg.id);
   if (msg.method === 'tools/call' && msg.id !== undefined) {
+    if (link) usedLegacyEndpoint = link.read() ?? usedLegacyEndpoint;
     const name = msg.params?.name;
     if (name === CLOSE_TOOL.name) {
       closeAgentTabs(sign)

@@ -618,7 +618,7 @@ for (const mode of ['native', 'offline', 'legacy']) {
       // exercise atomic replacement without an intervening delete.
       if(version!=='offline' && name==='version2') fs.unlinkSync(file('mcp-url.txt'));
       const restart = version !== 'offline';
-      const expectNotice = name === 'version3';
+      const expectNotice = name === 'version3' || mode === 'legacy';
       version=name;
       publish();
       await rotation(restart);
