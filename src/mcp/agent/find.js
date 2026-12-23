@@ -21,7 +21,12 @@
     let end = Math.min(value.length, re.lastIndex + padding);
     if (start < hit.index && /[\udc00-\udfff]/.test(value[start])) start++;
     if (end > re.lastIndex && /[\ud800-\udbff]/.test(value[end - 1])) end--;
-    matches.push({offset:hit.index, length, start, text:value.slice(start, end)});
+    const match = {offset:hit.index, length, start, text:value.slice(start, end)};
+    // Say when the excerpt stops inside a line, so half a sentence never reads as whole.
+    const before = start > 0 && value[start - 1] !== '\n' && value[start] !== '\n';
+    const after = end < value.length && value[end] !== '\n' && value[end - 1] !== '\n';
+    if (before || after) match.cut = before && after ? 'both' : before ? 'start' : 'end';
+    matches.push(match);
     limit -= end - start;
   }
   return {matches, total:value.length, next};
