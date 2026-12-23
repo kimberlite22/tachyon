@@ -3226,7 +3226,10 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
 
     // The page info button at the omnibox's start hands Rust its place for the menu.
     let corner = (ui.get_page_info_x(), ui.get_page_info_y());
-    assert!((110.0..=150.0).contains(&corner.0), "page info is at {corner:?}");
+    assert!(
+        (110.0..=150.0).contains(&corner.0),
+        "page info is at {corner:?}"
+    );
     let glyph = (corner.0 + 14.0, corner.1 + 14.0);
     hover(&window, glyph.0, glyph.1);
     draw(&window, 1.0, size).save(dump.as_deref(), "page-info-button-hover");
