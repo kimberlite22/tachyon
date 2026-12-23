@@ -1,10 +1,23 @@
 name: build
-run-name: ${{ inputs.run_key || github.event.head_commit.message || github.workflow }}
+run-name: ${{ inputs.run_key || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
   push:
     branches: [main]
     tags: ['v*']
+  # The packaged smoke test is the only check that drives a built browser, so a pull request
+  # that can break it runs it before merging. Pull request builds are never published.
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/build.yml
+      - tools/smoke*
+      - tools/tachyon-stdio.mjs
+      - src/mcp.rs
+      - src/mcp/**
+      - src/app/agent.rs
+      - src/app/restart.rs
   workflow_dispatch:
     inputs:
       benchmark:
@@ -33,10 +46,11 @@ permissions:
 
 concurrency:
   group: build-${{ inputs.run_key || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -68,6 +82,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          # Pull requests read main's cache without filling the repository's quota with their own.
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       # The run number makes each build's version newer than the last ("0.1.0.57"), so
       # Tachyon's updater (and its Restart button) can find the newest build of main.
@@ -233,7 +249,9 @@ jobs:
           generate_release_notes: true
 
   desktop:
-    if: inputs.desktop || startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      inputs.desktop || startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -261,6 +279,7 @@ jobs:
           # Native Rust dependencies built on a newer Ubuntu can require a newer glibc.
           prefix-key: desktop-${{ matrix.os }}-v1
           cache-on-failure: true
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Install native build tools
         run: |
           if [ "$(uname)" = Darwin ]; then
