@@ -32,6 +32,7 @@ pub(super) struct Activity {
     pub canvas: bool,
     pub board: Option<Box<canvas::Board>>,
     pub important: bool,
+    pub takeover_reason: Option<&'static str>,
     pub load_error: Option<String>,
     pub previous_tab: Option<TabId>,
     /// Last site host reported to (or requested by) the owning agent on this tab.
@@ -108,6 +109,7 @@ impl Activity {
             owner: Some(saved.owner),
             direct_cdp: saved.direct_cdp,
             important: saved.important,
+            takeover_reason: saved.important.then_some("restored_important"),
             user_kept: saved.important,
             idle_since: Some(Instant::now()),
             previous_tab: Some(saved.id),
@@ -122,6 +124,7 @@ impl Activity {
             owner: self.owner.clone(),
             direct_cdp: self.direct_cdp,
             important: self.important,
+            takeover_reason: self.takeover_reason,
             user_kept: self.user_kept,
             started: Some(Instant::now()),
             ..Default::default()
@@ -379,11 +382,23 @@ impl Activity {
     }
 
     fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
+        let mine = self.mine(who);
+        let owner_relation = if self.important {
+            "user"
+        } else if mine {
+            "mine"
+        } else if !tab.agent {
+            "user"
+        } else {
+            "other"
+        };
         json!({
-            "tab":tab.id, "owner":self.owner(tab.agent), "mine":self.mine(who), "private":tab.private,
-            "session":self.mine(who).then_some(&who.session),
+            "tab":tab.id, "owner":self.owner(tab.agent), "mine":mine,
+            "owner_relation":owner_relation, "private":tab.private,
+            "session":mine.then_some(&who.session),
             "task":(!task.is_empty()).then_some(task),
             "important":self.important,
+            "takeover_reason":self.takeover_reason,
             "user_interacted_ms_ago":self.last_user.map(|t| t.elapsed().as_millis()),
             "actor":self.actor.as_ref().map(|a| &a.name),
             "action":self.action, "working":self.busy(),
@@ -414,13 +429,18 @@ impl Tab {
         }
     }
 
-    fn user_input(&mut self, navigating: bool) -> bool {
+    fn user_input(&mut self, navigating: bool, reason: &'static str) -> bool {
         self.work.last_user = Some(Instant::now());
         if !self.agent {
             return false;
         }
         if navigating || (!self.work.important && !self.work.canvas) {
             self.work.interrupt();
+        }
+        if self.work.takeover_reason.is_none()
+            || matches!(reason, "user_stopped" | "user_kept" | "user_navigation")
+        {
+            self.work.takeover_reason = Some(reason);
         }
         !std::mem::replace(&mut self.work.important, true)
     }
@@ -529,18 +549,22 @@ impl App {
     }
 
     pub(super) fn user_touch(&mut self, idx: usize) {
-        self.record_user_input(idx, false);
+        self.record_user_input(idx, false, "user_input");
+    }
+
+    pub(super) fn user_touch_reason(&mut self, idx: usize, reason: &'static str) {
+        self.record_user_input(idx, false, reason);
     }
 
     pub(super) fn user_navigation(&mut self, idx: usize) {
-        self.record_user_input(idx, true);
+        self.record_user_input(idx, true, "user_navigation");
     }
 
-    fn record_user_input(&mut self, idx: usize, navigating: bool) {
+    fn record_user_input(&mut self, idx: usize, navigating: bool, reason: &'static str) {
         if self
             .tabs
             .get_mut(idx)
-            .is_some_and(|tab| tab.user_input(navigating))
+            .is_some_and(|tab| tab.user_input(navigating, reason))
         {
             // Tim's use gets the site's own behavior, autoplay included.
             if let Some(view) = &self.tabs[idx].view {
@@ -1014,12 +1038,15 @@ impl App {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating,
                     "http_status":t.http_status,
+                    "speaker_muted":t.view.as_ref().and_then(WebView::speaker_muted),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url.split(['?', '#']).next(),
                     "blocked_page":t.blocked.as_ref().map(BlockedSite::agent_json),
                 })))
             }
-            Op::Audio(start) => return self.mcp_live_view(idx)?.audio_clip(start).map(Some),
+            Op::Audio(max_seconds) => {
+                return self.mcp_live_view(idx)?.audio_clip(max_seconds).map(Some)
+            }
             Op::Events(enabled, clear) => {
                 return Ok(Some(self.mcp_live_view(idx)?.events(enabled, clear)))
             }
@@ -1132,6 +1159,13 @@ impl App {
         if !important.is_empty() {
             status["tabs_used_by_tim"] = json!(important);
         }
+        let idle_tabs = self
+            .all_tabs()
+            .filter(|p| p.id != t.id && p.agent && p.work.cleanup(&who))
+            .count();
+        if idle_tabs > 0 {
+            status["session_idle_tabs"] = json!(idle_tabs);
+        }
         status["popups"] = json!(self
             .all_tabs()
             .filter(|p| p.opener == Some(t.id))
@@ -1167,7 +1201,7 @@ mod tests {
             if canvas {
                 tab.work
                     .begin(Identity::new("one", "Agent", ""), "canvas".into());
-                assert!(tab.user_input(false));
+                assert!(tab.user_input(false, "user_input"));
                 assert!(tab.work.busy());
                 assert_eq!(tab.work.generation, generation);
                 tab.canvas_source_changed(mcp::agent::canvas::URL);
@@ -1175,7 +1209,8 @@ mod tests {
                 tab.canvas_source_changed("https://personal.example/");
                 assert!(!tab.work.canvas);
             } else {
-                tab.user_input(true);
+                tab.user_input(true, "user_navigation");
+                assert_eq!(tab.work.takeover_reason, Some("user_navigation"));
             }
             assert!(tab.work.important && !tab.work.busy());
             assert_ne!(tab.work.generation, generation);
@@ -1331,7 +1366,8 @@ mod tests {
         assert!(tab.require_closable(&who).is_ok());
         assert!(tab.require_untouched_owner(&who).is_ok());
         // Tim's click or Keep between open and close keeps the tab for him.
-        assert!(tab.user_input(false));
+        assert!(tab.user_input(false, "user_kept"));
+        assert_eq!(tab.work.takeover_reason, Some("user_kept"));
         assert_eq!(tab.require_closable(&who).unwrap_err(), USED_BY_TIM);
         assert!(tab.require_untouched_owner(&who).is_err());
         tab.work.important = false;

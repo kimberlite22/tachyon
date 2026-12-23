@@ -2613,18 +2613,19 @@ impl WebView {
         self.execute_script("window[Symbol.for('tachyon.media.v1')]?.finish()", |_| {});
     }
 
-    pub fn audio_clip(&self, start: bool) -> Result<serde_json::Value, String> {
+    pub fn audio_clip(&self, max_seconds: Option<u64>) -> Result<serde_json::Value, String> {
         let cdp = self.cdp.borrow();
         let mut tap = cdp.audio.lock().map_err(|_| "Audio capture unavailable")?;
-        if start {
-            return tap.start().map(|on| serde_json::json!(on));
+        if let Some(secs) = max_seconds {
+            return tap.start(secs).map(|on| serde_json::json!(on));
         }
-        let samples = tap.finish()?;
+        let (samples, dropped_samples) = tap.finish()?;
         drop(tap);
         let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
-        Ok(serde_json::Value::String(
-            base64::engine::general_purpose::STANDARD.encode(pcm),
-        ))
+        Ok(serde_json::json!({
+            "pcm": base64::engine::general_purpose::STANDARD.encode(pcm),
+            "dropped_samples": dropped_samples,
+        }))
     }
 
     pub fn speaker_muted(&self) -> Option<bool> {

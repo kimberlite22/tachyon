@@ -45,12 +45,13 @@
       ',.' + key + 'Axis,.highcharts-' + key + 'axis-labels';
     const selector = a[key + '_ticks'] || ':is(' + groups + ') text,text[data-axis=' + key + ']';
     const ticks = [];
-    let overflow = false;
+    let overflow = false, total = 0;
     for (const el of svg.querySelectorAll(selector)) {
       if (!visible(el)) continue;
       const label = clean(el.textContent);
       if (!label) { overflow = true; continue; }
-      if (ticks.length === 64) { overflow = result.truncated = true; break; }
+      total++;
+      if (ticks.length === 64) { overflow = result.truncated = true; continue; }
       const r = el.getBoundingClientRect();
       // D3 anchors a tick group at the grid coordinate. Its glyphs can
       // have an offset, in particular on rotated or end-aligned labels.
@@ -89,7 +90,7 @@
         (base?.unit === 's' && locate(time.n) != null &&
           ticks.every(t => t.value.split(':').length === label.split(':').length)));
     }
-    return {ticks, estimate, locate, matchesTime};
+    return {ticks, total, omitted: Math.max(0, total - ticks.length), estimate, locate, matchesTime};
   }
 
   const projected = project({a, plot, svg, rect, axis, visible, clean, exact, unsupported});

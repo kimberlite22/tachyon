@@ -7,7 +7,8 @@ import {runInNewContext} from 'node:vm';
 const source = name => readFileSync(new URL('../src/mcp/agent/' + name, import.meta.url), 'utf8');
 const page = source('page.js');
 const search = source('find.js');
-const ready = source('ready.js');
+const address = source('address.js');
+const ready = `args => (${source('ready.js')})(args, ${address})`;
 const view = source('view.js');
 
 test('chart scales reject conflicting ticks, units, extrapolation and nonlinear intervals', async () => {
@@ -397,6 +398,110 @@ test('long labels, links and fallback text have reachable tails', async()=>{
     assert.ok(value.includes(label));
     if(scope===body) assert.ok(value.endsWith(href));
   }
+});
+
+// A small element tree for the readers: enough selectors, text layout and tree walking to
+// nest wrappers the way documentation sites do.
+function tree(tag, attrs = {}, ...kids) {
+  const el = {nodeType:1, localName:tag, attrs, childNodes:[], parentElement:null, isConnected:true,
+    href:attrs.href?.startsWith('#') ? 'https://docs.test/page' + attrs.href : attrs.href, title:attrs.title ?? '',
+    display:attrs.display ?? (/^(a|span|button|code)$/.test(tag) ? 'inline' : 'block'), ownerDocument:{URL:'https://docs.test/page#top'},
+    getAttribute:key => attrs[key] ?? null, hasAttribute:key => key in attrs,
+    checkVisibility:() => true, getClientRects:() => [{}],
+    matches:selector => selector.split(',').some(part => {
+      const m = part.trim().match(/^([a-z][\w-]*)?((?:\[[^\]]+\]|:not\([^)]*\))*)$/);
+      if (!m || (m[1] && m[1] !== tag)) return false;
+      return [...m[2].matchAll(/\[([\w-]+)(?:=([^\]]+))?\](?!\))/g)].every(([,key,want]) =>
+        want === undefined ? key in attrs : attrs[key] === want);
+    }),
+    contains(node) { for (; node; node = node.parentElement) if (node === el) return true; return false; },
+    closest(selector) { for (let n = el; n; n = n.parentElement) if (n.matches(selector)) return n; return null; },
+    querySelectorAll:selector => descendants(el).filter(n => n.nodeType === 1 && (selector === '*' || n.matches(selector))),
+    querySelector:selector => el.querySelectorAll(selector)[0] ?? null,
+    get innerText() {
+      return el.childNodes.map(n => n.nodeType === 3 ? n.nodeValue : n.display === 'inline' ? n.innerText : '\n' + n.innerText + '\n')
+        .join('').replace(/\n+/g, '\n').trim();
+    },
+  };
+  for (const kid of kids) {
+    const node = typeof kid === 'string' ? {nodeType:3, nodeValue:kid} : kid;
+    node.parentElement = el;
+    el.childNodes.push(node);
+  }
+  return el;
+}
+const descendants = el => (el.childNodes ?? []).flatMap(n => [n, ...descendants(n)]);
+function runTree(op, args, body) {
+  const document = {body, createTreeWalker:root => {
+    const nodes = descendants(root);
+    let i = 0;
+    return {nextNode:() => nodes[i++]};
+  }};
+  const code = `(${page})(${JSON.stringify({op,args})},${args.find ? search : 'null'},${args.view ? view : 'null'})`;
+  return plain(runInNewContext(code, {document, window:{}, crypto:webcrypto, location:{href:'https://docs.test/page'},
+    getComputedStyle:el => ({display:el.display})}));
+}
+const rowsOf = result => result.view.replace(/^\[[^\]]+\] /gm, '').split('\n');
+
+test('nested wrappers, wrapped controls and button words appear once and keep every control', () => {
+  const body = tree('body', {},
+    tree('div', {role:'presentation'}, tree('div', {tabindex:'0'}, tree('div', {role:'presentation'},
+      tree('pre', {}, tree('span', {}, 'uv init'), ' weather')))),
+    tree('ul', {}, tree('li', {}, tree('a', {href:'https://docs.test/intro'}, 'Intro')),
+      tree('li', {}, 'See ', tree('a', {href:'#setup'}, 'setup'), ' first')),
+    tree('button', {'aria-label':'Search the docs','aria-disabled':'false'}, 'Search', tree('span', {}, 'Ctrl K')),
+    tree('div', {role:'alert'}, 'Saved ', tree('button', {}, 'Undo')),
+    tree('a', {href:'https://docs.test/plan'}, tree('h3', {}, 'Annual'), tree('p', {}, '$49')),
+    tree('td', {}, tree('p', {}, 'Only once')));
+  assert.deepEqual(rowsOf(runTree('snapshot', {}, body)), [
+    'div', 'pre uv init weather', 'a Intro https://docs.test/intro', 'li See setup first', 'a setup #setup',
+    'button Search the docs', 'Ctrl K', 'alert', 'Saved', 'button Undo',
+    'a Annual $49 https://docs.test/plan', 'td Only once']);
+});
+
+test('a snapshot that stops early says how to continue and when a row was split', () => {
+  const body = tree('body', {}, tree('p', {}, 'x'.repeat(25)), tree('p', {}, 'last'));
+  const first = runTree('snapshot', {limit:20, selector:undefined}, body);
+  assert.deepEqual(first.continue_with, {offset:1});
+  assert.equal(first.last_row_continues, true);
+  assert.equal(first.first_row_continues_previous, undefined);
+  const second = runTree('snapshot', {limit:20, offset:1}, body);
+  assert.equal(second.first_row_continues_previous, true);
+  assert.equal(second.last_row_continues, undefined);
+  assert.equal(second.continue_with, undefined);
+});
+
+test('article text leaves out menus and contents lists, says so, and keeps warnings and tabs', () => {
+  const link = (href, text, attrs = {}) => tree('li', {}, tree('a', {href, ...attrs}, text));
+  const main = tree('main', {},
+    tree('nav', {}, tree('a', {href:'https://docs.test/'}, 'Home')),
+    tree('h1', {}, 'Install'),
+    tree('div', {}, tree('h2', {}, 'On this page'), tree('ul', {}, link('#a','First'), link('#b','Second'))),
+    tree('aside', {}, 'Caution: back up first. ', tree('a', {href:'https://docs.test/b'}, 'How')),
+    tree('aside', {}, tree('a', {href:'https://docs.test/c'}, 'Related page')),
+    tree('ul', {role:'tablist'}, link('#npm','npm',{role:'tab'}), link('#yarn','Yarn',{role:'tab'})),
+    tree('div', {}, tree('p', {}, 'Run ', tree('code', {}, 'init'), ' now.')));
+  const result = runTree('read', {view:'article'}, tree('body', {}, main));
+  assert.equal(result.text.replace(/\n+/g,'|'), 'Install|Caution: back up first. How|npm|Yarn|Run init now.');
+  assert.equal(result.excluded.navigation_blocks, 3);
+  const hit = runTree('read', {view:'article', find:'Related'}, tree('body', {}, main));
+  assert.equal(hit.matches.length, 0);
+  assert.equal(hit.found_outside_view, true);
+  assert.equal(runTree('read', {view:'article', find:'absent'}, tree('body', {}, main)).found_outside_view, undefined);
+});
+
+test('a table search names the columns of the row it found and marks cut excerpts', () => {
+  const cells = (tag, ...text) => tree('tr', {}, ...text.map(t => tree(tag, {}, t)));
+  const body = tree('body', {}, tree('table', {}, cells('th','Country','VAT'), cells('td','Austria','20%'), cells('td','Germany','19%')));
+  const {matches} = runTree('read', {view:'tables', find:'germany', context:500}, body);
+  assert.deepEqual(matches[0].columns, ['Country','VAT']);
+  const sparse = tree('body', {}, tree('table', {},
+    tree('tr', {}, tree('th', {}, 'Country'), tree('th', {'aria-colindex':'3'}, 'VAT')),
+    cells('td','Germany','','19%')));
+  const masked = runTree('read', {view:'tables', find:'germany', mask:true}, sparse);
+  assert.deepEqual(masked.matches[0].columns, ['Country',null,'VAT']);
+  assert.equal(matches[0].cut, undefined);
+  assert.equal(runTree('read', {find:'germany', context:0}, tree('body', {}, tree('p', {}, 'in Germany today'))).matches[0].cut, 'both');
 });
 
 test('capture padding includes external outlines and checks the final pixel budget', async () => {
@@ -914,7 +1019,7 @@ test('pricing context stays bounded even during search and never infers region',
 });
 
 test('sections retain headings and article reads can mask emails before filtering', async () => {
-  const main = control({}, {matches:()=>true,innerText:'Owner user@example.com',querySelectorAll:()=>[
+  const main = control({}, {matches:()=>true,innerText:'Owner user@example.com',querySelectorAll:s=>s.startsWith('nav,') ? [] : [
     control({}, {matches:()=>true,id:'billing',innerText:'Billing'}),
     control({}, {matches:s=>s.startsWith('p,'),innerText:'Next payment'})
   ]});
@@ -1261,6 +1366,35 @@ test('an image pass loads lazy images in place and scrolls only when allowed, th
   assert.deepEqual(withdrawn.moves, []);
 });
 
+test('image, player and capture details say when something was cut', async () => {
+  const {report} = await runPass([
+    picture({currentSrc: 'https://x.test/' + 'a'.repeat(3000), naturalWidth: 9, naturalHeight: 9}),
+    picture({currentSrc: 'data:image/png;base64,' + 'A'.repeat(5000), naturalWidth: 9, naturalHeight: 9}),
+    picture({currentSrc: 'https://x.test/b.jpg', alt: 'w'.repeat(130)}),
+    picture({currentSrc: 'https://x.test/c.jpg', naturalWidth: 9, naturalHeight: 9})], false);
+  assert.deepEqual([...report.loaded].map(r => [r.src.length, r.src_truncated, r.src_length]),
+    [[2048, true, 3015], [2048, true, 5022], [20, undefined, undefined]]);
+  assert.equal(report.missing[0].alt.length, 120);
+  assert.equal(report.missing[0].alt_truncated, true);
+
+  const {el, read} = playerFixture();
+  el.error = {code:3, message:'decoder failed '.repeat(30)};
+  const player = await read({});
+  assert.equal(player.error_message.length, 300);
+  assert.equal(player.error_message_truncated, true);
+
+  const {document, body} = shopFixture();
+  const layers = Array.from({length:53}, (_, i) => box({role:'tooltip','aria-label':i ? 'Tip' : 't'.repeat(90)}));
+  body.append(...layers);
+  document.querySelectorAll = s => s === '.tip' ? layers : [];
+  document.elementsFromPoint = () => [];
+  const shot = await capturePage(document)('capture_prepare', {hide:'.tip', token:'t'});
+  assert.equal(shot.hidden.length, 50);
+  assert.equal(shot.hidden_omitted, 3);
+  assert.deepEqual([shot.hidden[0].label.length, shot.hidden[0].label_truncated], [80, true]);
+  assert.equal(shot.hidden[1].label_truncated, undefined);
+});
+
 test('input from Tim stops an image pass at once and keeps his view', async () => {
   const list = imageFixture();
   let wheel;
@@ -1480,7 +1614,7 @@ test('page.js and chart.js return plain values synchronously for non-async opera
     ['point', {selector:'button'}],
     ['scroll', {y:100}],
   ]) {
-    const out = runPage({op, args, cacheKey:'k'}, null, null, null, null);
+    const out = runPage({op, args, cacheKey:'k'}, null, null, null, null, runInNewContext('(' + address + ')'));
     assert.equal(typeof out?.then, 'undefined', `${op} must not return a Promise`);
   }
   const svg = {...box, localName:'svg', matches:s=>s.includes('svg'), closest:s=>s==='svg' ? svg : null};
@@ -1492,6 +1626,33 @@ test('page.js and chart.js return plain values synchronously for non-async opera
   assert.equal(syncChart.status, 'ok');
   const asyncChart = runChart({selector:'svg'}, async () => ({status:'ok'}));
   assert.equal(typeof asyncChart?.then, 'function', 'async chart projection must preserve its Promise');
+});
+
+test('an address keeps its fragment and says when a query was left out', () => {
+  const read = runInNewContext('(' + address + ')');
+  const of = href => plain(read(href));
+  assert.deepEqual(of('https://a.test/doc#error-handling'), {url:'https://a.test/doc#error-handling'});
+  assert.deepEqual(of('https://a.test/s?token=secret#top'), {url:'https://a.test/s#top', query_removed:true});
+  assert.deepEqual(of('https://a.test/#/route?token=secret'), {url:'https://a.test/#/route', query_removed:true});
+  assert.deepEqual(of('https://a.test/#'), {url:'https://a.test/'});
+  assert.deepEqual(of('https://a.test/#access_token=secret&state=x'), {url:'https://a.test/', fragment_removed:true});
+});
+
+test('an unmet wait names its open conditions and the page outline stays short', () => {
+  const heading = innerText => ({innerText, checkVisibility:() => true, getClientRects:() => [{}]});
+  const document = {title:'Sign in', readyState:'complete', body:{innerText:'Sign in'}, querySelector:() => null,
+    querySelectorAll:() => [heading('Welcome  back'), {...heading('Hidden'), checkVisibility:() => false},
+      heading('x'.repeat(150)), ...Array.from({length:9}, (_, i) => heading('H' + i))]};
+  const context = {document, window:{}, crypto:webcrypto, location:{href:'https://a.test/login?next=secret'}};
+  const wait = args => plain(runInNewContext(`(${page})(${JSON.stringify({op:'wait',args})},null,null,null,null,${address})`, context));
+  assert.deepEqual(wait({text:'Dashboard',url:'/home',selector:'#done'}).missing, ['text','url','selector']);
+  assert.deepEqual(wait({text:'Sign in',url:'/login'}), {matched:true,url:'https://a.test/login',query_removed:true});
+  const outline = plain(runInNewContext(source('outline.js'), context));
+  assert.equal(outline.document, 'complete');
+  assert.equal(outline.headings[0], 'Welcome back');
+  assert.equal(outline.headings[1].length, 100);
+  assert.equal(outline.headings.length, 8);
+  assert.equal(outline.more_headings, 3);
 });
 
 test('missing CSS selector reports selector mismatch instead of stale snapshot', async () => {

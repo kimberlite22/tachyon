@@ -152,6 +152,16 @@ static class Checks
         // Session numbers far above this runner's console session.
         SessionList.Entry[] sessions = [new(91, "active", "", sid), new(93, "disconnected", "DESK1", sid),
             new(94, "active", "Desk2", sid), new(95, "active", "Desk1", "S-1-5-21-0-0-0-500")];
+        Require(Pool.Sharing(true) != Pool.Sharing(false));
+        var old = new JsonObject { ["occupied"] = false };
+        Pool.DescribeBuild(old);
+        Require(old["workerBuildUnknown"]!.GetValue<bool>());
+        var live = new JsonObject { ["workerBuild"] = Pool.Build };
+        Pool.DescribeBuild(live);
+        Require(!live["differentWorkerBuild"]!.GetValue<bool>());
+        live["workerBuild"] = "previous";
+        Pool.DescribeBuild(live);
+        Require(live["differentWorkerBuild"]!.GetValue<bool>());
         var offline = Pool.Absent(desk, none, 91, null);
         Require(offline["mode"]!.ToString() == "offline" && !offline["sessionAlive"]!.GetValue<bool>());
         var left = Pool.Absent(desk, sessions, 91, null);

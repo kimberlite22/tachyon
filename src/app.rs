@@ -195,12 +195,21 @@ pub enum Event {
 }
 
 pub enum UpdateStep {
-    /// A newer release was found and is being downloaded: its version.
-    Downloading(String),
+    /// A newer release was found and is being downloaded: its version and commit.
+    Downloading {
+        version: String,
+        commit: Option<String>,
+    },
     /// That release is staged for the next start.
-    Ready(String),
-    /// Nothing newer: the newest published tag, when the reply named one.
-    UpToDate(Option<String>),
+    Ready {
+        version: String,
+        commit: Option<String>,
+    },
+    /// Nothing newer: the newest published tag and commit, when the reply named them.
+    UpToDate {
+        latest: Option<String>,
+        commit: Option<String>,
+    },
     /// What went wrong, as the settings page shows it.
     Failed(String),
 }
@@ -1605,6 +1614,9 @@ struct App {
     /// When the last update check reported back, and the newest release it named.
     update_seen: Option<Instant>,
     latest_release: Option<String>,
+    latest_release_commit: Option<String>,
+    /// Commit of the downloaded release staged for the next restart, when known.
+    downloaded_commit: Option<String>,
     /// When Tim last closed the notice that offered "Restart now".
     update_notice_closed: Option<Instant>,
     /// How the last run ended, when it did not close.
@@ -1780,6 +1792,8 @@ impl App {
             restart_when_checked: false,
             update_seen: None,
             latest_release: None,
+            latest_release_commit: None,
+            downloaded_commit: None,
             update_notice_closed: None,
             previous_run: None,
             notices: notices::Notices::default(),
@@ -2808,9 +2822,9 @@ impl App {
             // Selecting a tab only views it. Explicit input and navigation still take it over.
             UiEvent::MoveTab(i, _) | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
             UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
-            UiEvent::AddressEdited(_) | UiEvent::Stop | UiEvent::Command(_) => {
-                self.user_touch(self.active)
-            }
+            UiEvent::AddressEdited(_) => self.user_touch_reason(self.active, "address_edited"),
+            UiEvent::Stop => self.user_touch_reason(self.active, "user_stopped"),
+            UiEvent::Command(_) => self.user_touch(self.active),
             _ => {}
         }
         match event {
@@ -5314,11 +5328,17 @@ impl App {
                     ..
                 }) => {
                     log!("update available: {}", release.version);
-                    report(UpdateStep::Downloading(release.version.clone()));
+                    report(UpdateStep::Downloading {
+                        version: release.version.clone(),
+                        commit: release.commit.clone(),
+                    });
                     match update::download(&release, &root) {
                         Ok(()) => {
                             log!("update {} downloaded", release.version);
-                            report(UpdateStep::Ready(release.version));
+                            report(UpdateStep::Ready {
+                                version: release.version,
+                                commit: release.commit,
+                            });
                         }
                         Err(e) => {
                             log!("update download failed: {e}");
@@ -5328,10 +5348,14 @@ impl App {
                 }
                 Ok(update::Checked {
                     latest,
+                    latest_commit,
                     update: None,
                 }) => {
                     log!("no update available");
-                    report(UpdateStep::UpToDate(latest));
+                    report(UpdateStep::UpToDate {
+                        latest,
+                        commit: latest_commit,
+                    });
                 }
                 Err(e) => {
                     log!("update check failed: {e}");
@@ -5364,18 +5388,23 @@ impl App {
     fn on_update(&mut self, step: UpdateStep) {
         self.update_seen = Some(Instant::now());
         let status = match step {
-            UpdateStep::Downloading(version) => {
+            UpdateStep::Downloading { version, commit } => {
                 self.set_update_status(format!("Downloading {version}...").into());
                 self.latest_release = Some(version);
+                self.latest_release_commit = commit;
                 return;
             }
-            UpdateStep::Ready(version) => {
+            UpdateStep::Ready { version, commit } => {
                 self.offer_update_restart(&version);
                 self.set_update_downloaded(version.clone().into());
+                self.downloaded_commit = commit;
                 format!("Downloaded {version}, restart to install")
             }
-            UpdateStep::UpToDate(latest) => {
-                self.latest_release = latest.or(self.latest_release.take());
+            UpdateStep::UpToDate { latest, commit } => {
+                if latest.is_some() {
+                    self.latest_release = latest;
+                    self.latest_release_commit = commit;
+                }
                 "Up to date".to_string()
             }
             UpdateStep::Failed(e) => e,
@@ -5940,12 +5969,12 @@ impl App {
         match action {
             TabAction::KeepTab => {
                 self.tabs[idx].work.user_kept = true;
-                self.user_touch(idx);
+                self.user_touch_reason(idx, "user_kept");
             }
             TabAction::StopAgent => {
                 self.tabs[idx].work.user_kept = true;
                 let busy = self.tabs[idx].work.busy();
-                self.user_touch(idx);
+                self.user_touch_reason(idx, "user_stopped");
                 let tab = &mut self.tabs[idx];
                 if busy {
                     if let Some(view) = &tab.view {

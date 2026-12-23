@@ -305,17 +305,40 @@ impl App {
         let blockers = restart_blockers(&tabs, self.downloads_running.len(), game_running);
         let blocked = !blockers.is_empty();
         let downloaded = self.ui.get_update_downloaded().to_string();
+        let (catalog_count, catalog_hash) = crate::mcp::catalog_summary();
+        let (renderer_limit, renderer_clamped) = self.cfg.renderer_process_limit();
         let mut status = json!({
             "version": update::VERSION,
             "commit": update::COMMIT,
+            "integration": "native",
+            "engine": {
+                "name": "cef",
+                "version": update::CEF_VERSION,
+            },
+            "catalog": {
+                "count": catalog_count,
+                "hash": catalog_hash,
+            },
+            "renderer_process_limit": {
+                "effective": renderer_limit,
+                "requested_max_live_tabs": self.cfg.max_live_tabs,
+                "clamped": renderer_clamped,
+                "range": [2, 8],
+            },
             "started_seconds_ago": self.started.elapsed().as_secs(),
             "update": {
+                "source": update::RELEASES_API,
                 "checks_at_start": self.cfg.auto_update,
                 "checking": self.update_checking,
                 "checked_seconds_ago": self.update_seen.map(|t| t.elapsed().as_secs()),
                 "latest_release": self.latest_release,
+                "latest_commit": self.latest_release_commit,
                 "status": self.ui.get_update_status().to_string(),
                 "downloaded": (!downloaded.is_empty()).then_some(&downloaded),
+                "downloaded_commit": self
+                    .downloaded_commit
+                    .as_deref()
+                    .filter(|_| !downloaded.is_empty()),
                 "restart_pending": self.restart_when_checked,
             },
             "restart": {"blocked": blocked, "blocked_by": blockers},
