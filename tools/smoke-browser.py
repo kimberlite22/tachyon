@@ -3231,6 +3231,32 @@ def check_notifications(executable, root, benchmark=False):
         runner.join()
 
 
+def check_side_by_side(executable, root):
+    """A second data folder is a second browser, not a launch handed to the first."""
+    running = []
+    try:
+        for name in ("first", "second"):
+            data = root / name
+            data.mkdir()
+            (data / "config.toml").write_text("mcp_port = 0\ncdp_port = 0\n", encoding="utf-8")
+            process = subprocess.Popen([executable], cwd=executable.parent,
+                                       env={**os.environ, "TACHYON_DATA": str(data)})
+            running.append(process)
+            until = time.monotonic() + 30
+            while not (data / "mcp-url.txt").is_file():
+                assert process.poll() is None, f"the {name} browser exited with {process.returncode}"
+                assert time.monotonic() < until, f"the {name} browser opened no MCP endpoint"
+                time.sleep(.2)
+        time.sleep(2)
+        assert all(p.poll() is None for p in running), [p.returncode for p in running]
+        print("Two data folders ran two browsers side by side", flush=True)
+    finally:
+        for process in running:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 def check_profiles(executable, root):
     from functools import partial
     from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -3429,3 +3455,6 @@ if __name__ == "__main__":
             plugins = Path(scratch) / "plugins-check"
             plugins.mkdir()
             check_plugins(executable, plugins)
+            side_by_side = Path(scratch) / "side-by-side"
+            side_by_side.mkdir()
+            check_side_by_side(executable, side_by_side)
