@@ -205,6 +205,25 @@ impl Open {
     }
 }
 
+impl Headless {
+    /// Creates an `AppWindow` with reduced motion enabled so tests on the frozen headless clock
+    /// do not see tabs or notices mid-animation. Animation tests opt back in with `animated_window`.
+    fn app_window(&self) -> (AppWindow, Rc<MinimalSoftwareWindow>) {
+        let ui = AppWindow::new().unwrap();
+        ui.set_reduced_motion(true);
+        let window = self.windows.borrow().last().unwrap().clone();
+        (ui, window)
+    }
+
+    /// Creates an `AppWindow` with motion enabled for tests that advance the headless clock.
+    fn animated_window(&self) -> (AppWindow, Rc<MinimalSoftwareWindow>) {
+        let ui = AppWindow::new().unwrap();
+        ui.set_reduced_motion(false);
+        let window = self.windows.borrow().last().unwrap().clone();
+        (ui, window)
+    }
+}
+
 fn setup() -> (Headless, Option<PathBuf>) {
     let windows = Rc::new(RefCell::new(Vec::new()));
     let now = Rc::new(Cell::new(Duration::ZERO));
@@ -285,8 +304,7 @@ fn roblox_picker_selects_a_login_in_place() {
 #[test]
 fn tab_landing_slot_and_tear_off() {
     let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let (ui, window) = screen.app_window();
     let tab = |title: &str, page| TabData {
         title: title.into(),
         page,
@@ -305,8 +323,6 @@ fn tab_landing_slot_and_tear_off() {
     ui.set_active_tab(1);
     ui.set_pinned_count(1);
     tab_drag::connect(&ui);
-    // The tabs take their places at once, for the frames below.
-    ui.set_reduced_motion(true);
     ui.show().unwrap();
     let render = || draw(&window, 1.0, (960.0, 540.0));
     let before = render();
@@ -710,8 +726,7 @@ fn desktop_tab_controls_and_empty_state() {
 #[test]
 fn notices_stack_each_with_its_own_buttons() {
     let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let (ui, window) = screen.app_window();
     let icon = site_icon(66, 133, 244);
     let tabs: Vec<TabData> = ["GitHub", "Tachyon", "YouTube"]
         .into_iter()
@@ -725,7 +740,6 @@ fn notices_stack_each_with_its_own_buttons() {
     ui.set_tabs(ModelRc::new(VecModel::from(tabs)));
     ui.set_active_tab(0);
     ui.set_page(Page::Web);
-    ui.set_reduced_motion(true);
     let copied = Rc::new(Cell::new(0));
     let closed = Rc::new(Cell::new(0));
     let restarted = Rc::new(Cell::new(false));
@@ -850,8 +864,7 @@ fn framed(shot: &Shot, [left, top, right, bottom]: [usize; 4]) -> Shot {
 #[test]
 fn a_site_asks_to_notify_over_its_own_tab() {
     let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let (ui, window) = screen.app_window();
     let icon = site_icon(234, 67, 53);
     let tabs: Vec<TabData> = ["Inbox (3) - Gmail", "Tachyon"]
         .into_iter()
@@ -866,7 +879,6 @@ fn a_site_asks_to_notify_over_its_own_tab() {
     ui.set_active_tab(0);
     ui.set_page(Page::Web);
     ui.set_address("https://mail.google.com/mail/u/0/#inbox".into());
-    ui.set_reduced_motion(true);
     let answers = Rc::new(RefCell::new(Vec::new()));
     ui.on_answer_site_prompt({
         let answers = answers.clone();
@@ -1041,8 +1053,7 @@ fn problems_show_as_notices_and_a_crashed_tab_is_marked() {
     use super::problems::{self, crash_text, unreadable_notice};
     use crate::storage::Unreadable;
     let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let (ui, window) = screen.app_window();
     let tab = |title: &str, r, g, b| TabData {
         title: title.into(),
         page: Page::Web,
@@ -1062,7 +1073,6 @@ fn problems_show_as_notices_and_a_crashed_tab_is_marked() {
     ui.set_tabs(ModelRc::from(tabs.clone()));
     ui.set_active_tab(0);
     ui.set_page(Page::Web);
-    ui.set_reduced_motion(true);
     ui.show().unwrap();
     let size = (1100., 560.);
     // The strip is the top of the window; the crashed tab is the second.
@@ -1159,8 +1169,7 @@ fn settings_say_when_the_mcp_port_was_busy() {
 #[test]
 fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
     let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let (ui, window) = screen.app_window();
     let icon = site_icon(255, 0, 51);
     // A pinned tab and 40 of the user's tabs at 960px: even at Chrome's narrowest only 28 fit.
     let tabs: Vec<TabData> = (0..41)
@@ -1176,7 +1185,6 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
     ui.set_pinned_count(1);
     ui.set_active_tab(20);
     tab_drag::connect(&ui);
-    ui.set_reduced_motion(true);
     ui.show().unwrap();
     let render = || draw(&window, 1.0, (960., 540.));
     let shot = render();
@@ -1259,10 +1267,8 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
 fn agent_groups_fold_to_icons_behind_their_chip() {
     use agent_groups::Lane::{Free, Group, Pinned};
     let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
+    let (ui, window) = screen.app_window();
     tab_drag::connect(&ui);
-    ui.set_reduced_motion(true);
-    let window = screen.windows.borrow().last().unwrap().clone();
     let icon = site_icon(255, 0, 51);
     let label = "YouTube stats";
     // A pinned tab, two of the user's tabs, and one agent's group of three, laid out as
@@ -1462,10 +1468,8 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
 fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
     use agent_groups::Lane::{Free, Group, Pinned};
     let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
+    let (ui, window) = screen.app_window();
     tab_drag::connect(&ui);
-    ui.set_reduced_motion(true);
-    let window = screen.windows.borrow().last().unwrap().clone();
     let label = "Book a table";
     ui.set_chip_probe(label.into());
     let chip = ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA;
@@ -1560,8 +1564,7 @@ fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
 #[test]
 fn tabs_slide_to_their_new_places_then_rest() {
     let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let (ui, window) = screen.animated_window();
     let colors = [(66, 133, 244), (234, 67, 53), (52, 168, 83)];
     let rows: Vec<TabData> = colors
         .iter()
@@ -2875,8 +2878,7 @@ fn plugins_show_in_settings_the_menu_and_a_notice() {
     }
 
     // A plugin that stopped: a notice of its own with Copy details, over the page.
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let (ui, window) = screen.app_window();
     ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
         title: "Example".into(),
         page: Page::Web,
@@ -2884,7 +2886,6 @@ fn plugins_show_in_settings_the_menu_and_a_notice() {
         ..Default::default()
     }])));
     ui.set_page(Page::Web);
-    ui.set_reduced_motion(true);
     let copied = Rc::new(Cell::new(0));
     ui.on_copy_notice_details({
         let copied = copied.clone();
