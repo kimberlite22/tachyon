@@ -34,9 +34,14 @@
     state.refs.set(value, new WeakRef(el));
     return value;
   }
+  const visCache = (op === 'snapshot' || op === 'read') ? new WeakMap() : null;
   const visible = el => {
     if (el?.nodeType === 11) el = el.host;
-    return el?.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0;
+    if (!el) return false;
+    if (visCache?.has(el)) return visCache.get(el);
+    const shown = !!(el.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0);
+    visCache?.set(el, shown);
+    return shown;
   };
   const current = el => {
     if (!el?.isConnected) return false;
@@ -106,21 +111,35 @@
   const shadow = root.nodeType === 11;
   const frame = root.ownerDocument && root.ownerDocument !== document;
   // Follow assigned slot content only inside a requested shadow scope. Avoid
-  // traversing the page's other component trees or duplicating slot fallback.
-  function* walk(parent) {
+  // traversing the page's other component trees, non-rendered tags or display:none subtrees.
+  const canSkipDisplayNone = typeof getComputedStyle === 'function';
+  const skipSubtree = (walker, node) => {
+    let last = node;
+    while (last.lastChild) last = last.lastChild;
+    walker.currentNode = last;
+  };
+  function* walk(parent, exhausted) {
     const walker = document.createTreeWalker(parent,5);
     for (let node=walker.nextNode(); node; node=walker.nextNode()) {
+      if (exhausted?.()) return;
+      if (node.nodeType === 1) {
+        if (/^(?:script|style|noscript|template)$/.test(node.localName)) {
+          skipSubtree(walker, node);
+          continue;
+        }
+        if (canSkipDisplayNone && !visible(node) && getComputedStyle(node)?.display === 'none') {
+          skipSubtree(walker, node);
+          continue;
+        }
+      }
       if (shadow && node.localName === 'slot') {
         const assigned = node.assignedNodes({flatten:true});
         for (const child of assigned) {
+          if (exhausted?.()) return;
           yield child;
-          if (child.nodeType === 1) yield* walk(child);
+          if (child.nodeType === 1) yield* walk(child, exhausted);
         }
-        if (assigned.length) {
-          let last = node;
-          while (last.lastChild) last = last.lastChild;
-          walker.currentNode = last;
-        }
+        if (assigned.length) skipSubtree(walker, node);
       } else yield node;
     }
   }
@@ -176,10 +195,103 @@
     if (result.next != null) result.continue_with = {offset:result.next,revision:result.revision};
     if (checked != null) result.changed = false;
     if (notes.excluded) result.excluded = notes.excluded;
-    if (search && notes.columns) for (const match of result.matches) {
-      // Masking never adds or removes a line, so the row number still fits.
-      const columns = notes.columns[value.slice(0, match.offset).split('\n').length - 1];
+    const boundRow = cells => {
+      const out = [];
+      let used = 0, truncated = false;
+      for (const raw of cells) {
+        if (out.length) used++;
+        if (used > 2000) { truncated = true; break; }
+        if (raw == null) { out.push(null); continue; }
+        const text = a.mask ? mask(raw) : raw;
+        if (used + text.length > 2000) {
+          const room = Math.max(0, 2000 - used);
+          if (room > 0) out.push(text.slice(0, room) + '…');
+          truncated = true;
+          break;
+        }
+        out.push(text);
+        used += text.length;
+      }
+      return {cells: out, truncated};
+    };
+    const attachRow = (match, heading, columns, rowCells, tableName) => {
+      if (heading) match.heading = a.mask ? mask(heading) : heading;
+      if (tableName && tableName !== heading) match.table = a.mask ? mask(tableName) : tableName;
       if (columns) match.columns = a.mask ? columns.map(cell => cell == null ? null : mask(cell)) : columns;
+      if (match.cut && rowCells) {
+        const bounded = boundRow(rowCells);
+        match.row = bounded.cells;
+        if (bounded.truncated) {
+          match.row_truncated = true;
+          match.row_budget = 2000;
+        }
+      }
+    };
+    if (search && (notes.columns || notes.headings || notes.rows)) {
+      for (const match of result.matches) {
+        // Masking never adds or removes a line, so the row number still fits.
+        const line = value.slice(0, match.offset).split('\n').length - 1;
+        const row = notes.rows?.[line];
+        attachRow(match, notes.headings?.[line], notes.columns?.[line], row?.cells, row?.table);
+      }
+    } else if (search && !a.view && result.matches.some(m => m.cut) &&
+        root.querySelector?.('table,[role=table],[role=grid],[role=treegrid]')) {
+      const rowSelector = 'tr,[role=row]';
+      const tableSelector = 'table,[role=table],[role=grid],[role=treegrid]';
+      const cellSelector = 'th,td,[role=cell],[role=gridcell],[role=rowheader],[role=columnheader]';
+      const headingSelector = 'h1,h2,h3,h4,h5,h6,[role=heading]';
+      const headings = new Map(), headers = new Map(), tableRows = new Map();
+      const lines = new Map();
+      for (const match of result.matches) {
+        if (!match.cut) continue;
+        const start = value.lastIndexOf('\n', match.offset) + 1;
+        const end = value.indexOf('\n', match.offset + match.length);
+        const line = normalize(value.slice(start, end === -1 ? value.length : end));
+        if (line) lines.set(match, line);
+      }
+      const wanted = new Set(lines.values());
+      const scopeOf = el => el.closest('section,article,[role=tabpanel],[role=region]') ?? root;
+      for (const el of root.querySelectorAll(rowSelector + ',' + headingSelector)) {
+        if (el.matches(headingSelector)) {
+          if (visible(el)) headings.set(scopeOf(el), normalize(el.innerText));
+          continue;
+        }
+        if (!visible(el)) continue;
+        const table = el.closest(tableSelector);
+        if (!table) continue;
+        const cells = [];
+        let header = true;
+        for (const cell of el.querySelectorAll(cellSelector)) {
+          if (cell.closest(rowSelector) !== el || !visible(cell)) continue;
+          header &&= cell.localName === 'th' || cell.getAttribute('role') === 'columnheader';
+          cells.push(normalize(cell.innerText || cell.textContent));
+        }
+        if (!cells.length) continue;
+        if (header && cells.length > 1) headers.set(table, cells);
+        const caption = table.querySelector('caption') ?? el.closest('details')?.querySelector('summary');
+        const name = table.getAttribute('aria-label') || normalize(caption?.textContent);
+        const heading = headings.get(scopeOf(el)) || name || null;
+        // A price alone can occur in several plans. Attach only a unique full-line match.
+        const row = {heading, table: name || undefined, columns: header ? null : headers.get(table) ?? null, cells};
+        const joined = cells.join(' ');
+        const raw = el.innerText || '';
+        for (const line of new Set([joined, raw].map(t => normalize(a.mask ? mask(t) : t)))) {
+          if (wanted.has(line)) tableRows.set(line, tableRows.has(line) ? null : row);
+        }
+      }
+      for (const [match, line] of lines) {
+        const hit = tableRows.get(line);
+        if (hit) attachRow(match, hit.heading, hit.columns, hit.cells, hit.table);
+        else if (hit === null) match.row_ambiguous = true;
+      }
+    }
+    if (!search && !value.replace(/[\s\u200b-\u200d\u2060\ufeff\u00ad]+/g, '').length && root.querySelectorAll) {
+      let frames = 0, shadowRoots = 0;
+      for (const el of root.querySelectorAll('*')) {
+        if (el.localName === 'iframe' && visible(el)) frames++;
+        if (el.shadowRoot && visible(el)) shadowRoots++;
+      }
+      if (frames || shadowRoots) result.uninspected = {frames, shadowRoots};
     }
     // An empty search of a projection is not an empty search of the page.
     if (search && view && !offset && !result.matches.length && result.next == null) {
@@ -207,9 +319,20 @@
       ['button','link','tab','option','menuitem','menuitemcheckbox','menuitemradio','checkbox','radio','switch',
         'textbox','searchbox','combobox','slider','spinbutton','heading','img'].map(role => '[role=' + role + ']').join(',');
     const heading = /^h[1-6]$/, block = /^(?:p|li|pre|td|th|label)$/;
-    const container = el => !el.matches(atomic) && !heading.test(el.localName) &&
+    const container = el => el.childElementCount !== 0 && !el.matches(atomic) && !heading.test(el.localName) &&
       !!el.querySelector?.(block.test(el.localName) ? 'li,pre,table,h1,h2,h3,h4,h5,h6' : elements);
-    let cutStart = false, cutEnd = false;
+    const hasDialogs = !a.account_rows && !!root.querySelector?.(dialogs);
+    let cutStart = false, cutEnd = false, timedOut = false;
+    const budgetMs = 5000;
+    const started = typeof performance === 'object' && typeof performance?.now === 'function' ? performance.now() : null;
+    let visited = 0;
+    const overBudget = () => {
+      if (timedOut || next != null) return true;
+      if (started == null || (++visited & 63) !== 0 || performance.now() - started < budgetMs) return false;
+      timedOut = true;
+      if (rows.length) next = index;
+      return true;
+    };
     const textRows = new WeakMap(), controls = new Map();
     const rememberText = (owner,row) => {
       if (owner && owner !== root && !textRows.has(owner)) textRows.set(owner,row);
@@ -250,8 +373,23 @@
       const hide = a.account_rows && (!account || !account.matches(':checked,[aria-current=page],[aria-current=true],[aria-selected=true],[aria-checked=true]'));
       const dialog = el.closest(dialogs);
       const outer = !a.account_rows && dialog !== el && container(el);
-      const label = hide ? '[masked]' : !outer ? fullLabel(el) : normalize(el.getAttribute('aria-label') ||
-        el.getAttribute('aria-labelledby') && fullLabel(el) || el.title);
+      let label, normText;
+      if (hide) {
+        label = '[masked]';
+      } else if (outer) {
+        label = normalize(el.getAttribute('aria-label') ||
+          el.getAttribute('aria-labelledby') && fullLabel(el) || el.title);
+      } else {
+        const explicit = normalize(el.getAttribute('aria-label') ||
+          el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => (el.getRootNode?.() ?? document).getElementById(key)?.textContent).join(' ') ||
+          el.labels?.[0]?.innerText || el.placeholder);
+        if (explicit) {
+          label = explicit;
+        } else {
+          normText = normalize(el.innerText);
+          label = normText || normalize(el.alt || el.title || el.querySelector('img')?.alt);
+        }
+      }
       const interactive = !!el.shadowRoot || el.matches('a,button,input,textarea,select,summary,[role],[tabindex],[contenteditable=true],video,audio,iframe');
       if (!interactive && !label) return;
       if (outer && !label && !el.shadowRoot && /^(?:presentation|none|generic)$/.test(kind) &&
@@ -260,12 +398,15 @@
         for (let p = el.parentElement; p && p !== root.parentElement; p = p.parentElement)
           if (represented.has(p)) return;
         // A list item or cell that only wraps one control adds nothing to that control's row.
-        const only = block.test(tag) && el.querySelector?.(atomic);
+        const only = block.test(tag) && el.childElementCount !== 0 && el.querySelector?.(atomic);
         if (only && visible(only) && fullLabel(only) === label) return;
       }
       if (tag === 'iframe') frames++;
       if (!a.account_rows && label && !outer) {
-        if (label === normalize(el.innerText)) represented.add(el);
+        if (normText === undefined) {
+          normText = el.textContent === '' ? '' : normalize(el.innerText);
+        }
+        if (label === normText) represented.add(el);
         else named.set(el, ' ' + label + ' ');
       }
       const flags = [];
@@ -306,47 +447,51 @@
       first.add(el);
       add(el);
     };
-    if (!a.account_rows && root.querySelector(dialogs)) {
+    if (hasDialogs) {
       for (const dialog of root.querySelectorAll(dialogs)) {
+        if (overBudget()) break;
         if (!visible(dialog) || dialog.closest('[aria-hidden=true],[inert]')) continue;
         prioritize(dialog);
-        if (next != null) break;
+        if (timedOut || next != null) break;
         for (const action of dialog.querySelectorAll('button,[role=button],input[type=button],input[type=submit]')) {
+          if (overBudget()) break;
           prioritize(action);
-          if (next != null) break;
+          if (timedOut || next != null) break;
         }
-        if (next != null) break;
+        if (timedOut || next != null) break;
         for (const item of dialog.querySelectorAll(elements)) {
+          if (overBudget()) break;
           prioritize(item);
-          if (next != null) break;
+          if (timedOut || next != null) break;
         }
-        if (next != null) break;
+        if (timedOut || next != null) break;
       }
     }
-    if (next == null && (root.matches?.(elements) || root.shadowRoot)) add(root);
-    if (next == null && !a.account_rows) {
+    if (!timedOut && next == null && (root.matches?.(elements) || root.shadowRoot)) add(root);
+    if (!timedOut && next == null && !a.account_rows) {
       // Include visible facts in plain divs and spans, in document order.
       // A labelled control can have different visible text. Only suppress a
       // descendant when its rendered text was included by an ancestor.
       if (root.shadowRoot) shadowRoots++;
-      for (const node of walk(root)) {
-        if (next != null) break;
+      for (const node of walk(root, overBudget)) {
         if (node.nodeType === 1) {
           if (node.shadowRoot && visible(node)) shadowRoots++;
           if (!first.has(node) && (node.shadowRoot || node.matches(elements))) add(node);
           continue;
         }
-        const value = normalize(node.nodeValue);
         const parent = node.parentElement ?? root.host;
-        if (!value || !parent || parent.closest('script,style,noscript,template,textarea,select,option')) continue;
+        if (!parent || parent.closest?.('script,style,noscript,template,textarea,select,option')) continue;
         let p = parent;
+        while (p && !represented.has(p) && p !== root) p = p.parentElement;
+        if (represented.has(p)) continue;
+        const value = normalize(node.nodeValue);
+        if (!value) continue;
         let labelled = false;
-        while (p && !represented.has(p) && p !== root) {
+        for (let q = parent; q && q !== root; q = q.parentElement) {
           // A button's visible words are already in its accessible name.
-          labelled ||= !!named.get(p)?.includes(' ' + value + ' ');
-          p = p.parentElement;
+          if (named.get(q)?.includes(' ' + value + ' ')) { labelled = true; break; }
         }
-        if (!represented.has(p) && !labelled && visible(parent)) {
+        if (!labelled && visible(parent)) {
           const before = rows.length;
           append(value);
           if (rows.length !== before) {
@@ -355,22 +500,29 @@
           }
         }
       }
-    } else if (next == null) {
+    } else if (!timedOut && next == null) {
       for (const el of root.querySelectorAll(elements)) {
+        if (overBudget()) break;
         if (!first.has(el)) add(el);
         if (next != null) break;
       }
     }
-    if (!index && !a.account_rows && visible(root)) append(root.innerText || '');
+    if (!index && !timedOut && !a.account_rows && visible(root)) append(root.innerText || '');
     const scope = JSON.stringify([cacheKey, a.within, a.selector, a.element, offset, limit, !!a.mask, a.account_rows]);
     const previous = state.snapshots.get(scope);
     const old = previous?.rows;
     const revision = state.snapshotRevision = (state.snapshotRevision ?? 0) + 1;
     const meta = {next, revision};
+    if (timedOut) {
+      meta.partial = true;
+      meta.stopped_reason = 'time_budget';
+      meta.budget_ms = budgetMs;
+      meta.scope_options = ['selector','element'];
+    }
     if (frame) meta.frame = {references:'read and snapshot',coordinates:'frame-local'};
     if (next != null) {
       meta.continue_with = {offset:next};
-      for (const key of ['selector','element','within']) if (a[key] != null) meta.continue_with[key] = a[key];
+      for (const key of ['selector','element','within','mask','account_rows']) if (a[key] != null) meta.continue_with[key] = a[key];
     }
     // The first or last row is only a piece of a longer one.
     if (cutStart) meta.first_row_continues_previous = true;
@@ -395,6 +547,12 @@
     }
     if (frames || shadowRoots) meta.uninspected = {frames, shadowRoots};
     if (size > limit) meta.extra_utf16_units = size - limit;
+    // A partial traversal cannot establish that unseen rows were deleted.
+    if (timedOut) {
+      state.snapshots.delete(scope);
+      if (a.changes) meta.full_view_reason = 'time_budget';
+      return {view:rows.join('\n'),...meta};
+    }
     const hadOtherScope = !old && state.snapshots.size > 0;
     state.snapshots.delete(scope);
     if (state.snapshots.size >= 12) state.snapshots.delete(state.snapshots.keys().next().value);
