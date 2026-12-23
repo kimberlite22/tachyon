@@ -47,6 +47,7 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
       CARGO_PROFILE_RELEASE_STRIP: none
+      SMOKE_LIMIT_MINUTES: 6
     steps:
       - uses: actions/checkout@v7
 
@@ -142,9 +143,41 @@ jobs:
           path: dist/
           retention-days: 14
 
+      - name: Compare sizes with the latest release
+        # A missing or unreadable release must not fail a good build.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh release view --repo $env:GITHUB_REPOSITORY --json tagName | ConvertFrom-Json
+          if ($LASTEXITCODE -or -not $release.tagName) { throw 'No published release to compare with' }
+          gh release download $release.tagName --repo $env:GITHUB_REPOSITORY --pattern tachyon-windows-x64.zip --dir $env:RUNNER_TEMP/previous
+          if ($LASTEXITCODE) { throw "Could not download $($release.tagName)" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead("$env:RUNNER_TEMP/previous/tachyon-windows-x64.zip")
+          try {
+            $changes = foreach ($name in 'tachyon.dll', 'tachyon.exe') {
+              $entry = $zip.GetEntry($name)
+              if (-not $entry) { "$name is not in that release"; continue }
+              $now = (Get-Item "dist/$name").Length
+              "{0} {1:+#,0;-#,0;+0} bytes ({2:N0} now)" -f $name, ($now - $entry.Length), $now
+            }
+          } finally { $zip.Dispose() }
+          $line = "Size against $($release.tagName): $($changes -join ', ')"
+          Write-Host $line
+          Add-Content $env:GITHUB_STEP_SUMMARY $line
+
       - name: Exercise packaged browser and measure process-tree memory
-        timeout-minutes: 6
-        run: python tools/smoke-browser.py dist/tachyon.exe
+        timeout-minutes: ${{ fromJSON(env.SMOKE_LIMIT_MINUTES) }}
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          python tools/smoke-browser.py dist/tachyon.exe
+          $code = $LASTEXITCODE
+          $line = "Windows smoke took {0:N1} of its {1} minutes" -f $sw.Elapsed.TotalMinutes, $env:SMOKE_LIMIT_MINUTES
+          Add-Content $env:GITHUB_STEP_SUMMARY $line
+          if ($sw.Elapsed.TotalMinutes -gt 0.8 * $env:SMOKE_LIMIT_MINUTES) { Write-Host "::warning::$line, over 80% of the limit" }
+          else { Write-Host $line }
+          exit $code
 
       - name: Measure process-tree CPU and private working set
         if: inputs.benchmark
