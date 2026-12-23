@@ -326,15 +326,15 @@ fn text_block(v: &Value) -> Value {
 }
 /// The status block. serde_json sorts keys, so put what went wrong ahead of the tab's details.
 fn status_block(info: &Value) -> Value {
+    if info.get("tool_errors").is_none() {
+        return text_block(info);
+    }
     let mut rest = info.clone();
     let mut lead = Vec::new();
     for key in ["tool_errors", "error", "input"] {
         if let Some(value) = rest.as_object_mut().and_then(|fields| fields.remove(key)) {
             lead.push(format!("{}:{value}", json!(key)));
         }
-    }
-    if info.get("tool_errors").is_none() {
-        return text_block(info);
     }
     let rest = rest.to_string();
     let rest = rest.trim_start_matches('{');

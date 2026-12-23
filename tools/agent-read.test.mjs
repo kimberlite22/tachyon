@@ -1502,6 +1502,7 @@ test('an address keeps its fragment and says when a query was left out', () => {
   assert.deepEqual(of('https://a.test/s?token=secret#top'), {url:'https://a.test/s#top', query_removed:true});
   assert.deepEqual(of('https://a.test/#/route?token=secret'), {url:'https://a.test/#/route', query_removed:true});
   assert.deepEqual(of('https://a.test/#'), {url:'https://a.test/'});
+  assert.deepEqual(of('https://a.test/#access_token=secret&state=x'), {url:'https://a.test/', fragment_removed:true});
 });
 
 test('an unmet wait names its open conditions and the page outline stays short', () => {
