@@ -73,7 +73,9 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
         req = Request(endpoint, data=payload, headers={"Content-Type": "application/json"})
         with urlopen(req, timeout=20) as response:
             result = json.loads(response.read().decode())["result"]
-        return result, json.loads(result["content"][0]["text"])
+        text = result["content"][0]["text"]
+        # A refused call answers in plain words, not JSON.
+        return result, text if result.get("isError") else json.loads(text)
 
     try:
         # Consent dialogs, 403, and 429 return real page content instead of being intercepted.
