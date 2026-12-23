@@ -35,7 +35,13 @@ impl Job<'_> {
             (Err(e), _) => return Err(e),
         };
         let mut note = serde_json::Map::new();
-        for key in ["page", "covered", "partly_covered", "hidden"] {
+        for key in [
+            "page",
+            "covered",
+            "partly_covered",
+            "hidden",
+            "hidden_omitted",
+        ] {
             if !check[key].is_null() {
                 note.insert(key.into(), check[key].clone());
             }

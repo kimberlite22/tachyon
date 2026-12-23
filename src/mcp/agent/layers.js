@@ -1,7 +1,7 @@
 // Evaluated only for screenshots. Reports a failed page and a layer above the
 // target, and on request makes popups transparent for this one capture.
 // Opacity leaves focus, field values, layout and hit testing unchanged.
-({op, a, target, id, labelOf}) => {
+({op, a, target, id, fullLabel}) => {
   const key = Symbol.for('tachyon.capture.v1');
   const up = n => n.parentElement ?? n.parentNode?.host ?? null;
   const inside = (outer, node) => {
@@ -43,7 +43,9 @@
   const failed = location.protocol === 'chrome-error:' ? 'network' : status >= 400 ? 'http_status' :
     /^(?:error|error page|error response|access denied|forbidden|not found|page not found|bad request|internal server error|bad gateway|service unavailable|gateway timeout|too many requests|something went wrong)$|^(?:http )?[45]\d\d(?:$|\s*[-:|]?\s*(?:error|not found|forbidden|unauthorized|bad request|internal server error|bad gateway|service unavailable|gateway timeout|too many requests)\b)/i
       .test(title) ? 'error_title' : null;
-  if (failed) result.page = {failed, http_status: status || null, title: title.slice(0, 200)};
+  const cut = (key, text, max) => text.length <= max ? {[key]: text} :
+    {[key]: text.slice(0, max), [key + '_truncated']: true};
+  if (failed) result.page = {failed, http_status: status || null, ...cut('title', title, 200)};
   if ((a.element != null || a.selector != null) && !target?.isConnected) {
     result.missing = true;
     return result;
@@ -104,7 +106,9 @@
     // The request restores these right after the capture. This only covers a lost request.
     window[key] = {token: a.token, saved, timer: setTimeout(restore, 70000, a.token)};
     result.hidden = [...made].map(el => ({element: id(el), role: el.getAttribute('role') || el.localName,
-      label: labelOf(el).slice(0, 80)}));
+      ...cut('label', fullLabel(el), 80)}));
+    // Layers over the cap stay visible in this capture.
+    if (hide.size > saved.length) result.hidden_omitted = hide.size - saved.length;
   }
 
   const dialogs = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]';
@@ -153,7 +157,7 @@
     const share = hits / points.length;
     const named = layer.matches(dialogs) ? layer : layer.querySelector(dialogs) ?? layer;
     const info = {element: id(layer), role: named.getAttribute('role') || named.localName,
-      label: labelOf(named).slice(0, 160), position: getComputedStyle(layer).position,
+      ...cut('label', fullLabel(named), 160), position: getComputedStyle(layer).position,
       share: Math.round(share * 100) / 100};
     if (layer.id && document.querySelectorAll('#' + CSS.escape(layer.id)).length === 1)
       info.selector = '#' + CSS.escape(layer.id);

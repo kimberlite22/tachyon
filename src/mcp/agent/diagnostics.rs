@@ -2,21 +2,42 @@ use crate::url_input::host_of;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-// Remove query, fragment and credentials before the event enters the tab's buffer.
-pub(super) fn url(value: &Value) -> Option<String> {
+/// Characters of a path kept for each request.
+const PATH_LIMIT: usize = 240;
+
+/// A web address without query or fragment, as the scheme, the authority and the path.
+fn parts(value: &Value) -> Option<(&str, &str, &str)> {
     let raw = value.as_str()?.split(['?', '#']).next()?;
     let (scheme, rest) = raw.split_once("://")?;
     if !matches!(scheme, "http" | "https") {
         return None;
     }
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    Some((scheme, authority, path))
+}
+
+/// Two long paths can share their first characters, so say when [`url`] cut one.
+pub(super) fn url_truncated(value: &Value) -> bool {
+    parts(value).is_some_and(|(_, _, path)| path.chars().count() > PATH_LIMIT)
+}
+
+/// The script position of a DevTools call frame or exception, counted from 1 like an editor.
+pub(super) fn place(frame: &Value) -> Option<String> {
+    let line = frame["lineNumber"].as_u64()? + 1;
+    let column = frame["columnNumber"].as_u64()? + 1;
+    Some(format!("{}:{line}:{column}", url(&frame["url"])?))
+}
+
+// Remove query, fragment and credentials before the event enters the tab's buffer.
+pub(super) fn url(value: &Value) -> Option<String> {
+    let (scheme, authority, path) = parts(value)?;
     let server = authority.rsplit('@').next()?;
     if server.is_empty() || server.len() > 260 || server.contains('\\') {
         return None;
     }
     Some(format!(
         "{scheme}://{server}{}",
-        path.chars().take(240).collect::<String>()
+        path.chars().take(PATH_LIMIT).collect::<String>()
     ))
 }
 
@@ -73,6 +94,9 @@ pub(super) fn navigation_reason(url: &str) -> Option<&'static str> {
 
 pub(super) fn response(r: &Value, document: bool) -> Value {
     let mut detail = json!({"status":r["status"],"url":url(&r["url"])});
+    if url_truncated(&r["url"]) {
+        detail["url_truncated"] = json!(true);
+    }
     if document {
         detail["document"] = json!(true);
         if matches!(
@@ -178,6 +202,8 @@ pub(super) fn report(mut result: Value, args: &Value) -> Value {
             .map(|((host, outcome), count)| json!({"host":host,"outcome":outcome,"count":count}))
             .collect();
         result.as_object_mut().unwrap().remove("events");
+        // The newest five. The total covers the retained events, see window_full.
+        result["documents_total"] = json!(documents.len());
         result["documents"] = json!(documents.into_iter().rev().take(5).collect::<Vec<_>>());
         if filter.is_none() {
             result["unmatched_failures"] = json!(unmatched);
@@ -258,6 +284,47 @@ mod tests {
         let only = report(result, &json!({"host":"A.org"}));
         assert_eq!(only["total"], 5);
         assert!(!only.to_string().contains("hidden"));
+    }
+
+    #[test]
+    fn cut_details_are_counted_and_keep_a_clean_script_position() {
+        let args: Vec<_> = (0..8).map(|i| json!({"value":i})).collect();
+        let console = event(
+            "Runtime.consoleAPICalled",
+            json!({"type":"error","args":args,"stackTrace":{"callFrames":[
+                {"url":"https://me:pw@a.org/app.js?token=secret","lineNumber":9,"columnNumber":4}]}}),
+        );
+        assert_eq!(console["arguments_omitted"], 2);
+        assert_eq!(console["at"], "https://a.org/app.js:10:5");
+        assert!(console.get("characters_omitted").is_none());
+        assert!(!console.to_string().contains("secret"));
+        let thrown = event(
+            "Runtime.exceptionThrown",
+            json!({"exceptionDetails":{"url":"https://a.org/b.js","lineNumber":0,"columnNumber":0,
+                "exception":{"description":"x".repeat(600)}}}),
+        );
+        assert_eq!(thrown["characters_omitted"], 88);
+        assert_eq!(thrown["at"], "https://a.org/b.js:1:1");
+        let brief = event("Log.entryAdded", json!({"entry":{"text":"fine"}}));
+        assert_eq!(brief, json!({"event":"Log.entryAdded","id":null,"detail":"fine"}));
+
+        let long = format!("https://a.org/{}?key=secret", "p".repeat(300));
+        let request = event(
+            "Network.requestWillBeSent",
+            json!({"requestId":"1","request":{"url":long}}),
+        );
+        assert_eq!(request["detail"]["url_truncated"], true);
+        assert!(!request.to_string().contains("secret"));
+        let responses: Vec<_> = (0..7)
+            .map(|i| {
+                event("Network.responseReceived",json!({"requestId":i.to_string(),"type":"Document",
+                    "response":{"status":200,"url":format!("https://a.org/{i}")}}))
+            })
+            .collect();
+        assert!(responses[0]["detail"].get("url_truncated").is_none());
+        let summary = report(json!({"events":responses}), &json!({"summary":true}));
+        assert_eq!(summary["documents"].as_array().unwrap().len(), 5);
+        assert_eq!(summary["documents_total"], 7);
     }
 
     #[test]
