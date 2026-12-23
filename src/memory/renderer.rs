@@ -91,16 +91,8 @@ struct ProcessPriorityState {
 }
 
 #[cfg(any(windows, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ProcessIdentity {
-    pid: u32,
-    started: u64,
-}
-
-#[cfg(any(windows, test))]
 struct Restorable<H> {
     handle: H,
-    identity: ProcessIdentity,
     prev_priority: Option<u32>,
     prev_eco_qos: Option<PowerThrottling>,
 }
@@ -116,7 +108,6 @@ enum RestoreResult<H> {
 trait PriorityBackend {
     type Handle: Send;
     fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>>;
-    fn current_identity(&self, client_id: u32) -> Option<ProcessIdentity>;
     fn restore_boost(&self, saved: Restorable<Self::Handle>) -> RestoreResult<Self::Handle>;
     fn is_handle_alive(&self, handle: &Self::Handle) -> bool;
     fn report_restore_failure(&self, client_id: u32, error: &str);
@@ -181,42 +172,12 @@ impl<B: PriorityBackend> BoostTable<B> {
             if self.failed_restores.is_empty() {
                 self.failed_restores = HashMap::new();
             }
-            if self.backend.is_handle_alive(&prior.handle) {
-                if self.backend.current_identity(client_id) == Some(prior.identity) {
-                    if let Some(fresh) = self.backend.acquire_boost(client_id) {
-                        if fresh.identity == prior.identity {
-                            // Exact same process: preserve pre-boost baseline across failed restore.
-                            let saved = Restorable {
-                                handle: fresh.handle,
-                                identity: fresh.identity,
-                                prev_priority: prior.prev_priority.or(fresh.prev_priority),
-                                prev_eco_qos: prior.prev_eco_qos.or(fresh.prev_eco_qos),
-                            };
-                            self.active
-                                .insert(client_id, ActiveBoost { refs: 1, saved });
-                            return true;
-                        }
-                        // Process was replaced mid-acquire: roll back the replacement boost and
-                        // retry the old handle below so neither process is left stranded.
-                        if let RestoreResult::Failed { error, .. } =
-                            self.backend.restore_boost(fresh)
-                        {
-                            self.backend.report_restore_failure(client_id, &error);
-                        }
-                    } else if self.backend.is_handle_alive(&prior.handle) {
-                        let saved = prior;
-                        self.active
-                            .insert(client_id, ActiveBoost { refs: 1, saved });
-                        return true;
-                    }
-                }
-                // Process was replaced while the old renderer was still alive: retry restoration
-                // on the old handle first; if it still fails, retain it and skip the replacement.
-                if let RestoreResult::Failed { saved, error } = self.backend.restore_boost(prior) {
-                    self.backend.report_restore_failure(client_id, &error);
-                    self.record_failed_restore(client_id, saved);
-                    return false;
-                }
+            // Always retry restoring any pending handle for this client before acquiring a new
+            // boost so process replacement can never race or overwrite an unrestored baseline.
+            if let RestoreResult::Failed { saved, error } = self.backend.restore_boost(prior) {
+                self.backend.report_restore_failure(client_id, &error);
+                self.record_failed_restore(client_id, saved);
+                return false;
             }
         }
         if self.failed_restores.len() >= MAX_FAILED_RESTORES {
@@ -558,7 +519,7 @@ fn open_verified_renderer(
     root: u32,
     parent_started: u64,
     client_id: u32,
-) -> Option<(windows::Win32::Foundation::HANDLE, ProcessIdentity)> {
+) -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
@@ -573,19 +534,17 @@ fn open_verified_renderer(
         let ids = windows_basic_ids(handle);
         let started = imp::cpu_time(pid, handle).map(|p| p.started);
         let client = windows_client(handle);
-        if let Some(started) = started.filter(|_| {
-            is_verified_child(
-                ids.map(|(u, _)| u),
-                pid,
-                ids.map(|(_, p)| p),
-                root,
-                started,
-                parent_started,
-                client,
-                client_id,
-            )
-        }) {
-            Some((handle, ProcessIdentity { pid, started }))
+        if is_verified_child(
+            ids.map(|(u, _)| u),
+            pid,
+            ids.map(|(_, p)| p),
+            root,
+            started,
+            parent_started,
+            client,
+            client_id,
+        ) {
+            Some(handle)
         } else {
             let _ = CloseHandle(handle);
             None
@@ -594,32 +553,26 @@ fn open_verified_renderer(
 }
 
 #[cfg(windows)]
-fn find_verified_renderer(client_id: u32) -> Option<(OwnedHandle, ProcessIdentity)> {
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    let root = std::process::id();
-    let parent = imp::cpu_time(root, unsafe { GetCurrentProcess() })?;
-    for (pid, ppid) in imp::process_pairs() {
-        if ppid != root {
-            continue;
-        }
-        if let Some((handle, identity)) =
-            open_verified_renderer(pid, root, parent.started, client_id)
-        {
-            return Some((OwnedHandle(handle.0 as usize), identity));
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
 impl PriorityBackend for RealBackend {
     type Handle = OwnedHandle;
 
     fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>> {
         use windows::Win32::System::Threading::{
-            GetPriorityClass, SetPriorityClass, NORMAL_PRIORITY_CLASS,
+            GetCurrentProcess, GetPriorityClass, SetPriorityClass, NORMAL_PRIORITY_CLASS,
         };
-        let (handle, identity) = find_verified_renderer(client_id)?;
+        let root = std::process::id();
+        let parent = imp::cpu_time(root, unsafe { GetCurrentProcess() })?;
+        let mut found = None;
+        for (pid, ppid) in imp::process_pairs() {
+            if ppid != root {
+                continue;
+            }
+            if let Some(handle) = open_verified_renderer(pid, root, parent.started, client_id) {
+                found = Some(handle);
+                break;
+            }
+        }
+        let handle = OwnedHandle(found?.0 as usize);
         let raw = handle.raw();
         let priority = match unsafe { GetPriorityClass(raw) } {
             0 => None,
@@ -636,14 +589,9 @@ impl PriorityBackend for RealBackend {
         }
         Some(Restorable {
             handle,
-            identity,
             prev_priority,
             prev_eco_qos,
         })
-    }
-
-    fn current_identity(&self, client_id: u32) -> Option<ProcessIdentity> {
-        find_verified_renderer(client_id).map(|(_handle, identity)| identity)
     }
 
     fn restore_boost(&self, mut saved: Restorable<Self::Handle>) -> RestoreResult<Self::Handle> {
@@ -953,6 +901,12 @@ mod tests {
         assert_eq!(after.percent(&before, 11, 2), None);
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct ProcessIdentity {
+        pid: u32,
+        started: u64,
+    }
+
     #[derive(Clone)]
     struct MockProc {
         client_id: u32,
@@ -1100,15 +1054,9 @@ mod tests {
             ));
             Some(Restorable {
                 handle: identity,
-                identity,
                 prev_priority,
                 prev_eco_qos,
             })
-        }
-
-        fn current_identity(&self, client_id: u32) -> Option<ProcessIdentity> {
-            let identity = self.current.lock().unwrap().get(&client_id).copied()?;
-            self.is_handle_alive(&identity).then_some(identity)
         }
 
         fn restore_boost(
@@ -1428,10 +1376,22 @@ mod tests {
             assert_eq!(saved.prev_priority, Some(PRIORITY_IDLE));
             assert_eq!(saved.prev_eco_qos, Some(orig_eco));
         }
-        // Subsequent operation preserves the original baseline and restores it once OS succeeds.
+        // While restoration still fails, acquire retries restore first, retains the entry, and
+        // skips acquiring a new boost.
+        assert!(ScopedGuard::acquire(&table, 60).is_none());
+        assert_eq!(backend.failures().len(), 2);
+        {
+            let t = table.lock().unwrap();
+            let saved = &t.failed_restores[&60];
+            assert_eq!(saved.prev_priority, Some(PRIORITY_IDLE));
+            assert_eq!(saved.prev_eco_qos, Some(orig_eco));
+        }
+        // Once restoration succeeds, retry-first clears the entry and the new operation boosts and
+        // restores the exact original baseline cleanly.
+        backend.set_restore_failures(60, false, false);
         {
             let _g = ScopedGuard::acquire(&table, 60).unwrap();
-            backend.set_restore_failures(60, false, false);
+            assert_eq!(backend.state(60).priority, Some(0x20));
         }
         assert_eq!(backend.state(60), orig);
         {
@@ -1445,8 +1405,8 @@ mod tests {
             let _g = ScopedGuard::acquire(&table, 61).unwrap();
             backend.set_restore_failures(61, false, true);
         }
-        assert_eq!(backend.failures().len(), 2);
-        assert_eq!(backend.failures()[1].0, 61);
+        assert_eq!(backend.failures().len(), 3);
+        assert_eq!(backend.failures()[2].0, 61);
         assert_eq!(backend.state(61).priority, Some(PRIORITY_IDLE));
         assert_eq!(
             backend.state(61).eco_qos,
@@ -1461,10 +1421,13 @@ mod tests {
             assert_eq!(saved.prev_priority, None);
             assert_eq!(saved.prev_eco_qos, Some(orig_eco));
         }
+        // Retrying while EcoQoS restore still fails skips re-boosting priority and keeps EcoQoS.
+        assert!(ScopedGuard::acquire(&table, 61).is_none());
+        assert_eq!(backend.state(61).priority, Some(PRIORITY_IDLE));
+        backend.set_restore_failures(61, false, false);
         {
             let _g = ScopedGuard::acquire(&table, 61).unwrap();
             assert_eq!(backend.state(61).priority, Some(0x20));
-            backend.set_restore_failures(61, false, false);
         }
         assert_eq!(backend.state(61), orig);
         {
@@ -1523,7 +1486,7 @@ mod tests {
         {
             let t = table.lock().unwrap();
             let saved = &t.failed_restores[&71];
-            assert_eq!(saved.identity, old_71);
+            assert_eq!(saved.handle, old_71);
             assert_eq!(saved.prev_priority, None);
             assert_eq!(saved.prev_eco_qos, old_state.eco_qos);
         }
