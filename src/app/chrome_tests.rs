@@ -2207,7 +2207,7 @@ fn selecting_an_agent_tab_wakes_it_without_taking_over() {
     let (i, id) = sleeper(&mut app);
     app.tab_menu_picked(id, TabAction::Mute);
     assert!(!app.tabs[i].muted);
-    viewed(&app, i);
+    taken(&app, i);
     let (i, id) = sleeper(&mut app);
     app.tab_menu_picked(id, TabAction::Reload);
     taken(&app, i);

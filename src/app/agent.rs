@@ -102,7 +102,7 @@ impl Activity {
             owner: Some(saved.owner),
             direct_cdp: saved.direct_cdp,
             important: saved.important,
-            takeover_reason: saved.important.then_some("user_kept"),
+            takeover_reason: saved.important.then_some("restored_important"),
             user_kept: saved.important,
             idle_since: Some(Instant::now()),
             previous_tab: Some(saved.id),
@@ -307,7 +307,9 @@ impl Activity {
 
     fn status(&self, tab: &Tab, who: &Identity, task: &str) -> Value {
         let mine = self.mine(who);
-        let owner_relation = if mine {
+        let owner_relation = if self.important {
+            "user"
+        } else if mine {
             "mine"
         } else if !tab.agent {
             "user"
@@ -320,7 +322,7 @@ impl Activity {
             "session":mine.then_some(&who.session),
             "task":(!task.is_empty()).then_some(task),
             "important":self.important,
-            "takeover_reason":self.important.then_some(self.takeover_reason).flatten(),
+            "takeover_reason":self.takeover_reason,
             "user_interacted_ms_ago":self.last_user.map(|t| t.elapsed().as_millis()),
             "actor":self.actor.as_ref().map(|a| &a.name),
             "action":self.action, "working":self.busy(),
