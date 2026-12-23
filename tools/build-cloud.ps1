@@ -69,6 +69,9 @@ function Wait-CloudBuild([string]$Id) {
     $lastMinute = -1
     while ($true) {
         $json = Invoke-Native gh @('run', 'view', $Id, '--repo', $repo, '--json', 'status,url')
+        if ($lastMinute -lt 0 -and ($LASTEXITCODE -ne 0 -or !$json)) {
+            throw "Could not query build $Id : $script:NativeStderr"
+        }
         if ($LASTEXITCODE -eq 0 -and $json) {
             $meta = $json | ConvertFrom-Json
             if ($meta.status -eq 'completed') { return }
