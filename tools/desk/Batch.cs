@@ -67,7 +67,7 @@ sealed partial class Desktop
         {
             result["write"] = "unknown";
             result["verification"] = "unavailable";
-            result["error"] = "The provider did not confirm delivery.";
+            result["editError"] = "The provider did not confirm delivery.";
             return result;
         }
         result["write"] = "sent";
@@ -76,12 +76,12 @@ sealed partial class Desktop
             bool match = verify();
             result["verified"] = match;
             result["verification"] = match ? "matched" : "mismatch";
-            if (!match) result["error"] = "The resulting value differed.";
+            if (!match) result["editError"] = "The resulting value differed.";
         }
         catch (Exception)
         {
             result["verification"] = "unavailable";
-            result["error"] = "The resulting value could not be read.";
+            result["editError"] = "The resulting value could not be read.";
         }
         return result;
     }

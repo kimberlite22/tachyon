@@ -250,7 +250,7 @@ static class Mcp
                 try { response["tab"] = OpenViewer(client, args["label"]!.ToString(), agent, slot); }
                 catch (Exception e) { response["viewerError"] = e.Message; }
             }
-            if (response.ContainsKey("error"))
+            if (response.ContainsKey("editError"))
                 return new { isError = true, content = new[] { new { type = "text", text = response.ToJsonString() } } };
             return Content(response);
         }

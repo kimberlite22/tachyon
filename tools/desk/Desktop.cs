@@ -208,7 +208,7 @@ sealed partial class Desktop(Pair pair)
             if (tool != "perform")
             {
                 var outcome = Step(client, revision, tool, args);
-                if (outcome is JsonObject failure && failure.ContainsKey("error")) return failure;
+                if (outcome is JsonObject failure && failure.ContainsKey("editError")) return failure;
                 if (Mcp.BatchTools.Contains(tool))
                     return WithChanges(client, revision, outcome);
                 return outcome;
@@ -231,8 +231,8 @@ sealed partial class Desktop(Pair pair)
                     if (clock.ElapsedMilliseconds > 15000)
                         throw new InvalidOperationException("The 15-second limit for starting another action has passed.");
                     var done = Step(client, revision, key, step);
-                    if (done is JsonObject failed && failed.ContainsKey("error"))
-                        return new { completed, failedStep = completed.Count + 1, reason = failed["error"]?.ToString(),
+                    if (done is JsonObject failed && failed.ContainsKey("editError"))
+                        return new { completed, failedStep = completed.Count + 1, reason = failed["editError"]?.ToString(),
                             outcome = failed, retryInput = false };
                     completed.Add(done);
                     // Later steps would act on whatever window happens to be in front.

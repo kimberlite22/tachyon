@@ -101,6 +101,9 @@ static class Checks
         var mismatch = Desktop.WriteEdit(() => writes++, () => false);
         var unknown = Desktop.WriteEdit(() => throw new Exception("sensitive"), () => true);
         var unreadable = Desktop.WriteEdit(() => writes++, () => throw new Exception("sensitive"));
+        var editReply = JsonSerializer.SerializeToNode(Mcp.Invoke(claim, "caller", _ => mismatch))!;
+        Require(!mismatch.ContainsKey("error") && editReply["isError"]!.GetValue<bool>() &&
+            editReply["content"]![0]!["text"]!.ToString().Contains("retryInput"));
         Require(writes == 2 && mismatch["verification"]!.ToString() == "mismatch");
         Require(unknown["write"]!.ToString() == "unknown" && unreadable["write"]!.ToString() == "sent");
         foreach (var failure in new[] { mismatch, unknown, unreadable })
