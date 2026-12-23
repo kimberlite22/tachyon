@@ -42,7 +42,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ inputs.run_key || github.ref }}
@@ -53,6 +53,8 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     defaults:
       run:
         shell: pwsh
@@ -159,6 +161,21 @@ jobs:
           path: dist/
           retention-days: 14
 
+      - name: Stage Windows release assets
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')
+        run: |
+          New-Item -ItemType Directory -Force release-windows | Out-Null
+          Copy-Item -LiteralPath tachyon-windows-x64.zip, dist\SHA256SUMS.txt -Destination release-windows/
+
+      - name: Upload Windows release assets
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: release-windows/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Compare sizes with the latest release
         # A missing or unreadable release must not fail a good build.
         continue-on-error: true
@@ -220,33 +237,6 @@ jobs:
           path: previews/*.png
           if-no-files-found: warn
           retention-days: 7
-
-      # Publish the full ZIP only. A standalone bootstrap would break users of the old EXE updater.
-      # Every build of main is a release, the newest marked latest. Branch builds (dispatched
-      # by tools\build-cloud.ps1) are never published.
-      - name: Publish main build
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ steps.version.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          name: Tachyon ${{ steps.version.outputs.version }}
-          make_latest: true
-          files: |
-            tachyon-windows-x64.zip
-            tachyon-windows-x64-symbols.zip
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            tachyon-windows-x64.zip
-            tachyon-windows-x64-symbols.zip
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
 
   desktop:
     if: >-
@@ -331,8 +321,89 @@ jobs:
               python tools/smoke-browser.py /usr/bin/tachyon
             '
           fi
-      - name: Publish desktop archive
+
+  # Separate checkout-free jobs hold contents: write so jobs that execute pull request code
+  # stay read-only. Publish the full ZIP only: a standalone bootstrap breaks the old EXE updater.
+  # Every build of main is a release, the newest marked latest. Branch builds (dispatched by
+  # tools\build-cloud.ps1) and pull request builds are never published.
+  publish-windows:
+    needs: [windows]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-windows
+          path: release
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tachyon-windows-x64-symbols
+          path: release
+
+      - name: Publish main build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.windows.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Tachyon ${{ needs.windows.outputs.version }}
+          make_latest: true
+          files: |
+            release/tachyon-windows-x64.zip
+            release/tachyon-windows-x64-symbols.zip
+            release/SHA256SUMS.txt
+          generate_release_notes: true
+
+      - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: ${{ matrix.package }}
+          files: |
+            release/tachyon-windows-x64.zip
+            release/tachyon-windows-x64-symbols.zip
+            release/SHA256SUMS.txt
+          generate_release_notes: true
+
+  publish-desktop:
+    needs: [publish-windows, desktop]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.publish-windows.result == 'success' && needs.desktop.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux release archive
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: tachyon-linux-x64
+          path: release
+
+      - name: Download macOS release archive
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: tachyon-macos-arm64
+          path: release
+
+      - name: Check downloaded desktop archives
+        id: check
+        run: |
+          files=$(find release -maxdepth 1 -type f 2>/dev/null || true)
+          if [ -n "$files" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "$files"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No desktop archive artifacts were available to publish."
+          fi
+
+      - name: Publish desktop archive
+        if: steps.check.outputs.found == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release/*
