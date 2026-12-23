@@ -52,6 +52,12 @@ impl Shot {
         self.pixels[y * self.width + x]
     }
 
+    /// Whether anything inside the rectangle (x, y, width, height) differs between two shots.
+    /// For "it appeared" checks: a single pixel can land on plain background.
+    fn differs(&self, other: &Shot, [x, y, width, height]: [usize; 4]) -> bool {
+        (y..y + height).any(|y| (x..x + width).any(|x| self.at(x, y) != other.at(x, y)))
+    }
+
     fn save(&self, dir: Option<&Path>, name: &str) {
         let Some(dir) = dir else { return };
         let file = std::fs::File::create(dir.join(format!("{name}.png"))).expect("png file");
@@ -674,7 +680,7 @@ fn desktop_tab_controls_and_empty_state() {
     ui.on_desk_action(move |verb, _, _, _| *action.borrow_mut() = verb.into());
     let live = draw(&window, 1., (960., 600.));
     live.save(dump.as_deref(), "desk-live");
-    assert_ne!(live.at(480, 330), empty.at(480, 330));
+    assert!(live.differs(&empty, [460, 320, 40, 20]));
     press(&window, 480., 330.);
     assert_eq!(clicked.borrow().as_str(), "up");
     assert_eq!(page_of("tachyon://desk/2"), Page::Desk);
@@ -3219,14 +3225,12 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
     assert_eq!((once.get(), always.get()), (1, 1));
 
     // The page info button at the omnibox's start hands Rust its place for the menu.
-    let field = |p: Rgb8Pixel| (18..=40).contains(&p.r) && p.r == p.g && p.g == p.b;
-    // Measured across its middle, below the rounded ends of the pill: the first run of field
-    // color, which no icon's soft edge makes.
-    let left = (0..shot.width - 10)
-        .find(|&x| (x..x + 10).all(|x| field(shot.at(x, 57))))
-        .expect("the omnibox");
-    assert!((115..=125).contains(&left), "the omnibox starts at {left}");
-    let glyph = (left as f32 + 22.0, 36.0 + 21.0);
+    let corner = (ui.get_page_info_x(), ui.get_page_info_y());
+    assert!(
+        (110.0..=150.0).contains(&corner.0),
+        "page info is at {corner:?}"
+    );
+    let glyph = (corner.0 + 14.0, corner.1 + 14.0);
     hover(&window, glyph.0, glyph.1);
     draw(&window, 1.0, size).save(dump.as_deref(), "page-info-button-hover");
     press(&window, glyph.0, glyph.1);

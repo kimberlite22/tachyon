@@ -2286,6 +2286,9 @@ export component AppWindow inherits Window {
     out property <length> web-view-y: web-slot.absolute-position.y;
     out property <length> web-view-width: web-slot.width;
     out property <length> web-view-height: web-slot.height;
+    // Where the page info button is drawn, so the headless tests can click it.
+    out property <length> page-info-x: page-info-touch.absolute-position.x;
+    out property <length> page-info-y: page-info-touch.absolute-position.y;
     property <DockSide> dock: root.settings.devtools-dock;
     out property <length> devtools-x: root.dock == DockSide.left ? devtools-left.slot-x : root.dock == DockSide.right ? devtools-right.slot-x : devtools-bottom.slot-x;
     out property <length> devtools-y: root.dock == DockSide.left ? devtools-left.slot-y : root.dock == DockSide.right ? devtools-right.slot-y : devtools-bottom.slot-y;
