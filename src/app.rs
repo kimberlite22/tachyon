@@ -2533,6 +2533,9 @@ impl App {
         {
             let (limit, hz) = (self.cfg.frame_rate_limit, win::fastest_monitor_hz());
             match crate::config::frame_rate_switch(limit, hz) {
+                Some(_) if self.cfg.disable_gpu => {
+                    log!("frame rate limit {limit} has no effect while the GPU is off");
+                }
                 Some(switch) => {
                     log!("pages draw at most about {limit} frames a second (fastest monitor {hz} Hz)");
                     // First, so the same switch in extra_browser_args wins.

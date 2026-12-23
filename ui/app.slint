@@ -4805,7 +4805,8 @@ export component AppWindow inherits Window {
 
                                             if root.frame-rate-available: SettingRow {
                                                 label: "Page frame rate";
-                                                status: "Higher rates look smoother and use more CPU.";
+                                                status: settings-page.draft.disable-gpu ? "No effect while GPU acceleration is off." : "Higher rates look smoother and use more CPU.";
+                                                warning: settings-page.draft.disable-gpu;
                                                 plain: true;
                                                 HorizontalLayout {
                                                     spacing: 20px;

@@ -1,7 +1,9 @@
 """CPU of the packaged browser on an animated page, at a 240 Hz monitor's rate and at each limit.
 
-Chromium's --fake-vsync-rate stands in for the monitor, which the cloud runner lacks. Fails when a
-limit no longer slows pages down, since Chromium may drop the switch without a word.
+Chromium's --fake-vsync-rate stands in for the monitor, which the cloud runner lacks. It only works
+where Chromium draws through Direct3D, so the runner draws in software through it: that counts as CPU
+here and does not on a PC with a graphics card. Fails when a limit no longer slows pages down, since
+Chromium may drop the switch without a word.
 """
 import json
 import os
@@ -37,12 +39,11 @@ setInterval(() => {
     log.scrollTop = 1e9;
 }, 33);
 </script>"""
+DIRECT3D = "--ignore-gpu-blocklist --use-angle=d3d11-warp"
 CASES = {
-    "240 Hz monitor": ("--fake-vsync-rate=240", None),
-    "limit 60": ("--fake-vsync-rate=62.5", 70),
-    "limit 60, larger JavaScript heap": ("--fake-vsync-rate=62.5 --js-flags=--max-semi-space-size=16", 70),
-    "limit 30": ("--fake-vsync-rate=30.303", 35),
-    "240 Hz monitor again": ("--fake-vsync-rate=240", None),
+    "240 Hz monitor": (f"--fake-vsync-rate=240 {DIRECT3D}", None),
+    "limit 60": (f"--fake-vsync-rate=62.5 {DIRECT3D}", 70),
+    "limit 30": (f"--fake-vsync-rate=30.303 {DIRECT3D}", 35),
 }
 
 
@@ -66,7 +67,8 @@ def measure(executable, root, switches):
 
     def readings():
         text = (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
-        return [float(cpu) for cpu in re.findall(r"memory: browser \d+ MB in \d+ processes, CPU ([\d.]+) ms/s", text)]
+        return [(float(cpu), int(mb)) for mb, cpu in
+                re.findall(r"memory: browser (\d+) MB in \d+ processes, CPU ([\d.]+) ms/s", text)]
 
     try:
         until = time.monotonic() + 30
@@ -87,7 +89,8 @@ def measure(executable, root, switches):
             time.sleep(.2)
         fps = (int(script("frames")) - first) / (time.monotonic() - start)
         # The first sample began before this measurement.
-        return statistics.mean(readings()[before + 1:before + 5]), fps
+        cpu, memory = zip(*readings()[before + 1:before + 5])
+        return statistics.mean(cpu), statistics.mean(memory), fps
     finally:
         process.kill()
         process.wait()
@@ -99,8 +102,8 @@ if __name__ == "__main__":
     late = []
     for name, (switches, most) in CASES.items():
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
-            cpu, fps = measure(Path(sys.argv[1]).resolve(), Path(scratch), switches)
-        print(f"{name}: {cpu:.0f} CPU ms/s, {fps:.0f} fps", flush=True)
+            cpu, memory, fps = measure(Path(sys.argv[1]).resolve(), Path(scratch), switches)
+        print(f"{name}: {cpu:.0f} CPU ms/s, {memory:.0f} MB, {fps:.0f} fps", flush=True)
         if most and fps > most:
             late.append(f"{name} drew {fps:.0f} frames a second")
     if late:
