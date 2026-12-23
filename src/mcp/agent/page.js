@@ -353,7 +353,7 @@
       const kind = el.getAttribute('role') || (tag === 'input' ? el.type : tag);
       const account = a.account_rows && el.closest(a.account_rows);
       const hide = a.account_rows && (!account || !account.matches(':checked,[aria-current=page],[aria-current=true],[aria-selected=true],[aria-checked=true]'));
-      const dialog = hasDialogs ? el.closest(dialogs) : null;
+      const dialog = el.closest(dialogs);
       const outer = !a.account_rows && dialog !== el && container(el);
       let label, normText;
       if (hide) {
