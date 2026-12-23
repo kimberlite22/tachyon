@@ -116,6 +116,7 @@ enum RestoreResult<H> {
 trait PriorityBackend {
     type Handle: Send;
     fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>>;
+    fn current_identity(&self, client_id: u32) -> Option<ProcessIdentity>;
     fn restore_boost(&self, saved: Restorable<Self::Handle>) -> RestoreResult<Self::Handle>;
     fn is_handle_alive(&self, handle: &Self::Handle) -> bool;
     fn report_restore_failure(&self, client_id: u32, error: &str);
@@ -181,40 +182,40 @@ impl<B: PriorityBackend> BoostTable<B> {
                 self.failed_restores = HashMap::new();
             }
             if self.backend.is_handle_alive(&prior.handle) {
-                if let Some(fresh) = self.backend.acquire_boost(client_id) {
-                    if fresh.identity == prior.identity {
-                        // Exact same process: preserve the pre-boost baseline across failed restore.
-                        let saved = Restorable {
-                            handle: fresh.handle,
-                            identity: fresh.identity,
-                            prev_priority: prior.prev_priority.or(fresh.prev_priority),
-                            prev_eco_qos: prior.prev_eco_qos.or(fresh.prev_eco_qos),
-                        };
-                        self.active
-                            .insert(client_id, ActiveBoost { refs: 1, saved });
-                    } else {
-                        // Process was replaced: try a final restore on the old handle and drop it
-                        // without transferring its saved state to the new renderer.
+                if self.backend.current_identity(client_id) == Some(prior.identity) {
+                    if let Some(fresh) = self.backend.acquire_boost(client_id) {
+                        if fresh.identity == prior.identity {
+                            // Exact same process: preserve pre-boost baseline across failed restore.
+                            let saved = Restorable {
+                                handle: fresh.handle,
+                                identity: fresh.identity,
+                                prev_priority: prior.prev_priority.or(fresh.prev_priority),
+                                prev_eco_qos: prior.prev_eco_qos.or(fresh.prev_eco_qos),
+                            };
+                            self.active
+                                .insert(client_id, ActiveBoost { refs: 1, saved });
+                            return true;
+                        }
+                        // Process was replaced mid-acquire: roll back the replacement boost and
+                        // retry the old handle below so neither process is left stranded.
                         if let RestoreResult::Failed { error, .. } =
-                            self.backend.restore_boost(prior)
+                            self.backend.restore_boost(fresh)
                         {
                             self.backend.report_restore_failure(client_id, &error);
                         }
-                        self.active.insert(
-                            client_id,
-                            ActiveBoost {
-                                refs: 1,
-                                saved: fresh,
-                            },
-                        );
+                    } else if self.backend.is_handle_alive(&prior.handle) {
+                        let saved = prior;
+                        self.active
+                            .insert(client_id, ActiveBoost { refs: 1, saved });
+                        return true;
                     }
-                    return true;
                 }
-                if self.backend.is_handle_alive(&prior.handle) {
-                    let saved = prior;
-                    self.active
-                        .insert(client_id, ActiveBoost { refs: 1, saved });
-                    return true;
+                // Process was replaced while the old renderer was still alive: retry restoration
+                // on the old handle first; if it still fails, retain it and skip the replacement.
+                if let RestoreResult::Failed { saved, error } = self.backend.restore_boost(prior) {
+                    self.backend.report_restore_failure(client_id, &error);
+                    self.record_failed_restore(client_id, saved);
+                    return false;
                 }
             }
         }
@@ -593,27 +594,32 @@ fn open_verified_renderer(
 }
 
 #[cfg(windows)]
+fn find_verified_renderer(client_id: u32) -> Option<(OwnedHandle, ProcessIdentity)> {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let root = std::process::id();
+    let parent = imp::cpu_time(root, unsafe { GetCurrentProcess() })?;
+    for (pid, ppid) in imp::process_pairs() {
+        if ppid != root {
+            continue;
+        }
+        if let Some((handle, identity)) =
+            open_verified_renderer(pid, root, parent.started, client_id)
+        {
+            return Some((OwnedHandle(handle.0 as usize), identity));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 impl PriorityBackend for RealBackend {
     type Handle = OwnedHandle;
 
     fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>> {
         use windows::Win32::System::Threading::{
-            GetCurrentProcess, GetPriorityClass, SetPriorityClass, NORMAL_PRIORITY_CLASS,
+            GetPriorityClass, SetPriorityClass, NORMAL_PRIORITY_CLASS,
         };
-        let root = std::process::id();
-        let parent = imp::cpu_time(root, unsafe { GetCurrentProcess() })?;
-        let mut found = None;
-        for (pid, ppid) in imp::process_pairs() {
-            if ppid != root {
-                continue;
-            }
-            if let Some(pair) = open_verified_renderer(pid, root, parent.started, client_id) {
-                found = Some(pair);
-                break;
-            }
-        }
-        let (raw_handle, identity) = found?;
-        let handle = OwnedHandle(raw_handle.0 as usize);
+        let (handle, identity) = find_verified_renderer(client_id)?;
         let raw = handle.raw();
         let priority = match unsafe { GetPriorityClass(raw) } {
             0 => None,
@@ -634,6 +640,10 @@ impl PriorityBackend for RealBackend {
             prev_priority,
             prev_eco_qos,
         })
+    }
+
+    fn current_identity(&self, client_id: u32) -> Option<ProcessIdentity> {
+        find_verified_renderer(client_id).map(|(_handle, identity)| identity)
     }
 
     fn restore_boost(&self, mut saved: Restorable<Self::Handle>) -> RestoreResult<Self::Handle> {
@@ -994,6 +1004,21 @@ mod tests {
             self.processes.lock().unwrap()[&identity].state
         }
 
+        fn identity_of(&self, client_id: u32) -> ProcessIdentity {
+            self.current.lock().unwrap()[&client_id]
+        }
+
+        fn state_of(&self, identity: ProcessIdentity) -> ProcessPriorityState {
+            self.processes.lock().unwrap()[&identity].state
+        }
+
+        fn set_restore_failures_of(&self, identity: ProcessIdentity, priority: bool, eco: bool) {
+            let mut procs = self.processes.lock().unwrap();
+            let proc = procs.get_mut(&identity).unwrap();
+            proc.fail_priority_restore = priority;
+            proc.fail_eco_restore = eco;
+        }
+
         fn events(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
         }
@@ -1079,6 +1104,11 @@ mod tests {
                 prev_priority,
                 prev_eco_qos,
             })
+        }
+
+        fn current_identity(&self, client_id: u32) -> Option<ProcessIdentity> {
+            let identity = self.current.lock().unwrap().get(&client_id).copied()?;
+            self.is_handle_alive(&identity).then_some(identity)
         }
 
         fn restore_boost(
@@ -1476,27 +1506,49 @@ mod tests {
         }
         assert_eq!(backend.state(70), new_state);
 
-        // Case 2: old process is still alive when a replacement PID takes the same client ID.
+        // Case 2: old process is still alive and fails to restore when replaced by a new PID.
+        // Its pending entry (with any remaining unrestored fields) is retained, the replacement
+        // is not boosted, and a subsequent recovery restores the original process cleanly.
+        let old_71 = backend.identity_of(71);
         {
             let _g = ScopedGuard::acquire(&table, 71).unwrap();
             backend.set_restore_failures(71, true, true);
         }
         backend.replace_process(71, 2071, 200, new_state, true);
+        // Allow priority to restore while EcoQoS still fails to verify partial-field retention.
+        backend.set_restore_failures_of(old_71, false, true);
+        assert!(ScopedGuard::acquire(&table, 71).is_none());
+        assert_eq!(backend.state(71), new_state);
+        assert_eq!(backend.state_of(old_71).priority, Some(PRIORITY_IDLE));
+        {
+            let t = table.lock().unwrap();
+            let saved = &t.failed_restores[&71];
+            assert_eq!(saved.identity, old_71);
+            assert_eq!(saved.prev_priority, None);
+            assert_eq!(saved.prev_eco_qos, old_state.eco_qos);
+        }
+        // Once the original process can finish restoring, recovery clears it and boosts the new one.
+        backend.set_restore_failures_of(old_71, false, false);
         {
             let _g = ScopedGuard::acquire(&table, 71).unwrap();
+            assert_eq!(backend.state_of(old_71), old_state);
             assert_eq!(backend.state(71).priority, Some(0x20));
             assert_eq!(backend.state(71).eco_qos, new_state.eco_qos);
         }
         assert_eq!(backend.state(71), new_state);
 
-        // Case 3: PID reused with a different creation timestamp never inherits prior state.
+        // Case 3: PID reused with a different creation timestamp restores the old live process
+        // and never transfers its saved state to the replacement.
+        let old_72 = backend.identity_of(72);
         {
             let _g = ScopedGuard::acquire(&table, 72).unwrap();
             backend.set_restore_failures(72, true, true);
         }
         backend.replace_process(72, 1072, 200, new_state, true);
+        backend.set_restore_failures_of(old_72, false, false);
         {
             let _g = ScopedGuard::acquire(&table, 72).unwrap();
+            assert_eq!(backend.state_of(old_72), old_state);
             assert_eq!(backend.state(72).priority, Some(0x20));
             assert_eq!(backend.state(72).eco_qos, new_state.eco_qos);
         }
