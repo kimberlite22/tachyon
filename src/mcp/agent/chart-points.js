@@ -2,31 +2,37 @@
   if (!svg) return unsupported('Canvas pixels have no readable points. Use chart_hover.');
   const x = axis('x'), y = axis('y');
   const result = {ticks:{x:x.ticks, y:y.ticks}, series:[]};
+  if (x.omitted || y.omitted) {
+    result.ticks_total = {x:x.total, y:y.total};
+    result.ticks_omitted = {x:x.omitted, y:y.omitted};
+  }
   const groups = new Map();
   const limit = 256;
-  let count = 0, mapped = 0;
+  let count = 0, mapped = 0, totalPoints = 0;
 
   // Never treat curve controls or the closing edge of an area as samples.
   // Read only straight M/L paths, including implicit and relative line pairs.
   function vertices(el) {
-    if (el.localName === 'circle') return [{x:el.cx.animVal.value, y:el.cy.animVal.value}];
+    if (el.localName === 'circle') return {points:[{x:el.cx.animVal.value, y:el.cy.animVal.value}], total:1};
     if (el.localName === 'polyline') {
       const list = el.animatedPoints;
-      return Array.from({length:Math.min(list.numberOfItems,limit+1)}, (_,i) => list.getItem(i));
+      return {points:Array.from({length:Math.min(list.numberOfItems,limit+1)}, (_,i) => list.getItem(i)),
+        total:list.numberOfItems};
     }
     const d = el.getAttribute('d')?.trim();
-    if (!d || d.length > 100000 || !/^[Mm]/.test(d) || /[^MmLl0-9eE+.,\s-]/.test(d)) return [];
+    if (!d || d.length > 100000 || !/^[Mm]/.test(d) || /[^MmLl0-9eE+.,\s-]/.test(d)) return {points:[], total:0};
     const tokens = d.match(/[MmLl]|[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) || [];
     const points = [];
-    let px = 0, py = 0, relative;
+    let px = 0, py = 0, relative, total = 0;
     for (let i = 0; i < tokens.length;) {
       if (/^[MmLl]$/.test(tokens[i])) relative = /[ml]/.test(tokens[i++]);
       px = (relative ? px : 0) + Number(tokens[i++]);
       py = (relative ? py : 0) + Number(tokens[i++]);
-      if (!Number.isFinite(px) || !Number.isFinite(py)) return [];
+      if (!Number.isFinite(px) || !Number.isFinite(py)) return {points:[], total:0};
+      total++;
       if (points.length <= limit) points.push({x:px,y:py});
     }
-    return points;
+    return {points, total};
   }
 
   function attribute(el, ...keys) {
@@ -71,13 +77,15 @@
     if (style.stroke === 'none' && (!dot || style.fill === 'none')) continue;
     const matrix = el.getScreenCTM();
     if (!matrix) continue;
-    const path = vertices(el);
+    const {points:path, total:pathTotal} = vertices(el);
     if (!path.length) {
       if (explicit) result.unsupported_geometry = true;
       continue;
     }
     if (!explicit && !dot && (path.length < 3 || path.every(p => p.x === path[0].x) ||
         path.every(p => p.y === path[0].y))) continue;
+    totalPoints += pathTotal;
+    if (count === limit) { result.truncated = true; continue; }
     const key = name?.value ?? (dot ? group ?? plot : el);
     for (const {x:px,y:py} of path) {
       if (count === limit) { result.truncated = true; break; }
@@ -96,8 +104,13 @@
       groups.get(key).points.push(row);
       count++;
     }
-    if (path.length > limit) result.truncated = true;
-    if (result.truncated) break;
+    if (pathTotal > limit) result.truncated = true;
+  }
+  if (totalPoints > count) {
+    result.truncated = true;
+    result.points_returned = count;
+    result.points_total = totalPoints;
+    result.points_omitted = totalPoints - count;
   }
   if (!mapped) return {...result, ...unsupported(count ? 'No fully mapped point. Check ticks or use chart_hover.' :
     'No supported SVG marks. Select plotted circles, polylines or straight line paths.')};

@@ -35,7 +35,7 @@ async (el, options) => {
       try { origin = new URL(u).origin; } catch { /* Not a URL. */ }
       return origin && origin !== 'null' ? origin + '/[redacted]' : u.split(':')[0] + ':[redacted]';
     })
-    .replace(/\b(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{32,}/g, '[redacted]').slice(0,300) : null;
+    .replace(/\b(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{32,}/g, '[redacted]') : null;
   // Compared within one call only. A short hash keeps a signed URL out of every result.
   const fingerprint = s => {
     let h = 0x811c9dc5;
@@ -49,15 +49,39 @@ async (el, options) => {
   };
   const declared = Array.from(el.querySelectorAll('source')).find(s=>s.src && s.src===el.currentSrc)?.type;
   const codecs = (declared ?? '').match(/\b(?:avc[13]|mp4a|av01|vp0?9|opus|vorbis|hev1|hvc1)\b/gi) ?? [];
+  const names = [...new Set(codecs)], message = redact(el.error?.message);
   const mse = globalThis.MediaSource?.isTypeSupported;
   const report = {...initial,ready_state:el.readyState,network_state:el.networkState,
-    declared_codecs:[...new Set(codecs)].slice(0,8),
+    declared_codecs:names.slice(0,8),
     error_code:el.error?.code ?? null,
     error:el.error ? (['','aborted','network','decode','unsupported source'][el.error.code] || 'unknown') : null,
-    error_message:redact(el.error?.message),
+    error_message:message && message.slice(0,300),
     support:Object.fromEntries(Object.entries(types).map(([k,type])=>[k,el.canPlayType(type) || 'unsupported'])),
     mse_support:mse ? Object.fromEntries(Object.entries(types).map(([k,type])=>[k,MediaSource.isTypeSupported(type)])) : null};
-  if (phase === 'report') return report;
+  if (names.length > 8) report.declared_codecs_omitted = names.length - 8;
+  if (message?.length > 300) report.error_message_truncated = true;
+  if (phase === 'report') {
+    if (!initial.page_id) return report;
+    const pick = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+      ? s => document.querySelector(s) : () => null;
+    const rawExpander = pick('#description-inline-expander, ytd-text-inline-expander, #description');
+    const expander = rawExpander && !(rawExpander instanceof HTMLMediaElement) ? rawExpander : null;
+    const expanded = expander?.querySelector?.('#expanded, .ytd-text-inline-expander[slot="expanded-content"]');
+    const collapsedNode = expander?.querySelector?.('#snippet, #attributed-snippet-text');
+    const fullText = (expanded?.textContent || expander?.textContent || '').trim();
+    const metaDesc = (pick('meta[name="description"]')?.getAttribute?.('content') || '').trim();
+    const collapsed = expander && typeof expander.hasAttribute === 'function'
+      ? Boolean(expander.hasAttribute('is-collapsed') || (collapsedNode && !expander.hasAttribute('is-expanded')))
+      : null;
+    report.description = {
+      loaded: fullText.length > 0,
+      length: fullText.length || null,
+      preview_length: !fullText && metaDesc ? metaDesc.length : undefined,
+      source: fullText ? 'dom' : metaDesc ? 'meta' : null,
+      collapsed,
+    };
+    return report;
+  }
   const expect = options.expect ?? {source:fingerprint(el.currentSrc),duration:el.duration,
     video_id:options.video_id ?? initial.page_id ?? initial.player_id};
   function changed(info) {

@@ -229,6 +229,12 @@ static class Mcp
             if (tool == "claim" && args.ContainsKey("running_only"))
                 _ = args["running_only"]?.GetValue<bool>() ?? throw new ArgumentException("Expected running_only to be true or false.");
             var response = send(new { client, tool, args });
+            if (tool == "status" && pc != null)
+            {
+                var access = pc.Call("status", new JsonObject());
+                response["pcActive"] = access["active"]?.DeepClone();
+                response["pcMode"] = access["mode"]?.DeepClone();
+            }
             if (tool == "claim")
             {
                 // A desktop started before the upgrade only replies with acquired and task.

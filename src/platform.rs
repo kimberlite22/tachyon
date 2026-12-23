@@ -63,8 +63,37 @@ mod imp {
         SendMessageTimeoutW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, SMTO_ABORTIFHUNG, WM_COPYDATA,
     };
 
-    /// A hidden window class/title used to find a running instance. Also the WM_COPYDATA tag.
-    const SINGLETON_CLASS: PCWSTR = windows::core::w!("Tachyon_Singleton");
+    /// Added to the lock and window names, so each data folder has its own browser. Set by
+    /// [`acquire_single_instance`], which runs first.
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    /// The hidden window a second launch finds the running instance by.
+    fn singleton_class() -> HSTRING {
+        let instance = INSTANCE.get().map_or("", String::as_str);
+        HSTRING::from(format!("Tachyon_Singleton{instance}"))
+    }
+
+    /// Nothing for the installed data folder, which keeps the names older builds use.
+    pub(super) fn instance_suffix(
+        root: &std::path::Path,
+        installed: Option<&std::path::Path>,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        // Two spellings of one folder must share a browser: Chromium allows one per profile.
+        let key = |path: &std::path::Path| {
+            let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            full.to_string_lossy().to_lowercase()
+        };
+        let root = key(root);
+        if installed.is_some_and(|installed| key(installed) == root) {
+            return String::new();
+        }
+        let digest = Sha256::digest(root.as_bytes());
+        digest[..8]
+            .iter()
+            .fold(String::from("_"), |name, byte| format!("{name}{byte:02x}"))
+    }
+
     const WM_COPYDATA_OPEN_URL: usize = 0x4C42; // 'LB'
 
     pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
@@ -414,16 +443,18 @@ mod imp {
         }
     }
 
-    /// `Ok(None)` when another Tachyon runs and took `url_to_open`. One that is still starting
+    /// `Ok(None)` when another Tachyon runs on `root` and took `url_to_open`. One that is still starting
     /// gets a few seconds to make its window, and one that is closing a few seconds to go; one
     /// that does neither is an error rather than a wait without end.
     pub fn acquire_single_instance(
-        _root: &std::path::Path,
+        root: &std::path::Path,
         url_to_open: Option<&str>,
     ) -> Result<Option<SingleInstance>, String> {
         const TRIES: u32 = 50;
         const STEP: std::time::Duration = std::time::Duration::from_millis(100);
-        let name = HSTRING::from("Local\\Tachyon_SingleInstance");
+        let instance = INSTANCE
+            .get_or_init(|| instance_suffix(root, crate::paths::installed_data_root().as_deref()));
+        let name = HSTRING::from(format!("Local\\Tachyon_SingleInstance{instance}"));
         for _ in 0..TRIES {
             unsafe {
                 let handle = CreateMutexW(None, true, &name)
@@ -432,7 +463,7 @@ mod imp {
                     return Ok(Some(SingleInstance { _handle: handle }));
                 }
                 let _ = CloseHandle(handle);
-                if let Some(hwnd) = FindWindowW(SINGLETON_CLASS, PCWSTR::null())
+                if let Some(hwnd) = FindWindowW(&singleton_class(), PCWSTR::null())
                     .ok()
                     .filter(|h| !h.0.is_null())
                 {
@@ -623,16 +654,17 @@ mod imp {
             let hinstance = GetModuleHandleW(PCWSTR::null())
                 .map(|h| h.into())
                 .unwrap_or_default();
+            let name = singleton_class();
             let class = WNDCLASSW {
                 lpfnWndProc: Some(singleton_proc),
                 hInstance: hinstance,
-                lpszClassName: SINGLETON_CLASS,
+                lpszClassName: PCWSTR(name.as_ptr()),
                 ..Default::default()
             };
             RegisterClassW(&class);
             if let Ok(hwnd) = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                SINGLETON_CLASS,
+                &name,
                 PCWSTR::null(),
                 WS_POPUP,
                 0,
@@ -935,6 +967,22 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn each_data_folder_has_its_own_instance_names() {
+        let base = std::env::temp_dir().join(format!("tachyon-instance-{}", std::process::id()));
+        let (installed, other) = (base.join("Installed"), base.join("Other"));
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let suffix = |root: &std::path::Path| imp::instance_suffix(root, Some(&installed));
+        assert_eq!(suffix(&installed), "");
+        assert_eq!(suffix(&base.join("INSTALLED").join(".")), "");
+        assert_eq!(suffix(&other).len(), 17);
+        assert_eq!(suffix(&other), suffix(&base.join("other").join(".")));
+        assert_ne!(suffix(&other), suffix(&base));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn games_match_by_executable_name_only() {

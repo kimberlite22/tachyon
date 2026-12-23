@@ -131,7 +131,7 @@ pub enum Op {
     BeginBatch(String),
     End,
     Status,
-    Audio(bool),
+    Audio(Option<u64>),
     Mute(bool),
     Events(Option<bool>, bool),
     /// Runtime.evaluate params, sent only while this session owns the tab and Tim has
@@ -324,6 +324,23 @@ fn text(v: Value) -> Value {
 fn text_block(v: &Value) -> Value {
     json!({"type":"text","text":v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string())})
 }
+/// The status block. serde_json sorts keys, so put what went wrong ahead of the tab's details.
+fn status_block(info: &Value) -> Value {
+    if info.get("tool_errors").is_none() {
+        return text_block(info);
+    }
+    let mut rest = info.clone();
+    let mut lead = Vec::new();
+    for key in ["tool_errors", "error", "input"] {
+        if let Some(value) = rest.as_object_mut().and_then(|fields| fields.remove(key)) {
+            lead.push(format!("{}:{value}", json!(key)));
+        }
+    }
+    let rest = rest.to_string();
+    let rest = rest.trim_start_matches('{');
+    let comma = if rest == "}" { "" } else { "," };
+    json!({"type":"text","text":format!("{{{}{comma}{rest}", lead.join(","))})
+}
 fn result(v: Value) -> Value {
     json!({"content":[text(v)]})
 }
@@ -350,13 +367,13 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
         || (!after["speaker_muted"].is_null() && after["muted"] != after["speaker_muted"]);
     if let Some(fields) = after.as_object_mut() {
         fields.retain(|key, value| match key.as_str() {
-            "tab" => true,
+            "tab" | "mine" | "owner_relation" => true,
             "private" => opening || *value == true,
             "generation" | "opened_seconds_ago" => false,
-            "owner" | "mine" | "session" | "task" => opening || !own || before[key] != *value,
+            "owner" | "session" | "task" => opening || !own || before[key] != *value,
             "title" | "url" => !checking && (navigating || before[key] != *value),
             "muted" | "speaker_muted" => show_mute,
-            "important" | "notice" => important,
+            "important" | "notice" | "takeover_reason" => important && !value.is_null(),
             "user_interacted_ms_ago" => important || (!own && !value.is_null()),
             "working" => busy,
             "loading" | "playing" => {
@@ -366,6 +383,9 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
             "actor" | "action" => busy || before[key] != *value,
             // What the ad blocker stopped on the page: with a new page, and when it grows.
             "blocked" => !value.is_null() && (navigating || before[key] != *value),
+            "session_idle_tabs" => {
+                value.as_u64().is_some_and(|n| n > 0) && (opening || before[key] != *value)
+            }
             "popups" | "tabs_used_by_tim" => {
                 value.as_array().is_some_and(|ids| !ids.is_empty()) || before[key] != *value
             }
@@ -531,12 +551,17 @@ pub(crate) fn call_as(
     dispatch: &Dispatcher,
 ) -> ResultValue {
     catalog::validate(name, args)?;
+    let extra_budget = if matches!(name, "watch" | "listen") {
+        args["seconds"].as_u64().unwrap_or(5).min(300)
+    } else {
+        0
+    };
     let mut job = Job {
         dispatch,
         who,
         tab: args["tab"].as_u64(),
         generation: None,
-        deadline: Instant::now() + Duration::from_secs(90),
+        deadline: Instant::now() + Duration::from_secs(90 + extra_budget),
     };
     match name {
         "guardrails" => return super::guardrails::call(&job.who, args).map(result),
@@ -686,8 +711,13 @@ pub(crate) fn call_as(
     }
     let mut info = match status {
         Ok(mut v) => {
-            if args["verbose"] != true && v["error"].is_null() {
+            if args["verbose"] != true {
                 compact_status(name, &start, &mut v);
+                // loaded only says that the tab has a live page. While it still loads
+                // the two read as a contradiction.
+                if v["loading"] == true && v["loaded"] == true {
+                    v.as_object_mut().unwrap().remove("loaded");
+                }
             }
             v
         }
@@ -706,7 +736,7 @@ pub(crate) fn call_as(
             info["url"] = json!(visitor::without_query(url));
         }
     }
-    if info["loading"] == true && info.get("title").is_some() {
+    if info["loading"] == true && info.get("title").is_some_and(|t| t.as_str() == Some("")) {
         info["title_pending"] = json!(true);
     }
     if name == "page_status"
@@ -750,7 +780,15 @@ pub(crate) fn call_as(
         structured["result"] = value;
         reply["structuredContent"] = structured;
     }
-    blocks.insert(0, text(info));
+    blocks.insert(0, status_block(&info));
+    // Some clients join text blocks without a separator. A line end keeps each JSON
+    // value on its own line and changes nothing for a client that parses a block.
+    let last = blocks.len() - 1;
+    for block in &mut blocks[..last] {
+        if let Some(line) = block["text"].as_str().filter(|s| !s.ends_with('\n')) {
+            block["text"] = json!(format!("{line}\n"));
+        }
+    }
     reply["content"] = Value::Array(blocks);
     Ok(reply)
 }
@@ -874,7 +912,14 @@ impl Job<'_> {
                 .as_str()
                 .or_else(|| exc["text"].as_str())
                 .unwrap_or("Script failed");
-            return Err(strip_anonymous_stack(raw).chars().take(450).collect());
+            let raw = strip_anonymous_stack(raw);
+            let more = raw.chars().count().saturating_sub(450);
+            let shown: String = raw.chars().take(450).collect();
+            return Err(if more == 0 {
+                shown
+            } else {
+                format!("{shown} [{more} more characters]")
+            });
         }
         Ok(response["result"]["value"].clone())
     }
@@ -933,13 +978,18 @@ impl Job<'_> {
             "null"
         };
         format!(
-            "({})({},{},{},{},{})",
+            "({})({},{},{},{},{},{})",
             include_str!("agent/page.js"),
             input,
             search,
             view,
             report,
-            extra
+            extra,
+            if action == "wait" {
+                include_str!("agent/address.js")
+            } else {
+                "null"
+            }
         )
     }
 
@@ -974,7 +1024,7 @@ impl Job<'_> {
             if s["loaded"] != true || s["loading"] == true {
                 return Ok(None);
             }
-            let page = self.eval_sync("({state:document.readyState,url:location.href.split(/[?#]/)[0],title:document.title,language:document.documentElement?.lang})")?;
+            let page = self.eval_sync(&format!("({{state:document.readyState,...({})(location.href),title:document.title,language:document.documentElement?.lang}})", include_str!("agent/address.js")))?;
             Ok((page["state"] != "loading"
                 && (page["url"] != "about:blank" || s["url"] == "about:blank"))
                 .then_some(page))
@@ -984,8 +1034,12 @@ impl Job<'_> {
     /// Keep fixed `ready.js` timeout reasons visible even on masked reads, while keeping private
     /// page/navigation errors out of masked or marker-only responses.
     pub(super) fn settle_error(error: String, private: bool, kind: &str) -> String {
-        if !private || error.starts_with("Timed out waiting for page content (") {
+        if !private {
             error
+        } else if error.starts_with("Timed out waiting for page content (") {
+            // What the page showed instead follows the reason and stays private.
+            let end = error.find(')').map_or(error.len(), |i| i + 1);
+            error[..end].to_owned()
         } else {
             format!("Requested {kind} content did not settle")
         }
@@ -1021,7 +1075,11 @@ impl Job<'_> {
     fn wait_for_view(&self, args: &Value, previous: Option<&str>) -> ResultValue {
         let ready = &args["ready"];
         let stable = Duration::from_millis(ready["stable_ms"].as_u64().unwrap_or(0));
-        let expr = format!("({})({ready})", include_str!("agent/ready.js"));
+        let expr = format!(
+            "({})({ready},{})",
+            include_str!("agent/ready.js"),
+            include_str!("agent/address.js")
+        );
         let mut last = Value::Null;
         let mut since = Instant::now();
         let mut committed = previous.is_none();
@@ -1084,11 +1142,20 @@ impl Job<'_> {
         })
         .map_err(|error| {
             if error == "Timed out waiting for page content" {
-                format!("{error} ({reason})")
+                format!("{error} ({reason}). {}", self.shown_instead())
             } else {
                 error
             }
         })
+    }
+
+    /// What an unmet condition left on screen, so a wrong guess about the page is told
+    /// apart from a page that never loaded. Read once, after the wait has failed.
+    fn shown_instead(&self) -> String {
+        match self.inspect(include_str!("agent/outline.js")) {
+            Ok(page) if page.is_object() => format!("The tab stays open and shows {page}"),
+            _ => "No document could be read".into(),
+        }
     }
 
     fn downloads(&self, args: &Value) -> ResultValue {
@@ -1172,7 +1239,15 @@ impl Job<'_> {
         ) && args["snapshot"] != false
         {
             progress.phase = "snapshot";
-            if name != "open" {
+            // A condition that was just met, or a finished navigation, already is the
+            // page to show. Other input gives the page a moment to react or navigate.
+            let step = args["actions"].as_array().and_then(|steps| steps.last());
+            let observed = matches!(name, "open" | "go")
+                || args.get("ready").is_some()
+                || step.is_some_and(|s| {
+                    s.get("ready").is_some() || s["action"] == "go" || s["action"] == "wait"
+                });
+            if !observed {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let mut state = self.send(Op::Status)?;
@@ -1233,10 +1308,26 @@ impl Job<'_> {
                 Ok(result)
             }
             "page_status" => self.page_markers(args),
-            "wait" => self.until(args, "page condition", || {
-                let v = self.page("wait", args)?;
-                Ok((v["matched"] == true).then_some(v))
-            }),
+            "wait" => {
+                let mut missing = String::new();
+                self.until(args, "page condition", || {
+                    let v = self.page("wait", args)?;
+                    if v["matched"] == true {
+                        return Ok(Some(v));
+                    }
+                    missing = v["missing"].as_array().map_or(String::new(), |keys| {
+                        keys.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+                    });
+                    Ok(None)
+                })
+                .map_err(|e| {
+                    if e.starts_with("Timed out") && !missing.is_empty() {
+                        format!("{e} (not met: {missing}). {}", self.shown_instead())
+                    } else {
+                        e
+                    }
+                })
+            }
             "evaluate" => self.eval(string(args, "script")?),
             "mute" => {
                 let muted=args["muted"].as_bool().ok_or("Provide muted")?;
@@ -1479,16 +1570,21 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
         return None;
     }
     let v: Value = serde_json::from_slice(params).ok()?;
+    // What the event loses here is gone, so count it beside what is kept.
+    let cut = std::cell::Cell::new(0);
     let short = |v: &Value| {
-        v.as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(512)
-            .collect::<String>()
+        let raw = v.as_str().unwrap_or_default();
+        cut.set(cut.get() + raw.chars().count().saturating_sub(512));
+        raw.chars().take(512).collect::<String>()
     };
+    let mut place = None;
+    let mut arguments = 0;
     let detail = match method {
         "Network.requestWillBeSent" => {
             let mut detail = json!({"method":v["request"]["method"],"url":diagnostics::url(&v["request"]["url"])});
+            if diagnostics::url_truncated(&v["request"]["url"]) {
+                detail["url_truncated"] = json!(true);
+            }
             // Page loads keep how and why they happened, for a visitor's redirect chain.
             if v["type"] == "Document" {
                 detail["document"] = json!(true);
@@ -1510,13 +1606,29 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
         }
         "Network.loadingFailed" => json!(short(&v["errorText"])),
         "Runtime.consoleAPICalled" => {
-            json!({"level":v["type"],"values":v["args"].as_array()?.iter().take(6).map(|a| short(&a.get("value").map(|v|json!(v.to_string())).unwrap_or_else(||a["description"].clone()))).collect::<Vec<_>>()})
+            let args = v["args"].as_array()?;
+            arguments = args.len().saturating_sub(6);
+            place = diagnostics::place(&v["stackTrace"]["callFrames"][0]);
+            json!({"level":v["type"],"values":args.iter().take(6).map(|a| short(&a.get("value").map(|v|json!(v.to_string())).unwrap_or_else(||a["description"].clone()))).collect::<Vec<_>>()})
         }
         "Runtime.exceptionThrown" => {
+            let exception = &v["exceptionDetails"];
+            place = diagnostics::place(&exception["stackTrace"]["callFrames"][0])
+                .or_else(|| diagnostics::place(exception));
             json!(short(&v["exceptionDetails"]["exception"]["description"]))
         }
         "Log.entryAdded" => json!(short(&v["entry"]["text"])),
         _ => json!(short(&v["message"])),
     };
-    Some(json!({"event":method,"id":v["requestId"],"detail":detail}))
+    let mut event = json!({"event":method,"id":v["requestId"],"detail":detail});
+    if let Some(place) = place {
+        event["at"] = json!(place);
+    }
+    if cut.get() > 0 {
+        event["characters_omitted"] = json!(cut.get());
+    }
+    if arguments > 0 {
+        event["arguments_omitted"] = json!(arguments);
+    }
+    Some(event)
 }

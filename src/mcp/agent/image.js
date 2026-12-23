@@ -31,7 +31,9 @@ async max => {
     info.clip = {x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height,
       scale: info.capture.scale};
   } else {
-    info.title = document.title.replace(/\s+/g, ' ').trim().slice(0, 200);
+    const title = document.title.replace(/\s+/g, ' ').trim();
+    info.title = title.slice(0, 200);
+    if (title.length > 200) info.title_truncated = true;
   }
   return info;
 }

@@ -8,14 +8,33 @@ Never runs cargo test locally on your PC. Instead:
    your branch, index, or working tree.
 2. Pushes that commit to a throwaway branch test-run/<id> on origin.
 3. Dispatches .github\workflows\tests.yml via gh.
-4. Waits (or returns immediately with -NoWait), prints PASS/FAIL + wall times from summary.txt,
-   and deletes the throwaway test-run/<id> branch.
+4. Waits, printing each job as it finishes (or returns immediately with -NoWait), prints
+   PASS/FAIL + wall times from summary.txt, and deletes the throwaway test-run/<id> branch.
+
+Before dispatching it lists the changed lines with quoted phrases in the files whose strings
+agents read (tool descriptions, refusals).
+
+-CheckRun waits for that run too; add -NoWait to only look.
+
+GitHub cancels a job that no hosted runner takes within about 15 minutes (mostly macOS). When
+that is all that went wrong, the job is rerun once and passed jobs are kept (-NoRetry turns this
+off). -CheckRun <id> -Rerun reruns the failed and cancelled jobs of a finished run.
+
+Stopping a waiting run with Ctrl+C cancels the run this call started and deletes its branch.
+A killed process leaves both behind.
+
+Exit codes: 0 passed, 1 failed, 2 still running or no matching pass, 3 a job got no runner and
+nothing else failed.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\test.ps1
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -Only lint
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -NoWait
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890
+powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890 -NoWait
+powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890 -Rerun
+powershell -ExecutionPolicy Bypass -File tools\test.ps1 -DownloadShots C:\temp\shots
+powershell -ExecutionPolicy Bypass -File tools\test.ps1 -Merged
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -MatchHead
 #>
 [CmdletBinding()]
@@ -24,6 +43,13 @@ param(
     [switch]$NoCache,
     [switch]$NoWait,
     [string]$CheckRun = '',
+    # With -CheckRun: rerun the failed and cancelled jobs of the finished run.
+    [switch]$Rerun,
+    [switch]$NoRetry,
+    # Save the screenshots the headless UI tests drew into this folder.
+    [string]$DownloadShots = '',
+    # Test HEAD and your edits merged with origin/main instead of the branch alone.
+    [switch]$Merged,
     # Look up a complete successful run for the clean current commit and identical checked-out files.
     [switch]$MatchHead,
     [switch]$DryRun
@@ -62,7 +88,8 @@ function Remove-RemoteBranch([string]$Branch) {
     if ([string]::IsNullOrWhiteSpace($Branch)) { return }
     if (-not $Branch.StartsWith($branchPrefix)) { throw "Unexpected snapshot branch: $Branch" }
     Invoke-Native git @('-C', $repoRoot, 'push', 'origin', '--delete', $Branch) | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    # An earlier look at this run may have deleted it already.
+    if ($LASTEXITCODE -ne 0 -and $script:NativeStderr -notmatch 'remote ref does not exist') {
         Write-Host "Could not delete the throwaway branch $Branch : $script:NativeStderr" -ForegroundColor Yellow
     }
 }
@@ -79,9 +106,19 @@ function Show-RunResult {
     }
     $meta = $metaJson | ConvertFrom-Json
     if ($meta.status -ne 'completed') {
+        $state = Format-JobState @(Get-CloudJobs $Repo $RunId)
         Write-Host "Run $RunId is still $($meta.status): $($meta.url)"
+        if ($state) { Write-Host "  $state" }
         exit 2
     }
+    $jobs = @()
+    $missed = @()
+    if ($meta.conclusion -ne 'success') {
+        $jobs = @(Get-CloudJobs $Repo $RunId)
+        $missed = @(Get-NoRunnerJobs -Repo $Repo -Jobs $jobs)
+    }
+    $incomplete = $missed.Count -gt 0 -and @(Get-BrokenJobs -Jobs $jobs -NoRunner $missed).Count -eq 0
+    $missedNames = ($missed | ForEach-Object { $_.name }) -join ', '
 
     $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("tachyon-test-" + $RunId)
     if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
@@ -104,8 +141,14 @@ function Show-RunResult {
         if ($summary) { Write-Host $summary }
     }
 
-    if ($meta.conclusion -ne 'success') {
+    if ($incomplete) {
+        $passed = @($jobs | Where-Object { $_.conclusion -eq 'success' } | ForEach-Object { $_.name }) -join ', '
+        Write-Host "Cloud run INCOMPLETE at $($meta.headSha): GitHub gave no runner to $missedNames. That check did not run and nothing else failed: $($meta.url)" -ForegroundColor Yellow
+        Write-Host "Passed: $passed"
+        Write-Host "Retry only that job with tools\test.ps1 -CheckRun $RunId -Rerun, or start a new run with tools\test.ps1."
+    } elseif ($meta.conclusion -ne 'success') {
         Write-Host "Cloud run FAILED ($($meta.conclusion)) at $($meta.headSha): $($meta.url)" -ForegroundColor Red
+        if ($missed.Count) { Write-Host "GitHub also gave no runner to $missedNames, so that check did not run." -ForegroundColor Yellow }
         Show-FailedJobs -Repo $Repo -RunId $RunId
         Show-MainTestBaseline -Repo $Repo -FailedNumber $meta.number -Report $tmpDir
         foreach ($logFile in (Get-ChildItem -LiteralPath $tmpDir -Filter '*.log' -ErrorAction SilentlyContinue)) {
@@ -117,11 +160,13 @@ function Show-RunResult {
         Write-Host "Cloud run PASSED: $($meta.url)" -ForegroundColor Green
     }
 
+    if ($DownloadShots) { Save-TestShots -Repo $Repo -RunId $RunId -Directory $DownloadShots }
+
     if ($meta.headBranch -and $meta.headBranch.StartsWith($branchPrefix)) {
         Remove-RemoteBranch $meta.headBranch
     }
     try { Remove-Item -LiteralPath $tmpDir -Recurse -Force } catch {}
-    if ($meta.conclusion -eq 'success') { exit 0 } else { exit 1 }
+    if ($meta.conclusion -eq 'success') { exit 0 } elseif ($incomplete) { exit 3 } else { exit 1 }
 }
 
 $repo = Get-OriginRepo
@@ -150,7 +195,28 @@ if ($MatchHead) {
     exit 0
 }
 
+if ($Rerun -and -not $CheckRun) { throw 'Use -Rerun with -CheckRun <id>.' }
 if ($CheckRun) {
+    if ($Rerun) {
+        $before = Get-CloudRun $repo $CheckRun
+        if (!$before -or $before.status -ne 'completed' -or $before.conclusion -eq 'success') {
+            Write-Host "Run $CheckRun has nothing to rerun: it must be finished with a job that did not pass." -ForegroundColor Red
+            exit 1
+        }
+        # The rerun checks the snapshot out again, and an earlier look deleted its branch.
+        if ($before.head_branch -and $before.head_branch.StartsWith($branchPrefix)) {
+            Invoke-Native git @('-C', $repoRoot, 'push', 'origin', "$($before.head_sha):refs/heads/$($before.head_branch)") | Out-Null
+        }
+        if (!(Start-CloudRerun $repo $CheckRun)) { exit 1 }
+        Write-Host "Rerunning the jobs of run $CheckRun that did not pass: $($before.html_url)"
+        if ($NoWait) { exit 0 }
+        Wait-CloudRun -Repo $repo -RunId $CheckRun -Attempt ([int]$before.run_attempt + 1)
+    } elseif (-not $NoWait) {
+        if (!(Get-CloudRun $repo $CheckRun)) {
+            throw "Could not query run $CheckRun : $script:NativeStderr"
+        }
+        Complete-CloudRun -Repo $repo -RunId $CheckRun -NoRetry:$NoRetry
+    }
     Show-RunResult -RunId $CheckRun -Repo $repo
 }
 
@@ -221,6 +287,26 @@ if ($DryRun) {
 }
 
 $commit = New-SnapshotCommit
+$main = Get-MainMerge -RepoRoot $repoRoot -Commit $commit
+if ($Merged) {
+    if (!$main) { Write-Host '-Merged needs a clean merge with origin/main.' -ForegroundColor Red; exit 1 }
+    $commit = "$(Invoke-Native git @('-C', $repoRoot, 'commit-tree', $main.Tree, '-p', $commit, '-p', $main.Main, '-m', 'cloud test merge'))".Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $commit) { throw "git commit-tree failed. $script:NativeStderr" }
+    Write-Host "Testing this branch merged with origin/main $($main.Main.Substring(0, 8))."
+} elseif ($main -and $main.Both.Count) {
+    Write-Host "origin/main also changed $($main.Both -join ', ') since this branch left it. This run does not include those changes; -Merged tests the two together." -ForegroundColor Yellow
+}
+if ($main) {
+    $base = "$(Invoke-Native git @('-C', $repoRoot, 'merge-base', $commit, $main.Main))".Trim()
+    $texts = @(Get-AgentTextChanges -RepoRoot $repoRoot -Base $base -Commit $commit)
+    if ($texts.Count) {
+        Write-Host 'Text agents may read changed on this branch:' -ForegroundColor Yellow
+        $texts | Select-Object -First 80 | ForEach-Object { Write-Host $_ }
+        if ($texts.Count -gt 80) {
+            Write-Host "  $($texts.Count - 80) more lines: git diff $($base.Substring(0, 8)) -- $(($script:AgentTextPaths | ForEach-Object { "'$_'" }) -join ' ')"
+        }
+    }
+}
 Write-Host "Pushing snapshot $($commit.Substring(0, 8)) to $branch..."
 & git -C $repoRoot push origin "${commit}:refs/heads/$branch" --quiet
 if ($LASTEXITCODE -ne 0) {
@@ -272,20 +358,13 @@ if ($NoWait) {
     exit 0
 }
 
-$sw = [Diagnostics.Stopwatch]::StartNew()
-$lastMinute = -1
-while ($true) {
-    Start-Sleep -Seconds 15
-    $statusJson = Invoke-Native gh @('run', 'view', $runId, '--repo', $repo, '--json', 'status')
-    if ($LASTEXITCODE -eq 0 -and $statusJson) {
-        $st = ($statusJson | ConvertFrom-Json).status
-        if ($st -eq 'completed') { break }
-        $min = [int][Math]::Floor($sw.Elapsed.TotalMinutes)
-        if ($min -gt $lastMinute) {
-            $lastMinute = $min
-            Write-Host ("  [{0}m] status={1} ({2})" -f $min, $st, $runUrl)
-        }
-    }
+Invoke-Interruptible -Work {
+    Complete-CloudRun -Repo $repo -RunId $runId -NoRetry:$NoRetry
+} -OnInterrupt {
+    Write-Host "Stopped. Cancelling run $runId and deleting $branch." -ForegroundColor Yellow
+    Invoke-Native gh @('run', 'cancel', $runId, '--repo', $repo) | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Host "Could not cancel run $runId : $script:NativeStderr" -ForegroundColor Yellow }
+    Remove-RemoteBranch $branch
 }
 
 Show-RunResult -RunId $runId -Repo $repo

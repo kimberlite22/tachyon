@@ -520,9 +520,15 @@ impl Config {
         feature.off == Off::Switch && self.feature_on(feature.key)
     }
 
+    /// Effective `--renderer-process-limit` derived from `max_live_tabs` and whether clamping applied.
+    pub fn renderer_process_limit(&self) -> (usize, bool) {
+        let cap = self.max_live_tabs.clamp(2, 8);
+        (cap, cap != self.max_live_tabs)
+    }
+
     /// Stripped, low-CPU and low-RAM Chromium/CEF command-line switches.
     pub fn browser_args(&self) -> String {
-        let renderer_cap = self.max_live_tabs.clamp(2, 8);
+        let (renderer_cap, _) = self.renderer_process_limit();
         // Avoid retaining whole prior pages or starting unused Chromium services; FEATURES says
         // why for each, and Settings lists them.
         let off: Vec<&Feature> = FEATURES.iter().filter(|f| !self.turned_on(f)).collect();
@@ -779,5 +785,16 @@ mod tests {
         assert!(config.browser_args().contains("--disable-gpu"));
         assert!(!config.browser_args().contains("--enable-gpu-rasterization"));
         assert!(!config.browser_args().contains("--num-raster-threads=1"));
+        assert_eq!(config.renderer_process_limit(), (6, false));
+        let high = Config {
+            max_live_tabs: 20,
+            ..Config::default()
+        };
+        assert_eq!(high.renderer_process_limit(), (8, true));
+        let low = Config {
+            max_live_tabs: 1,
+            ..Config::default()
+        };
+        assert_eq!(low.renderer_process_limit(), (2, true));
     }
 }

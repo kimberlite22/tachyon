@@ -1,4 +1,4 @@
-({op, args: a, cacheKey}, search, view, report, extra) => {
+({op, args: a, cacheKey}, search, view, report, extra, address) => {
   if (op === 'snapshot' && document.contentType === 'application/pdf' && a.within != null)
     throw Error('This scope belongs to an HTML document.');
   if (op === 'snapshot' && document.contentType === 'application/pdf')
@@ -60,7 +60,10 @@
     el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => (el.getRootNode?.() ?? document).getElementById(key)?.textContent).join(' ') ||
     el.labels?.[0]?.innerText || el.placeholder || el.innerText || el.alt || el.title ||
     el.querySelector('img')?.alt);
-  const labelOf = el => fullLabel(el).slice(0,240);
+  const labelOf = el => {
+    const label = fullLabel(el);
+    return label.length > 240 ? label.slice(0,239) + '…' : label;
+  };
   const boundary = a.within != null ? resolve(a.within) : null;
   if (a.within != null && !boundary) throw Error('Nested scope stale. Request a fresh parent snapshot.');
   const scopeRoot = boundary ? boundary.shadowRoot ??
@@ -85,13 +88,15 @@
     const actual = target.isContentEditable ? target.innerText : target.value;
     return actual === a.expected ? 'matched' : 'changed';
   }
-  if (extra) return extra({op, a, target, id, visible, labelOf, resolve});
+  if (extra) return extra({op, a, target, id, visible, fullLabel, resolve});
   if (op === 'wait') {
-    const matched = (a.text == null || document.body?.innerText.includes(a.text)) &&
-      (a.url == null || location.href.includes(a.url)) &&
-      (a.selector == null || visible(target)) &&
-      (a.text != null || a.url != null || a.selector != null || document.readyState === 'complete');
-    return {matched: !!matched, url: location.href.split(/[?#]/)[0]};
+    const missing = [];
+    if (a.text != null && !document.body?.innerText.includes(a.text)) missing.push('text');
+    if (a.url != null && !location.href.includes(a.url)) missing.push('url');
+    if (a.selector != null && !visible(target)) missing.push('selector');
+    if (a.text == null && a.url == null && a.selector == null && document.readyState !== 'complete')
+      missing.push('page load');
+    return {matched: !missing.length, ...(missing.length ? {missing} : {}), ...address(location.href)};
   }
   if (byId && !target?.isConnected)
     throw Error('Element missing or stale. Request a fresh snapshot.');
@@ -136,7 +141,9 @@
   const mask = value => value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
     .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
   if (op === 'read') {
-    let value = view ? view(root, a, visible, fullLabel, shadowText, walk) :
+    // What a view left out or knows about its rows, reported beside the text.
+    const notes = {};
+    let value = view ? view(root, a, visible, fullLabel, shadowText, walk, notes) :
       shadow ? shadowText() : root.innerText ?? root.textContent;
     if (a.mask) value = mask(value);
     // Fingerprint the actual masked projection, not the surrounding page. These
@@ -168,6 +175,18 @@
     if (result.next != null || checked != null || offset) result.revision = checked ?? revision();
     if (result.next != null) result.continue_with = {offset:result.next,revision:result.revision};
     if (checked != null) result.changed = false;
+    if (notes.excluded) result.excluded = notes.excluded;
+    if (search && notes.columns) for (const match of result.matches) {
+      // Masking never adds or removes a line, so the row number still fits.
+      const columns = notes.columns[value.slice(0, match.offset).split('\n').length - 1];
+      if (columns) match.columns = a.mask ? columns.map(cell => cell == null ? null : mask(cell)) : columns;
+    }
+    // An empty search of a projection is not an empty search of the page.
+    if (search && view && !offset && !result.matches.length && result.next == null) {
+      const all = shadow ? shadowText() : root.innerText ?? '';
+      if (search(a.mask ? mask(all) : all, a.find, 0, 0, 50000, 1).matches.length)
+        result.found_outside_view = true;
+    }
     if (offset && checked == null) result.continuity = 'unchecked';
     if (!search && end - start > limit) result.extra_utf16_units = end - start - limit;
     if (a.limit != null && a.limit !== limit) result.effective_limit = limit;
@@ -181,7 +200,16 @@
     const dialogs = 'dialog,[role=dialog],[role=alertdialog],tp-yt-paper-dialog';
     const elements = 'a[href],button,input:not([type=hidden]),textarea,select,summary,dialog,tp-yt-paper-dialog,[role],[aria-label],[tabindex],[contenteditable=true],video,audio,iframe,h1,h2,h3,h4,h5,h6,p,li,pre,td,th,label';
     let size = 0, index = 0, next = null, frames = 0, shadowRoots = 0;
-    const represented = new WeakSet();
+    const represented = new WeakSet(), named = new WeakMap();
+    // Real controls keep their whole label. Any other element with a role, a label or a
+    // tab stop is a container once it holds listed elements: those print its text.
+    const atomic = 'a,button,input,textarea,select,summary,video,audio,iframe,[contenteditable=true],' +
+      ['button','link','tab','option','menuitem','menuitemcheckbox','menuitemradio','checkbox','radio','switch',
+        'textbox','searchbox','combobox','slider','spinbutton','heading','img'].map(role => '[role=' + role + ']').join(',');
+    const heading = /^h[1-6]$/, block = /^(?:p|li|pre|td|th|label)$/;
+    const container = el => !el.matches(atomic) && !heading.test(el.localName) &&
+      !!el.querySelector?.(block.test(el.localName) ? 'li,pre,table,h1,h2,h3,h4,h5,h6' : elements);
+    let cutStart = false, cutEnd = false;
     const textRows = new WeakMap(), controls = new Map();
     const rememberText = (owner,row) => {
       if (owner && owner !== root && !textRows.has(owner)) textRows.set(owner,row);
@@ -197,12 +225,22 @@
         }
         if (index++ >= offset) {
           const length = end - start + (rows.length ? 1 : 0);
-          if (rows.length && size + length > limit) { next = index - 1; return; }
+          if (rows.length && size + length > limit) {
+            next = index - 1;
+            cutEnd = start > 0;
+            return;
+          }
+          if (!rows.length) cutStart = start > 0;
           rows.push(line.slice(start,end));
           size += length;
         }
         start = end;
       }
+    };
+    // A link within this document only needs its fragment.
+    const here = el => {
+      const page = el.ownerDocument?.URL?.split('#')[0];
+      return page && el.href?.startsWith?.(page + '#') ? el.href.slice(page.length) : el.href;
     };
     const add = el => {
       if (!visible(el)) return;
@@ -210,11 +248,26 @@
       const kind = el.getAttribute('role') || (tag === 'input' ? el.type : tag);
       const account = a.account_rows && el.closest(a.account_rows);
       const hide = a.account_rows && (!account || !account.matches(':checked,[aria-current=page],[aria-current=true],[aria-selected=true],[aria-checked=true]'));
-      const label = hide ? '[masked]' : fullLabel(el);
+      const dialog = el.closest(dialogs);
+      const outer = !a.account_rows && dialog !== el && container(el);
+      const label = hide ? '[masked]' : !outer ? fullLabel(el) : normalize(el.getAttribute('aria-label') ||
+        el.getAttribute('aria-labelledby') && fullLabel(el) || el.title);
       const interactive = !!el.shadowRoot || el.matches('a,button,input,textarea,select,summary,[role],[tabindex],[contenteditable=true],video,audio,iframe');
       if (!interactive && !label) return;
+      if (outer && !label && !el.shadowRoot && /^(?:presentation|none|generic)$/.test(kind) &&
+        !el.hasAttribute?.('tabindex')) return;
+      if (!a.account_rows && !interactive) {
+        for (let p = el.parentElement; p && p !== root.parentElement; p = p.parentElement)
+          if (represented.has(p)) return;
+        // A list item or cell that only wraps one control adds nothing to that control's row.
+        const only = block.test(tag) && el.querySelector?.(atomic);
+        if (only && visible(only) && fullLabel(only) === label) return;
+      }
       if (tag === 'iframe') frames++;
-      if (!a.account_rows && label && label === normalize(el.innerText)) represented.add(el);
+      if (!a.account_rows && label && !outer) {
+        if (label === normalize(el.innerText)) represented.add(el);
+        else named.set(el, ' ' + label + ' ');
+      }
       const flags = [];
       if (el.shadowRoot && !hide) flags.push('open-shadow');
       if (tag === 'iframe' && !hide) flags.push(el.contentDocument ? 'same-origin-frame' : 'frame-unavailable');
@@ -222,9 +275,9 @@
         const attrValue = el.getAttribute('aria-' + attr);
         if (attrValue === 'true' || (attr === 'checked' && el.checked) ||
             (attr === 'disabled' && el.disabled) || (attr === 'selected' && el.selected)) flags.push(attr);
-        else if (attrValue) flags.push(attr + '=' + normalize(attrValue));
+        else if (attrValue && !(attrValue === 'false' && /^(?:busy|disabled)$/.test(attr)))
+          flags.push(attr + '=' + normalize(attrValue));
       }
-      const dialog = el.closest(dialogs);
       if (dialog && dialog !== el) flags.push('in-dialog');
       if (dialog === el && !a.account_rows) {
         const warning = normalize(el.innerText);
@@ -232,7 +285,7 @@
         represented.add(el);
       }
       const parts = [interactive ? '['+id(el)+']' : '', kind, label, ...flags,
-        !hide && tag === 'a' && (a.mask ? el.href?.split(/[?#]/)[0] : el.href)].filter(Boolean).join(' ');
+        !hide && tag === 'a' && (a.mask ? el.href?.split(/[?#]/)[0] : here(el))].filter(Boolean).join(' ');
       const before = rows.length;
       append(parts);
       if (a.account_rows || rows.length === before) return;
@@ -287,8 +340,13 @@
         const parent = node.parentElement ?? root.host;
         if (!value || !parent || parent.closest('script,style,noscript,template,textarea,select,option')) continue;
         let p = parent;
-        while (p && !represented.has(p) && p !== root) p = p.parentElement;
-        if (!represented.has(p) && visible(parent)) {
+        let labelled = false;
+        while (p && !represented.has(p) && p !== root) {
+          // A button's visible words are already in its accessible name.
+          labelled ||= !!named.get(p)?.includes(' ' + value + ' ');
+          p = p.parentElement;
+        }
+        if (!represented.has(p) && !labelled && visible(parent)) {
           const before = rows.length;
           append(value);
           if (rows.length !== before) {
@@ -310,6 +368,13 @@
     const revision = state.snapshotRevision = (state.snapshotRevision ?? 0) + 1;
     const meta = {next, revision};
     if (frame) meta.frame = {references:'read and snapshot',coordinates:'frame-local'};
+    if (next != null) {
+      meta.continue_with = {offset:next};
+      for (const key of ['selector','element','within']) if (a[key] != null) meta.continue_with[key] = a[key];
+    }
+    // The first or last row is only a piece of a longer one.
+    if (cutStart) meta.first_row_continues_previous = true;
+    if (cutEnd) meta.last_row_continues = true;
     if (a.within != null) meta.within = a.within;
     // Point to already returned, masked rows. Never use a hint to select a
     // control. Identical or unavailable context stays explicitly ambiguous.
