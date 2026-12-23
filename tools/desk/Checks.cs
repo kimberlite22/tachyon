@@ -202,6 +202,9 @@ static class Checks
         finally { folder.Delete(true); }
     }
 
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
+
     static void CheckPc()
     {
         PcWindow.VerifyDesktop("Default", "default");
@@ -458,6 +461,39 @@ static class Checks
         Refuses(() => Input.Code("0x10"));
         Refuses(() => Input.Validate(1280, 0));
         Refuses(() => Input.Validate(0, -1));
+        foreach (int total in new[] { 239, 240, 241 })
+        {
+            var walk = new ControlScan();
+            int returned = 0;
+            walk.Walk(() => "0", () => { }, _ => () => returned++, node => node == "2",
+                node => node == "0" ? "1" : null, node => int.Parse(node) + 1 < total ? (int.Parse(node) + 1).ToString() : null);
+            Require(walk.Visited == Math.Min(total, 240) && walk.Limited == (total > 240));
+            Require(returned == walk.Visited - 1);
+        }
+        // Check the context itself, including on 96 DPI runners.
+        bool physical = false;
+        new ControlScan().Run(_ => physical = AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), new IntPtr(-4)));
+        Require(physical);
+        var oldIds = new System.Collections.Generic.Dictionary<string, (string, string)> { ["key"] = ("e1", "last") };
+        var retained = new System.Collections.Generic.Dictionary<string, string>();
+        var fresh = new System.Collections.Generic.Dictionary<string, (string, string)> { ["new"] = ("e2", "new") };
+        Require(Desktop.KeepUnseen(oldIds, new() { ["e1"] = "control" }, fresh, retained) == 0);
+        Require(fresh["key"].Item1 == "e1" && retained["e1"] == "control");
+        var flaky = new ControlScan();
+        int reads = 0;
+        flaky.Walk(() => "a", () => { }, node => node == "b" ? throw new InvalidOperationException() : () => reads++,
+            _ => false, node => node == "a" ? "b" : null, node => node == "b" ? "c" : null);
+        Require(flaky.ProviderErrors == 1 && reads == 2 && flaky.Partial);
+        var slow = new ControlScan();
+        var unblock = new TaskCompletionSource<bool>();
+        slow.Run(s => { unblock.Task.Wait(); s.Publish(() => reads++); }, 10);
+        unblock.SetResult(true);
+        Require(slow.TimedOut && slow.Partial && reads == 2);
+        var row = new JsonObject();
+        string prefix = new('x', 239);
+        Require(ControlScan.Clip(row, "label", prefix + "\U00010000") == prefix);
+        Require(row["labelTruncated"]!.GetValue<bool>() && row["labelLength"]!.GetValue<int>() == 241);
+        Require(Desktop.Stamp(prefix + "xy") != Desktop.Stamp(prefix + "xz"));
         Exchange.Validate("report.txt");
         Refuses(() => Exchange.Validate(@"..\secret.txt"));
         Refuses(() => Exchange.Validate("NUL.png"));

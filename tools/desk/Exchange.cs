@@ -24,11 +24,16 @@ static class Exchange
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TachyonDesk", "Exchange"));
         if (folder.Attributes.HasFlag(FileAttributes.ReparsePoint))
             throw new IOException("Exchange folder cannot be a link.");
-        if (args["file"] == null) return new
+        if (args["file"] == null)
         {
-            folder = folder.FullName,
-            files = folder.EnumerateFiles().Take(100).Select(f => new { file = f.Name, size = f.Length }).ToArray()
-        };
+            var entries = folder.EnumerateFiles().Take(101).ToArray();
+            return new
+            {
+                folder = folder.FullName,
+                files = entries.Take(100).Select(f => new { file = f.Name, size = f.Length }).ToArray(),
+                truncated = entries.Length > 100, limit = 100, maxNameLength = 120
+            };
+        }
         string name = args["file"]!.GetValue<string>();
         Validate(name);
         string path = Path.Combine(folder.FullName, name);

@@ -47,7 +47,7 @@ sealed partial class Desktop
             if (current != pid || GetForegroundWindow() != window || IsIconic(window))
                 throw new InvalidOperationException("Windows did not switch focus. Inspect the desktop.");
             var snapshot = Snapshot(false);
-            if (observed != window || GetForegroundWindow() != window)
+            if (GetForegroundWindow() != window)
             {
                 observed = IntPtr.Zero;
                 throw new InvalidOperationException("Focus changed while reading the window.");

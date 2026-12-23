@@ -31,10 +31,17 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
     [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out SafeAccessTokenHandle token);
     [DllImport("advapi32.dll")] static extern bool GetTokenInformation(SafeAccessTokenHandle token, int info, out int elevated, int size, out int used);
 
+    internal static IntPtr SetDpi(IntPtr context)
+    {
+        var old = SetThreadDpiAwarenessContext(context);
+        if (old == IntPtr.Zero)
+            throw new InvalidOperationException("Physical screen coordinates unavailable.");
+        return old;
+    }
+
     internal static void Prepare()
     {
-        if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero)
-            throw new InvalidOperationException("Physical screen coordinates unavailable.");
+        SetDpi(new IntPtr(-4));
         CheckDesktop();
     }
 
@@ -174,24 +181,30 @@ sealed class PcView(Rectangle bounds)
     internal JsonObject Snapshot(PcWindow window, Action check)
     {
         var controls = new JsonArray();
-        foreach (var control in Desktop.Controls(AutomationElement.FromHandle(window.Handle)))
+        var scan = new ControlScan();
+        scan.Read(window.Handle, check, control =>
         {
-            check();
             var info = control.Current;
-            if (info.IsPassword || info.IsOffscreen) continue;
+            if (info.IsPassword || info.IsOffscreen) return null;
             var area = Visible(info.BoundingRectangle);
-            if (area.Width <= 0 || area.Height <= 0) continue;
-            var id = "e" + (controls.Count + 1);
-            areas.Add(id, (control, area));
-            string label = info.Name;
-            controls.Add(new JsonObject
+            if (area.Width <= 0 || area.Height <= 0) return null;
+            var row = new JsonObject
             {
-                ["element"] = id, ["role"] = info.LocalizedControlType, ["label"] = label.Length > 240 ? label[..240] : label,
+                ["role"] = info.LocalizedControlType,
                 ["focused"] = info.HasKeyboardFocus, ["enabled"] = info.IsEnabled,
                 ["x"] = area.X - bounds.X, ["y"] = area.Y - bounds.Y, ["width"] = area.Width, ["height"] = area.Height
-            });
-        }
+            };
+            row["label"] = ControlScan.Clip(row, "label", info.Name);
+            return () =>
+            {
+                var id = "e" + (controls.Count + 1);
+                areas.Add(id, (control, area));
+                row["element"] = id;
+                controls.Add(row);
+            };
+        });
         var result = Result();
+        result["coverage"] = System.Text.Json.JsonSerializer.SerializeToNode(scan.Coverage);
         result["controls"] = controls;
         return result;
     }

@@ -103,7 +103,7 @@ sealed partial class Desktop(Pair pair)
     readonly object commands = new();
     Dictionary<string, AutomationElement> elements = new();
     Dictionary<string, (string id, string fingerprint)> previous = new();
-    IntPtr observed;
+    IntPtr observed, snapshotWindow;
     long nextElement;
 
     internal object View(JsonObject op, out byte[]? frame)
@@ -281,19 +281,35 @@ sealed partial class Desktop(Pair pair)
             string target = Text("text");
             if (target.Length == 0 || ms is < 1 or > 10000) throw new ArgumentException("Supply text and a timeout of 1 to 10000 ms.");
             var timer = Stopwatch.StartNew();
+            bool partial = false;
             do
             {
                 lock (gate)
                 {
                     turn.Check(client, revision);
-                    if (GetForegroundWindow() != IntPtr.Zero && Controls(Foreground()).Any(c => !c.Current.IsPassword &&
-                        c.Current.Name.Contains(target, StringComparison.OrdinalIgnoreCase)))
-                        return new { verified = true, matched = target };
+                    var foreground = GetForegroundWindow();
+                    if (foreground != IntPtr.Zero)
+                    try
+                    {
+                        bool matched = false;
+                        var scan = ReadControls(foreground, c => c.Current.Name.Contains(target, StringComparison.OrdinalIgnoreCase)
+                            ? () => matched = true : null, (int)Math.Clamp(ms - timer.ElapsedMilliseconds, 1, ControlScan.Budget), () => matched);
+                        if (matched) return new { verified = true, matched = target };
+                        partial |= scan.Partial;
+                    }
+                    catch (FocusChanged)
+                    {
+                        // A launcher handing off to its window is expected during a wait.
+                        turn.Check(client, revision);
+                        partial = true;
+                    }
                 }
                 Thread.Sleep(125);
             } while (timer.ElapsedMilliseconds < ms);
             lock (gate) observed = IntPtr.Zero;
-            throw new TimeoutException("Text did not appear in the foreground window.");
+            throw new TimeoutException(partial
+                ? "Text was not found in an incomplete accessibility scan. Some controls were not checked."
+                : "Text did not appear in the foreground window.");
         }
         lock (gate)
         {
@@ -304,11 +320,19 @@ sealed partial class Desktop(Pair pair)
                 case "files":
                     return Exchange.Run(a);
                 case "windows":
+                    var windows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
+                    var rows = new List<object>();
+                    int skipped = 0;
+                    foreach (AutomationElement w in windows.Cast<AutomationElement>().Take(80))
+                    {
+                        try { rows.Add(new { id = w.Current.NativeWindowHandle, title = w.Current.Name }); }
+                        catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
+                        { skipped++; }
+                    }
                     return new
                     {
-                        foreground = GetForegroundWindow().ToInt64(),
-                        windows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition)
-                        .Cast<AutomationElement>().Take(80).Select(w => new { id = w.Current.NativeWindowHandle, title = w.Current.Name }).ToArray()
+                        foreground = GetForegroundWindow().ToInt64(), windows = rows, total = windows.Count,
+                        truncated = windows.Count > 80, skipped
                     };
                 case "snapshot": return Snapshot(a["changes"]?.GetValue<bool>() ?? false);
                 case "capture":
@@ -375,66 +399,114 @@ sealed partial class Desktop(Pair pair)
         return false;
     }
 
-    AutomationElement Foreground()
+    sealed class FocusChanged() : InvalidOperationException("Focus changed during the read.");
+
+    ControlScan ReadControls(IntPtr window, Func<AutomationElement, Action?> inspect, int ms = ControlScan.Budget, Func<bool>? done = null)
     {
-        observed = GetForegroundWindow();
-        GetWindowThreadProcessId(observed, out var pid);
-        if (observed == IntPtr.Zero || pid == 0 || Process.GetProcessById((int)pid).SessionId != Session)
-            throw new InvalidOperationException("No foreground window in this session.");
-        return AutomationElement.FromHandle(observed);
+        GetWindowThreadProcessId(window, out var pid);
+        if (window == IntPtr.Zero || pid == 0) throw new FocusChanged();
+        using var owner = Process.GetProcessById((int)pid);
+        if (owner.SessionId != Session) throw new InvalidOperationException("Window outside this session.");
+        int revision = turn.Revision;
+        void Check()
+        {
+            lock (gate)
+            {
+                if (turn.Revision != revision) throw new InvalidOperationException("Desktop control changed during the read.");
+                if (GetForegroundWindow() != window) throw new FocusChanged();
+            }
+        }
+        var scan = new ControlScan();
+        if (observed != window) observed = IntPtr.Zero;
+        // The command lock still serializes agent calls. Let the viewer take over.
+        Monitor.Exit(gate);
+        try { scan.Read(window, Check, inspect, ms, done); }
+        finally { Monitor.Enter(gate); }
+        Check();
+        CheckSession(pair);
+        if (scan.Visited > 0) observed = window;
+        return scan;
     }
 
-    internal static IEnumerable<AutomationElement> Controls(AutomationElement root)
-    {
-        var walker = TreeWalker.ControlViewWalker;
-        var pending = new Queue<AutomationElement>();
-        pending.Enqueue(root);
-        int seen = 0;
-        while (pending.Count > 0 && seen++ < 240)
-        {
-            var c = pending.Dequeue();
-            yield return c;
-            if (c.Current.IsPassword) continue;
-            for (var child = walker.GetFirstChild(c); child != null && pending.Count + seen < 240; child = walker.GetNextSibling(child))
-                pending.Enqueue(child);
-        }
-    }
+    internal static string Stamp(string? text) =>
+        text == null ? "-" : text.Length + "/" + StringComparer.Ordinal.GetHashCode(text);
 
     object Snapshot(bool changes)
     {
-        var root = Foreground();
+        var window = GetForegroundWindow();
         var current = new Dictionary<string, AutomationElement>();
-        var result = new List<object>();
+        var result = new List<JsonObject>();
         var next = new Dictionary<string, (string id, string fingerprint)>();
-        foreach (var c in Controls(root))
+        var scan = ReadControls(window, c =>
         {
             var props = c.Current;
-            if (props.IsOffscreen || props.IsPassword) continue;
+            if (props.IsOffscreen || props.IsPassword) return null;
             string label = props.Name;
-            if (label.Length > 240) label = label[..240];
             var role = props.LocalizedControlType;
             var bounds = props.BoundingRectangle;
-            string key = $"{observed}/{props.ProcessId}/{string.Join(".", c.GetRuntimeId())}";
-            if (next.ContainsKey(key)) continue;
+            string key = $"{window}/{props.ProcessId}/{string.Join(".", c.GetRuntimeId())}";
             string? state = null;
-            if (props.ControlType == ControlType.Edit && c.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
+            bool enabled = props.IsEnabled;
+            bool invoke = enabled && c.GetCurrentPropertyValue(AutomationElement.IsInvokePatternAvailableProperty) is true;
+            bool fill = false;
+            if (c.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
             {
-                var text = ((ValuePattern)value).Current.Value;
-                state = text.Length > 240 ? text[..240] : text;
+                var edit = ((ValuePattern)value).Current;
+                fill = enabled && !edit.IsReadOnly;
+                if (props.ControlType == ControlType.Edit) state = edit.Value;
             }
-            else if (props.ControlType == ControlType.CheckBox && c.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
+            if (props.ControlType == ControlType.CheckBox && c.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
                 state = ((TogglePattern)toggle).Current.ToggleState.ToString();
             var focused = props.HasKeyboardFocus;
-            string fingerprint = $"{role} {label} {props.IsEnabled} {bounds} {state} {focused}";
-            string id = previous.TryGetValue(key, out var last) ? last.id : $"e{++nextElement}";
-            current.Add(id, c);
-            next.Add(key, (id, fingerprint));
-            if (changes && last.fingerprint == fingerprint) continue;
-            result.Add(new { id, role, label, enabled = props.IsEnabled, focused, state });
+            string fingerprint = $"{role} {Stamp(label)} {enabled} {bounds} {Stamp(state)} {focused} {invoke} {fill}";
+            var row = new JsonObject { ["role"] = role, ["enabled"] = enabled, ["focused"] = focused };
+            row["label"] = ControlScan.Clip(row, "label", label);
+            row["state"] = ControlScan.Clip(row, "state", state);
+            var actions = new JsonArray();
+            if (invoke) actions.Add("click");
+            if (fill) actions.Add("fill");
+            row["actions"] = actions;
+            return () =>
+            {
+                if (next.ContainsKey(key)) return;
+                string id = previous.TryGetValue(key, out var last) ? last.id : $"e{++nextElement}";
+                current.Add(id, c);
+                next.Add(key, (id, fingerprint));
+                if (changes && last.fingerprint == fingerprint) return;
+                row["id"] = id;
+                result.Add(row);
+            };
+        });
+        if (GetForegroundWindow() != window)
+        {
+            observed = IntPtr.Zero;
+            throw new InvalidOperationException("Focus changed during snapshot.");
         }
-        var removed = changes ? previous.Keys.Except(next.Keys).Select(key => previous[key].id).ToArray() : Array.Empty<string>();
+        var removed = changes && !scan.Partial
+            ? previous.Keys.Except(next.Keys).Select(key => previous[key].id).ToArray() : Array.Empty<string>();
+        int expired = 0;
+        if (scan.Partial && snapshotWindow == window)
+            expired = KeepUnseen(previous, elements, next, current);
+        snapshotWindow = window;
         elements = current;
         previous = next;
-        return new { window = observed.ToInt64(), controls = result, removed };
+        return new { window = window.ToInt64(), controls = result, removed, expired, coverage = scan.Coverage };
+    }
+
+    // Retain same-window IDs on incomplete reads. Live actions still recheck
+    // ownership, focus, password status, visibility and supported patterns.
+    internal static int KeepUnseen<T>(Dictionary<string, (string id, string fingerprint)> old,
+        Dictionary<string, T> elements, Dictionary<string, (string id, string fingerprint)> next,
+        Dictionary<string, T> current)
+    {
+        int expired = 0;
+        foreach (var (key, entry) in old)
+        {
+            if (next.ContainsKey(key) || !elements.TryGetValue(entry.id, out var element)) continue;
+            if (next.Count >= ControlScan.Limit) { expired++; continue; }
+            next.Add(key, entry);
+            current.Add(entry.id, element);
+        }
+        return expired;
     }
 }
