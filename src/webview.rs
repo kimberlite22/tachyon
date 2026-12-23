@@ -120,16 +120,9 @@ pub enum EngineEvent {
     },
     /// Main-frame HTTP response status code reported when a document finishes loading.
     HttpStatus(i32),
-    /// Main-frame navigation started in CEF, with its sequence number and retry safety.
-    MainFrameBrowse {
-        seq: u64,
-        url: String,
-        safe_to_retry: bool,
-    },
-    /// Main-frame load failed with `ERR_SOCKET_NOT_CONNECTED`; app may retry once if still current.
+    /// Replaces the failed load's completion only when a retry is eligible.
     SocketNotConnected {
-        seq: u64,
-        url: String,
+        ticket: u64,
         error: String,
     },
     /// Why the page did not load; None when it did, or when the navigation was superseded.
@@ -801,12 +794,18 @@ pub fn browser_version(_env: &CefEnvironment) -> String {
 
 type CdpCallback = Box<dyn FnOnce(Result<String, String>)>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingNav {
-    seq: u64,
     url: String,
-    safe_to_retry: bool,
-    awaiting_retry: bool,
+    retry: SocketRetry,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SocketRetry {
+    Disabled,
+    Eligible,
+    Failed(String),
+    Terminal(String),
+    Queued(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -814,13 +813,6 @@ pub enum RetryOutcome {
     Started,
     Superseded,
     NoFrame,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SocketErrorDecision {
-    OfferRetry(u64),
-    FailNow,
-    IgnoreStale,
 }
 
 // MSVC C enums are signed (`i32`) while Clang/GCC enums are unsigned (`u32`).
@@ -868,7 +860,7 @@ struct CdpState {
     page_log: bool,
     events: Option<std::collections::VecDeque<serde_json::Value>>,
     closing: bool,
-    nav_seq: u64,
+    retrying: bool,
     pending_nav: Option<PendingNav>,
 }
 
@@ -885,7 +877,7 @@ impl CdpState {
             page_log: false,
             events: None,
             closing: false,
-            nav_seq: 0,
+            retrying: false,
             pending_nav: None,
         }
     }
@@ -897,64 +889,103 @@ impl CdpState {
         has_post_data: bool,
         transition_raw: u32,
         is_redirect: bool,
-    ) -> (u64, bool) {
-        let prev_safe = self.pending_nav.as_ref().map(|p| p.safe_to_retry);
-        let safe_to_retry = is_safe_retry_request(
-            &url,
-            method,
-            has_post_data,
-            transition_raw,
-            is_redirect,
-            prev_safe,
-        );
-        self.nav_seq += 1;
-        let seq = self.nav_seq;
+    ) -> bool {
+        let prev_safe = self
+            .pending_nav
+            .as_ref()
+            .map(|p| p.retry == SocketRetry::Eligible);
+        // A retry gets no further attempts, including across redirects.
+        let safe = !std::mem::take(&mut self.retrying)
+            && is_safe_retry_request(
+                &url,
+                method,
+                has_post_data,
+                transition_raw,
+                is_redirect,
+                prev_safe,
+            );
         self.pending_nav = Some(PendingNav {
-            seq,
             url,
-            safe_to_retry,
-            awaiting_retry: false,
+            retry: if safe {
+                SocketRetry::Eligible
+            } else {
+                SocketRetry::Disabled
+            },
         });
-        (seq, safe_to_retry)
+        safe
     }
 
     fn invalidate_pending_nav(&mut self) {
-        self.nav_seq += 1;
+        self.retrying = false;
         self.pending_nav = None;
     }
 
-    fn on_address_change(&mut self, url: &str) {
+    // Stop and same-document changes need not generate another loading callback.
+    // If the original completion is already queued as a retry, settle it instead.
+    fn cancel_retry(&mut self) -> Option<EngineEvent> {
+        let queued = self
+            .pending_nav
+            .as_ref()
+            .is_some_and(|p| matches!(p.retry, SocketRetry::Queued(_)));
+        self.invalidate_pending_nav();
+        queued.then_some(EngineEvent::NavigationCompleted(None))
+    }
+
+    fn on_address_change(&mut self, url: &str) -> Option<EngineEvent> {
         if !url.is_empty()
             && !url.starts_with("chrome-error://")
             && self.pending_nav.as_ref().is_some_and(|p| p.url != url)
         {
-            self.invalidate_pending_nav();
+            return self.cancel_retry();
         }
+        None
     }
 
-    fn on_socket_not_connected(&mut self, url: &str) -> SocketErrorDecision {
-        let Some(pending) = self.pending_nav.as_mut() else {
-            return SocketErrorDecision::FailNow;
-        };
-        if pending.url != url {
-            return SocketErrorDecision::IgnoreStale;
+    fn socket_error(&mut self, url: &str, error: String) -> Option<EngineEvent> {
+        if let Some(pending) = &mut self.pending_nav {
+            if pending.url != url {
+                return None;
+            }
+            pending.retry = match pending.retry {
+                SocketRetry::Eligible => SocketRetry::Failed(error),
+                SocketRetry::Disabled => SocketRetry::Terminal(error),
+                _ => return None,
+            };
+            return None;
         }
-        if pending.safe_to_retry && !pending.awaiting_retry {
-            pending.awaiting_retry = true;
-            return SocketErrorDecision::OfferRetry(pending.seq);
-        }
-        self.pending_nav = None;
-        SocketErrorDecision::FailNow
+        Some(EngineEvent::NavigationCompleted(Some(error)))
     }
 
-    fn consume_retry(&mut self, expected_seq: u64, url: &str) -> bool {
-        let matches = self.pending_nav.as_ref().is_some_and(|p| {
-            p.seq == expected_seq && p.url == url && p.safe_to_retry && p.awaiting_retry
-        });
-        if matches {
-            self.pending_nav = None;
+    // CEF can deliver on_load_end and the final loading=false after on_load_error.
+    // Wait for that boundary before scheduling another load. Ordinary navigations
+    // always emit their usual completion and require no extra app event.
+    fn finish_loading(&mut self) -> EngineEvent {
+        if let Some(pending) = &mut self.pending_nav {
+            if let SocketRetry::Failed(error) = &mut pending.retry {
+                static NEXT_RETRY: AtomicU64 = AtomicU64::new(1);
+                let ticket = NEXT_RETRY.fetch_add(1, Ordering::Relaxed);
+                let error = std::mem::take(error);
+                pending.retry = SocketRetry::Queued(ticket);
+                return EngineEvent::SocketNotConnected { ticket, error };
+            }
         }
-        matches
+        self.retrying = false;
+        let error = self
+            .pending_nav
+            .take()
+            .and_then(|pending| match pending.retry {
+                SocketRetry::Terminal(error) => Some(error),
+                _ => None,
+            });
+        EngineEvent::NavigationCompleted(error)
+    }
+
+    fn consume_retry(&mut self, ticket: u64) -> Option<String> {
+        if self.pending_nav.as_ref()?.retry != SocketRetry::Queued(ticket) {
+            return None;
+        }
+        self.retrying = true;
+        Some(self.pending_nav.take()?.url)
     }
 }
 
@@ -1319,7 +1350,9 @@ wrap_display_handler! {
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
                 let url = url.map(|u| u.to_string()).unwrap_or_default();
-                self.cdp.borrow_mut().on_address_change(&url);
+                if let Some(event) = self.cdp.borrow_mut().on_address_change(&url) {
+                    post_engine(self.tab, event);
+                }
                 post_engine(self.tab, EngineEvent::SourceChanged(url));
             }
         }
@@ -1388,13 +1421,8 @@ wrap_load_handler! {
                 },
             );
             if is_loading == 0 {
-                let mut state = self.cdp.borrow_mut();
-                if state.pending_nav.as_ref().is_some_and(|p| p.awaiting_retry) {
-                    return;
-                }
-                state.pending_nav = None;
-                drop(state);
-                post_engine(self.tab, EngineEvent::NavigationCompleted(None));
+                let event = self.cdp.borrow_mut().finish_loading();
+                post_engine(self.tab, event);
             }
         }
 
@@ -1424,16 +1452,10 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             http_status_code: ::std::os::raw::c_int,
         ) {
-            if frame.is_some_and(|f| f.is_main() != 0) {
-                if http_status_code > 0 {
-                    self.cdp.borrow_mut().pending_nav = None;
-                    post_engine(self.tab, EngineEvent::HttpStatus(http_status_code));
-                } else {
-                    let mut state = self.cdp.borrow_mut();
-                    if !state.pending_nav.as_ref().is_some_and(|p| p.awaiting_retry) {
-                        state.pending_nav = None;
-                    }
-                }
+            if http_status_code > 0 && frame.is_some_and(|f| f.is_main() != 0)
+                && !self.cdp.borrow().pending_nav.as_ref().is_some_and(|p| matches!(p.retry, SocketRetry::Failed(_) | SocketRetry::Terminal(_) | SocketRetry::Queued(_)))
+            {
+                post_engine(self.tab, EngineEvent::HttpStatus(http_status_code));
             }
         }
 
@@ -1453,7 +1475,7 @@ wrap_load_handler! {
                         if state
                             .pending_nav
                             .as_ref()
-                            .is_some_and(|p| p.url == url && !p.awaiting_retry)
+                            .is_some_and(|p| p.url == url && matches!(p.retry, SocketRetry::Eligible | SocketRetry::Disabled))
                         {
                             state.pending_nav = None;
                         }
@@ -1466,29 +1488,12 @@ wrap_load_handler! {
                     .unwrap_or_else(|| "load error".into());
                 let raw = error_code.get_raw();
                 let formatted = format!("{msg} ({raw})");
-                if raw == -15 || msg.contains("ERR_SOCKET_NOT_CONNECTED") {
+                if error_code == Errorcode::SOCKET_NOT_CONNECTED {
                     if let Some(url) = failed.as_deref() {
-                        match self.cdp.borrow_mut().on_socket_not_connected(url) {
-                            SocketErrorDecision::OfferRetry(seq) => {
-                                post_engine(
-                                    self.tab,
-                                    EngineEvent::SocketNotConnected {
-                                        seq,
-                                        url: url.to_owned(),
-                                        error: formatted,
-                                    },
-                                );
-                                return;
-                            }
-                            SocketErrorDecision::IgnoreStale => return,
-                            SocketErrorDecision::FailNow => {
-                                post_engine(
-                                    self.tab,
-                                    EngineEvent::NavigationCompleted(Some(formatted)),
-                                );
-                                return;
-                            }
+                        if let Some(event) = self.cdp.borrow_mut().socket_error(url, formatted) {
+                            post_engine(self.tab, event);
                         }
+                        return;
                     }
                 }
                 if let Some(url) = failed.as_deref() {
@@ -1575,26 +1580,18 @@ wrap_request_handler! {
             if is_redirect == 0 {
                 self.blocks.page_started(host.as_deref());
             }
-            let method = CefString::from(&request.method()).to_string();
-            let has_post_data = request
-                .post_data()
-                .is_some_and(|data| data.element_count() > 0 || data.has_excluded_elements() != 0);
-            let transition_raw = transition_bits(request.transition_type());
-            let (seq, safe_to_retry) = self.cdp.borrow_mut().record_browse(
-                url.clone(),
-                &method,
-                has_post_data,
-                transition_raw,
-                is_redirect != 0,
-            );
-            post_engine(
-                self.tab,
-                EngineEvent::MainFrameBrowse {
-                    seq,
+            if url.starts_with("https://") || url.starts_with("http://") {
+                let method = CefString::from(&request.method()).to_string();
+                self.cdp.borrow_mut().record_browse(
                     url,
-                    safe_to_retry,
-                },
-            );
+                    &method,
+                    method.eq_ignore_ascii_case("GET") && request.post_data().is_some(),
+                    transition_bits(request.transition_type()),
+                    is_redirect != 0,
+                );
+            } else {
+                self.cdp.borrow_mut().invalidate_pending_nav();
+            }
             0
         }
 
@@ -2300,30 +2297,25 @@ impl WebView {
         }
     }
 
-    /// Retries a failed main-frame load only if CEF is still waiting on that exact safe attempt.
-    pub fn retry_navigation(&self, expected_seq: u64, url: &str) -> RetryOutcome {
-        if !self.cdp.borrow_mut().consume_retry(expected_seq, url) {
+    /// Runs on the app queue after CEF has completed the failed load.
+    pub fn retry_navigation(&self, ticket: u64) -> RetryOutcome {
+        let Some(url) = self.cdp.borrow_mut().consume_retry(ticket) else {
             return RetryOutcome::Superseded;
-        }
+        };
         if let Some(frame) = self.browser.main_frame() {
-            frame.load_url(Some(&CefString::from(url)));
+            frame.load_url(Some(&CefString::from(url.as_str())));
             arm_pump(Instant::now());
             RetryOutcome::Started
         } else {
-            log!("Cannot retry navigation: CEF has no main frame");
+            self.cdp.borrow_mut().invalidate_pending_nav();
             RetryOutcome::NoFrame
         }
     }
 
-    /// Releases a pending socket-drop retry slot when the app decides to report failure instead.
-    pub fn clear_pending_retry(&self, expected_seq: u64) {
+    pub fn cancel_retry(&self) {
         let mut state = self.cdp.borrow_mut();
-        if state
-            .pending_nav
-            .as_ref()
-            .is_some_and(|p| p.seq == expected_seq && p.awaiting_retry)
-        {
-            state.pending_nav = None;
+        if let Some(event) = state.cancel_retry() {
+            post_engine(state.tab, event);
         }
     }
 
@@ -2386,7 +2378,7 @@ impl WebView {
     }
 
     pub fn stop(&self) {
-        self.cdp.borrow_mut().invalidate_pending_nav();
+        self.cancel_retry();
         self.browser.stop_load();
         arm_pump(Instant::now());
     }
@@ -2526,10 +2518,10 @@ impl WebView {
         params: serde_json::Value,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) {
-        if matches!(
-            method,
-            "Page.navigateToHistoryEntry" | "Page.reload" | "Page.stopLoading"
-        ) || (method == "Page.navigate" && params.get("frameId").is_none())
+        if method == "Page.stopLoading" {
+            self.cancel_retry();
+        } else if matches!(method, "Page.navigateToHistoryEntry" | "Page.reload")
+            || (method == "Page.navigate" && params.get("frameId").is_none())
         {
             self.cdp.borrow_mut().invalidate_pending_nav();
         }
@@ -3100,7 +3092,7 @@ mod tests {
         let back_forward = link | transition_bits(TransitionType::FORWARD_BACK_FLAG);
 
         // POST form submission is never retried.
-        let (_, safe) = state.record_browse(
+        let safe = state.record_browse(
             "https://shop.example/order".into(),
             "POST",
             true,
@@ -3108,13 +3100,16 @@ mod tests {
             false,
         );
         assert!(!safe);
-        assert_eq!(
-            state.on_socket_not_connected("https://shop.example/order"),
-            SocketErrorDecision::FailNow
-        );
+        assert!(state
+            .socket_error("https://shop.example/order", "failed".into())
+            .is_none());
+        assert!(matches!(
+            state.finish_loading(),
+            EngineEvent::NavigationCompleted(Some(_))
+        ));
 
         // GET form submission (TT_FORM_SUBMIT) is never retried.
-        let (_, safe) = state.record_browse(
+        let safe = state.record_browse(
             "https://shop.example/confirm?ok=1".into(),
             "GET",
             false,
@@ -3122,13 +3117,16 @@ mod tests {
             false,
         );
         assert!(!safe);
-        assert_eq!(
-            state.on_socket_not_connected("https://shop.example/confirm?ok=1"),
-            SocketErrorDecision::FailNow
-        );
+        assert!(state
+            .socket_error("https://shop.example/confirm?ok=1", "failed".into())
+            .is_none());
+        assert!(matches!(
+            state.finish_loading(),
+            EngineEvent::NavigationCompleted(Some(_))
+        ));
 
         // A GET redirect coming from a POST form inherits unsafe status.
-        let (_, safe) = state.record_browse(
+        let safe = state.record_browse(
             "https://shop.example/submit".into(),
             "POST",
             true,
@@ -3136,7 +3134,7 @@ mod tests {
             false,
         );
         assert!(!safe);
-        let (_, safe) = state.record_browse(
+        let safe = state.record_browse(
             "https://shop.example/receipt".into(),
             "GET",
             false,
@@ -3144,13 +3142,16 @@ mod tests {
             true,
         );
         assert!(!safe);
-        assert_eq!(
-            state.on_socket_not_connected("https://shop.example/receipt"),
-            SocketErrorDecision::FailNow
-        );
+        assert!(state
+            .socket_error("https://shop.example/receipt", "failed".into())
+            .is_none());
+        assert!(matches!(
+            state.finish_loading(),
+            EngineEvent::NavigationCompleted(Some(_))
+        ));
 
         // History traversal is never retried with load_url.
-        let (_, safe) = state.record_browse(
+        let safe = state.record_browse(
             "https://shop.example/page".into(),
             "GET",
             false,
@@ -3160,58 +3161,94 @@ mod tests {
         assert!(!safe);
     }
 
+    fn browse(state: &mut CdpState, url: &str, redirect: bool) -> bool {
+        state.record_browse(
+            url.into(),
+            "GET",
+            false,
+            transition_bits(TransitionType::LINK),
+            redirect,
+        )
+    }
+
+    fn queued_drop(state: &mut CdpState, url: &str) -> u64 {
+        assert!(browse(state, url, false));
+        assert!(state.socket_error(url, "dropped".into()).is_none());
+        let EngineEvent::SocketNotConnected { ticket, error } = state.finish_loading() else {
+            panic!("expected retry at the end of the load");
+        };
+        assert_eq!(error, "dropped");
+        ticket
+    }
+
     #[test]
     fn socket_retry_does_not_pull_tab_back_after_newer_navigation() {
         let window = NativeWindow(unsafe { std::mem::zeroed() });
         let mut state = CdpState::new(1, window);
-        let link = transition_bits(TransitionType::LINK);
+        let old = "https://old.example/";
+        let ticket = queued_drop(&mut state, old);
+        assert!(browse(&mut state, "https://new.example/", false));
+        assert!(state.consume_retry(ticket).is_none());
+        assert!(state.socket_error(old, "late".into()).is_none());
+        assert!(matches!(
+            state.finish_loading(),
+            EngineEvent::NavigationCompleted(None)
+        ));
 
-        // Safe GET starts and drops, offering retry for seq 1.
-        let (seq1, safe) =
-            state.record_browse("https://old.example/".into(), "GET", false, link, false);
-        assert!(safe);
-        assert_eq!(
-            state.on_socket_not_connected("https://old.example/"),
-            SocketErrorDecision::OfferRetry(seq1)
-        );
-        // Before the app retries seq 1, a newer navigation begins in CEF.
-        let (seq2, safe2) =
-            state.record_browse("https://new.example/".into(), "GET", false, link, false);
-        assert!(safe2 && seq2 != seq1);
-        assert!(!state.consume_retry(seq1, "https://old.example/"));
-        // A late socket error for the old URL is ignored while seq 2 is active.
-        assert_eq!(
-            state.on_socket_not_connected("https://old.example/"),
-            SocketErrorDecision::IgnoreStale
-        );
+        let ticket = queued_drop(&mut state, old);
+        assert!(state
+            .on_address_change("chrome-error://chromewebdata/")
+            .is_none());
+        assert!(matches!(
+            state.on_address_change("https://old.example/#other"),
+            Some(EngineEvent::NavigationCompleted(None))
+        ));
+        assert!(state.consume_retry(ticket).is_none());
+    }
 
-        // A same-document address change also cancels a pending retry; chrome-error does not.
-        let (seq3, _) =
-            state.record_browse("https://site.example/a".into(), "GET", false, link, false);
-        assert_eq!(
-            state.on_socket_not_connected("https://site.example/a"),
-            SocketErrorDecision::OfferRetry(seq3)
-        );
-        state.on_address_change("chrome-error://chromewebdata/");
-        state.on_address_change("https://site.example/b#hash");
-        assert!(!state.consume_retry(seq3, "https://site.example/a"));
+    #[test]
+    fn stop_settles_a_failed_load_before_or_after_the_final_callback() {
+        let window = NativeWindow(unsafe { std::mem::zeroed() });
+        let mut state = CdpState::new(1, window);
+        let url = "https://example.test/";
+        assert!(browse(&mut state, url, false));
+        assert!(state.socket_error(url, "dropped".into()).is_none());
+        assert!(state.cancel_retry().is_none());
+        assert!(matches!(
+            state.finish_loading(),
+            EngineEvent::NavigationCompleted(None)
+        ));
 
-        // When still waiting on the exact same safe load, retry succeeds once and consumes it.
-        let (seq4, _) =
-            state.record_browse("https://good.example/".into(), "GET", false, link, false);
-        let (seq5, safe_redirect) = state.record_browse(
-            "https://good.example/final".into(),
-            "GET",
-            false,
-            link,
-            true,
+        let ticket = queued_drop(&mut state, url);
+        assert!(matches!(
+            state.cancel_retry(),
+            Some(EngineEvent::NavigationCompleted(None))
+        ));
+        assert!(state.consume_retry(ticket).is_none());
+        assert!(state.cancel_retry().is_none());
+    }
+
+    #[test]
+    fn one_retry_including_redirects_then_ordinary_navigation_recovers() {
+        let window = NativeWindow(unsafe { std::mem::zeroed() });
+        let mut state = CdpState::new(1, window);
+        let url = "https://example.test/";
+        let ticket = queued_drop(&mut state, url);
+        assert_eq!(state.consume_retry(ticket).as_deref(), Some(url));
+        assert!(state.consume_retry(ticket).is_none());
+        assert!(!browse(&mut state, url, false));
+        let next = "https://other.example/";
+        assert!(!browse(&mut state, next, true));
+        assert!(state.socket_error(next, "again".into()).is_none());
+        assert!(
+            matches!(state.finish_loading(), EngineEvent::NavigationCompleted(Some(error)) if error == "again")
         );
-        assert!(safe_redirect && seq5 > seq4);
-        assert_eq!(
-            state.on_socket_not_connected("https://good.example/final"),
-            SocketErrorDecision::OfferRetry(seq5)
-        );
-        assert!(state.consume_retry(seq5, "https://good.example/final"));
-        assert!(!state.consume_retry(seq5, "https://good.example/final"));
+        assert!(browse(&mut state, url, false));
+        assert!(browse(&mut state, next, true));
+        assert!(matches!(
+            state.finish_loading(),
+            EngineEvent::NavigationCompleted(None)
+        ));
+        assert!(state.pending_nav.is_none());
     }
 }

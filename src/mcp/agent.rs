@@ -53,6 +53,7 @@ pub struct Command {
     pub tab: Option<u64>,
     pub generation: Option<u64>,
     pub op: Op,
+    pub include_notices: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -696,14 +697,17 @@ pub(crate) fn call_as(
     if output.is_ok() {
         progress.phase = "status";
     }
-    let verification_challenge =
-        if output.is_ok() && matches!(name, "open" | "go") && args["wait"] != false {
-            job.eval_sync(include_str!("agent/challenge.js"))
-                .ok()
-                .filter(|v| v["detected"] == true)
-        } else {
-            None
-        };
+    let verification_challenge = if output.is_ok()
+        && matches!(name, "open" | "go")
+        && args["wait"] != false
+        && job.send(Op::Status).is_ok_and(|s| !s["dialog"].is_object())
+    {
+        job.eval_sync(include_str!("agent/challenge.js"))
+            .ok()
+            .filter(|v| v["detected"] == true)
+    } else {
+        None
+    };
     if output.is_ok() && name == "snapshot" && args["mask"] != true && start["own_canvas"] == true {
         let board = job.canvas(&json!({"tab":job.tab,"after":9007199254740991u64}));
         if let Ok(board) = board {
@@ -712,7 +716,10 @@ pub(crate) fn call_as(
             ));
         }
     }
-    let status = job.send(Op::End);
+    let masked = name == "page_status"
+        || (matches!(name, "snapshot" | "read") && args["mask"] == true)
+        || (name == "diagnostics" && args["summary"] == true);
+    let status = job.dispatch_op(Op::End, !masked);
     // A raw DevTools client can attach to a tab that stays open.
     let target = (name == "open" || (name == "check" && args["keep"] == true))
         .then(|| job.send(Op::Target).ok())
@@ -757,10 +764,7 @@ pub(crate) fn call_as(
     if info["loading"] == true && info.get("title").is_some_and(|t| t.as_str() == Some("")) {
         info["title_pending"] = json!(true);
     }
-    if name == "page_status"
-        || (matches!(name, "snapshot" | "read") && args["mask"] == true)
-        || (name == "diagnostics" && args["summary"] == true)
-    {
+    if masked {
         // A navigation during the request must not bring a personal URL, page title
         // or dialog back into a masked report.
         if let Some(fields) = info.as_object_mut() {
@@ -822,7 +826,12 @@ impl Job<'_> {
         {
             return Err("Operation timed out".into());
         }
+        self.dispatch_op(op, false)
+    }
+
+    fn dispatch_op(&self, op: Op, include_notices: bool) -> ResultValue {
         (self.dispatch)(Call::Agent(Command {
+            include_notices,
             who: self.who.clone(),
             tab: self.tab,
             generation: self.generation,

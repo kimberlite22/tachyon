@@ -313,14 +313,14 @@ impl Activity {
     }
 
     pub(super) fn note_url_change(&mut self, new_url: &str) {
-        let Some(new_host) = url_input::host_of(new_url) else {
+        let Some(new_host) = url_input::host_slice(new_url) else {
             return;
         };
         let Some(prev_host) = self.last_reported_host.as_deref() else {
-            self.last_reported_host = Some(new_host);
+            self.last_reported_host = Some(new_host.to_ascii_lowercase());
             return;
         };
-        if !same_site_host(prev_host, &new_host) {
+        if !same_site_host(prev_host, new_host) {
             let mut redirect = json!({
                 "from_host": prev_host,
                 "to_host": new_host,
@@ -341,10 +341,7 @@ impl Activity {
     }
 
     pub(super) fn note_requested_url(&mut self, url: &str) {
-        self.pending_redirect = None;
-        if let Some(host) = url_input::host_of(url) {
-            self.last_reported_host = Some(host);
-        }
+        self.last_reported_host = url_input::host_of(url);
     }
 
     pub(super) fn note_download(&mut self, id: u64, path: &str, state: DownloadState, total: i64) {
@@ -355,7 +352,7 @@ impl Activity {
         let filename = std::path::Path::new(path)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or(path);
+            .unwrap_or_default();
         self.pending_downloads.push(json!({
             "id": id,
             "filename": filename,
@@ -366,18 +363,29 @@ impl Activity {
 
     fn take_tab_notices(&mut self, current_url: &str, status: &mut Value) {
         if let Some(redirect) = self.pending_redirect.take() {
+            // The adjacent status must not put a stripped token back into the same reply.
+            if let Some(url) = status["url"].as_str() {
+                if let Some(clean) = mcp::agent::diagnostics::redact_url(url) {
+                    if clean != url {
+                        status["url"] = json!(clean);
+                        status["url_redacted"] = json!(true);
+                    }
+                }
+            }
             status["cross_site_redirect"] = redirect;
         }
         if !self.pending_downloads.is_empty() {
-            let mut list = json!(std::mem::take(&mut self.pending_downloads));
+            let list = Value::Array(std::mem::take(&mut self.pending_downloads));
             let omitted = std::mem::take(&mut self.pending_downloads_omitted);
             if omitted > 0 {
                 status["downloads_started_omitted"] = json!(omitted);
             }
-            status["downloads_started"] = std::mem::take(&mut list);
+            status["downloads_started"] = list;
         }
-        if let Some(host) = url_input::host_of(current_url) {
-            self.last_reported_host = Some(host);
+        if let Some(host) = url_input::host_slice(current_url) {
+            if self.last_reported_host.as_deref() != Some(host) {
+                self.last_reported_host = Some(host.to_ascii_lowercase());
+            }
         }
     }
 
@@ -435,6 +443,9 @@ impl Tab {
             return false;
         }
         if navigating || (!self.work.important && !self.work.canvas) {
+            if let Some(view) = &self.view {
+                view.cancel_retry();
+            }
             self.work.interrupt();
         }
         if self.work.takeover_reason.is_none()
@@ -647,6 +658,7 @@ impl App {
             tab,
             generation,
             op,
+            include_notices,
         } = cmd;
         match op {
             Op::RequestApproval(reason, seconds) => {
@@ -1025,7 +1037,6 @@ impl App {
             Op::Park(place, blank) => {
                 t.work.park(&who, place)?;
                 if blank {
-                    t.socket_retry.cancel_pending();
                     if let Some(view) = &t.view {
                         view.navigate("about:blank");
                     }
@@ -1102,13 +1113,6 @@ impl App {
                 return Ok(None);
             }
             Op::Cdp(method, params) => {
-                if matches!(
-                    method.as_str(),
-                    "Page.navigateToHistoryEntry" | "Page.reload" | "Page.stopLoading"
-                ) || (method == "Page.navigate" && params.get("frameId").is_none())
-                {
-                    t.socket_retry.cancel_pending();
-                }
                 if method == "Page.navigate" && params.get("frameId").is_none() {
                     if let Some(url) = params["url"].as_str() {
                         t.work.note_requested_url(url);
@@ -1132,20 +1136,12 @@ impl App {
             }
             _ => unreachable!(),
         }
-        let mut status = {
-            let t = &mut self.tabs[idx];
-            let task = self
-                .agent_groups
-                .get(&t.group)
-                .map(|g| g.label.as_str())
-                .unwrap_or("");
-            let mut status = t.work.status(t, &who, task);
-            if ended && t.agent {
-                let current_url = t.url.clone();
-                t.work.take_tab_notices(&current_url, &mut status);
-            }
-            status
-        };
+        let task = self.task_of(&self.tabs[idx]);
+        let t = &mut self.tabs[idx];
+        let mut status = t.work.status(t, &who, &task);
+        if ended && include_notices && t.agent && t.work.untouched_and_owned_by(&who) {
+            t.work.take_tab_notices(&t.url, &mut status);
+        }
         let t = &self.tabs[idx];
         if let Some(geometry) = geometry {
             status["own_canvas"] = json!(true);
@@ -1177,14 +1173,13 @@ impl App {
 
 /// Whether two hostnames belong to the same site (ignoring a leading `www.`).
 fn same_site_host(a: &str, b: &str) -> bool {
-    let strip = |h: &str| {
-        let lower = h.trim().to_ascii_lowercase();
-        lower
-            .strip_prefix("www.")
-            .map(str::to_owned)
-            .unwrap_or(lower)
-    };
-    strip(a) == strip(b)
+    fn strip(host: &str) -> &str {
+        match host.split_once('.') {
+            Some((prefix, rest)) if prefix.eq_ignore_ascii_case("www") => rest,
+            _ => host,
+        }
+    }
+    strip(a).eq_ignore_ascii_case(strip(b))
 }
 
 #[cfg(test)]
@@ -1537,6 +1532,8 @@ mod tests {
             3_563_288,
         );
         let mut status = json!({});
+        // Starting another action must not discard an unreported redirect.
+        work.note_requested_url("https://www.opera.com/download/");
         work.take_tab_notices("https://www.opera.com/download/", &mut status);
         assert_eq!(
             status["cross_site_redirect"]["from_host"],
@@ -1563,8 +1560,10 @@ mod tests {
         work.note_url_change(
             "https://user:pwsecret@auth.other.test/reset?token=querysecret#access_token=fragsecret",
         );
-        let mut status = json!({});
+        let mut status = json!({"url":"https://user:pwsecret@auth.other.test/reset?token=querysecret#fragsecret"});
         work.take_tab_notices("https://auth.other.test/reset", &mut status);
+        assert_eq!(status["url"], "https://auth.other.test/reset");
+        assert_eq!(status["url_redacted"], true);
         let redirect = &status["cross_site_redirect"];
         assert_eq!(redirect["from_host"], "app.example.com");
         assert_eq!(redirect["to_host"], "auth.other.test");
@@ -1575,57 +1574,5 @@ mod tests {
         assert!(!serialized.contains("querysecret"));
         assert!(!serialized.contains("fragsecret"));
         assert!(!serialized.contains("pwsecret"));
-    }
-
-    #[test]
-    fn socket_retry_does_not_retry_a_sent_form() {
-        let mut retry = SocketRetry::default();
-        retry.on_browse(1, "https://shop.example/checkout".into(), false);
-        assert_eq!(
-            retry.on_socket_not_connected(1, "https://shop.example/checkout"),
-            SocketRetryAction::FailNoRetry
-        );
-    }
-
-    #[test]
-    fn socket_retry_ignores_stale_drop_after_a_newer_navigation() {
-        let mut retry = SocketRetry::default();
-        // A newer browse supersedes the failed load.
-        retry.on_browse(1, "https://old.example/page".into(), true);
-        retry.on_browse(2, "https://new.example/page".into(), true);
-        assert_eq!(
-            retry.on_socket_not_connected(1, "https://old.example/page"),
-            SocketRetryAction::IgnoreStale
-        );
-        // An explicit navigation or stop cancels the pending retry.
-        retry.cancel_pending();
-        assert_eq!(
-            retry.on_socket_not_connected(2, "https://new.example/page"),
-            SocketRetryAction::IgnoreStale
-        );
-        // A same-document URL change cancels a pending load, while chrome-error does not.
-        retry.on_browse(3, "https://site.example/target".into(), true);
-        retry.on_source_changed("chrome-error://chromewebdata/");
-        retry.on_source_changed("https://site.example/other#section");
-        assert_eq!(
-            retry.on_socket_not_connected(3, "https://site.example/target"),
-            SocketRetryAction::IgnoreStale
-        );
-    }
-
-    #[test]
-    fn socket_retry_retries_a_safe_get_load_once() {
-        let mut retry = SocketRetry::default();
-        retry.on_browse(1, "https://example.com/".into(), true);
-        assert_eq!(
-            retry.on_socket_not_connected(1, "https://example.com/"),
-            SocketRetryAction::Retry
-        );
-        // The retry itself arrives with the next sequence number; a second drop stops.
-        retry.on_browse(2, "https://example.com/".into(), true);
-        assert_eq!(
-            retry.on_socket_not_connected(2, "https://example.com/"),
-            SocketRetryAction::FailAfterRetry
-        );
     }
 }

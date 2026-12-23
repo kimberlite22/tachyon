@@ -27,7 +27,17 @@
   if (has('#px-captcha, iframe[src*="perimeterx"]')) {
     return { detected: true, kind: 'perimeterx', signal: 'PerimeterX challenge' };
   }
-  const text = (document.body?.innerText || '').trim();
+  // Large documents are not verification-only interstitials. Avoid forcing
+  // a layout and constructing their full innerText on every navigation.
+  if (!document.body) return null;
+  const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let text = '';
+  for (let node; (node = nodes.nextNode());) {
+    if (node.parentElement?.closest('script,style,noscript,template,[hidden]')) continue;
+    if (node.length + text.length >= 2500) return null;
+    text += node.data + ' ';
+  }
+  text = text.trim();
   if (text.length > 0 && text.length < 2500) {
     const match = /\b(verify you are human|checking your browser|are you a robot|human verification|confirm you are human|press\s*&\s*hold)\b/i.exec(
       title + '\n' + text

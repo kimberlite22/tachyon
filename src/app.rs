@@ -1088,74 +1088,6 @@ fn describe(event: &impl std::fmt::Debug, full: bool) -> String {
 // ---------------------------------------------------------------------------------------------
 // App state
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingLoad {
-    seq: u64,
-    url: String,
-    safe_to_retry: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SocketRetryAction {
-    Retry,
-    IgnoreStale,
-    FailNoRetry,
-    FailAfterRetry,
-}
-
-#[derive(Default, Debug)]
-struct SocketRetry {
-    pending: Option<PendingLoad>,
-    retried_url: Option<String>,
-}
-
-impl SocketRetry {
-    fn on_browse(&mut self, seq: u64, url: String, safe_to_retry: bool) {
-        if self.retried_url.as_deref() != Some(url.as_str()) {
-            self.retried_url = None;
-        }
-        self.pending = Some(PendingLoad {
-            seq,
-            url,
-            safe_to_retry,
-        });
-    }
-
-    fn cancel_pending(&mut self) {
-        self.pending = None;
-        self.retried_url = None;
-    }
-
-    fn on_source_changed(&mut self, url: &str) {
-        if !url.is_empty()
-            && !url.starts_with("chrome-error://")
-            && self.pending.as_ref().is_some_and(|p| p.url != url)
-        {
-            self.cancel_pending();
-        }
-    }
-
-    fn on_socket_not_connected(&mut self, seq: u64, url: &str) -> SocketRetryAction {
-        let Some(pending) = &self.pending else {
-            return SocketRetryAction::IgnoreStale;
-        };
-        if pending.seq != seq || pending.url != url {
-            return SocketRetryAction::IgnoreStale;
-        }
-        if !pending.safe_to_retry {
-            self.cancel_pending();
-            return SocketRetryAction::FailNoRetry;
-        }
-        if self.retried_url.as_deref() == Some(url) {
-            self.cancel_pending();
-            return SocketRetryAction::FailAfterRetry;
-        }
-        self.pending = None;
-        self.retried_url = Some(url.to_owned());
-        SocketRetryAction::Retry
-    }
-}
-
 struct Tab {
     id: TabId,
     url: String,
@@ -1226,8 +1158,6 @@ struct Tab {
     blocks: Arc<TabBlocks>,
     /// Main-frame HTTP status code from the last completed document load.
     http_status: Option<i32>,
-    /// Tracks the active main-frame navigation so socket-drop retries stay safe and current.
-    socket_retry: SocketRetry,
     /// The site the ad blocker kept this tab from opening, shown until the tab moves on.
     blocked: Option<BlockedSite>,
 }
@@ -1273,7 +1203,6 @@ impl Tab {
             _toasts: site_notify::TabToasts(id),
             blocks: Arc::default(),
             http_status: None,
-            socket_retry: SocketRetry::default(),
             blocked: None,
         }
     }
@@ -1295,7 +1224,7 @@ impl Tab {
         self.suspended = false;
         self.suspending = false;
         self.loading = false;
-        self.socket_retry.cancel_pending();
+        self.http_status = None;
         self.bytes = 0;
         self.unsaved = false;
         self.audible = false;
@@ -2929,9 +2858,9 @@ impl App {
                 }
             }
             UiEvent::Back => self.go_back(),
-            UiEvent::Forward => self.go_forward(),
+            UiEvent::Forward => self.with_active_view(WebView::go_forward),
             UiEvent::Reload => self.reload_active(),
-            UiEvent::Stop => self.stop_active(),
+            UiEvent::Stop => self.with_active_view(WebView::stop),
             UiEvent::AddressEdited(text) => self.on_address_edited(text),
             UiEvent::FindEdited(text) => self.find_edited(text),
             UiEvent::FindStep(forward) => self.find_step(forward),
@@ -3233,19 +3162,19 @@ impl App {
                 self.ui.set_address(SharedString::new());
             }
             Shortcut::Back => self.go_back(),
-            Shortcut::Forward => self.go_forward(),
+            Shortcut::Forward => self.with_active_view(WebView::go_forward),
             Shortcut::Home => self.open_url(String::new()),
             Shortcut::HardReload => match self.page() {
                 Page::Web => self.reload_tab(self.active, true),
                 _ => self.reload_active(),
             },
-            Shortcut::Stop => self.stop_active(),
+            Shortcut::Stop => self.with_active_view(WebView::stop),
             // Chrome's Esc: the find bar closes first, then a loading page stops.
             Shortcut::Escape => {
                 if self.tabs[self.active].find.is_some() {
                     self.close_find();
                 } else if self.tabs[self.active].loading {
-                    self.stop_active();
+                    self.with_active_view(WebView::stop);
                 }
             }
             Shortcut::Find => self.open_find(),
@@ -3463,7 +3392,6 @@ impl App {
             return;
         }
         self.wake_agent_page(idx, ResumeCause::Navigation);
-        self.tabs[idx].socket_retry.cancel_pending();
         let tab = &self.tabs[idx];
         let Some(view) = &tab.view else {
             self.ensure_view(idx);
@@ -3487,25 +3415,8 @@ impl App {
     /// Back leaves a blocked page for the one the tab stayed on before it goes back in history.
     fn go_back(&mut self) {
         if !self.leave_blocked() {
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.socket_retry.cancel_pending();
-            }
             self.with_active_view(WebView::go_back);
         }
-    }
-
-    fn go_forward(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.socket_retry.cancel_pending();
-        }
-        self.with_active_view(WebView::go_forward);
-    }
-
-    fn stop_active(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.socket_retry.cancel_pending();
-        }
-        self.with_active_view(WebView::stop);
     }
 
     fn with_active_view(&self, f: impl FnOnce(&WebView)) {
@@ -3911,7 +3822,6 @@ impl App {
             tab.work.load_error = None;
             tab.title = site.title().to_string();
         }
-        tab.socket_retry.cancel_pending();
         tab.url = url;
         self.session_dirty = true;
         if page != Page::Web {
@@ -4513,10 +4423,9 @@ impl App {
                     self.remember_zoom(idx);
                 }
                 let tab = &mut self.tabs[idx];
-                tab.socket_retry.on_source_changed(&url);
                 if tab.url != url {
                     tab.canvas_source_changed(&url);
-                    if tab.agent {
+                    if tab.agent && !tab.work.important {
                         tab.work.note_url_change(&url);
                     }
                     tab.url = url;
@@ -4553,78 +4462,24 @@ impl App {
             EngineEvent::HttpStatus(code) => {
                 self.tabs[idx].http_status = Some(code);
             }
-            EngineEvent::MainFrameBrowse {
-                seq,
-                url,
-                safe_to_retry,
-            } => {
-                self.tabs[idx]
-                    .socket_retry
-                    .on_browse(seq, url, safe_to_retry);
-            }
-            EngineEvent::SocketNotConnected { seq, url, error } => {
-                match self.tabs[idx]
-                    .socket_retry
-                    .on_socket_not_connected(seq, &url)
-                {
-                    SocketRetryAction::IgnoreStale => return,
-                    SocketRetryAction::Retry => {
+            EngineEvent::SocketNotConnected { ticket, error } => {
+                let Some(view) = self.tabs[idx].view.as_ref() else {
+                    return;
+                };
+                match view.retry_navigation(ticket) {
+                    RetryOutcome::Started => {
                         log!(
-                            "tab {id}: retrying once on a fresh connection after {error} ({})",
+                            "tab {id}: retrying once after {error} ({})",
                             self.tabs[idx].site()
                         );
-                        match self.tabs[idx]
-                            .view
-                            .as_ref()
-                            .map_or(RetryOutcome::NoFrame, |v| v.retry_navigation(seq, &url))
-                        {
-                            RetryOutcome::Started => {
-                                self.tabs[idx].loading = true;
-                                return;
-                            }
-                            RetryOutcome::Superseded => {
-                                self.tabs[idx].socket_retry.cancel_pending();
-                                return;
-                            }
-                            RetryOutcome::NoFrame => {
-                                self.tabs[idx].socket_retry.cancel_pending();
-                                log!(
-                                    "tab {id}: page failed to load ({}): {error}",
-                                    self.tabs[idx].site()
-                                );
-                                self.tabs[idx].work.load_error = Some(error);
-                            }
-                        }
+                        self.tabs[idx].loading = true;
+                        self.tabs[idx].http_status = None;
+                        self.tabs[idx].work.load_error = None;
                     }
-                    SocketRetryAction::FailNoRetry => {
-                        if let Some(view) = &self.tabs[idx].view {
-                            view.clear_pending_retry(seq);
-                        }
-                        log!(
-                            "tab {id}: page failed to load ({}): {error}",
-                            self.tabs[idx].site()
-                        );
-                        self.tabs[idx].work.load_error = Some(error);
+                    RetryOutcome::Superseded => {}
+                    RetryOutcome::NoFrame => {
+                        self.handle_engine(id, EngineEvent::NavigationCompleted(Some(error)));
                     }
-                    SocketRetryAction::FailAfterRetry => {
-                        if let Some(view) = &self.tabs[idx].view {
-                            view.clear_pending_retry(seq);
-                        }
-                        let final_err = format!("{error} (after 1 retry)");
-                        log!(
-                            "tab {id}: page failed to load ({}): {final_err}",
-                            self.tabs[idx].site()
-                        );
-                        self.tabs[idx].work.load_error = Some(final_err);
-                    }
-                }
-                self.tabs[idx].loading = false;
-                if self.tabs[idx].agent {
-                    self.tabs[idx].last_active_ms = self.now_ms();
-                }
-                self.refresh_tabs();
-                if is_active {
-                    self.refresh_toolbar();
                 }
             }
             EngineEvent::NavigationStarting { reload } => {
@@ -4667,7 +4522,6 @@ impl App {
                 }
             }
             EngineEvent::NavigationCompleted(error) => {
-                self.tabs[idx].socket_retry.cancel_pending();
                 if error.is_some() {
                     self.tabs[idx].work.load_error = error.clone();
                 }
@@ -4848,10 +4702,7 @@ impl App {
                 tab.audible = playing;
                 self.refresh_tabs();
             }
-            EngineEvent::Blocked { url, host, rule } => {
-                self.tabs[idx].socket_retry.cancel_pending();
-                self.on_blocked(idx, url, host, rule);
-            }
+            EngineEvent::Blocked { url, host, rule } => self.on_blocked(idx, url, host, rule),
             EngineEvent::FullScreen(on) => {
                 debug!("tab {id}: page full screen {on}");
                 // A background tab's video must not take over the window.
@@ -5980,7 +5831,6 @@ impl App {
                     if let Some(view) = &tab.view {
                         view.cancel_capture();
                         if tab.loading {
-                            tab.socket_retry.cancel_pending();
                             view.stop();
                         }
                     }
@@ -6986,10 +6836,8 @@ impl App {
                     let view = self.mcp_live_view_for(idx, ResumeCause::Navigation)?;
                     if is_back {
                         view.go_back();
-                        self.tabs[idx].socket_retry.cancel_pending();
                     } else if is_forward {
                         view.go_forward();
-                        self.tabs[idx].socket_retry.cancel_pending();
                     } else {
                         self.reload_tab(
                             idx,
@@ -7235,7 +7083,6 @@ impl App {
             MenuKind::Navigation(tab) => {
                 if self.tabs.get(self.active).is_some_and(|t| t.id == tab) {
                     self.user_navigation(self.active);
-                    self.tabs[self.active].socket_retry.cancel_pending();
                     self.with_active_view(|view| {
                         view.agent_cdp(
                             "Page.navigateToHistoryEntry",

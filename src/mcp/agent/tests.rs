@@ -599,6 +599,7 @@ fn settled_page_status_keeps_readiness_details_private_and_does_not_scroll() {
         "checkbox_label":"Setting","sections":".section","timeout":5000});
     let dispatch: Dispatcher = Arc::new(|c| {
         let Call::Agent(cmd) = c else { panic!() };
+        assert!(!cmd.include_notices);
         match cmd.op {
             Op::Cdp(_, params) => {
                 let expr = params["expression"].as_str().unwrap();
@@ -2386,6 +2387,7 @@ fn open_surfaces_http_error_on_timeout_and_verification_challenges_when_detected
     // 1. Timeout on a 404 page includes HTTP 404 in the error message.
     let not_found: Dispatcher = Arc::new(|c| {
         let Call::Agent(cmd) = c else { panic!() };
+        assert_eq!(cmd.include_notices, matches!(cmd.op, Op::End));
         match cmd.op {
             Op::Open { .. } => Ok(json!({"tab":10})),
             Op::Begin(_) | Op::End => Ok(
@@ -2418,6 +2420,10 @@ fn open_surfaces_http_error_on_timeout_and_verification_challenges_when_detected
         "{info}"
     );
     assert_eq!(info["http_status"], 404);
+    assert!(info["tool_errors"][0]
+        .as_str()
+        .unwrap()
+        .contains("The tab stays open"));
 
     // 2. Successful open surfaces a detected verification challenge and HTTP status.
     let challenged: Dispatcher = Arc::new(|c| {
@@ -2489,4 +2495,27 @@ fn plain_viewport_capture_keeps_capture_beyond_viewport_false() {
     .unwrap();
     assert_eq!(reply["isError"], false, "{reply}");
     assert_eq!(*seen.lock().unwrap(), Some(false));
+}
+
+#[test]
+fn a_blocking_dialog_on_open_does_not_run_the_challenge_probe() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Open { .. } => Ok(json!({"tab":10})),
+            Op::Begin(_) | Op::Status | Op::End => Ok(json!({
+                "tab":10,"mine":true,"loaded":true,"dialog":{"type":"alert"}
+            })),
+            Op::Target => Ok(json!("T10")),
+            other => panic!("unexpected operation with a dialog: {other:?}"),
+        }
+    });
+    let reply = call(
+        "open",
+        &json!({"session":"s","url":"https://example.test/","snapshot":false}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_eq!(reply["isError"], false);
 }
