@@ -8,11 +8,15 @@ Runs fast local Rust checks without freezing Windows or filling C:\:
 - Capped to -Jobs 4 (max 6) and BelowNormal CPU priority.
 - Uses one shared Cargo target folder (%USERPROFILE%\.cargo-target\tachyon) across worktrees.
 - Never runs cargo test or cargo build --release (use tools\test.ps1 and tools\build-cloud.ps1).
+- -CloudIfBusy: when another check or another cargo holds a lock this one would wait on, runs
+  GitHub's lint (tools\test.ps1 -Only lint, which includes the format check and the Linux and
+  macOS compile checks) instead of waiting, and formats nothing.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Clippy
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Fmt
+powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Clippy -CloudIfBusy
 #>
 [CmdletBinding()]
 param(
@@ -20,6 +24,7 @@ param(
     [switch]$Fmt,
     [switch]$FmtCheck,
     [switch]$NoFmt,
+    [switch]$CloudIfBusy,
     [int]$Jobs = 4,
     [switch]$DryRun
 )
@@ -41,6 +46,40 @@ if (-not $cargoCmd) {
     else { Write-Host 'cargo is not installed (https://rustup.rs).' -ForegroundColor Red; exit 1 }
 } else {
     $cargoPath = $cargoCmd.Source
+}
+
+# What this check would have to wait for, or nothing.
+function Get-BusyReason {
+    $check = [Threading.Mutex]::new($false, 'Local\TachyonRustCheck')
+    try {
+        if (!$check.WaitOne(0)) { return 'Another Tachyon Rust check is running' }
+        $check.ReleaseMutex()
+    } catch [Threading.AbandonedMutexException] {
+        $check.ReleaseMutex()
+    } finally {
+        $check.Dispose()
+    }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $cache = Join-Path $cargoHome '.package-cache'
+    if (!(Test-Path -LiteralPath $cache -PathType Leaf)) { return }
+    $file = [IO.File]::Open($cache, 'Open', 'ReadWrite', 'ReadWrite')
+    try {
+        $file.Lock(0, 1)
+        $file.Unlock(0, 1)
+    } catch [IO.IOException] {
+        return 'Another cargo holds the package cache lock'
+    } finally {
+        $file.Dispose()
+    }
+}
+
+if ($CloudIfBusy -and -not $DryRun) {
+    $busy = Get-BusyReason
+    if ($busy) {
+        Write-Host "$busy, so GitHub runs the lint instead (tools\test.ps1 -Only lint). Nothing is formatted here." -ForegroundColor Yellow
+        & (Join-Path $PSScriptRoot 'test.ps1') -Only lint
+        exit $LASTEXITCODE
+    }
 }
 
 $targetDir = if ($env:TACHYON_CARGO_TARGET_DIR) {
