@@ -58,15 +58,17 @@ function mount(url, toolbar, colors, content, token) {
     changed();
   }
 
+  const clipped = (key, text, max) => text.length <= max ? {[key]:text} :
+    {[key]:text.slice(0, max), [key + '_truncated']:true};
   function feedback(data) {
     if (typeof data?.name !== 'string') return;
     if (!['boolean','string'].includes(typeof data.value)) return;
     if (data.name==='comparison' && (data.phase==='start'||data.phase==='end') && typeof data.value==='string') {
-      record({name:'comparison',value:data.value.slice(0,100),phase:data.phase});
+      record({name:'comparison',...clipped('value',data.value,100),phase:data.phase});
       return;
     }
-    record({name: data.name.slice(0, 100),
-      value: typeof data.value === 'boolean' ? data.value : data.value.slice(0, 512)});
+    record({...clipped('name', data.name, 100),
+      ...(typeof data.value === 'boolean' ? {value:data.value} : clipped('value', data.value, 512))});
   }
 
   // Only collect explicit strokes on the shell. Normal page input goes straight

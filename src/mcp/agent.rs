@@ -904,7 +904,14 @@ impl Job<'_> {
                 .as_str()
                 .or_else(|| exc["text"].as_str())
                 .unwrap_or("Script failed");
-            return Err(strip_anonymous_stack(raw).chars().take(450).collect());
+            let raw = strip_anonymous_stack(raw);
+            let more = raw.chars().count().saturating_sub(450);
+            let shown: String = raw.chars().take(450).collect();
+            return Err(if more == 0 {
+                shown
+            } else {
+                format!("{shown} [{more} more characters]")
+            });
         }
         Ok(response["result"]["value"].clone())
     }
@@ -1555,16 +1562,21 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
         return None;
     }
     let v: Value = serde_json::from_slice(params).ok()?;
+    // What the event loses here is gone, so count it beside what is kept.
+    let cut = std::cell::Cell::new(0);
     let short = |v: &Value| {
-        v.as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(512)
-            .collect::<String>()
+        let raw = v.as_str().unwrap_or_default();
+        cut.set(cut.get() + raw.chars().count().saturating_sub(512));
+        raw.chars().take(512).collect::<String>()
     };
+    let mut place = None;
+    let mut arguments = 0;
     let detail = match method {
         "Network.requestWillBeSent" => {
             let mut detail = json!({"method":v["request"]["method"],"url":diagnostics::url(&v["request"]["url"])});
+            if diagnostics::url_truncated(&v["request"]["url"]) {
+                detail["url_truncated"] = json!(true);
+            }
             // Page loads keep how and why they happened, for a visitor's redirect chain.
             if v["type"] == "Document" {
                 detail["document"] = json!(true);
@@ -1586,13 +1598,29 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
         }
         "Network.loadingFailed" => json!(short(&v["errorText"])),
         "Runtime.consoleAPICalled" => {
-            json!({"level":v["type"],"values":v["args"].as_array()?.iter().take(6).map(|a| short(&a.get("value").map(|v|json!(v.to_string())).unwrap_or_else(||a["description"].clone()))).collect::<Vec<_>>()})
+            let args = v["args"].as_array()?;
+            arguments = args.len().saturating_sub(6);
+            place = diagnostics::place(&v["stackTrace"]["callFrames"][0]);
+            json!({"level":v["type"],"values":args.iter().take(6).map(|a| short(&a.get("value").map(|v|json!(v.to_string())).unwrap_or_else(||a["description"].clone()))).collect::<Vec<_>>()})
         }
         "Runtime.exceptionThrown" => {
+            let exception = &v["exceptionDetails"];
+            place = diagnostics::place(&exception["stackTrace"]["callFrames"][0])
+                .or_else(|| diagnostics::place(exception));
             json!(short(&v["exceptionDetails"]["exception"]["description"]))
         }
         "Log.entryAdded" => json!(short(&v["entry"]["text"])),
         _ => json!(short(&v["message"])),
     };
-    Some(json!({"event":method,"id":v["requestId"],"detail":detail}))
+    let mut event = json!({"event":method,"id":v["requestId"],"detail":detail});
+    if let Some(place) = place {
+        event["at"] = json!(place);
+    }
+    if cut.get() > 0 {
+        event["characters_omitted"] = json!(cut.get());
+    }
+    if arguments > 0 {
+        event["arguments_omitted"] = json!(arguments);
+    }
+    Some(event)
 }

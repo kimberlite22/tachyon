@@ -1366,6 +1366,35 @@ test('an image pass loads lazy images in place and scrolls only when allowed, th
   assert.deepEqual(withdrawn.moves, []);
 });
 
+test('image, player and capture details say when something was cut', async () => {
+  const {report} = await runPass([
+    picture({currentSrc: 'https://x.test/' + 'a'.repeat(3000), naturalWidth: 9, naturalHeight: 9}),
+    picture({currentSrc: 'data:image/png;base64,' + 'A'.repeat(5000), naturalWidth: 9, naturalHeight: 9}),
+    picture({currentSrc: 'https://x.test/b.jpg', alt: 'w'.repeat(130)}),
+    picture({currentSrc: 'https://x.test/c.jpg', naturalWidth: 9, naturalHeight: 9})], false);
+  assert.deepEqual([...report.loaded].map(r => [r.src.length, r.src_truncated, r.src_length]),
+    [[2048, true, 3015], [2048, true, 5022], [20, undefined, undefined]]);
+  assert.equal(report.missing[0].alt.length, 120);
+  assert.equal(report.missing[0].alt_truncated, true);
+
+  const {el, read} = playerFixture();
+  el.error = {code:3, message:'decoder failed '.repeat(30)};
+  const player = await read({});
+  assert.equal(player.error_message.length, 300);
+  assert.equal(player.error_message_truncated, true);
+
+  const {document, body} = shopFixture();
+  const layers = Array.from({length:53}, (_, i) => box({role:'tooltip','aria-label':i ? 'Tip' : 't'.repeat(90)}));
+  body.append(...layers);
+  document.querySelectorAll = s => s === '.tip' ? layers : [];
+  document.elementsFromPoint = () => [];
+  const shot = await capturePage(document)('capture_prepare', {hide:'.tip', token:'t'});
+  assert.equal(shot.hidden.length, 50);
+  assert.equal(shot.hidden_omitted, 3);
+  assert.deepEqual([shot.hidden[0].label.length, shot.hidden[0].label_truncated], [80, true]);
+  assert.equal(shot.hidden[1].label_truncated, undefined);
+});
+
 test('input from Tim stops an image pass at once and keeps his view', async () => {
   const list = imageFixture();
   let wheel;

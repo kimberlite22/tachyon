@@ -38,8 +38,17 @@ function content(replay, live, saved, editors) {
   }
   const nodes = all => all('[data-send]')
     .filter(n => n.matches(allowed) && !n.isContentEditable && !n.closest('[data-compare]'));
-  const value = n => n.type === 'checkbox' ? n.checked :
-    short(n.value || (n.matches(choices) ? '' : n.textContent),512);
+  const value = (n,max=512) => n.type === 'checkbox' ? n.checked :
+    short(n.value || (n.matches(choices) ? '' : n.textContent),max);
+  // Name the fields that lost their end, so two equal beginnings are not taken for one text.
+  const cut = fields => {
+    const out = {};
+    for (const [key,[text,max]] of Object.entries(fields)) {
+      out[key] = typeof text === 'string' ? short(text,max) : text;
+      if (typeof text === 'string' && text.trim().length > max) out[key + '_truncated'] = true;
+    }
+    return out;
+  };
   const label = n => short(n.getAttribute('aria-label') || n.labels?.[0]?.textContent ||
     n.alt || n.title || (n.matches('button,[role=button]') && n.textContent) || n.id || n.dataset.send);
   function selected(n) {
@@ -55,7 +64,9 @@ function content(replay, live, saved, editors) {
   const pickable = 'input[type=radio],input[type=checkbox],[role=radio],[role=checkbox],[role=switch],[role=tab]';
   const choiceList = all => all(pickable).filter(n => !n.closest('[data-compare]'));
   const labelOf = n => n.labels?.[0] || n.closest('label');
-  const choiceId = n => short(n.dataset.canvasId || labelOf(n)?.dataset.canvasId || n.id,128);
+  // Whole, because an ID cut short could name another choice. choose takes up to 200.
+  const choiceId = n => String(n.dataset.canvasId || labelOf(n)?.dataset.canvasId || n.id || '').trim();
+  const listedId = n => choiceId(n).length > 200 ? {id_too_long:true} : {id:choiceId(n) || undefined};
   function choiceLabel(n) {
     const named = n.getAttribute('aria-labelledby')?.split(/\s+/)
       .map(key => n.getRootNode().getElementById?.(key)?.textContent).join(' ');
@@ -82,7 +93,7 @@ function content(replay, live, saved, editors) {
     if (disabled(n)) throw Error('Choice ' + words(name,80) + ' is disabled');
     // An untrusted click runs the page's own handlers and never counts as Tim's feedback.
     if (!selected(n)) n.click();
-    return {id:choiceId(n) || undefined,label:choiceLabel(n),selected:!!selected(n)};
+    return {...listedId(n),label:choiceLabel(n),selected:!!selected(n)};
   }
   function report(e) {
     const msg = short(e.message || e.reason?.message || e.reason || 'Script error',240);
@@ -95,8 +106,8 @@ function content(replay, live, saved, editors) {
     const buttons = nodes(all);
     const controls = buttons.slice(0,64).map(n => {
       const b = n.getBoundingClientRect();
-      return {name:short(n.dataset.send,100),label:label(n),type:n.type || n.localName,
-        value:value(n),selected:selected(n),disabled:n.disabled || undefined,
+      return {...cut({name:[n.dataset.send,100],value:[value(n,Infinity),512]}),label:label(n),type:n.type || n.localName,
+        selected:selected(n),disabled:n.disabled || undefined,
         rect:n.checkVisibility({opacityProperty:true,visibilityProperty:true}) && b.width && b.height ?
           [b.x,b.y,b.width,b.height].map(Math.round) : null};
     });
@@ -108,16 +119,18 @@ function content(replay, live, saved, editors) {
     const rendered = images.filter(i=>i.naturalWidth && visible(i)).length;
     const surfaces=all('canvas,svg');
     const root = document.documentElement;
-    const state = {};
-    for (const n of all('[data-canvas-state]').slice(0,32)) {
+    const state = {}, states = all('[data-canvas-state]'), clipped = [];
+    for (const n of states.slice(0,32)) {
       if (!n.matches('input,textarea') && !n.isContentEditable) {
         const key = short(n.dataset.canvasState,64);
-        if (key) Object.defineProperty(state,key,{value:short(n.getAttribute('data-value') ?? n.textContent,200),enumerable:true,configurable:true});
+        const held = String(n.getAttribute('data-value') ?? n.textContent ?? '').trim();
+        if (key && (held.length > 200 || n.dataset.canvasState.trim().length > 64)) clipped.push(key);
+        if (key) Object.defineProperty(state,key,{value:short(held,200),enumerable:true,configurable:true});
       }
     }
     const layouts = readEditors(all);
     const options = choiceList(all);
-    const choices = options.slice(0,64).map(n => ({id:choiceId(n) || undefined,label:choiceLabel(n),
+    const choices = options.slice(0,64).map(n => ({...listedId(n),label:choiceLabel(n),
       group:n.name || undefined,type:n.getAttribute('role') || n.type,selected:!!selected(n),
       disabled:disabled(n) || undefined,rect:shownRect(n) || (labelOf(n) && shownRect(labelOf(n)))}));
     return {ready:!pending && !broken.length && !errors.length,errors,
@@ -127,7 +140,8 @@ function content(replay, live, saved, editors) {
         failures:broken.slice(0,6).map(i=>label(i)||'Image '+(images.indexOf(i)+1))},
       controls,controlCount:buttons.length,choices:choices.length ? choices : undefined,
       choiceCount:options.length > 64 ? options.length : undefined,
-      state,editors:layouts.length ? layouts : undefined};
+      state,state_truncated:clipped.length ? clipped : undefined,
+      state_omitted:states.length > 32 ? states.length - 32 : undefined,editors:layouts.length ? layouts : undefined};
   }
   // Measure one element, or the visible board, for a preview at `width` CSS
   // pixels. Never scroll. Name the letters and layers under each overlay.
@@ -317,7 +331,7 @@ function content(replay, live, saved, editors) {
     if (pointer ? e.button!==0 || !e.isPrimary : !['Enter',' '].includes(e.key)) return;
     const n = comparison(e);
     if (!n || n.isContentEditable || n.disabled || n.matches('input,textarea,select')) return;
-    const name = short(n.dataset.compare,100);
+    const name = short(n.dataset.compare,101);
     if (!name) return;
     let restore;
     if (n.localName==='img') {
@@ -363,7 +377,8 @@ function content(replay, live, saved, editors) {
     const n = e.composedPath().find(item=>item.dataset?.send);
     if (!n?.dataset.send || !n.matches(allowed) || n.isContentEditable ||
         n.matches(choices) !== (e.type==='change')) return;
-    post({name:short(n.dataset.send,100),value:value(n)});
+    // One more than the shell keeps, so it can tell that something was cut.
+    post({name:short(n.dataset.send,101),value:value(n,513)});
   }
   function shadowChange(e) {
     if (!e.composed) send(e);

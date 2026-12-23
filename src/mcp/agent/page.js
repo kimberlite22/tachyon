@@ -88,7 +88,7 @@
     const actual = target.isContentEditable ? target.innerText : target.value;
     return actual === a.expected ? 'matched' : 'changed';
   }
-  if (extra) return extra({op, a, target, id, visible, labelOf, resolve});
+  if (extra) return extra({op, a, target, id, visible, fullLabel, resolve});
   if (op === 'wait') {
     const missing = [];
     if (a.text != null && !document.body?.innerText.includes(a.text)) missing.push('text');
