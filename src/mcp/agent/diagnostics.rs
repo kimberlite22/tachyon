@@ -306,7 +306,10 @@ mod tests {
         assert_eq!(thrown["characters_omitted"], 88);
         assert_eq!(thrown["at"], "https://a.org/b.js:1:1");
         let brief = event("Log.entryAdded", json!({"entry":{"text":"fine"}}));
-        assert_eq!(brief, json!({"event":"Log.entryAdded","id":null,"detail":"fine"}));
+        assert_eq!(
+            brief,
+            json!({"event":"Log.entryAdded","id":null,"detail":"fine"})
+        );
 
         let long = format!("https://a.org/{}?key=secret", "p".repeat(300));
         let request = event(
@@ -317,8 +320,11 @@ mod tests {
         assert!(!request.to_string().contains("secret"));
         let responses: Vec<_> = (0..7)
             .map(|i| {
-                event("Network.responseReceived",json!({"requestId":i.to_string(),"type":"Document",
-                    "response":{"status":200,"url":format!("https://a.org/{i}")}}))
+                event(
+                    "Network.responseReceived",
+                    json!({"requestId":i.to_string(),"type":"Document",
+                    "response":{"status":200,"url":format!("https://a.org/{i}")}}),
+                )
             })
             .collect();
         assert!(responses[0]["detail"].get("url_truncated").is_none());
