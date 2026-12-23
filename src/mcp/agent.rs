@@ -131,7 +131,7 @@ pub enum Op {
     BeginBatch(String),
     End,
     Status,
-    Audio(bool),
+    Audio(Option<u64>),
     Mute(bool),
     Events(Option<bool>, bool),
     /// Runtime.evaluate params, sent only while this session owns the tab and Tim has
@@ -531,12 +531,17 @@ pub(crate) fn call_as(
     dispatch: &Dispatcher,
 ) -> ResultValue {
     catalog::validate(name, args)?;
+    let extra_budget = if matches!(name, "watch" | "listen") {
+        args["seconds"].as_u64().unwrap_or(5).min(300)
+    } else {
+        0
+    };
     let mut job = Job {
         dispatch,
         who,
         tab: args["tab"].as_u64(),
         generation: None,
-        deadline: Instant::now() + Duration::from_secs(90),
+        deadline: Instant::now() + Duration::from_secs(90 + extra_budget),
     };
     match name {
         "guardrails" => return super::guardrails::call(&job.who, args).map(result),

@@ -234,11 +234,12 @@ export function connection(directory, readEndpoint, initial, output) {
   };
 }
 
-// Allow the requested queue or approval wait in addition to the normal transport budget.
+// Allow the requested queue, approval, or media capture wait in addition to the normal transport budget.
 export function callTimeout(request) {
   const {name,arguments:args} = request.params ?? {};
   const wait = name === 'request_approval' ? args?.timeout_seconds * 1000 :
-    name === 'open' ? args?.queue_timeout_ms : 0;
+    name === 'open' ? args?.queue_timeout_ms :
+    name === 'watch' || name === 'listen' ? args?.seconds * 1000 : 0;
   return Number.isSafeInteger(wait) && wait > 0 && wait <= 2147483647 - 125000 ? 125000 + wait : 125000;
 }
 

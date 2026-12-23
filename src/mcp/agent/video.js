@@ -57,7 +57,26 @@ async (el, options) => {
     error_message:redact(el.error?.message),
     support:Object.fromEntries(Object.entries(types).map(([k,type])=>[k,el.canPlayType(type) || 'unsupported'])),
     mse_support:mse ? Object.fromEntries(Object.entries(types).map(([k,type])=>[k,MediaSource.isTypeSupported(type)])) : null};
-  if (phase === 'report') return report;
+  if (phase === 'report') {
+    const expander = document.querySelector('#description-inline-expander, ytd-text-inline-expander, #description');
+    const expanded = expander?.querySelector('#expanded, .ytd-text-inline-expander[slot="expanded-content"]');
+    const collapsedNode = expander?.querySelector('#snippet, #attributed-snippet-text');
+    const fullText = (expanded?.textContent || expander?.textContent || '').trim();
+    const metaDesc = (document.querySelector('meta[name="description"]')?.getAttribute('content') || '').trim();
+    const text = fullText || metaDesc;
+    const collapsed = expander
+      ? Boolean(expander.hasAttribute('is-collapsed') || (collapsedNode && !expander.hasAttribute('is-expanded')))
+      : null;
+    if (initial.page_id || expander || metaDesc) {
+      report.description = {
+        loaded: text.length > 0,
+        length: text.length,
+        source: fullText ? 'dom' : metaDesc ? 'meta' : null,
+        collapsed,
+      };
+    }
+    return report;
+  }
   const expect = options.expect ?? {source:fingerprint(el.currentSrc),duration:el.duration,
     video_id:options.video_id ?? initial.page_id ?? initial.player_id};
   function changed(info) {
