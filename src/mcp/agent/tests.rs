@@ -350,7 +350,7 @@ fn plugins_asks_only_for_what_it_names_and_never_wakes_a_tab() {
 }
 
 #[test]
-fn video_sampling_requires_ownership_and_limits_each_frame() {
+fn video_sampling_limits_each_frame_and_accepts_user_and_interacted_tabs() {
     let args =
         json!({"tab":1,"session":"test","times":[0,3.2],"frame_width":168,"frame_timeout_ms":8000});
     assert!(catalog::validate("video_frames", &args).is_ok());
@@ -386,7 +386,12 @@ fn video_sampling_requires_ownership_and_limits_each_frame() {
             let Call::Agent(cmd) = call else { panic!() };
             match cmd.op {
                 Op::Begin(_) | Op::End => Ok(json!({"mine":mine,"important":important})),
-                _ => panic!("sample touched another session or a user tab"),
+                Op::PageEval(_, None) => Ok(json!({"result":{"value":{"time":1,"jpeg":"YQ=="}}})),
+                Op::Park(place, false) => {
+                    assert_eq!(place["time"], 1);
+                    Ok(json!({}))
+                }
+                _ => panic!("unexpected video operation"),
             }
         });
         for (name, args) in [
@@ -394,7 +399,14 @@ fn video_sampling_requires_ownership_and_limits_each_frame() {
             ("park", &json!({"tab":1,"session":"test"})),
         ] {
             let r = call(name, args, &Value::Null, &dispatch).unwrap();
-            assert_eq!(r["isError"], true);
+            assert_eq!(r["isError"], false);
+            let info: Value =
+                serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(info["mine"], mine);
+            if important {
+                assert_eq!(info["important"], true);
+                assert!(info["notice"].is_string());
+            }
         }
     }
 }
@@ -408,7 +420,7 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
         let params = match cmd.op {
             Op::Begin(_) | Op::End => return Ok(json!({"mine":true})),
             Op::PageEval(params, None) => params,
-            _ => panic!("video frames must check ownership before every page step"),
+            _ => panic!("unexpected video command"),
         };
         let (phase, time) = video_step(&params);
         seen.lock().unwrap().push((phase.clone(), time.clone()));
