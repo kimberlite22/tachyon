@@ -1,8 +1,11 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-fn wav(pcm: &[u8]) -> ResultValue {
-    if pcm.is_empty() || pcm.len() > 31 * 32000 || !pcm.len().is_multiple_of(2) {
+const MAX_OBSERVE_SECONDS: u64 = 300;
+
+fn wav(pcm: &[u8], max_seconds: u64) -> ResultValue {
+    let max_bytes = (max_seconds.clamp(1, MAX_OBSERVE_SECONDS) as usize + 1) * 32000;
+    if pcm.is_empty() || pcm.len() > max_bytes || !pcm.len().is_multiple_of(2) {
         return Err("Invalid or missing PCM audio".into());
     }
     let size = pcm.len() as u32;
@@ -32,8 +35,8 @@ impl Job<'_> {
     ) -> Result<(), String> {
         let seconds = args["seconds"].as_u64().unwrap_or(5);
         let frames = args["frames"].as_u64().unwrap_or(4);
-        if !(1..=30).contains(&seconds) || !(1..=12).contains(&frames) {
-            return Err("Use 1-30 seconds and 1-12 frames".into());
+        if !(1..=MAX_OBSERVE_SECONDS).contains(&seconds) || !(1..=12).contains(&frames) {
+            return Err("Use 1-300 seconds and 1-12 frames".into());
         }
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();
@@ -49,7 +52,8 @@ impl Job<'_> {
         // A live CEF stream may deliver only zeros when speakers are muted.
         // Keep a player tap for the same interval. Recapturing after the fact
         // would pair sound with the wrong video frames.
-        let native = audio && args["selector"].is_null() && self.send(Op::Audio(true))? == true;
+        let native =
+            audio && args["selector"].is_null() && self.send(Op::Audio(Some(seconds)))? == true;
         let tapped = if audio {
             match player(true) {
                 Ok(_) => true,
@@ -62,22 +66,27 @@ impl Job<'_> {
         let started = Instant::now();
         let end = Duration::from_secs(seconds);
         let mut next = 0;
+        let mut speaker_muted: Option<bool> = None;
         let record = (|| -> Result<(), String> {
             let mut size = 0;
             while started.elapsed() < end {
                 // Check interruption between samples without blocking the UI thread.
-                self.send(Op::Status)?;
+                let status = self.send(Op::Status)?;
+                if let Some(muted) = status["speaker_muted"].as_bool() {
+                    speaker_muted = Some(muted);
+                }
                 let elapsed = started.elapsed();
                 if name == "watch"
                     && next < frames
                     && elapsed >= end.mul_f64(next as f64 / frames as f64)
                 {
-                    let mut params = json!({"format":"jpeg","quality":65,"fromSurface":true,"captureBeyondViewport":true});
+                    let mut params = json!({"format":"jpeg","quality":65,"fromSurface":true,"captureBeyondViewport":false});
                     if args.get("selector").is_some() {
                         let mut clip = self.page("clip", args)?;
                         clip["scale"] =
                             json!((960.0 / clip["width"].as_f64().unwrap_or(960.0)).min(1.0));
                         params["clip"] = clip;
+                        params["captureBeyondViewport"] = json!(true);
                     }
                     let frame = self.cdp("Page.captureScreenshot", params)?;
                     let data = frame["data"]
@@ -100,36 +109,73 @@ impl Job<'_> {
             }
             Ok(())
         })();
+        let requested_ms = seconds * 1000;
         // Drain even on frame failure so the next capture can start immediately.
         if audio {
-            let tab_sound = native.then(|| self.send(Op::Audio(false)));
+            let tab_sound = native.then(|| self.send(Op::Audio(None)));
             let player_sound = tapped.then(|| player(false));
             record?;
-            let (source, pcm) = choose_sound(tab_sound, player_sound)?;
-            out.push(text(json!({"source":source,"duration_ms":pcm.len()/32,"silent":pcm.iter().all(|b|*b==0)})));
-            out.push(wav(&pcm)?);
+            let (source, pcm, dropped_samples) = choose_sound(tab_sound, player_sound)?;
+            let duration_ms = (pcm.len() / 32) as u64;
+            let silent = pcm.iter().all(|b| *b == 0);
+            let mut summary = json!({
+                "source": source,
+                "requested_ms": requested_ms,
+                "duration_ms": duration_ms,
+                "silent": silent,
+                "speaker_muted": speaker_muted,
+            });
+            if duration_ms + 500 < requested_ms {
+                summary["shortfall_ms"] = json!(requested_ms.saturating_sub(duration_ms));
+            }
+            if dropped_samples > 0 {
+                summary["dropped_samples"] = json!(dropped_samples);
+            }
+            if name == "watch" {
+                summary["frames_requested"] = json!(frames);
+                summary["frames_captured"] = json!(next);
+            }
+            out.push(text(summary));
+            out.push(wav(&pcm, seconds)?);
         } else {
             record?;
+            if name == "watch" && next < frames {
+                out.push(text(json!({
+                    "requested_ms": requested_ms,
+                    "frames_requested": frames,
+                    "frames_captured": next,
+                })));
+            }
         }
         Ok(())
     }
 }
 
+fn decode_clip(value: Value) -> Result<(Vec<u8>, usize), String> {
+    let (encoded, dropped) = match value.as_str() {
+        Some(s) => (s, 0),
+        None => (
+            value["pcm"].as_str().ok_or("Missing PCM")?,
+            value["dropped_samples"].as_u64().unwrap_or(0) as usize,
+        ),
+    };
+    let pcm = STANDARD
+        .decode(encoded)
+        .map_err(|_| "Invalid audio bytes".to_string())?;
+    Ok((pcm, dropped))
+}
+
 fn choose_sound(
     tab: Option<ResultValue>,
     player: Option<ResultValue>,
-) -> Result<(&'static str, Vec<u8>), String> {
+) -> Result<(&'static str, Vec<u8>, usize), String> {
     let mut silent = None;
     let mut errors = Vec::new();
     for (name, result) in [("tab", tab), ("player", player)] {
         let Some(result) = result else { continue };
-        match result.and_then(|v| {
-            STANDARD
-                .decode(v.as_str().ok_or("Missing PCM")?)
-                .map_err(|_| "Invalid audio bytes".to_string())
-        }) {
-            Ok(pcm) if pcm.iter().any(|b| *b != 0) => return Ok((name, pcm)),
-            Ok(pcm) if !pcm.is_empty() => silent = Some((name, pcm)),
+        match result.and_then(decode_clip) {
+            Ok((pcm, dropped)) if pcm.iter().any(|b| *b != 0) => return Ok((name, pcm, dropped)),
+            Ok((pcm, dropped)) if !pcm.is_empty() => silent = Some((name, pcm, dropped)),
             Ok(_) => errors.push(format!("{name} supplied no samples")),
             Err(e) => errors.push(format!("{name} capture failed: {e}")),
         }
@@ -142,25 +188,30 @@ mod tests {
     use super::*;
     #[test]
     fn live_silent_loopback_uses_simultaneous_player_samples() {
-        let clip = |b: [u8; 2]| Some(Ok(json!(STANDARD.encode(b))));
+        let clip = |b: [u8; 2]| Some(Ok(json!({"pcm": STANDARD.encode(b), "dropped_samples": 3})));
+        let raw = |b: [u8; 2]| Some(Ok(json!(STANDARD.encode(b))));
         assert_eq!(
-            choose_sound(clip([0, 0]), clip([1, 0])).unwrap(),
-            ("player", vec![1, 0])
+            choose_sound(clip([0, 0]), raw([1, 0])).unwrap(),
+            ("player", vec![1, 0], 0)
         );
         assert_eq!(
-            choose_sound(clip([2, 0]), clip([1, 0])).unwrap(),
-            ("tab", vec![2, 0])
+            choose_sound(clip([2, 0]), raw([1, 0])).unwrap(),
+            ("tab", vec![2, 0], 3)
         );
         assert!(choose_sound(Some(Err("closed".into())), None).is_err());
     }
     #[test]
     fn wav_is_length_delimited_mono_pcm() {
-        assert!(wav(&[]).is_err());
-        let clip = wav(&[1, 2, 3, 4]).unwrap();
+        assert!(wav(&[], 5).is_err());
+        let clip = wav(&[1, 2, 3, 4], 5).unwrap();
         assert_eq!(clip["mimeType"], "audio/wav");
         let bytes = STANDARD.decode(clip["data"].as_str().unwrap()).unwrap();
         assert_eq!(&bytes[..4], b"RIFF");
         assert_eq!(&bytes[24..28], &16000u32.to_le_bytes());
         assert_eq!(&bytes[40..], &[4, 0, 0, 0, 1, 2, 3, 4]);
+        // Longer clips scale above the old 31 s limit.
+        let long_pcm = vec![0u8; 40 * 32000];
+        assert!(wav(&long_pcm, 30).is_err());
+        assert!(wav(&long_pcm, 60).is_ok());
     }
 }
