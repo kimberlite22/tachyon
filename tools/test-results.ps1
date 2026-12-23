@@ -337,3 +337,28 @@ function Get-MainMerge {
     $both = @($ours | Where-Object { $_ -and $theirs -ccontains $_ })
     [pscustomobject]@{ Main = $main; Tree = "$($merged[0])".Trim(); Both = $both }
 }
+
+# The files whose strings reach agents as tool text or refusals.
+$script:AgentTextPaths = @('src/mcp.rs', 'src/mcp', 'src/app/agent.rs', 'src/app/approval.rs',
+    'tools/tachyon-stdio.mjs', 'tools/desk/Mcp.cs', ':(exclude)src/mcp/agent/tests.rs')
+
+# The changed lines of those files that quote a phrase. It only lists them: a string it cannot
+# see, such as one spread over lines without a space on this one, is not listed.
+function Get-AgentTextChanges {
+    param([string]$RepoRoot, [string]$Base, [string]$Commit)
+    $diff = @(Invoke-Native git (@('-C', $RepoRoot, 'diff', '--unified=0', $Base, $Commit, '--') + $script:AgentTextPaths))
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Could not list changed agent text: $script:NativeStderr" -ForegroundColor Yellow
+        return
+    }
+    $quoted = '"[^"]*[A-Za-z] [^"]*"|''[^'']*[A-Za-z] [^'']*''|`[^`]*[A-Za-z] [^`]*`'
+    $file = ''
+    $named = ''
+    foreach ($line in $diff) {
+        if ($line -match '^diff --git a/\S+ b/(\S+)') { $file = $Matches[1]; continue }
+        # A comment is not something an agent reads.
+        if ($line -cnotmatch '^[+-](?![+-]{2} )' -or $line -match '^[+-]\s*(//|#)' -or $line -notmatch $quoted) { continue }
+        if ($file -cne $named) { $named = $file; $file }
+        '  ' + $line.Substring(0, 1) + ' ' + $line.Substring(1).Trim()
+    }
+}

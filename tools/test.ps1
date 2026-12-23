@@ -11,6 +11,9 @@ Never runs cargo test locally on your PC. Instead:
 4. Waits, printing each job as it finishes (or returns immediately with -NoWait), prints
    PASS/FAIL + wall times from summary.txt, and deletes the throwaway test-run/<id> branch.
 
+Before dispatching it lists the changed lines with quoted phrases in the files whose strings
+agents read (tool descriptions, refusals).
+
 -CheckRun waits for that run too; add -NoWait to only look.
 
 GitHub cancels a job that no hosted runner takes within about 15 minutes (mostly macOS). When
@@ -289,6 +292,17 @@ if ($Merged) {
     Write-Host "Testing this branch merged with origin/main $($main.Main.Substring(0, 8))."
 } elseif ($main -and $main.Both.Count) {
     Write-Host "origin/main also changed $($main.Both -join ', ') since this branch left it. This run does not include those changes; -Merged tests the two together." -ForegroundColor Yellow
+}
+if ($main) {
+    $base = "$(Invoke-Native git @('-C', $repoRoot, 'merge-base', $commit, $main.Main))".Trim()
+    $texts = @(Get-AgentTextChanges -RepoRoot $repoRoot -Base $base -Commit $commit)
+    if ($texts.Count) {
+        Write-Host 'Text agents may read changed on this branch:' -ForegroundColor Yellow
+        $texts | Select-Object -First 80 | ForEach-Object { Write-Host $_ }
+        if ($texts.Count -gt 80) {
+            Write-Host "  $($texts.Count - 80) more lines: git diff $($base.Substring(0, 8)) -- $(($script:AgentTextPaths | ForEach-Object { "'$_'" }) -join ' ')"
+        }
+    }
 }
 Write-Host "Pushing snapshot $($commit.Substring(0, 8)) to $branch..."
 & git -C $repoRoot push origin "${commit}:refs/heads/$branch" --quiet
