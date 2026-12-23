@@ -53,6 +53,11 @@ const SOUND_GRACE_MS: u64 = 60 * 1000;
 /// to finish between commands without keeping scripts running indefinitely.
 const AGENT_IDLE_MS: u64 = 5_000;
 
+/// Localhost dev servers (such as Vite HMR) reload the page when their WebSocket
+/// freezes on tab suspension. Keep an agent's local dev tab awake during active
+/// testing, while still freezing it if left abandoned.
+const LOCAL_DEV_IDLE_MS: u64 = 10 * 60 * 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentState {
     None,
@@ -86,6 +91,8 @@ pub struct TabSnapshot {
     /// it loaded.
     pub sound_stopped_ms: Option<u64>,
     pub agent: AgentState,
+    /// Untouched agent tab on localhost/loopback; uses a longer idle grace before freezing.
+    pub local_dev: bool,
     /// The site may show notifications and `notify_in_background` is on: it keeps running so they
     /// arrive. Like playing sound, this keeps it from being frozen or unloaded.
     pub notifies: bool,
@@ -234,7 +241,14 @@ pub fn plan(
             && !t.keep_running(now_ms)
             && match t.agent {
                 AgentState::None => idle(t) >= policy.suspend_after_ms,
-                AgentState::Idle => idle(t) >= AGENT_IDLE_MS,
+                AgentState::Idle => {
+                    idle(t)
+                        >= if t.local_dev {
+                            LOCAL_DEV_IDLE_MS
+                        } else {
+                            AGENT_IDLE_MS
+                        }
+                }
                 AgentState::Running => false,
             }
         {
@@ -252,7 +266,14 @@ pub fn plan(
             && !t.keep_running(now_ms)
             && match t.agent {
                 AgentState::None => hidden_for >= policy.suspend_after_ms,
-                AgentState::Idle => hidden_for >= AGENT_IDLE_MS,
+                AgentState::Idle => {
+                    hidden_for
+                        >= if t.local_dev {
+                            LOCAL_DEV_IDLE_MS
+                        } else {
+                            AGENT_IDLE_MS
+                        }
+                }
                 AgentState::Running => false,
             }
         {
@@ -330,6 +351,7 @@ mod tests {
             audible: false,
             sound_stopped_ms: None,
             agent: AgentState::None,
+            local_dev: false,
             notifies: false,
             last_active_ms,
             window_hidden_since_ms: None,
@@ -347,6 +369,21 @@ mod tests {
     fn active_tab_is_never_touched() {
         let tabs = [tab(1, Live, true, 0)];
         assert!(plan(&tabs, 100 * MIN, browser(u64::MAX), &policy()).is_empty());
+    }
+
+    #[test]
+    fn localhost_agent_tab_stays_awake_during_dev_testing_then_freezes_when_abandoned() {
+        let mut dev = tab(1, Live, false, 0);
+        dev.agent = AgentState::Idle;
+        dev.local_dev = true;
+        // Normal idle agent tabs freeze at 5 s; a localhost dev tab stays awake through 5 min.
+        assert!(plan(&[dev.clone()], 30 * SEC, None, &policy()).is_empty());
+        assert!(plan(&[dev.clone()], 5 * MIN, None, &policy()).is_empty());
+        // Left abandoned for 10 min it still freezes to save idle CPU.
+        assert_eq!(
+            plan(&[dev], 10 * MIN, None, &policy()),
+            vec![Action::Suspend(1)]
+        );
     }
 
     #[test]

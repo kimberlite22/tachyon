@@ -2207,10 +2207,11 @@ fn selecting_an_agent_tab_wakes_it_without_taking_over() {
     let (i, id) = sleeper(&mut app);
     app.tab_menu_picked(id, TabAction::Mute);
     assert!(!app.tabs[i].muted);
-    taken(&app, i);
+    viewed(&app, i);
     let (i, id) = sleeper(&mut app);
     app.tab_menu_picked(id, TabAction::Reload);
     taken(&app, i);
+    assert_eq!(app.tabs[i].work.takeover_reason, Some("user_navigation"));
     let (i, _) = sleeper(&mut app);
     app.handle_ui(UiEvent::SelectTab(i));
     viewed(&app, i);

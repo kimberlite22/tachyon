@@ -110,6 +110,26 @@ fn whole(value: u64) -> i32 {
     value.min(i32::MAX as u64) as i32
 }
 
+/// Whether `url` points to a local development server on loopback (`localhost`, `*.localhost`,
+/// `127.0.0.1`, or `[::1]`).
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// What a tab with this URL shows.
 fn page_of(url: &str) -> Page {
     if url.is_empty() {
@@ -1278,6 +1298,10 @@ impl Tab {
         } else {
             AgentState::Idle
         }
+    }
+
+    fn is_agent_local_dev(&self) -> bool {
+        self.agent && !self.work.important && is_loopback_url(&self.url)
     }
 
     fn background_visibility(&self) -> PageVisibility {
@@ -2724,12 +2748,11 @@ impl App {
     fn handle_ui(&mut self, event: UiEvent) {
         self.log_ui_event(&event);
         match &event {
-            // Selecting a tab only views it. Explicit input and navigation still take it over.
-            UiEvent::MoveTab(i, _) | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
+            // Selecting, moving, tearing off or muting a tab does not take it over.
+            // Explicit navigation, address edits, page input, Stop and Keep still do.
             UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
-            UiEvent::AddressEdited(_) | UiEvent::Stop | UiEvent::Command(_) => {
-                self.user_touch(self.active)
-            }
+            UiEvent::AddressEdited(_) => self.user_touch_reason(self.active, "address_edited"),
+            UiEvent::Stop => self.user_touch_reason(self.active, "user_stopped"),
             _ => {}
         }
         match event {
@@ -3035,7 +3058,9 @@ impl App {
             Shortcut::Back | Shortcut::Forward | Shortcut::Reload | Shortcut::HardReload => {
                 self.user_navigation(self.active)
             }
-            Shortcut::Stop | Shortcut::Escape => self.user_touch(self.active),
+            Shortcut::Stop | Shortcut::Escape => {
+                self.user_touch_reason(self.active, "user_stopped")
+            }
             _ => {}
         }
         match shortcut {
@@ -4294,6 +4319,7 @@ impl App {
                         active: i == active,
                         pinned: t.pinned,
                         agent: t.agent_state(),
+                        local_dev: t.is_agent_local_dev(),
                         notifies: app.keeps_notifying(t),
                         unsaved: t.unsaved,
                         // Muting is how the user says the sound may go.
@@ -5734,12 +5760,12 @@ impl App {
         match action {
             TabAction::KeepTab => {
                 self.tabs[idx].work.user_kept = true;
-                self.user_touch(idx);
+                self.user_touch_reason(idx, "user_kept");
             }
             TabAction::StopAgent => {
                 self.tabs[idx].work.user_kept = true;
                 let busy = self.tabs[idx].work.busy();
-                self.user_touch(idx);
+                self.user_touch_reason(idx, "user_stopped");
                 let tab = &mut self.tabs[idx];
                 if busy {
                     if let Some(view) = &tab.view {
@@ -5844,7 +5870,6 @@ impl App {
     }
 
     fn toggle_mute(&mut self, idx: usize) {
-        self.user_touch(idx);
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
