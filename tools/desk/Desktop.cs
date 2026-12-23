@@ -161,7 +161,9 @@ sealed partial class Desktop(Pair pair)
         ["width"] = 1280,
         ["height"] = 720,
         ["session"] = Session,
-        ["mainAccount"] = pair.SameLogin
+        ["mainAccount"] = pair.SameLogin,
+        ["accountSharing"] = Pool.Sharing(pair.SameLogin),
+        ["workerBuild"] = Pool.Build
     };
 
     internal object Agent(JsonObject op, int caller)

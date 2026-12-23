@@ -15,6 +15,19 @@ sealed class Pool
 {
     Pair? held;
     Guid? claimSession;
+    internal static readonly string Build = typeof(Pool).Assembly.ManifestModule.ModuleVersionId.ToString("N");
+    internal static string Sharing(bool same) => same
+        ? "Separate display and input. The Windows account, files and app profiles are shared."
+        : "Separate display, input and Windows account.";
+
+    internal static void DescribeBuild(JsonObject state)
+    {
+        if (state["workerBuild"] is { } build)
+            state["differentWorkerBuild"] = build.ToString() != Build;
+        else if (state.ContainsKey("occupied"))
+            state["workerBuildUnknown"] = true;
+    }
+
     internal bool Owns => held != null;
     internal static string Url(int slot) => slot == 1 ? "tachyon://desk" : $"tachyon://desk/{slot}";
 
@@ -160,17 +173,28 @@ sealed class Pool
                 var state = Describe(p, message["client"]?.ToString(), () => sessions ??= SessionList.Read());
                 state["desktop"] = p.slot;
                 state["url"] = Url(p.slot);
+                state["mainAccount"] = p.SameLogin;
+                state["accountSharing"] = Sharing(p.SameLogin);
+                DescribeBuild(state);
                 list.Add(state);
             }
             if (list.Count == 0) throw new InvalidOperationException("No matching desktop has been set up.");
-            var result = new JsonObject { ["desktops"] = list };
+            var available = list.FirstOrDefault(s => s?["mode"]?.ToString() == "agent" &&
+                s["occupied"]?.GetValue<bool>() == false);
+            var result = new JsonObject
+            {
+                ["desktops"] = list, ["companionBuild"] = Build,
+                ["preferredRunningDesktop"] = available?["desktop"]?.DeepClone(),
+                ["claimed"] = held != null
+            };
             // Read only when some desktop had no worker. Lists the account's sessions no desktop claims.
             if (sessions != null)
             {
                 var other = SessionList.Unpaired(all, sessions, SessionList.ConsoleId());
                 if (other.Length > 0) result["otherSessions"] = new JsonArray(other.Select(s => (JsonNode?)SessionList.Describe(s)).ToArray());
             }
-            if (op == "desktops") result["robloxRunning"] = LocalLink.RobloxRunning();
+            try { result["robloxRunning"] = LocalLink.RobloxRunning(); }
+            catch (Exception e) { result["processCheckError"] = e.Message; }
             return result;
         }
         if (op == "claim" && held == null)
@@ -191,8 +215,13 @@ sealed class Pool
         {
             var state = Describe(current, message["client"]?.ToString(), SessionList.Read);
             state["desktop"] = current.slot;
+            state["url"] = Url(current.slot);
+            state["mainAccount"] = current.SameLogin;
+            state["accountSharing"] = Sharing(current.SameLogin);
+            DescribeBuild(state);
             // A worker that is gone took the claim with it. One that only failed to answer keeps it.
             if (state["mine"]?.GetValue<bool>() == false && state["mode"]?.ToString() != "unavailable") held = null;
+            state["claimed"] = held != null;
             return state;
         }
         try
@@ -220,6 +249,9 @@ sealed class Pool
             var reply = Program.Call(p, request);
             held = p;
             reply["desktop"] = p.slot;
+            reply["mainAccount"] = p.SameLogin;
+            reply["accountSharing"] = Sharing(p.SameLogin);
+            DescribeBuild(reply);
             reply["url"] = Url(p.slot);
             return reply;
         }
