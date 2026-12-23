@@ -243,8 +243,10 @@ async function healthOf(ep) {
   }).then(r => r.json()).catch(() => null);
 }
 const health = automatic && await healthOf(endpoint);
-if (automatic && (health?.agent_mcp >= 1 ||
-    (!health && (fs.existsSync(cache) || process.env.TACHYON_MCP === 'native' || !fs.existsSync(MCP_BIN))))) {
+// Prefer the native server unless TACHYON_MCP=devtools or a live browser explicitly
+// reports an older non-native build. That avoids serving a legacy catalog when Tachyon
+// starts after the bridge and then swapping catalogs mid-session.
+if (automatic && (!health || health.agent_mcp >= 1)) {
   await nativeServer(readTachyonEndpoint, cache, TACHYON_DATA, endpoint);
 } else if (process.env.TACHYON_MCP === 'native') {
   throw Error('This Tachyon version does not expose native agent tools.');

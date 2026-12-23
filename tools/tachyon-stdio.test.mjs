@@ -7,7 +7,73 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { callTimeout, catalog, connection, nativeHandler, translate } from './tachyon-stdio.mjs';
+import { callTimeout, catalog, classifyTransportError, connection, nativeHandler, parseTasklistRunning, translate } from './tachyon-stdio.mjs';
+
+test('parseTasklistRunning ignores exited zero-memory zombie rows and detects live tachyon.exe', () => {
+  assert.equal(parseTasklistRunning('INFO: No tasks are running which match the specified criteria.'), false);
+  assert.equal(parseTasklistRunning('"tachyon.exe","1234","Console","1","0 K"\r\n'), false);
+  assert.equal(parseTasklistRunning('"tachyon.exe","1234","Console","1","0 K"\r\n"tachyon.exe","5678","Console","1","84,120 K"\r\n'), true);
+});
+
+test('classifyTransportError distinguishes resets, refusals and timeouts from generic failures', () => {
+  const reset = classifyTransportError(Object.assign(new Error('fetch failed'), {cause:{code:'ECONNRESET'}}));
+  assert.equal(reset.state, 'connection_reset');
+  assert.equal(reset.code, 'ECONNRESET');
+  assert.match(reset.recovery, /restarting|new port/);
+  const refused = classifyTransportError(Object.assign(new Error('fetch failed'), {cause:{code:'ECONNREFUSED'}}));
+  assert.equal(refused.state, 'connection_refused');
+  assert.match(refused.recovery, /stale/);
+  const timedOut = classifyTransportError(Object.assign(new Error('aborted'), {name:'TimeoutError'}));
+  assert.equal(timedOut.state, 'timeout');
+  const generic = classifyTransportError(new Error('Tachyon MCP returned HTTP 503'));
+  assert.equal(generic.state, 'unreachable');
+});
+
+test('a fresh session that never used the previous browser gets no stale browser_restart notice', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-fresh-restart-'));
+  const messages = [];
+  const server = createServer(async (req,res) => {
+    let input = '';
+    for await (const chunk of req) input += chunk;
+    const request = JSON.parse(input);
+    const result = request.method === 'tools/list'
+      ? {tools:[tool('open')], _meta:{'tachyon/version':'0.1.0.400','tachyon/commit':'a'.repeat(40),'tachyon/cef':'158.1.1','tachyon/catalogHash':'deadbeef01234567','tachyon/catalogCount':48}}
+      : {content:[{type:'text',text:'{"tab":1}'}]};
+    res.end(JSON.stringify({id:request.id,result}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  let endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'first'};
+  const output = message=>messages.push(message);
+  const link = connection(dir,()=>endpoint,endpoint,output);
+  const handle = nativeHandler(link,path.join(dir,'cache'),output,undefined,()=>true);
+  t.after(()=>{
+    link.close();
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  // Session initializes and lists tools, then Tachyon restarts before its first tab call.
+  await handle({id:1,method:'tools/list'});
+  endpoint = {...endpoint,token:'second'};
+  await handle({id:2,method:'tools/call',params:{name:'new_page',arguments:{url:'https://example.com'}}});
+  const firstOpen = JSON.parse(messages.at(-1).result.content[0].text);
+  assert.equal(firstOpen.browser_restart, undefined);
+  // After this session has used the browser, a subsequent restart IS reported.
+  endpoint = {...endpoint,token:'third'};
+  await handle({id:3,method:'tools/call',params:{name:'new_page',arguments:{url:'https://example.org'}}});
+  const afterUse = JSON.parse(messages.at(-1).result.content[0].text);
+  assert.match(afterUse.browser_restart, /Tachyon restarted/);
+  // connection_status surfaces bridge, catalog and browser metadata.
+  await handle({id:4,method:'tools/call',params:{name:'connection_status',arguments:{}}});
+  const status = JSON.parse(messages.at(-1).result.content[0].text);
+  assert.equal(status.integration, 'native');
+  assert.equal(status.bridge, 'tachyon-stdio');
+  assert.equal(status.catalog.source, 'live');
+  assert.equal(status.catalog.server_hash, 'deadbeef01234567');
+  assert.equal(status.browser.version, '0.1.0.400');
+  assert.equal(status.browser.commit, 'a'.repeat(40));
+  assert.equal(status.browser.cef, '158.1.1');
+});
 
 test('long waits extend only the relevant calls and keep the original page timeout', () => {
   const request = (name,args) => ({method:'tools/call',params:{name,arguments:args}});
@@ -552,6 +618,7 @@ for (const mode of ['native', 'offline', 'legacy']) {
       // exercise atomic replacement without an intervening delete.
       if(version!=='offline' && name==='version2') fs.unlinkSync(file('mcp-url.txt'));
       const restart = version !== 'offline';
+      const expectNotice = name === 'version3';
       version=name;
       publish();
       await rotation(restart);
@@ -559,7 +626,7 @@ for (const mode of ['native', 'offline', 'legacy']) {
       assert.equal(advertised[0].name,name);
       assert.ok(advertised.some(t=>t.name==='tool_info'));
       const normal = await request('tools/call',{name,arguments:{}});
-      assert.equal(!!JSON.parse(normal.content[0].text).browser_restart,restart);
+      assert.equal(!!JSON.parse(normal.content[0].text).browser_restart,expectNotice);
       if (name==='version3') assert.deepEqual(JSON.parse(normal.content[0].text).tool_changes.added,[name]);
     }
     assert.equal(sessions.length,2);
