@@ -22,6 +22,9 @@ fn main() {
     {
         println!("cargo:rustc-env=TACHYON_COMMIT={commit}");
     }
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let cef_version = cef_version_from_lock().unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=TACHYON_CEF_VERSION={cef_version}");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/cocoa.m");
@@ -53,4 +56,21 @@ fn main() {
             .manifest_optional()
             .expect("embedding Windows resources failed");
     }
+}
+
+fn cef_version_from_lock() -> Option<String> {
+    let lock = std::fs::read_to_string("Cargo.lock").ok()?;
+    let mut in_cef = false;
+    for line in lock.lines().map(str::trim) {
+        if line == "[[package]]" {
+            in_cef = false;
+        } else if line == r#"name = "cef""# {
+            in_cef = true;
+        } else if in_cef {
+            if let Some(rest) = line.strip_prefix("version = \"") {
+                return rest.strip_suffix('"').map(str::to_owned);
+            }
+        }
+    }
+    None
 }
