@@ -422,6 +422,30 @@ static class Checks
         Refuses(() => Input.Code("0x10"));
         Refuses(() => Input.Validate(1280, 0));
         Refuses(() => Input.Validate(0, -1));
+        foreach (int total in new[] { 239, 240, 241 })
+        {
+            var walk = new ControlScan();
+            int returned = 0;
+            walk.Walk(() => "0", () => { }, _ => () => returned++, node => node == "2",
+                node => node == "0" ? "1" : null, node => int.Parse(node) + 1 < total ? (int.Parse(node) + 1).ToString() : null);
+            Require(walk.Visited == Math.Min(total, 240) && walk.Limited == (total > 240));
+            Require(returned == walk.Visited - 1);
+        }
+        var flaky = new ControlScan();
+        int reads = 0;
+        flaky.Walk(() => "a", () => { }, node => node == "b" ? throw new InvalidOperationException() : () => reads++,
+            _ => false, node => node == "a" ? "b" : null, node => node == "b" ? "c" : null);
+        Require(flaky.ProviderErrors == 1 && reads == 2 && flaky.Partial);
+        var slow = new ControlScan();
+        var unblock = new TaskCompletionSource<bool>();
+        slow.Run(s => { unblock.Task.Wait(); s.Publish(() => reads++); }, 10);
+        unblock.SetResult(true);
+        Require(slow.TimedOut && slow.Partial && reads == 2);
+        var row = new JsonObject();
+        string prefix = new('x', 239);
+        Require(ControlScan.Clip(row, "label", prefix + "\U00010000") == prefix);
+        Require(row["labelTruncated"]!.GetValue<bool>() && row["labelLength"]!.GetValue<int>() == 241);
+        Require(Desktop.Stamp(prefix + "xy") != Desktop.Stamp(prefix + "xz"));
         Exchange.Validate("report.txt");
         Refuses(() => Exchange.Validate(@"..\secret.txt"));
         Refuses(() => Exchange.Validate("NUL.png"));

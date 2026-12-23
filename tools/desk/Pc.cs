@@ -175,7 +175,15 @@ sealed class Pc : IDisposable
         if (tool is "snapshot" or "capture")
         {
             var next = new PcView(window.Bounds());
-            var reply = tool == "snapshot" ? next.Snapshot(window, Check) : next.Capture();
+            // A timed-out provider can return late. Its read-only checks must
+            // never dispose a later grant on this connection.
+            void CheckRead()
+            {
+                ui.Grant.Check(tool);
+                try { window.Check(); ui.CheckNotice(); }
+                catch (Exception e) { ui.Grant.End(e.Message); throw; }
+            }
+            var reply = tool == "snapshot" ? next.Snapshot(window, CheckRead) : next.Capture();
             Check();
             next.Verify(next.Id, window.Bounds());
             ui.Remember(next);
