@@ -367,13 +367,13 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
         || (!after["speaker_muted"].is_null() && after["muted"] != after["speaker_muted"]);
     if let Some(fields) = after.as_object_mut() {
         fields.retain(|key, value| match key.as_str() {
-            "tab" => true,
+            "tab" | "mine" | "owner_relation" => true,
             "private" => opening || *value == true,
             "generation" | "opened_seconds_ago" => false,
-            "owner" | "mine" | "session" | "task" => opening || !own || before[key] != *value,
+            "owner" | "session" | "task" => opening || !own || before[key] != *value,
             "title" | "url" => !checking && (navigating || before[key] != *value),
             "muted" | "speaker_muted" => show_mute,
-            "important" | "notice" => important,
+            "important" | "notice" | "takeover_reason" => important && !value.is_null(),
             "user_interacted_ms_ago" => important || (!own && !value.is_null()),
             "working" => busy,
             "loading" | "playing" => {
@@ -383,6 +383,9 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
             "actor" | "action" => busy || before[key] != *value,
             // What the ad blocker stopped on the page: with a new page, and when it grows.
             "blocked" => !value.is_null() && (navigating || before[key] != *value),
+            "session_idle_tabs" => {
+                value.as_u64().is_some_and(|n| n > 0) && (opening || before[key] != *value)
+            }
             "popups" | "tabs_used_by_tim" => {
                 value.as_array().is_some_and(|ids| !ids.is_empty()) || before[key] != *value
             }

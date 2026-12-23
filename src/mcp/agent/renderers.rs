@@ -96,8 +96,54 @@ impl Job<'_> {
                 }
             }
         }
+        listing["session_summary"] = summarize_session(&listing["tabs"], before.is_some());
         Ok(listing)
     }
+}
+
+/// Session-level tab counts and deduplicated renderer CPU total across this session's own tabs.
+fn summarize_session(tabs: &Value, sampled_cpu: bool) -> Value {
+    let mut own_tabs = 0u64;
+    let mut loaded_tabs = 0u64;
+    let mut idle_cleanable_tabs = 0u64;
+    let mut seen_pids: HashMap<u64, f64> = HashMap::new();
+    let mut incomplete_tabs = 0u64;
+    for row in tabs.as_array().into_iter().flatten() {
+        if row["mine"] != true {
+            continue;
+        }
+        own_tabs += 1;
+        let loaded = row["loaded"] == true;
+        if loaded {
+            loaded_tabs += 1;
+        }
+        if row.get("kept_reason").is_some_and(Value::is_null) {
+            idle_cleanable_tabs += 1;
+        }
+        if sampled_cpu && loaded {
+            match (
+                row["renderer_pid"].as_u64(),
+                row["renderer_cpu_percent"].as_f64(),
+            ) {
+                (Some(pid), Some(pct)) => {
+                    seen_pids.entry(pid).or_insert(pct);
+                }
+                _ => incomplete_tabs += 1,
+            }
+        }
+    }
+    let mut summary = json!({
+        "own_tabs": own_tabs,
+        "loaded_tabs": loaded_tabs,
+        "idle_cleanable_tabs": idle_cleanable_tabs,
+    });
+    if sampled_cpu {
+        let total: f64 = seen_pids.values().sum();
+        summary["session_cpu_percent"] = json!((total * 1000.0).round() / 1000.0);
+        summary["measured_renderers"] = json!(seen_pids.len());
+        summary["incomplete_tabs"] = json!(incomplete_tabs);
+    }
+    summary
 }
 
 fn take_participants(listing: &mut Value) -> Value {
@@ -135,5 +181,23 @@ mod tests {
             assert!(!same_participants(&before, &changed, "7"));
         }
         assert!(!same_participants(&before, &before, "8"));
+    }
+
+    #[test]
+    fn session_summary_counts_shared_renderer_pid_once_and_marks_incomplete_tabs() {
+        let rows = json!([
+            {"tab":1,"mine":true,"loaded":true,"kept_reason":null,"renderer_pid":100,"renderer_cpu_percent":1.5},
+            {"tab":2,"mine":true,"loaded":true,"kept_reason":"review","renderer_pid":100,"renderer_cpu_percent":1.5},
+            {"tab":3,"mine":true,"loaded":true,"kept_reason":null,"renderer_pid":200,"renderer_cpu_percent":2.25},
+            {"tab":4,"mine":true,"loaded":true,"kept_reason":null,"shared_with_hidden":true},
+            {"tab":5,"mine":false,"loaded":true,"renderer_pid":300,"renderer_cpu_percent":9.0}
+        ]);
+        let summary = summarize_session(&rows, true);
+        assert_eq!(summary["own_tabs"], 4);
+        assert_eq!(summary["loaded_tabs"], 4);
+        assert_eq!(summary["idle_cleanable_tabs"], 3);
+        assert_eq!(summary["session_cpu_percent"], 3.75);
+        assert_eq!(summary["measured_renderers"], 2);
+        assert_eq!(summary["incomplete_tabs"], 1);
     }
 }

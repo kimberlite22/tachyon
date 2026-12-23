@@ -2741,9 +2741,9 @@ impl App {
             // Selecting a tab only views it. Explicit input and navigation still take it over.
             UiEvent::MoveTab(i, _) | UiEvent::TearOffTab(i, _, _) => self.user_touch(*i),
             UiEvent::Back | UiEvent::Forward | UiEvent::Reload => self.user_navigation(self.active),
-            UiEvent::AddressEdited(_) | UiEvent::Stop | UiEvent::Command(_) => {
-                self.user_touch(self.active)
-            }
+            UiEvent::AddressEdited(_) => self.user_touch_reason(self.active, "address_edited"),
+            UiEvent::Stop => self.user_touch_reason(self.active, "user_stopped"),
+            UiEvent::Command(_) => self.user_touch(self.active),
             _ => {}
         }
         match event {
@@ -5763,12 +5763,12 @@ impl App {
         match action {
             TabAction::KeepTab => {
                 self.tabs[idx].work.user_kept = true;
-                self.user_touch(idx);
+                self.user_touch_reason(idx, "user_kept");
             }
             TabAction::StopAgent => {
                 self.tabs[idx].work.user_kept = true;
                 let busy = self.tabs[idx].work.busy();
-                self.user_touch(idx);
+                self.user_touch_reason(idx, "user_stopped");
                 let tab = &mut self.tabs[idx];
                 if busy {
                     if let Some(view) = &tab.view {

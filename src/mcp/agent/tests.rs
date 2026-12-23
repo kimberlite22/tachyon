@@ -1055,7 +1055,7 @@ fn routine_reads_keep_ids_and_content_with_optional_full_details() {
     let full = call("read", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(
         brief["content"][0]["text"],
-        concat!(r#"{"tab":842788125}"#, "\n")
+        concat!(r#"{"mine":true,"tab":842788125}"#, "\n")
     );
     assert_eq!(brief["content"][1], full["content"][1]);
     assert!(brief.get("structuredContent").is_none());
@@ -1073,8 +1073,7 @@ fn routine_reads_keep_ids_and_content_with_optional_full_details() {
 
 #[test]
 fn navigation_ownership_dialogs_and_user_activity_survive_compaction() {
-    let before =
-        json!({"tab":7,"url":"https://example.com","mine":false,"owner":"Tim","muted":true});
+    let before = json!({"tab":7,"url":"https://example.com","mine":false,"owner_relation":"user","owner":"Tim","muted":true});
     let mut after = before.clone();
     after["url"] = json!("https://example.com/next");
     after["popups"] = json!([8]);
@@ -1085,6 +1084,24 @@ fn navigation_ownership_dialogs_and_user_activity_survive_compaction() {
     let expected = after.clone();
     compact_status("click", &before, &mut after);
     assert_eq!(after, expected);
+
+    let owned_before = json!({
+        "tab": 9, "mine": true, "owner_relation": "mine", "owner": "Agent",
+        "important": false, "takeover_reason": null, "url": "https://a.test/"
+    });
+    let mut owned_after = owned_before.clone();
+    compact_status("read", &owned_before, &mut owned_after);
+    assert_eq!(
+        owned_after,
+        json!({"tab": 9, "mine": true, "owner_relation": "mine"})
+    );
+
+    let mut taken = owned_before.clone();
+    taken["important"] = json!(true);
+    taken["takeover_reason"] = json!("user_navigation");
+    compact_status("read", &owned_before, &mut taken);
+    assert_eq!(taken["important"], true);
+    assert_eq!(taken["takeover_reason"], "user_navigation");
 }
 
 /// A fake browser for check: one new tab 5 that loads to a final URL.
@@ -1160,7 +1177,7 @@ fn check_reads_a_fresh_background_tab_once_and_closes_only_that_tab() {
     assert_eq!(result["status"], 200);
     assert_eq!(result["element"]["text"], "12 EUR");
     let info = &r["structuredContent"]["metadata"];
-    assert_eq!(info, &json!({"tab":5,"closed":true}));
+    assert_eq!(info, &json!({"tab":5,"mine":true,"closed":true}));
     let seen = seen.lock().unwrap();
     assert!(matches!(
         seen.first(),
