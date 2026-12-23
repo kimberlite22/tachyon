@@ -117,6 +117,17 @@ pub fn download(release: &Available, _data_dir: &Path) -> Result<(), String> {
     ))
 }
 
+// The tag is informational. Only the original digest marker authorizes a
+// swap, and extraction still verifies the full archive against that digest.
+pub fn pending_version(data_dir: &Path) -> Option<String> {
+    let dir = data_dir.join("update");
+    let digest = std::fs::read_to_string(dir.join("ready.sha256")).ok()?;
+    let tag = std::fs::read_to_string(dir.join("pending.version")).ok()?;
+    let (expected, version) = tag.split_once('\n')?;
+    (digest == expected && !version.is_empty() && dir.join(ASSET).is_file())
+        .then(|| version.to_owned())
+}
+
 #[cfg(windows)]
 pub use windows_bundle::{apply_staged, download, Applied};
 
@@ -163,6 +174,9 @@ mod windows_bundle {
         )?;
         verify(temp.as_file_mut(), &release.sha256).map_err(|e| e.to_string())?;
         temp.persist(dir.join(ASSET)).map_err(|e| e.to_string())?;
+        let tag = format!("{}\n{}", release.sha256, release.version);
+        crate::paths::write_atomic(&dir.join("pending.version"), tag.as_bytes())
+            .map_err(|e| e.to_string())?;
         crate::paths::write_atomic(&dir.join("ready.sha256"), release.sha256.as_bytes())
             .map_err(|e| e.to_string())
     }
@@ -264,6 +278,7 @@ mod windows_bundle {
         })();
         let _ = fs::remove_file(marker);
         let _ = fs::remove_file(archive);
+        let _ = fs::remove_file(dir.join("pending.version"));
         match result {
             Ok(()) => Applied::Replaced,
             Err(e) => Applied::Failed(e.to_string()),
@@ -273,6 +288,22 @@ mod windows_bundle {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn pending_tag_requires_the_matching_marker_and_archive() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("update");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("pending.version"), "first\nv2").unwrap();
+            fs::write(dir.join("ready.sha256"), "first").unwrap();
+            assert_eq!(pending_version(root.path()), None);
+            fs::write(dir.join(ASSET), b"bundle").unwrap();
+            assert_eq!(pending_version(root.path()).as_deref(), Some("v2"));
+            fs::write(dir.join("ready.sha256"), "second").unwrap();
+            assert_eq!(pending_version(root.path()), None);
+            fs::write(dir.join("pending.version"), "second\nv3").unwrap();
+            assert_eq!(pending_version(root.path()).as_deref(), Some("v3"));
+        }
 
         #[test]
         fn a_complete_verified_bundle_replaces_the_app_and_runtime() {

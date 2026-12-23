@@ -5090,8 +5090,7 @@ impl App {
     /// Looks for a newer release in the background and stages it for the next start: at startup
     /// when auto_update is on, and whenever the settings page asks.
     fn check_for_update(&mut self) {
-        // One at a time; and once a build is staged, the next step is a restart, not another download.
-        if self.update_checking || !self.ui.get_update_downloaded().is_empty() {
+        if self.update_checking {
             return;
         }
         self.update_checking = true;
@@ -5102,7 +5101,12 @@ impl App {
             let report = |step: UpdateStep| {
                 let _ = slint::invoke_from_event_loop(move || post(Event::Update(step)));
             };
-            match update::check(update::VERSION) {
+            let pending = update::pending_version(&root);
+            let current = pending
+                .as_deref()
+                .filter(|v| update::is_newer(v, update::VERSION))
+                .unwrap_or(update::VERSION);
+            match update::check(current) {
                 Ok(update::Checked {
                     update: Some(release),
                     ..
@@ -5139,7 +5143,7 @@ impl App {
     /// already downloaded is installed as it starts; otherwise it looks for one first, and
     /// restarts whatever the check finds, so a failed check still restarts the build that runs.
     fn restart_app(&mut self) {
-        if !self.ui.get_update_downloaded().is_empty() {
+        if !self.update_checking && update::pending_version(&self.paths.root).is_some() {
             self.restart_now("restarting to install the downloaded update");
             return;
         }
@@ -5170,7 +5174,13 @@ impl App {
             }
             UpdateStep::UpToDate(latest) => {
                 self.latest_release = latest.or(self.latest_release.take());
-                "Up to date".to_string()
+                if let Some(version) = update::pending_version(&self.paths.root) {
+                    self.set_update_downloaded(version.clone().into());
+                    format!("Downloaded {version}, restart to install")
+                } else {
+                    self.set_update_downloaded("".into());
+                    "Up to date".to_string()
+                }
             }
             UpdateStep::Failed(e) => e,
         };

@@ -304,7 +304,7 @@ impl App {
         let tabs: Vec<&Tab> = self.all_tabs().collect();
         let blockers = restart_blockers(&tabs, self.downloads_running.len(), game_running);
         let blocked = !blockers.is_empty();
-        let downloaded = self.ui.get_update_downloaded().to_string();
+        let downloaded = update::pending_version(&self.paths.root).unwrap_or_default();
         let mut status = json!({
             "version": update::VERSION,
             "commit": update::COMMIT,
