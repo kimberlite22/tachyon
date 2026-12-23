@@ -44,14 +44,7 @@ sealed class ControlScan
         if (!slots.Wait(0)) { Busy = true; return; }
         var task = Task.Run(() =>
         {
-            try
-            {
-                // Both UIA bounds and notice hit testing use physical pixels.
-                // ThreadPool workers do not inherit the caller's DPI context.
-                var old = PcWindow.SetDpi(new IntPtr(-4));
-                try { if (!stopped) walk(this); }
-                finally { PcWindow.SetDpi(old); }
-            }
+            try { RunWorker(walk); }
             finally { slots.Release(); }
         });
         try
@@ -59,6 +52,15 @@ sealed class ControlScan
             if (!task.Wait(ms)) lock (gate) { stopped = true; TimedOut = true; }
         }
         catch (AggregateException) { task.GetAwaiter().GetResult(); }
+    }
+
+    internal void RunWorker(Action<ControlScan> walk)
+    {
+        // Both UIA bounds and notice hit testing use physical pixels.
+        // ThreadPool workers do not inherit the caller's DPI context.
+        var old = PcWindow.SetDpi(new IntPtr(-4));
+        try { if (!stopped) walk(this); }
+        finally { PcWindow.SetDpi(old); }
     }
 
     internal void Publish(Action add)

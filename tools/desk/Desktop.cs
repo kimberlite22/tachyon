@@ -292,32 +292,29 @@ sealed partial class Desktop(Pair pair)
         {
             string target = Text("text");
             if (target.Length == 0 || ms is < 1 or > 10000) throw new ArgumentException("Supply text and a timeout of 1 to 10000 ms.");
-            var timer = Stopwatch.StartNew();
-            bool partial = false;
-            do
+            bool found = WaitForText(ms, budget =>
             {
                 lock (gate)
                 {
                     turn.Check(client, revision);
                     var foreground = GetForegroundWindow();
-                    if (foreground != IntPtr.Zero)
+                    if (foreground == IntPtr.Zero) return (null, false);
                     try
                     {
                         bool matched = false;
                         var scan = ReadControls(foreground, c => c.Current.Name.Contains(target, StringComparison.OrdinalIgnoreCase)
-                            ? () => matched = true : null, (int)Math.Clamp(ms - timer.ElapsedMilliseconds, 1, ControlScan.Budget), () => matched);
-                        if (matched) return new { verified = true, matched = target };
-                        partial |= scan.Partial;
+                            ? () => matched = true : null, budget, () => matched);
+                        return (scan, matched);
                     }
                     catch (FocusChanged)
                     {
                         // A launcher handing off to its window is expected during a wait.
                         turn.Check(client, revision);
-                        partial = true;
+                        return (null, false);
                     }
                 }
-                Thread.Sleep(125);
-            } while (timer.ElapsedMilliseconds < ms);
+            }, out bool partial);
+            if (found) return new { verified = true, matched = target };
             lock (gate) observed = IntPtr.Zero;
             throw new TimeoutException(partial
                 ? "Text was not found in an incomplete accessibility scan. Some controls were not checked."
@@ -410,6 +407,22 @@ sealed partial class Desktop(Pair pair)
             }
             return new { sent = tool, verified = false, windowChanged = observed != GetForegroundWindow() };
         }
+    }
+
+    internal static bool WaitForText(int ms, Func<int, (ControlScan? scan, bool matched)> probe, out bool partial)
+    {
+        var timer = Stopwatch.StartNew();
+        partial = false;
+        do
+        {
+            var (scan, matched) = probe((int)Math.Clamp(ms - timer.ElapsedMilliseconds, 1, ControlScan.Budget));
+            if (matched) return true;
+            partial |= scan == null || scan.Partial;
+            // A native call can outlive its timeout. Leave the other slot for a different window.
+            if (scan != null && (scan.Busy || scan.TimedOut)) break;
+            Thread.Sleep(125);
+        } while (timer.ElapsedMilliseconds < ms);
+        return false;
     }
 
     internal static bool MatchesEdit(string expected, string actual, string className)

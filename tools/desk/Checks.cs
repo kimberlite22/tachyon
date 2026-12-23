@@ -504,6 +504,21 @@ static class Checks
         bool physical = false;
         new ControlScan().Run(_ => physical = AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), new IntPtr(-4)));
         Require(physical);
+        // Assert restoration on the very same worker, even on a provider failure.
+        Task.Run(() =>
+        {
+            var unaware = new IntPtr(-1);
+            var prior = PcWindow.SetDpi(unaware);
+            try
+            {
+                var scan = new ControlScan();
+                scan.RunWorker(_ => Require(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), new IntPtr(-4))));
+                Require(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), unaware));
+                Refuses(() => scan.RunWorker(_ => throw new InvalidOperationException()));
+                Require(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), unaware));
+            }
+            finally { PcWindow.SetDpi(prior); }
+        }).GetAwaiter().GetResult();
         var oldIds = new System.Collections.Generic.Dictionary<string, (string, string)> { ["key"] = ("e1", "last") };
         var retained = new System.Collections.Generic.Dictionary<string, string>();
         var fresh = new System.Collections.Generic.Dictionary<string, (string, string)> { ["new"] = ("e2", "new") };
@@ -519,6 +534,19 @@ static class Checks
         slow.Run(s => { unblock.Task.Wait(); s.Publish(() => reads++); }, 10);
         unblock.SetResult(true);
         Require(slow.TimedOut && slow.Partial && reads == 2);
+        foreach (var unavailable in new[] { slow, new ControlScan { Busy = true } })
+        {
+            int attempts = 0;
+            bool found = Desktop.WaitForText(10000, budget =>
+            {
+                Require(++attempts == 1 && budget <= ControlScan.Budget);
+                return (unavailable, false);
+            }, out bool partial);
+            Require(!found && partial && attempts == 1);
+        }
+        int probes = 0;
+        Require(Desktop.WaitForText(5000, _ => ++probes == 1 ? (null, false) : (new ControlScan(), true), out _));
+        Require(probes == 2);
         var row = new JsonObject();
         string prefix = new('x', 239);
         Require(ControlScan.Clip(row, "label", prefix + "\U00010000") == prefix);
