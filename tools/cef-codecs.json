@@ -1,0 +1,38 @@
+{
+  "source": "https://github.com/anomalyco/cef-builds",
+  "version": "158.0.7+g8900448+chromium-158.0.8127.108",
+  "cef_version": "158.0.7",
+  "base_url": "https://github.com/anomalyco/cef-builds/releases/download/158.0.7%2Bg8900448%2Bchromium-158.0.8127.108",
+  "platforms": {
+    "windows-x86_64": {
+      "cef_dir": "cef_windows_x86_64",
+      "archive": "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_windows64_minimal.tar.bz2",
+      "sha256": "c489f316efc1eab60e2d3c7b5af6b6431d1216581d21dfd0e54ff6e6248e32a7"
+    },
+    "windows-aarch64": {
+      "cef_dir": "cef_windows_aarch64",
+      "archive": "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_windowsarm64_minimal.tar.bz2",
+      "sha256": "1ed0a123ae09c412bc4928e10ed6af93694dcd0a48099d6b7ba9214a3d73708e"
+    },
+    "linux-x86_64": {
+      "cef_dir": "cef_linux_x86_64",
+      "archive": "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2",
+      "sha256": "660cb52d5e8436c417173f503ef0ad0ebbb68bac2bd95da28665da672d2d6ff8"
+    },
+    "linux-aarch64": {
+      "cef_dir": "cef_linux_aarch64",
+      "archive": "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linuxarm64_minimal.tar.bz2",
+      "sha256": "becf50f97fd538018ef78ff1e33b6dd9e722b2fcb2f36456a065bed683e1b5e1"
+    },
+    "macos-aarch64": {
+      "cef_dir": "cef_macos_aarch64",
+      "archive": "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_macosarm64_minimal.tar.bz2",
+      "sha256": "cdf694e055f7158de553ce39f71d65f69cba7f315092114ae72fa6dba66a72da"
+    },
+    "macos-x86_64": {
+      "cef_dir": "cef_macos_x86_64",
+      "archive": "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_macosx64_minimal.tar.bz2",
+      "sha256": "6298cc61ccd8778ab3a9ac5e7b7727ccb4db05133f3f3fe7aff8c48c80e51b87"
+    }
+  }
+}
