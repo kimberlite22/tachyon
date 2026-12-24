@@ -60,7 +60,12 @@ jobs:
         if: inputs.no_cache != 'true'
         with:
           path: ${{ runner.temp }}\cef-cache
-          key: cef-158.1.1-win-x64
+          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-win-x64
+
+      - name: Prepare CEF with proprietary codecs
+        env:
+          CEF_PATH: ${{ runner.temp }}\cef-cache
+        run: python tools/fetch_cef.py
 
       - uses: Swatinem/rust-cache@v2
         if: inputs.no_cache != 'true'
@@ -152,7 +157,12 @@ jobs:
         if: inputs.no_cache != 'true'
         with:
           path: ${{ runner.temp }}\cef-cache
-          key: cef-158.1.1-win-x64
+          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-win-x64
+
+      - name: Prepare CEF with proprietary codecs
+        env:
+          CEF_PATH: ${{ runner.temp }}\cef-cache
+        run: python tools/fetch_cef.py
 
       - uses: Swatinem/rust-cache@v2
         if: inputs.no_cache != 'true'
@@ -238,7 +248,11 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/cef-cache
-          key: cef-158.1.1-${{ runner.os }}-${{ runner.arch }}
+          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Prepare CEF with proprietary codecs
+        env:
+          CEF_PATH: ${{ runner.temp }}/cef-cache
+        run: python3 tools/fetch_cef.py
       - uses: Swatinem/rust-cache@v2
         if: inputs.no_cache != 'true'
       - name: Install native build tools

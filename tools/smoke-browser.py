@@ -1425,6 +1425,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         assert cleanup["closed"] == [tab], cleanup
         assert first("second", "cleanup")["closed"] == [second]
         check_charts(root, request)
+        check_proprietary_codecs(root, request)
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
         print("Native MCP: duplicate URLs, session isolation, reconnect and cleanup passed", flush=True)
         check_page_captures(root)
@@ -2878,6 +2879,136 @@ def check_fill_and_visitor(root):
             assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
             print("Visitor check reported a clean signed-out visit, its redirect reasons and settled sections",
                   flush=True)
+        finally:
+            server.shutdown()
+            runner.join()
+
+
+# 16x16 0.3s H.264 Baseline + AAC LC MP4 clip for verifying proprietary codec demuxing and decode.
+H264_AAC_MP4_B64 = (
+    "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"
+    "MjIzIDA0ODBjYjAgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDI1IC0gaHR0cDovL3d3dy52"
+    "aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MCByZWY9MyBkZWJsb2NrPTE6MDowIGFuYWx5c2U9MHgx"
+    "OjB4MTExIG1lPWhleCBzdWJtZT03IHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTEgbWVfcmFuZ2U9MTYgY2hy"
+    "b21hX21lPTEgdHJlbGxpcz0xIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBf"
+    "b2Zmc2V0PS0yIHRocmVhZHM9MSBsb29rYWhlYWRfdGhyZWFkcz0xIHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0ZT0x"
+    "IGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTAgd2VpZ2h0cD0wIGtl"
+    "eWludD0yNTAga2V5aW50X21pbj0xMCBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9va2FoZWFkPTQwIHJjPWNy"
+    "ZiBtYnRyZWU9MSBjcmY9MjMuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBh"
+    "cT0xOjEuMDAAgAAAABNliIQP8RigAC0jHAAFXKOAAIYOATiU2sldlFOrKdWS6c/z7cabPGr/+tfv1xrjV6//teP588a41ev/"
+    "4vf+fPGutasN/rY0fRQYC6BMsIWfqdZvKY25wGc4DAzuEzAwM7hISDAzuEhIMDAzu4SErBgYGd3CQk5CbCXf4Qqw3U+cuV6U"
+    "relCb2ZuUJKkswaUJCSV4GlCQklecGNmwkJKg2bgwMbCQkqxy8Q1FFFBqKKKKNxtdFHAATryixrXjnv9n7+3xbpppeqlyOOS"
+    "SSIkDuf3zpuzZjZ/chk+DDP7gZPgwz+8I+PgDP7gcPgDP7gZPgDgAQgyieKdayvn/+z/H/r/7XfF3qr317/W/H327cupVF5r"
+    "YoXQjAiooNRRQagULoNaNhLMSzTM65vzU+Dt+ZwBCDKKIn1Ah0jK9f/37//X8XONcZPO68fFePjbuFaykywnnUc6innVPPOe"
+    "dQnnPVlKpvpce6qfleAc8XiYpgoVcAEKMooCjQiHVqr3//tfn/1/8l8alydevX3fP427PDJeKupg+UUS3zGiiiiiiiiq4oJE"
+    "RUqvWJS/oU0pkL0O2YBfgAAAAAVBmjgd6gEGMpTjXRiHREHQiFVev/6b/1/2l8XNZ1m+/v3v2ndw8JJTALq6MOfwcHp16/y1"
+    "ym1zzzfSixlzD1VLPYdotXf2/0llgLWiN7cjDTreDXYybrcSccQiAySN2RrUcAEMMos6IQ6Ig6ERaMev/6Xf/t/7Xq9SWo1P"
+    "0/fI628u8qJQ+n0+kibi+n0+n0o+n0+lA1wc/nA23Ase4ZAxDw3hQDbDE83KdLOkPdFjFFoCVpjvnNSzgXvrTVrFwAEAMpzo"
+    "gV6EQ6lmd//3e/+//W5xNXqt8fx+/OdN08tCpMvAiYmGk7D0MbAYePHlzLwzSCL4ZztGlttYmvqLNR1hKbB/BKAqDGQ2jgEK"
+    "MpCWNDirRCHRCHRCHSDf/0n+/1HUuSHr41+387de6qSVRABgYG7xlOwMfiW4/AGJXgYkDZjnJV+b3Qg5pQKU00viTLwlC/XA"
+    "YlaCs7A/m3QXrwAAAAZBmlQG+oABBDKQljJQn0Ih0Ih0Ij0rdc/2/T/29petdLPGfDvrHhUzPOXJkoA0svvLeQwy0F5/RCKK"
+    "KIohEiJXGGKRERS5TkfLc2FEvwd8CQUmKjo4UtiRSYuT4V8y8IW4uAEGMpCWMkijQiHQiTQiPQkFVb/47/9pd61NZo/P63+3"
+    "77dyi8pMlgJu3fbp9cy5QGySGvPPPPJeeeT5rSlt64zRJKxnjXIR+GyfWp9LjhOEfLYSx0YMMc8ZxQ7pNs29LXexafBOHCvV"
+    "FOWEqwg71BDvASAyixoRDohDoRFoRDoyn/9n9v/X/e5qXJctJLpyZK1dXUXgi7nnnSLqni/b2vp6kRPX0dU8WllFE1RJXROM"
+    "U91CqotKaI3ySDI4cEBRUJqlBGzRWUeAAVIyixpyDoiDokzfe/rjVzVyXJJLkcMkie1rsOb13POaOdkXyno+j3LLOvc85FzN"
+    "Uc7IuZVHO9FNPRueRlnao53IuZUUyqIHkTMimnXA8jg="
+)
+
+
+def check_proprietary_codecs(root, request):
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    site = root / "codecs"
+    site.mkdir(exist_ok=True)
+    (site / "h264-aac.mp4").write_bytes(base64.b64decode(H264_AAC_MP4_B64))
+    (site / "codecs.html").write_text("""<!doctype html><title>Codec check</title>
+        <video muted playsinline></video>
+        <script>
+        window.probeCodecs = async () => {
+          const v = document.querySelector('video');
+          const out = {
+            canH264: v.canPlayType('video/mp4; codecs="avc1.42E01E"'),
+            canH264Aac: v.canPlayType('video/mp4; codecs="avc1.42E01E, mp4a.40.2"'),
+            canAac: v.canPlayType('audio/mp4; codecs="mp4a.40.2"'),
+            mseH264Aac: typeof MediaSource !== 'undefined' &&
+              MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E, mp4a.40.2"'),
+            mseH264High: typeof MediaSource !== 'undefined' &&
+              MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"'),
+          };
+          await new Promise((resolve) => {
+            const done = () => resolve();
+            const timer = setTimeout(done, 8000);
+            v.addEventListener('loadeddata', () => { clearTimeout(timer); done(); }, {once: true});
+            v.addEventListener('error', () => { clearTimeout(timer); done(); }, {once: true});
+            v.src = '/h264-aac.mp4';
+            v.load();
+          });
+          if (!v.error && v.readyState >= 2) {
+            try { await v.play(); } catch (err) { out.playError = String(err); }
+            await new Promise((resolve) => {
+              if (v.ended || v.currentTime > 0) return resolve();
+              const timer = setTimeout(resolve, 4000);
+              const finish = () => { clearTimeout(timer); resolve(); };
+              v.addEventListener('ended', finish, {once: true});
+              v.addEventListener('timeupdate', () => { if (v.currentTime > 0) finish(); });
+            });
+          }
+          out.width = v.videoWidth;
+          out.height = v.videoHeight;
+          out.duration = v.duration;
+          out.readyState = v.readyState;
+          out.currentTime = v.currentTime;
+          out.ended = v.ended;
+          out.error = v.error ? {code: v.error.code, message: v.error.message} : null;
+          return out;
+        };
+        </script>""", encoding="utf-8")
+
+    class QuietHandler(SimpleHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=site)) as server:
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            page = f"http://127.0.0.1:{server.server_port}/codecs.html"
+            tab = json.loads(request("codecs", "open", url=page)[0]["text"])["tab"]
+            res = json.loads(request("codecs", "evaluate", tab=tab, script="probeCodecs()")[1]["text"])
+            assert res["canH264"] == "probably", res
+            assert res["canH264Aac"] == "probably", res
+            assert res["canAac"] == "probably", res
+            assert res["mseH264Aac"] is True and res["mseH264High"] is True, res
+            assert res["error"] is None, res
+            assert res["width"] == 16 and res["height"] == 16, res
+            assert res["duration"] > 0 and res["readyState"] >= 2, res
+            assert res["ended"] or res["currentTime"] > 0, res
+            request("codecs", "close_tab", tab=tab)
+            print("H.264/AAC MP4 playback and MSE codec support passed", flush=True)
         finally:
             server.shutdown()
             runner.join()

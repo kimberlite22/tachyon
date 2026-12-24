@@ -12,6 +12,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/build.yml
+      - tools/cef-codecs.json
+      - tools/fetch_cef.py
       - tools/smoke*
       - tools/weight_budget*.py
       - tools/weight-budget.json
@@ -85,7 +87,12 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}\cef-cache
-          key: cef-158.1.1-win-x64
+          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-win-x64
+
+      - name: Prepare CEF with proprietary codecs
+        env:
+          CEF_PATH: ${{ runner.temp }}\cef-cache
+        run: python tools/fetch_cef.py
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -271,7 +278,11 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/cef-cache
-          key: cef-158.1.1-${{ runner.os }}-${{ runner.arch }}
+          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Prepare CEF with proprietary codecs
+        env:
+          CEF_PATH: ${{ runner.temp }}/cef-cache
+        run: python tools/fetch_cef.py
       - uses: Swatinem/rust-cache@v2
         with:
           # Native Rust dependencies built on a newer Ubuntu can require a newer glibc.
