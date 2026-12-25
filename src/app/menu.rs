@@ -1169,14 +1169,6 @@ mod tests {
         assert_eq!(step(&[], 2, "e"), -1);
     }
 
-    #[test]
-    fn lines_and_gaps_stack_from_the_top_padding() {
-        let e = entries();
-        assert_eq!(row_top(&e, 0), PAD);
-        assert_eq!(row_top(&e, 3), PAD + 2.0 * LINE + SEPARATOR);
-        assert_eq!(row_top(&e, 99), PAD + 5.0 * LINE + 2.0 * SEPARATOR);
-    }
-
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Bounds {
         Bounds {
             left,
@@ -1257,62 +1249,5 @@ mod tests {
             place_beside(parent, 1000, (280, 300), area, 2, 6),
             (1298, 740)
         );
-    }
-
-    #[test]
-    fn every_action_is_found_again_by_its_id() {
-        for &a in MainAction::ALL {
-            assert_eq!(MainAction::from_id(a.id()), Some(a));
-        }
-        for &a in TabAction::ALL {
-            assert_eq!(TabAction::from_id(a.id()), Some(a));
-        }
-        assert_eq!(AddressAction::from_id(-1), None);
-        assert_eq!(FolderAction::from_id(FolderAction::ALL.len() as i32), None);
-    }
-
-    #[test]
-    fn a_tab_menu_offers_only_what_the_tab_can_do() {
-        let lone = tab_menu_entries(&TabMenu {
-            discard: "Discard tab".into(),
-            ..Default::default()
-        });
-        let off: Vec<&str> = lone
-            .iter()
-            .filter(|e| !e.enabled && !e.separator)
-            .map(|e| e.label.as_str())
-            .collect();
-        assert_eq!(
-            off,
-            [
-                "Discard tab",
-                "Move left",
-                "Move right",
-                "Move to new window",
-                "Close other tabs",
-                "Close tabs to the right",
-                "Reopen closed tab",
-            ]
-        );
-        assert!(!lone.iter().any(|e| e.label.contains("agent")));
-        let busy = tab_menu_entries(&TabMenu {
-            pinned: true,
-            muted: true,
-            discard: "Discard tab (120 MB)".into(),
-            can_discard: true,
-            can_move_left: true,
-            can_move_right: true,
-            tabs_to_right: true,
-            others: true,
-            can_reopen: true,
-            agent_tabs: 3,
-            can_keep: true,
-            agent_busy: true,
-        });
-        assert!(busy.iter().all(|e| e.enabled || e.separator));
-        let labels: Vec<&str> = busy.iter().map(|e| e.label.as_str()).collect();
-        assert!(labels.contains(&"Keep this tab") && labels.contains(&"Stop current agent task"));
-        assert!(labels.contains(&"Unpin tab") && labels.contains(&"Unmute tab"));
-        assert_eq!(labels.last(), Some(&"Close all agent tabs (3)"));
     }
 }

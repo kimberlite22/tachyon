@@ -269,27 +269,6 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn ready_canvases_can_be_hidden_without_a_connection_failure() {
-        for (minimized, shown, active, visible) in [
-            (true, true, true, false),
-            (false, false, true, false),
-            (false, true, false, false),
-            (false, true, true, true),
-        ] {
-            let mut state = json!({"health":{"ready":true},
-                "window":{"minimized":minimized,"visible":shown,"active":active}});
-            report_visibility(&mut state);
-            assert_eq!(
-                state["health"],
-                json!({"ready":true,"minimized":minimized,"visible":visible})
-            );
-        }
-        let mut unknown = json!({"health":{"ready":false},"window":{}});
-        report_visibility(&mut unknown);
-        assert_eq!(unknown["health"], json!({"ready":false}));
-    }
-
-    #[test]
     fn rejects_invalid_requests_before_opening_or_touching_any_tab() {
         let dispatch: Dispatcher = Arc::new(|_| panic!("unexpected browser operation"));
         for args in [

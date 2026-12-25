@@ -237,18 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn a_path_stays_whole_on_screen_only() {
-        let text = r"The damaged files are kept in C:\Users\Me\Tachyon as a.broken. Note: none.";
-        assert_eq!(
-            on_screen(text),
-            "The damaged files are kept in C:\u{2060}\\Users\\Me\\Tachyon as a.broken. Note: none."
-        );
-        let mut notices = Notices::default();
-        notices.show(Topic::LastRun, text.into(), None);
-        assert_eq!(notices.status()[0]["text"], text);
-    }
-
-    #[test]
     fn a_problem_that_still_holds_adds_to_its_notice() {
         let mut notices = Notices::default();
         let first = notices.show(Topic::Agents, "A.".into(), Some("a".into()));

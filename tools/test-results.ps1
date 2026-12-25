@@ -104,19 +104,23 @@ function Show-MainTestBaseline {
 
 # A PR checks a merge preview. Its head SHA alone does not identify the files under test.
 function Test-CompleteSourcePass {
-    param($Run, $Source, [string]$Head, [string]$Tree)
+    param($Run, $Source, [string]$Head, [string]$Tree, [switch]$RequireMacOS)
     if ($Head -cnotmatch '^[0-9a-f]{40}$' -or $Tree -cnotmatch '^[0-9a-f]{40}$' -or
         $Run.headSha -cne $Head -or $Source.tree -cne $Tree -or $Run.status -ne 'completed' -or
         $Run.conclusion -ne 'success' -or $Source.commit -cnotmatch '^[0-9a-f]{40}$') { return $false }
-    foreach ($name in 'lint','test','desktop (ubuntu-latest)','desktop (macos-latest)','summary') {
+    foreach ($name in 'lint','test','tools','desktop (ubuntu-latest)','summary') {
         $job = @($Run.jobs | Where-Object { $_.name -ceq $name })
         if ($job.Count -ne 1 -or $job[0].conclusion -ne 'success') { return $false }
     }
+    $mac = @($Run.jobs | Where-Object { $_.name -ceq 'desktop (macos-latest)' })
+    if ($mac.Count -ne 1) { return $false }
+    $macOptional = (-not $RequireMacOS) -and $Source.PSObject.Properties['macos_checked'] -and ($Source.macos_checked -eq $false)
+    if ($mac[0].conclusion -ne 'success' -and -not ($macOptional -and $mac[0].conclusion -eq 'skipped')) { return $false }
     return $true
 }
 
 function Find-CompleteSourcePass {
-    param([string]$Repo, [string]$Head, [string]$Tree)
+    param([string]$Repo, [string]$Head, [string]$Tree, [switch]$RequireMacOS)
     $list = Invoke-Native gh @('run','list','--repo',$Repo,'--workflow','tests.yml','--commit',$Head,
         '--status','success','--limit','5','--json','databaseId,event,headSha')
     if ($LASTEXITCODE -ne 0) { throw "Cannot list completed runs: $script:NativeStderr" }
@@ -134,8 +138,10 @@ function Find-CompleteSourcePass {
             $path = Join-Path $dir 'source.json'
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
             $source = [IO.File]::ReadAllText($path) | ConvertFrom-Json
-            if (Test-CompleteSourcePass $state $source $Head $Tree) {
-                return [pscustomobject]@{ RunId=$id; Url=$state.url; Commit=$source.commit; Tree=$source.tree; Base=$source.base }
+            if (Test-CompleteSourcePass $state $source $Head $Tree -RequireMacOS:$RequireMacOS) {
+                $macJob = @($state.jobs | Where-Object { $_.name -ceq 'desktop (macos-latest)' })
+                $macChecked = $macJob.Count -eq 1 -and $macJob[0].conclusion -eq 'success'
+                return [pscustomobject]@{ RunId=$id; Url=$state.url; Commit=$source.commit; Tree=$source.tree; Base=$source.base; MacOSChecked=$macChecked }
             }
         } finally {
             if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }

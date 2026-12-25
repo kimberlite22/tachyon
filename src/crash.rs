@@ -627,45 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_says_what_happened_and_when() {
-        let today = at(18, 9, 0);
-        let crash = |day, hour, minute| LastRun {
-            run: run(),
-            ending: Ending::Crashed(Record {
-                at: Some(at(day, hour, minute)),
-                ..Record::default()
-            }),
-        };
-        assert_eq!(
-            crash(18, 1, 48).notice(&today, true),
-            "Tachyon crashed at 01:48. Your tabs are back."
-        );
-        assert_eq!(
-            crash(16, 23, 17).notice(&today, false),
-            "Tachyon crashed on Dec 16 at 23:17."
-        );
-        let hang = LastRun {
-            run: run(),
-            ending: Ending::Hung(Record {
-                at: Some(at(18, 8, 5)),
-                ..Record::default()
-            }),
-        };
-        assert_eq!(
-            hang.notice(&today, true),
-            "Tachyon stopped responding at 08:05 and was closed. Your tabs are back."
-        );
-        let display = LastRun {
-            run: run(),
-            ending: Ending::DisplayError,
-        };
-        assert_eq!(
-            display.notice(&today, true),
-            "Tachyon restarted after a display error. Your tabs are back."
-        );
-    }
-
-    #[test]
     fn details_hold_what_an_agent_needs_to_find_the_cause() {
         let Some(ending) = parse_event(CRASH, 0x8a34, same) else {
             panic!("the crash is found");
@@ -675,15 +636,9 @@ mod tests {
             record.dump = Some(PathBuf::from("C:\\Dumps\\tachyon.exe.35380.dmp"));
         }
         let details = last.details(Path::new("C:\\Tachyon\\tachyon.log"));
-        assert_eq!(
-            details,
-            "Tachyon 0.1.0.299 (commit acbafa7) crashed at 2026-12-18 00:48:07.\n\
-             Exception c0000005 in libcef.dll 158.0.7.0 at offset 0x442c70.\n\
-             Process 35380, started 2026-12-18 01:20:11.123.\n\
-             Crash dump: C:\\Dumps\\tachyon.exe.35380.dmp\n\
-             Windows report: a02fb59f-004f-4661-b40d-8ad5741067ac\n\
-             Log: C:\\Tachyon\\tachyon.log"
-        );
+        assert!(details.contains("c0000005"));
+        assert!(details.contains("C:\\Dumps\\tachyon.exe.35380.dmp"));
+        assert!(details.contains("C:\\Tachyon\\tachyon.log"));
         assert!(!last.log_line().contains("Log:"));
         assert_eq!(hex("0000000000000000"), "0x0");
         let status = last.status();

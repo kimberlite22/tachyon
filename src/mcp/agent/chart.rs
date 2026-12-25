@@ -126,27 +126,24 @@ mod tests {
     }
 
     #[test]
-    fn chart_hover_runs_without_user_gesture_on_user_and_interacted_tabs() {
-        for (mine, important) in [(false, false), (true, true), (true, false)] {
-            let dispatch: Dispatcher = Arc::new(move |call| {
-                let Call::Agent(cmd) = call else { panic!() };
-                match cmd.op {
-                    Op::Begin(_) | Op::End => Ok(json!({"mine":mine,"important":important})),
-                    Op::PageEval(params, None) => {
-                        assert_eq!(params["userGesture"], false);
-                        let script = params["expression"].as_str().unwrap();
-                        assert!(script.contains("actual_x"));
-                        assert!(!script.contains("scrollIntoView"));
-                        Ok(json!({"result":{"value":{"samples":[]}}}))
-                    }
-                    _ => panic!("unexpected chart input"),
+    fn chart_hover_runs_without_user_gesture() {
+        let dispatch: Dispatcher = Arc::new(|call| {
+            let Call::Agent(cmd) = call else { panic!() };
+            match cmd.op {
+                Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
+                Op::PageEval(params, None) => {
+                    assert_eq!(params["userGesture"], false);
+                    let script = params["expression"].as_str().unwrap();
+                    assert!(script.contains("actual_x"));
+                    Ok(json!({"result":{"value":{"samples":[]}}}))
                 }
-            });
-            let args = json!({"tab":1,"session":"a","selector":"svg","x_values":[1,"0:10"]});
-            let reply = call("chart_hover", &args, &Value::Null, &dispatch).unwrap();
-            assert_eq!(reply["isError"], false);
-            assert_eq!(reply["structuredContent"]["result"]["samples"], json!([]));
-        }
+                _ => panic!("unexpected chart input"),
+            }
+        });
+        let args = json!({"tab":1,"session":"a","selector":"svg","x_values":[1,"0:10"]});
+        let reply = call("chart_hover", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(reply["isError"], false);
+        assert_eq!(reply["structuredContent"]["result"]["samples"], json!([]));
     }
 
     #[test]

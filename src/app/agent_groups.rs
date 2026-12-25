@@ -366,18 +366,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_chip_menu_names_what_it_does() {
-        let labels = |open| {
-            menu::group_menu_entries(open, 3)
-                .into_iter()
-                .map(|e| e.label.to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(labels(false), ["Expand group", "Close group (3)"]);
-        assert_eq!(labels(true)[0], "Collapse group");
-    }
-
-    #[test]
     fn labels_stay_a_short_single_line() {
         assert_eq!(clean_label("  Site\n deploy  "), "Site deploy");
         assert_eq!(

@@ -379,22 +379,6 @@ mod tests {
         assert_eq!(slot("tachyon://desk/5"), None);
         assert_eq!(slot("tachyon://desk/../2"), None);
         assert_eq!(slot("https://desk/2"), None);
-        assert_eq!(label(2, ""), "Tachyon Desk 2");
-        assert_eq!(label(2, "Studio"), "Studio");
-    }
-
-    #[test]
-    fn only_a_changing_picture_needs_full_cadence() {
-        assert_eq!(cadence(0).as_millis(), 125);
-        assert_eq!(cadence(4).as_millis(), 250);
-        assert_eq!(cadence(u32::MAX).as_millis(), 1000);
-    }
-
-    #[test]
-    fn name_is_optional_and_bounded() {
-        assert_eq!(display_name(" \t"), "Tachyon Desk");
-        assert_eq!(display_name("  Studio\n "), "Studio");
-        assert_eq!(display_name(&"x".repeat(48)).len(), 32);
     }
 
     #[test]

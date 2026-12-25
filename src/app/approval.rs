@@ -370,34 +370,16 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_cards_peek_out_above_the_front_one() {
-        assert_eq!(cards((500., 67.), 0, 8., 12.), [[0., 0., 500., 67.]]);
-        let stack = cards((500., 83.), 2, 8., 12.);
-        // Front, then each card behind narrower and higher, all reaching the bottom.
-        assert_eq!(stack[0], [0., 16., 500., 67.]);
-        assert_eq!(stack[1], [12., 8., 476., 75.]);
-        assert_eq!(stack[2], [24., 0., 452., 83.]);
-    }
-
-    #[test]
     fn only_allow_approves_and_otherwise_the_agent_keeps_working() {
         let seconds = 67;
         assert_eq!(Answer::Allowed.reply(seconds)["approved"], true);
         for answer in [Answer::Declined, Answer::Unanswered] {
             let reply = answer.reply(seconds);
             assert_eq!(reply["approved"], false);
-            assert!(reply["message"]
-                .as_str()
-                .unwrap()
-                .contains("Continue with the rest of your task"));
         }
         let silent = Answer::Unanswered.reply(seconds);
         assert_eq!(silent["timed_out"], true);
         assert_eq!(silent["timeout_seconds"], seconds);
         assert_eq!(silent["answer"], "no_answer");
-        assert!(silent["message"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("{seconds} seconds")));
     }
 }

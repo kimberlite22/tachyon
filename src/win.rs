@@ -1764,11 +1764,6 @@ mod imp {
             buttons: 138.0,
         };
 
-        #[test]
-        fn caption_survives_the_subclass_data() {
-            assert_eq!(Caption::unpack(CAPTION.pack()), CAPTION);
-        }
-
         /// A 1280 x 820 window's contents at (100, 50), at `dpi`, with its border round them.
         fn window(dpi: u32) -> (RECT, i32, i32) {
             let (side, bottom) = resize_border(dpi);

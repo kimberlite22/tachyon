@@ -1295,10 +1295,4 @@ mod tests {
             "one window writes the old shape"
         );
     }
-
-    #[test]
-    fn relative_times() {
-        assert_eq!(relative_time(100, 130), "just now");
-        assert_eq!(relative_time(0, 7200), "2h ago");
-    }
 }

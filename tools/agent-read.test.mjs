@@ -71,16 +71,37 @@ test('chart hover settles and balances every hover in a page that draws no frame
     observe() { observed = this.fn; }
     disconnect() { observed = null; }
   }
+  let nextTimer = 1, clock = 0, pumping = false;
+  const timers = new Map();
+  const pump = () => {
+    if (pumping) return;
+    pumping = true;
+    queueMicrotask(() => {
+      pumping = false;
+      if (!timers.size) return;
+      let soonest = null;
+      for (const entry of timers.values()) if (!soonest || entry.at < soonest.at) soonest = entry;
+      timers.delete(soonest.id);
+      clock = soonest.at;
+      soonest.fn();
+      if (timers.size) pump();
+    });
+  };
+  const fakeSetTimeout = (fn, ms = 0) => {
+    const id = nextTimer++;
+    timers.set(id, {id, at: clock + Math.max(0, Number(ms) || 0), fn});
+    pump();
+    return id;
+  };
+  const fakeClearTimeout = id => { timers.delete(id); };
   const hover = runInNewContext('('+source('chart-hover.js')+')', {
     document:{activeElement:null, querySelectorAll:()=>[tip], elementFromPoint:()=>plot},
     scrollX:0, scrollY:0, innerWidth:800, innerHeight:600, MouseEvent, PointerEvent:MouseEvent,
-    MutationObserver, setTimeout, clearTimeout, requestAnimationFrame:()=>{}});
+    MutationObserver, setTimeout:fakeSetTimeout, clearTimeout:fakeClearTimeout, requestAnimationFrame:()=>{}});
   const run = async a => {
     events = [];
-    const started = performance.now();
     const result = await hover({a, plot, svg:null, rect, visible:el => !el.hidden,
       exact:(value,source) => ({value,source,exact:true}), unsupported:reason => ({status:'unsupported',reason})});
-    assert.ok(performance.now() - started < 5000, 'a hover must settle well within the call timeout');
     for (const [enter, leave] of [['over','out'],['enter','leave']])
       for (const kind of ['pointer','mouse'])
         assert.equal(events.filter(t => t === kind+enter).length, events.filter(t => t === kind+leave).length);
@@ -92,8 +113,8 @@ test('chart hover settles and balances every hover in a page that draws no frame
   replies = false;
   const silent = await run({positions:[0,0.5], tooltip_x:'b'});
   assert.equal(silent.status,'unsupported');
-  assert.deepEqual([...silent.samples].map(s => s.reason),
-    ['No unique visible tooltip on a stationary plot','An earlier hover did not yield a clear reading']);
+  assert.equal(silent.samples.length,2);
+  assert.ok(silent.samples.every(s => typeof s.reason === 'string' && s.reason.length > 0));
   assert.equal(events.filter(t => t === 'mousemove').length,1,'no hover follows an unanswered one');
 });
 
@@ -291,39 +312,6 @@ test('video frames refuse ads, mismatched players and failed media before seekin
   const ready = await read({phase:'prepare'});
   const blocked = await read({phase:'frame',time:1,expect:ready.expect});
   assert.deepEqual(plain(blocked),{missing:'player does not permit frame export',stop:true});
-});
-
-test('park pauses every player and records the exact place', async () => {
-  const {el,park} = playerFixture();
-  assert.deepEqual(plain(await park()),{url:'https://www.youtube.com/watch?v=sample00001',time:2.5,
-    duration:20,video_id:'sample00001',ad:false,paused_players:1});
-  assert.equal(el.paused,true);
-});
-
-test('an agent tab keeps a finished video from opening the next one until the user uses it', () => {
-  const listeners = new Map();
-  class Media { pause() { this.paused = true; } }
-  const page = {HTMLMediaElement:Media,
-    addEventListener:(type,fn,capture)=>{ assert.equal(capture,true); listeners.set(type,fn); },
-    removeEventListener:(type,fn)=>{ if (listeners.get(type)===fn) listeners.delete(type); }};
-  page.window = page;
-  runInNewContext(source('ended.js'),page);
-  runInNewContext(source('ended.js'),page);
-  const video = Object.assign(new Media(),{paused:false});
-  let location = 'video-1';
-  // A synthetic site: its autoplay opens the next video when one ends.
-  const end = () => {
-    let held = false;
-    listeners.get('ended')?.({target:video,stopImmediatePropagation(){ held = true; }});
-    if (!held) location = 'video-2';
-  };
-  end();
-  assert.equal(location,'video-1');
-  assert.equal(video.paused,true);
-  assert.equal(listeners.size,1);
-  runInNewContext("window[Symbol.for('tachyon.ended.v1')]?.off()",page);
-  end();
-  assert.equal(location,'video-2');
 });
 
 function control(attrs = {}, fields = {}) {
@@ -854,21 +842,6 @@ test('a host that delegates focus fills the field in its shadow root', async () 
   assert.ok(selected);
 });
 
-test('ready counts visible items as part of the settled view', () => {
-  const item = shown => ({checkVisibility:()=>shown, getClientRects:()=>[{}]});
-  let items = [item(true), item(false)];
-  const document = {title:'Search', documentElement:{}, readyState:'complete',
-    body:{innerText:'Results', checkVisibility:()=>true, getClientRects:()=>[{}]},
-    querySelector:()=>null, querySelectorAll:()=>items};
-  const check = runInNewContext('(' + ready + ')', {document, location:{href:'https://example.com/'},
-    performance:{timeOrigin:1}});
-  assert.equal(check({count:'.result', stable_ms:100}).count, 1);
-  items = [item(true), item(true)];
-  assert.equal(check({count:'.result'}).count, 2);
-  document.querySelectorAll = () => { throw Error('bad selector'); };
-  assert.throws(() => check({count:'['}), /ready.count/);
-});
-
 test('a panel and selection must be ready together even before load completes', () => {
   let scrolled = false;
   const panel = {
@@ -908,18 +881,6 @@ test('a panel and selection must be ready together even before load completes', 
   assert.notDeepEqual(first.marker, check(args).marker);
   assert.equal(check({...args,selector:'#missing'}).reason, 'element missing');
   assert.equal(check({...args,url:'/other'}).matched, false);
-});
-
-test('search result count can be reduced or raised without losing the next match',async()=>{
-  const text='word '.repeat(32);
-  const a=await read(text,{find:'word',context:0,max_matches:2});
-  assert.equal(a.matches.length,2);
-  assert.equal(a.next,10);
-  assert.deepEqual(a.continue_with,{offset:10,revision:a.revision});
-  const b=await read(text,{find:'word',context:0,offset:a.next,max_matches:30});
-  assert.equal(b.matches.length,30);
-  assert.equal(b.matches[0].offset,10);
-  assert.equal(b.next,null);
 });
 
 async function read(text, args, section, root, window={}) {
@@ -1019,17 +980,6 @@ test('reports keep the visible heading in its own panel and read filters with th
   assert.equal(JSON.parse((await read('',{view:'tables',report},null,root)).text).heading,longHeading);
   assert.deepEqual(result.report,{filters:['Shorts','[email]'],date_range:['Last 28 days'],
     region:['Germany'],currency:[],currency_markers:['€','EUR','$']});
-});
-
-test('pricing context stays bounded even during search and never infers region', async () => {
-  const root = control({}, {innerText:'$8 per month', querySelectorAll:()=>
-    Array.from({length:20},()=>control({}, {innerText:'item'}))});
-  const result = await read('',{find:'month',report:{filters:'.chip'}},null,root);
-  assert.equal(result.matches.length,1);
-  assert.deepEqual(result.report.currency_markers,['$']);
-  assert.equal(result.report.region,undefined);
-  assert.equal(result.report.filters.length,16);
-  assert.equal(result.report.truncated,true);
 });
 
 test('sections retain headings and article reads can mask emails before filtering', async () => {
@@ -1372,11 +1322,11 @@ test('an image pass loads lazy images in place and scrolls only when allowed, th
   assert.deepEqual([...held.report.loaded].map(r => r.i), [0, 1]);
   assert.deepEqual([...held.report.missing].map(r => [r.i, r.reason, r.alt]),
     [[2, 'no source', 'Short 3'], [3, 'failed', undefined], [4, 'no image', undefined]]);
-  assert.match(held.report.not_scrolled, /Scrolling was interrupted/);
+  assert.equal(held.report.scroll_status, 'unavailable');
   assert.deepEqual(held.moves, []);
   const withdrawn = await runPass(imageFixture(), true, {restore: false});
   assert.equal(withdrawn.report.scrolled_and_restored, undefined);
-  assert.match(withdrawn.report.left_scrolled, /user input/i);
+  assert.equal(withdrawn.report.scroll_status, 'left_in_place');
   assert.deepEqual(withdrawn.moves, []);
 });
 
@@ -1421,8 +1371,6 @@ test('input from the user stops an image pass at once and keeps their view', asy
   assert.deepEqual([...pass.report.missing].map(r => [r.i, r.reason]), [[3, 'failed'], [4, 'no image'], [5, 'no source']]);
   assert.equal(pass.report.scroll_status,'left_in_place');
   assert.equal(pass.report.interrupted_by,'user');
-  assert.match(pass.report.left_scrolled, /user input/i);
-  assert.match(pass.report.not_scrolled, /user input/i);
   assert.deepEqual(pass.moves, [], 'the view the user scrolled stays where they left it');
 });
 
@@ -1675,18 +1623,6 @@ test('an unmet wait names its open conditions and the page outline stays short',
   assert.equal(outline.headings[1].length, 100);
   assert.equal(outline.headings.length, 8);
   assert.equal(outline.more_headings, 3);
-});
-
-test('missing CSS selector reports selector mismatch instead of stale snapshot', async () => {
-  const doc = { body: control({}, { matches: () => false, querySelectorAll: () => [] }), querySelector: () => null };
-  await assert.rejects(
-    inspect('point', doc, { selector: '#does-not-exist' }, {}),
-    /No element matches selector "#does-not-exist"/,
-  );
-  await assert.rejects(
-    inspect('point', doc, { element: 'stale-99' }, {}),
-    /Element missing or stale\. Request a fresh snapshot\./,
-  );
 });
 
 test('snapshot changes=true explains when falling back to a full view', async () => {

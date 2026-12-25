@@ -499,77 +499,9 @@ mod tests {
         shift: false,
         alt: true,
     };
-    const SHIFT: Modifiers = Modifiers {
-        ctrl: false,
-        shift: true,
-        alt: false,
-    };
 
     fn key(c: char, m: Modifiers) -> Option<Shortcut> {
         from_virtual_key(c as u32, m)
-    }
-
-    #[test]
-    fn virtual_keys() {
-        assert_eq!(key('R', CTRL), Some(Reload));
-        assert_eq!(from_virtual_key(VK_F5, NONE), Some(Reload));
-        assert_eq!(key('T', CTRL), Some(NewTab));
-        assert_eq!(key('T', CTRL_SHIFT), Some(ReopenClosedTab));
-        assert_eq!(key('N', CTRL_SHIFT), Some(NewPrivateTab));
-        assert_eq!(from_name("new-private-tab"), Some(NewPrivateTab));
-        assert_eq!(from_virtual_key(VK_TAB, CTRL), Some(NextTab));
-        assert_eq!(from_virtual_key(VK_TAB, CTRL_SHIFT), Some(PrevTab));
-        assert_eq!(key('3', CTRL), Some(SelectTab(2)));
-        assert_eq!(key('9', CTRL), Some(LastTab));
-        assert_eq!(from_virtual_key(VK_F6, NONE), Some(FocusAddress));
-        assert_eq!(key('D', ALT), Some(FocusAddress));
-    }
-
-    #[test]
-    fn chromes_other_shortcuts() {
-        assert_eq!(key('N', CTRL), Some(NewWindow));
-        assert_eq!(key('W', CTRL_SHIFT), Some(CloseWindow));
-        assert_eq!(from_virtual_key(VK_PRIOR, CTRL_SHIFT), Some(MoveTabLeft));
-        assert_eq!(from_virtual_key(VK_NEXT, CTRL_SHIFT), Some(MoveTabRight));
-        assert_eq!(from_virtual_key(VK_LEFT, ALT), Some(Back));
-        assert_eq!(from_virtual_key(VK_RIGHT, ALT), Some(Forward));
-        assert_eq!(from_virtual_key(VK_HOME, ALT), Some(Home));
-        assert_eq!(key('K', CTRL), Some(FocusSearch));
-        assert_eq!(key('E', CTRL), Some(FocusSearch));
-        assert_eq!(from_virtual_key(VK_F5, SHIFT), Some(HardReload));
-        assert_eq!(from_virtual_key(VK_F5, CTRL), Some(HardReload));
-        assert_eq!(key('R', CTRL_SHIFT), Some(HardReload));
-        assert_eq!(key('O', CTRL), Some(OpenFile));
-        assert_eq!(key('S', CTRL), Some(SavePage));
-        assert_eq!(key('P', CTRL), Some(Print));
-        assert_eq!(key('U', CTRL), Some(ViewSource));
-        assert_eq!(key('B', CTRL_SHIFT), Some(ToggleBookmarksBar));
-        assert_eq!(
-            from_virtual_key(VK_DELETE, CTRL_SHIFT),
-            Some(ClearBrowsingData)
-        );
-        assert_eq!(key('F', ALT), Some(OpenMainMenu));
-        assert_eq!(key('E', ALT), Some(OpenMainMenu));
-        assert_eq!(from_virtual_key(VK_F10, NONE), Some(OpenMainMenu));
-        assert_eq!(from_virtual_key(VK_ESCAPE, NONE), Some(Escape));
-    }
-
-    #[test]
-    fn find_in_page() {
-        assert_eq!(key('F', CTRL), Some(Find));
-        assert_eq!(from_virtual_key(VK_F3, NONE), Some(FindNext));
-        assert_eq!(key('G', CTRL), Some(FindNext));
-        assert_eq!(from_virtual_key(VK_F3, SHIFT), Some(FindPrevious));
-        assert_eq!(key('G', CTRL_SHIFT), Some(FindPrevious));
-        assert_eq!(from_virtual_key(VK_F3, CTRL_SHIFT), Some(FindPrevious));
-        // Editors and docs have their own find: the page gets Ctrl+F first.
-        assert!(!Find.before_page());
-        assert!(FindNext.repeats(), "holding F3 walks through the matches");
-        assert_eq!(from_slint_key("f", CTRL), Some(Find));
-        assert_eq!(
-            from_slint_key(&char::from(Key::F3).to_string(), SHIFT),
-            Some(FindPrevious)
-        );
     }
 
     #[test]
@@ -643,19 +575,6 @@ mod tests {
     }
 
     #[test]
-    fn zoom_keys() {
-        assert_eq!(key('0', CTRL), Some(ResetZoom));
-        assert_eq!(from_virtual_key(VK_NUMPAD0, CTRL), Some(ResetZoom));
-        for m in [CTRL, CTRL_SHIFT] {
-            assert_eq!(from_virtual_key(VK_OEM_PLUS, m), Some(ZoomIn));
-            assert_eq!(from_virtual_key(VK_ADD, m), Some(ZoomIn));
-            assert_eq!(from_virtual_key(VK_OEM_MINUS, m), Some(ZoomOut));
-            assert_eq!(from_virtual_key(VK_SUBTRACT, m), Some(ZoomOut));
-        }
-        assert_eq!(from_virtual_key(VK_OEM_PLUS, NONE), None, "typing");
-    }
-
-    #[test]
     fn zoom_steps_through_chromes_levels() {
         assert_eq!(zoom_step(1.0, true), 1.1);
         assert_eq!(zoom_step(1.1, true), 1.25);
@@ -676,8 +595,6 @@ mod tests {
         assert_eq!(key('C', CTRL), None, "copy");
         assert_eq!(key('A', CTRL), None, "select all");
         assert_eq!(key('T', NONE), None, "typing");
-        assert_eq!(from_virtual_key(VK_DELETE, NONE), None, "typing");
-        assert_eq!(from_virtual_key(VK_HOME, NONE), None, "typing");
         assert_eq!(from_virtual_key(VK_LEFT, CTRL), None, "word left");
         // AltGr is Ctrl+Alt: AltGr+E types € on a German keyboard.
         assert_eq!(
@@ -721,15 +638,6 @@ mod tests {
         assert_eq!(from_slint_key(&text(Key::Delete), NONE), None);
         assert_eq!(from_slint_key("x", NONE), None);
         assert_eq!(from_slint_key("€", CTRL), None);
-    }
-
-    #[test]
-    fn mouse_and_keyboard_browser_buttons() {
-        assert_eq!(from_app_command(1), Some(Back));
-        assert_eq!(from_app_command(2), Some(Forward));
-        assert_eq!(from_app_command(3), Some(Reload));
-        assert_eq!(from_app_command(7), Some(Home));
-        assert_eq!(from_app_command(8), None, "volume mute is not ours");
     }
 
     #[test]

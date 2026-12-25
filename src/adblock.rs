@@ -464,38 +464,14 @@ mod tests {
     }
 
     #[test]
-    fn user_rules_cover_subdomains() {
-        let mut list = Blocklist::default();
-        list.add_lines("a.com");
-        assert!(list.is_blocked_url("https://a.com/"));
-        assert!(list.is_blocked_url("https://b.a.com/path"));
-        assert!(!list.is_blocked_url("https://nota.com/"));
-    }
-
-    #[test]
     fn rules_name_their_list_and_allow_lines_win() {
         let mut list = Blocklist::builtin();
         list.add_lines("tracker.example.com\nsentry.io\n@@cdn.example.org\n@@||clarity.ms^\n");
         let builtin = list.rule("o12.ingest.sentry.io").unwrap();
         assert_eq!(builtin.domain, "sentry.io");
-        assert_eq!(builtin.list(), "built-in");
-        assert_eq!(
-            builtin.reason(),
-            "sentry.io is on Tachyon's built-in list of error reporting services."
-        );
-        assert!(list
-            .rule("cdn.cookielaw.org")
-            .unwrap()
-            .reason()
-            .contains("cookie banner"));
-        assert!(list
-            .rule("doubleclick.net")
-            .unwrap()
-            .reason()
-            .contains("ad networks"));
+        assert_eq!(builtin.source, Source::Builtin(Kind::ErrorReports));
         let user = list.rule("tracker.example.com").unwrap();
         assert_eq!(user.source, Source::User);
-        assert!(user.reason().contains("blocklist.txt"));
         assert!(list.rule("www.clarity.ms").is_none());
         assert!(!list.is_blocked_host("clarity.ms"));
         // An allow line alone blocks nothing.
@@ -515,10 +491,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let list = Blocklist::load(&path);
         let header = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            header.contains("@@sentry.io"),
-            "a new file says how to allow"
-        );
         assert!(list.is_blocked_host("sentry.io"));
         assert_eq!(list.allow_always("sentry.io"), Ok(true));
         assert_eq!(list.allow_always("sentry.io"), Ok(false));

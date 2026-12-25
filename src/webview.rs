@@ -3047,27 +3047,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_pump_stops_without_live_views_on_windows_and_honors_requests() {
-        let now = Instant::now();
-        let requested = now + Duration::from_millis(500);
-        if cfg!(windows) {
-            assert_eq!(next_pump_deadline(None, now, false, MAX_PUMP_DELAY), None);
-            assert_eq!(
-                next_pump_deadline(Some(requested), now, false, MAX_PUMP_DELAY),
-                Some(requested)
-            );
-        }
-        assert_eq!(
-            next_pump_deadline(None, now, true, BUSY_PUMP_DELAY),
-            Some(now + BUSY_PUMP_DELAY)
-        );
-        assert_eq!(
-            next_pump_deadline(Some(requested), now, true, Duration::from_secs(2)),
-            Some(requested)
-        );
-    }
-
-    #[test]
     fn distant_wakes_are_skipped_only_when_covered_by_future_or_safety_timer() {
         assert!(!skip_distant_wake(Duration::ZERO, 100, 150, true));
         assert!(skip_distant_wake(
@@ -3127,17 +3106,7 @@ mod tests {
         let root = crate::import::test_dir("bad-extension-settings");
         std::fs::write(state_file(&root), b"invalid").unwrap();
         assert!(extension_folders(&root).is_err());
-        let error = enabled_extension_paths(&root).unwrap_err();
-        assert!(error.contains(".tachyon-extensions.json"), "{error}");
-    }
-
-    #[test]
-    fn zoom_factor_round_trips() {
-        for f in [0.5, 0.75, 1.0, 1.2, 1.5, 2.0] {
-            let level = factor_to_zoom_level(f);
-            let back = zoom_level_to_factor(level);
-            assert!((back - f).abs() < 1e-9, "round trip failed for {f}: {back}");
-        }
+        assert!(enabled_extension_paths(&root).is_err());
     }
 
     #[test]

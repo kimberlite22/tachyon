@@ -41,6 +41,7 @@ nothing else failed.
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\test.ps1
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -Only lint
+powershell -ExecutionPolicy Bypass -File tools\test.ps1 -Only lint,test,macos
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -NoWait
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -NewRun
 powershell -ExecutionPolicy Bypass -File tools\test.ps1 -CheckRun 1234567890
@@ -214,7 +215,13 @@ function Show-RunResult {
             Get-Content -LiteralPath $logFile.FullName -Tail 40 | ForEach-Object { Write-Host $_ }
         }
     } else {
-        Write-Host "Cloud run PASSED: $($meta.url)" -ForegroundColor Green
+        $macSkipped = ($source -and $source.PSObject.Properties['macos_checked'] -and $source.macos_checked -eq $false) -or
+            (@($meta.jobs | Where-Object { $_.name -ceq 'desktop (macos-latest)' -and $_.conclusion -eq 'skipped' }).Count -gt 0)
+        if ($macSkipped) {
+            Write-Host "Cloud run PASSED (macOS skipped by gate; use -Only lint,test,macos to force): $($meta.url)" -ForegroundColor Green
+        } else {
+            Write-Host "Cloud run PASSED: $($meta.url)" -ForegroundColor Green
+        }
     }
 
     if ($DownloadShots) { Save-TestShots -Repo $Repo -RunId $RunId -Directory $DownloadShots }
@@ -247,7 +254,11 @@ if ($MatchHead) {
     if ($LASTEXITCODE -or $dirty -or (& git -C $repoRoot rev-parse HEAD) -cne $head) {
         throw 'The checkout changed during verification.'
     }
-    Write-Host "Verified the full Windows, Linux and macOS checks for $head, tree $tree"
+    if ($match.MacOSChecked) {
+        Write-Host "Verified the full Windows, Linux and macOS checks for $head, tree $tree"
+    } else {
+        Write-Host "Verified Windows and Linux checks for $head, tree $tree (macOS skipped by gate; use -Only lint,test,macos to force)"
+    }
     Write-Host "Tested commit $($match.Commit) in $($match.Url)"
     if ($match.Base) { Write-Host "Merge preview base $($match.Base)" }
     exit 0
@@ -291,10 +302,10 @@ if ($checkRuns.Count -eq 1) {
 }
 
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
-$valid = @('lint', 'test')
+$valid = @('lint', 'test', 'macos')
 $bad = @($Only | Where-Object { $_ -notin $valid })
 if ($bad.Count -gt 0) {
-    Write-Host "Unknown suite(s): $($bad -join ', '). Valid suites: lint, test." -ForegroundColor Red
+    Write-Host "Unknown suite(s): $($bad -join ', '). Valid suites: lint, test, macos." -ForegroundColor Red
     exit 1
 }
 $suitesCsv = $Only -join ','
@@ -381,7 +392,8 @@ if ($suitesCsv -ne 'lint') {
 }
 Show-MainBuildStatus -Repo $repo
 
-if (-not $NoCache -and -not $NewRun) {
+$needMacOS = $Only -contains 'macos'
+if (-not $NoCache -and -not $NewRun -and -not $needMacOS) {
     $existing = Find-ActiveRunForCommit -Repo $repo -Commit $commit -Tree $effectiveTree -Suites $suitesCsv -DispatchOnly:(-not $snapshot.Clean -or $Merged)
     if ($existing) {
         $existingId = "$($existing.databaseId)"

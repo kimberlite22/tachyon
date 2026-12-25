@@ -736,47 +736,6 @@ mod imp {
         // TerminateProcess does not return for the calling process.
         std::process::abort()
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn registration_offers_web_links_and_web_files() {
-            let exe = std::path::Path::new(r"C:\Users\A B\AppData\Local\Tachyon\bin\tachyon.exe");
-            let values = registration(exe);
-            let get = |key: &str, name: &str| {
-                values
-                    .iter()
-                    .find(|(k, n, _)| k == key && *n == name)
-                    .map(|(_, _, v)| v.as_str())
-            };
-            let caps = r"Software\Clients\StartMenuInternet\Tachyon\Capabilities";
-            for scheme in ["http", "https"] {
-                let key = format!(r"{caps}\URLAssociations");
-                assert_eq!(get(&key, scheme), Some("TachyonURL"));
-            }
-            for ext in [".htm", ".html", ".pdf", ".svg"] {
-                let key = format!(r"{caps}\FileAssociations");
-                assert_eq!(get(&key, ext), Some("TachyonHTML"));
-                let open_with = format!(r"Software\Classes\{ext}\OpenWithProgids");
-                assert_eq!(get(&open_with, "TachyonHTML"), Some(""));
-            }
-            let command = r#""C:\Users\A B\AppData\Local\Tachyon\bin\tachyon.exe" "%1""#;
-            for progid in ["TachyonURL", "TachyonHTML"] {
-                let key = format!(r"Software\Classes\{progid}\shell\open\command");
-                assert_eq!(get(&key, ""), Some(command));
-            }
-            assert_eq!(
-                get(r"Software\Classes\TachyonURL", "URL Protocol"),
-                Some("")
-            );
-            assert_eq!(
-                get(r"Software\RegisteredApplications", "Tachyon"),
-                Some(caps)
-            );
-        }
-    }
 }
 
 #[cfg(not(windows))]

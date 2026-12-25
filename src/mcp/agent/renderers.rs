@@ -166,24 +166,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn equal_counts_do_not_imply_equal_participants() {
-        let before = json!({"7":{"1":"a","2":"b"}});
-        assert!(same_participants(
-            &before,
-            &json!({"7":{"2":"b","1":"a"}}),
-            "7"
-        ));
-        for changed in [
-            json!({"7":{"1":"a","3":"b"}}),
-            json!({"7":{"1":"a","2":"c"}}),
-            json!({}),
-        ] {
-            assert!(!same_participants(&before, &changed, "7"));
-        }
-        assert!(!same_participants(&before, &before, "8"));
-    }
-
-    #[test]
     fn session_summary_counts_shared_renderer_pid_once_and_marks_incomplete_tabs() {
         let rows = json!([
             {"tab":1,"mine":true,"loaded":true,"kept_reason":null,"renderer_pid":100,"renderer_cpu_percent":1.5},

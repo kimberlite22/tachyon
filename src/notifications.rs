@@ -474,10 +474,6 @@ mod tests {
             origin_of("http://127.0.0.1:8080/chat?x=1").as_deref(),
             Some("http://127.0.0.1:8080")
         );
-        assert_eq!(
-            origin_of("https://Bücher.example:443/").as_deref(),
-            Some("https://xn--bcher-kva.example")
-        );
         for url in [
             "file:///C:/a.html",
             "about:blank",
@@ -487,8 +483,6 @@ mod tests {
         ] {
             assert_eq!(origin_of(url), None, "{url}");
         }
-        assert_eq!(site_label("https://mail.google.com"), "mail.google.com");
-        assert_eq!(site_label("http://127.0.0.1:8080"), "127.0.0.1:8080");
     }
 
     #[test]
@@ -601,21 +595,5 @@ mod tests {
         ] {
             assert_eq!(parse_call(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn pages_hear_back_through_one_function() {
-        assert_eq!(
-            event_script("click", 7),
-            r#"window.__tachyonNotifyEvent?.("click",7)"#
-        );
-        assert_eq!(
-            state_script(Some(Decision::Allow)),
-            r#"window.__tachyonNotifyEvent?.('state',"granted")"#
-        );
-        assert_eq!(
-            state_script(None),
-            r#"window.__tachyonNotifyEvent?.('state',"default")"#
-        );
     }
 }

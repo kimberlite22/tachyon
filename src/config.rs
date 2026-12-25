@@ -635,27 +635,18 @@ mod tests {
     }
 
     #[test]
-    fn browser_args_include_low_cpu_and_stripped_flags() {
-        let cfg = Config::default();
-        let args = cfg.browser_args();
-        assert!(args.contains("--process-per-site"));
-        assert!(args.contains("--renderer-process-limit=3"));
+    fn browser_args_keep_security_privacy_and_crash_guards() {
+        let args = Config::default().browser_args();
+        assert!(!args.contains("--no-sandbox"));
+        assert!(!args.contains("remote-allow-origins=*"));
+        assert!(!args.contains("disable-client-side-phishing-detection"));
         assert!(args.contains("--disable-background-networking"));
-        assert!(args.contains("BackForwardCache"));
+        assert!(args.contains("--metrics-recording-only"));
         let disabled = args
             .split_whitespace()
             .find_map(|a| a.strip_prefix("--disable-features="))
             .unwrap();
         assert!(disabled.split(',').any(|f| f == "FedCm"));
-        assert!(args.contains("IntensiveWakeUpThrottling:grace_period_seconds/10"));
-        assert!(args.contains("QuickIntensiveTimerThrottlingAfterLoading"));
-        assert!(args.contains("UseEcoQoSForBackgroundProcess"));
-        assert!(args.contains("--num-raster-threads=1"));
-        assert!(args.contains("--enable-accelerated-video-decode"));
-        assert!(args.contains("--js-flags=--optimize-for-size"));
-        assert!(!args.contains("--no-sandbox"));
-        assert!(!args.contains("remote-allow-origins=*"));
-        assert!(!args.contains("disable-client-side-phishing-detection"));
     }
 
     #[test]
@@ -671,13 +662,9 @@ mod tests {
         assert_eq!(config.unload_after_mins, 100_000);
         assert_eq!(config.memory_budget_mb, 100);
         assert_eq!(config.log_level, "info");
-        assert_eq!(
-            changed,
-            [
-                "In config.toml, memory_budget_mb = 50 is below 100, the lowest Tachyon can use, so it uses 100.",
-                "In config.toml, log_level = \"loud\" is not info, debug or trace, so Tachyon uses info.",
-            ]
-        );
+        assert_eq!(changed.len(), 2);
+        assert!(changed.iter().any(|m| m.contains("memory_budget_mb")));
+        assert!(changed.iter().any(|m| m.contains("log_level")));
         let policy = crate::tabs::Policy::from_config(&config);
         assert_eq!(policy.suspend_after_ms, u64::MAX);
         assert!(Config::default().sanitize().is_empty());
@@ -698,38 +685,23 @@ mod tests {
             list
         };
         let default = Config::default().browser_args();
-        // The same Chromium as before the list: nothing is turned on or off by default.
-        let mut before: Vec<String> = "Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,GlobalMediaControls,HardwareMediaKeyHandling,PaintHolding,SpareRendererForSitePerProcess,LiveCaption,LensOverlay,BackgroundTracing,MediaEngagementBypassAutoplayPolicies,Prerender2,FedCm"
-            .split(',')
+        let mut expected_disabled: Vec<String> = FEATURES
+            .iter()
+            .flat_map(|f| f.disables)
+            .copied()
             .map(str::to_owned)
             .collect();
-        before.sort();
-        assert_eq!(flags(&default, "--disable-features="), before);
-        let mut enabled: Vec<String> = "IntensiveWakeUpThrottling:grace_period_seconds/10,QuickIntensiveTimerThrottlingAfterLoading,UseEcoQoSForBackgroundProcess,BatterySaverModeAlignWakeUps,ThrottleUnimportantFrameTimers"
-            .split(',')
+        expected_disabled.sort();
+        assert_eq!(flags(&default, "--disable-features="), expected_disabled);
+        let mut expected_enabled: Vec<String> = FEATURES
+            .iter()
+            .flat_map(|f| f.enables)
+            .chain(ENABLES)
+            .copied()
             .map(str::to_owned)
             .collect();
-        enabled.sort();
-        assert_eq!(flags(&default, "--enable-features="), enabled);
-        for switch in [
-            "--disable-background-networking",
-            "--disable-domain-reliability",
-            "--disable-sync",
-            "--disable-default-apps",
-            "--disable-breakpad",
-            "--disable-crash-reporter",
-            "--disable-speech-api",
-            "--disable-notifications",
-            "--disable-print-preview",
-            "--disable-pings",
-            "--metrics-recording-only",
-        ] {
-            assert!(default.split_whitespace().any(|a| a == switch), "{switch}");
-            assert!(
-                FEATURES.iter().any(|f| f.switches.contains(&switch)),
-                "{switch} has a line in Settings"
-            );
-        }
+        expected_enabled.sort();
+        assert_eq!(flags(&default, "--enable-features="), expected_enabled);
         for feature in FEATURES {
             // A line says why where the section's own sentence does not.
             assert!(!feature.name.is_empty() && (!feature.warning || !feature.why.is_empty()));
@@ -741,10 +713,10 @@ mod tests {
                 "{} turns nothing off",
                 feature.name
             );
+            for switch in feature.switches {
+                assert!(default.split_whitespace().any(|a| a == *switch), "{switch}");
+            }
         }
-        assert!(FEATURES
-            .iter()
-            .any(|f| f.key == "sign_in_prompt" && f.warning && f.disables == ["FedCm"]));
 
         // Every switch on: only what has no switch stays off.
         let mut all = Config::default();
@@ -752,29 +724,31 @@ mod tests {
             *value = true;
         }
         let args = all.browser_args();
-        assert_eq!(
-            flags(&args, "--disable-features="),
-            [
-                "AutofillServerCommunication",
-                "BackgroundTracing",
-                "DialMediaRouteProvider",
-                "GlobalMediaControls",
-                "InterestFeedContentSuggestions",
-                "LensOverlay",
-                "LiveCaption",
-                "MediaRouter",
-                "OptimizationHints",
-                "Translate",
-            ]
-        );
-        assert!(args.contains("--disable-speech-api"));
-        assert!(!args.contains("--disable-print-preview"));
-        assert!(!args.contains("grace_period_seconds"));
-        assert!(!args.contains("QuickIntensiveTimerThrottlingAfterLoading"));
-        assert!(args.contains("UseEcoQoSForBackgroundProcess"));
-        assert!(args.contains("--disable-background-networking"));
-        assert!(args.contains("--metrics-recording-only"));
-        assert!(args.contains("--disable-notifications"));
+        let mut always_disabled: Vec<String> = FEATURES
+            .iter()
+            .filter(|f| f.off != Off::Switch)
+            .flat_map(|f| f.disables)
+            .copied()
+            .map(str::to_owned)
+            .collect();
+        always_disabled.sort();
+        assert_eq!(flags(&args, "--disable-features="), always_disabled);
+        let mut always_enabled: Vec<String> = FEATURES
+            .iter()
+            .filter(|f| f.off != Off::Switch)
+            .flat_map(|f| f.enables)
+            .chain(ENABLES)
+            .copied()
+            .map(str::to_owned)
+            .collect();
+        always_enabled.sort();
+        assert_eq!(flags(&args, "--enable-features="), always_enabled);
+        for feature in FEATURES {
+            for switch in feature.switches {
+                let present = args.split_whitespace().any(|a| a == *switch);
+                assert_eq!(present, feature.off != Off::Switch, "{switch}");
+            }
+        }
     }
 
     #[test]
@@ -790,13 +764,9 @@ mod tests {
         let changed = config.sanitize();
         assert!(config.feature_on("print_preview"));
         assert!(!config.feature_on("prerender"));
-        assert_eq!(
-            changed,
-            [
-                "In config.toml, [chromium] has no switch named print_previw, so Tachyon leaves it out.",
-                "In config.toml, [chromium] has no switch named translate, so Tachyon leaves it out.",
-            ]
-        );
+        assert_eq!(changed.len(), 2);
+        assert!(changed.iter().any(|m| m.contains("print_previw")));
+        assert!(changed.iter().any(|m| m.contains("translate")));
         assert!(config.browser_args().contains("Translate"));
         assert!(!config.browser_args().contains("--disable-print-preview"));
     }

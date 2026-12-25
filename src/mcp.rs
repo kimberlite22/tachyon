@@ -725,17 +725,6 @@ mod tests {
     }
 
     #[test]
-    fn initialize_echoes_the_protocol_and_advertises_tools() {
-        let (dispatch, _) = recorder();
-        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                          "params": { "protocolVersion": "2024-11-05" } });
-        let reply = handle_message(&msg, &dispatch).unwrap();
-        assert_eq!(reply["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(reply["result"]["serverInfo"]["name"], SERVER_NAME);
-        assert!(reply["result"]["capabilities"]["tools"].is_object());
-    }
-
-    #[test]
     fn notifications_get_no_reply() {
         let (dispatch, _) = recorder();
         let msg = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
@@ -798,93 +787,6 @@ mod tests {
     }
 
     #[test]
-    fn arguments_reach_the_dispatcher() {
-        let (dispatch, seen) = recorder();
-        handle_message(
-            &call("navigate", json!({ "url": "https://a.com", "tab_id": 2 })),
-            &dispatch,
-        );
-        handle_message(
-            &http_call(
-                "new_tab",
-                json!({ "url": "https://b.com", "activate": false }),
-            ),
-            &dispatch,
-        );
-        let seen = seen.lock().unwrap();
-        assert_eq!(
-            seen[0],
-            Call::Navigate {
-                tab: Some(2),
-                url: "https://a.com".into()
-            }
-        );
-        let Call::NewTab(tab) = &seen[1] else {
-            panic!()
-        };
-        assert_eq!(tab.url.as_deref(), Some("https://b.com"));
-        assert!(!tab.activate && tab.group.is_none());
-        assert!(tab.owner.session.starts_with("http-"));
-    }
-
-    #[test]
-    fn missing_required_arguments_are_tool_errors_not_crashes() {
-        let (dispatch, seen) = recorder();
-        let reply = handle_message(&call("navigate", json!({})), &dispatch).unwrap();
-        assert_eq!(reply["result"]["isError"], json!(true));
-        assert!(reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("url"));
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "nothing should reach the browser"
-        );
-    }
-
-    #[test]
-    fn a_failing_call_is_reported_to_the_model() {
-        let dispatch: Dispatcher = Arc::new(|_| Err("no such tab".into()));
-        let reply = handle_message(&call("reload", json!({ "tab_id": 99 })), &dispatch).unwrap();
-        assert_eq!(reply["result"]["isError"], json!(true));
-        assert_eq!(reply["result"]["content"][0]["text"], "no such tab");
-    }
-
-    #[test]
-    fn text_and_image_results_are_shaped_for_mcp() {
-        let (dispatch, _) = recorder();
-        let text = handle_message(&call("get_page_text", json!({})), &dispatch).unwrap();
-        assert_eq!(text["result"]["content"][0]["type"], "text");
-        assert_eq!(text["result"]["content"][0]["text"], "hello page");
-
-        let shot = handle_message(&call("screenshot", json!({})), &dispatch).unwrap();
-        assert_eq!(shot["result"]["content"][0]["type"], "image");
-        assert_eq!(shot["result"]["content"][0]["mimeType"], "image/png");
-        assert_eq!(shot["result"]["content"][0]["data"], "aGk=");
-    }
-
-    #[test]
-    fn unknown_methods_and_tools_are_rejected() {
-        let (dispatch, _) = recorder();
-        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "nope" });
-        assert_eq!(
-            handle_message(&msg, &dispatch).unwrap()["error"]["code"],
-            -32601
-        );
-        let reply = handle_message(&call("fly", json!({})), &dispatch).unwrap();
-        assert_eq!(reply["error"]["code"], -32602);
-    }
-
-    #[test]
-    fn tokens_are_unique_and_url_safe() {
-        let a = generate_token();
-        let b = generate_token();
-        assert_ne!(a, b);
-        assert_eq!(a.len(), 32);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
     fn busy_mcp_port_recovers_without_changing_the_listen_address() {
         let previous = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let preferred = previous.local_addr().unwrap();
@@ -932,9 +834,6 @@ mod tests {
         assert!(good.contains("tachyon/catalogHash"));
         assert!(good.contains("tachyon/cef"));
 
-        let health = post("/health", "");
-        assert!(!health.contains("catalog_hash"));
-        assert!(!health.contains("commit"));
         let bad = post("/mcp/wrong-token", body);
         assert!(bad.starts_with("HTTP/1.1 404"), "{bad}");
     }

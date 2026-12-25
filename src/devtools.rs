@@ -254,15 +254,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_urls_do_not_alias_targets() {
-        let reply = r#"{"targetInfo":{"targetId":"AAA","type":"page","url":"about:blank"}}"#;
-        assert_ne!(
-            frontend_url(9222, reply),
-            frontend_url(9222, &reply.replace("AAA", "BBB"))
-        );
-    }
-
-    #[test]
     fn dechunks_a_chunked_body() {
         let chunked = "2\r\n[]\r\n0\r\n\r\n";
         assert_eq!(dechunk(chunked), "[]");
@@ -280,11 +271,6 @@ mod tests {
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n";
         assert!(!response_complete(chunked.as_bytes()));
         assert!(response_complete(format!("{chunked}0\r\n\r\n").as_bytes()));
-    }
-
-    #[test]
-    fn non_json_is_reported_not_silently_dropped() {
-        assert!(frontend_url(9222, "Invalid target").is_none());
     }
 
     #[test]

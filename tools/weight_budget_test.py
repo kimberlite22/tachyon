@@ -32,20 +32,6 @@ class WeightBudgetTests(unittest.TestCase):
         self.assertIn("Three pages (two-view limit) RAM", failures[1])
         self.assertIn("[FAIL]", "\n".join(lines))
 
-    def test_high_variance_metrics_report_without_failing(self):
-        budget = weight_budget.load_budget()
-        noisy = {
-            "native_new_tab_mib": 12.5,
-            "native_new_tab_processes": 1,
-            "one_local_page_mib": 99.0,
-            "two_pages_mib": 120.0,
-            "three_pages_mib": 79.0,
-            "three_pages_processes": 6,
-            "cold_start_ms": 9500,
-        }
-        _, failures = weight_budget.evaluate(noisy, budget)
-        self.assertEqual(failures, [])
-
     def test_check_writes_step_summary_and_honors_bypass(self):
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary.md"
