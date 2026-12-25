@@ -1053,7 +1053,7 @@ impl App {
             Op::Status => {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating,
-                    "http_status":t.http_status,
+                    "http_status":t.http_status, "title":t.title,
                     "speaker_muted":t.view.as_ref().and_then(WebView::speaker_muted),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
                     "error":t.work.load_error,"url":t.url.split(['?', '#']).next(),

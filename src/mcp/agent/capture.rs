@@ -1,4 +1,4 @@
-use super::{json, text, Duration, Instant, Job, ResultValue, Value};
+use super::{json, text, Duration, Instant, Job, Op, ResultValue, Value};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 fn needs_capture_prepare(args: &Value) -> bool {
@@ -10,14 +10,58 @@ fn needs_capture_prepare(args: &Value) -> bool {
         || args["stable_ms"].as_u64().is_some_and(|n| n > 0)
 }
 
+/// Returns true when tab metadata suggests an error page so `checked_capture` runs
+/// `capture_prepare` and attaches the `page` error note rather than taking the fast path.
+fn page_might_be_error(status: &Value) -> bool {
+    if status["http_status"]
+        .as_i64()
+        .is_some_and(|code| code >= 400)
+    {
+        return true;
+    }
+    if status["url"]
+        .as_str()
+        .is_some_and(|u| u.starts_with("chrome-error:"))
+    {
+        return true;
+    }
+    if status["error"].is_string() {
+        return true;
+    }
+    status["title"].as_str().is_some_and(|raw| {
+        let title = raw.trim().to_ascii_lowercase();
+        title.contains("error")
+            || title.contains("not found")
+            || title.contains("forbidden")
+            || title.contains("denied")
+            || title.contains("unavailable")
+            || title.contains("timeout")
+            || title.contains("bad request")
+            || title.contains("bad gateway")
+            || title.contains("too many requests")
+            || title.contains("something went wrong")
+            || title.starts_with("40")
+            || title.starts_with("41")
+            || title.starts_with("42")
+            || title.starts_with("50")
+            || title.starts_with("http 4")
+            || title.starts_with("http 5")
+    })
+}
+
 impl Job<'_> {
     /// Checks the page first, so an element capture never silently returns an
     /// error page or the dialog over the target. Popups made transparent on
     /// request come back right after the image, also when the capture fails.
     pub(super) fn checked_capture(&self, args: &Value) -> ResultValue {
-        // Plain viewport capture needs no DOM probe or popup restoration: skip injecting
-        // page.js + layers.js and capture directly via Page.captureScreenshot.
-        if !needs_capture_prepare(args) {
+        // Plain viewport capture on a healthy page needs no DOM probe or popup restoration:
+        // skip injecting page.js + layers.js and capture directly via Page.captureScreenshot.
+        if !needs_capture_prepare(args)
+            && self
+                .send(Op::Status)
+                .ok()
+                .is_none_or(|status| !page_might_be_error(&status))
+        {
             return Ok(Value::Array(vec![self.capture(args)?]));
         }
         let token = super::super::generate_token();
@@ -233,5 +277,13 @@ mod tests {
         ] {
             assert!(needs_capture_prepare(&args), "expected prepare for {args}");
         }
+        assert!(!page_might_be_error(
+            &json!({"http_status":200,"url":"https://example.com","title":"Home"})
+        ));
+        assert!(page_might_be_error(&json!({"http_status":404})));
+        assert!(page_might_be_error(
+            &json!({"url":"chrome-error://chromewebdata/"})
+        ));
+        assert!(page_might_be_error(&json!({"title":"Error Page"})));
     }
 }
