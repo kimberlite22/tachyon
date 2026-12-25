@@ -346,6 +346,9 @@ pub struct Config {
     pub dark_mode: bool,
     /// Extra Chromium command-line switches for CEF. Needs a restart.
     pub extra_browser_args: String,
+    /// Exact origins with microphone access in top-level pages of the default profile.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub microphone_origins: Vec<String>,
     /// How much goes into tachyon.log: "info", "debug" or "trace".
     pub log_level: String,
     /// Address bar `!bang` shortcuts (e.g. `!yt rust` -> YouTube search). `{}` is replaced by query.
@@ -398,6 +401,7 @@ impl Default for Config {
             home_animation: true,
             dark_mode: true,
             extra_browser_args: String::new(),
+            microphone_origins: Vec::new(),
             log_level: "info".into(),
             bangs: default_bangs(),
             // Every switch, off, so config.toml shows what can be turned on.
@@ -454,6 +458,15 @@ impl Config {
     /// Nothing has an upper limit: a larger number only waits, keeps or allows more.
     pub fn sanitize(&mut self) -> Vec<String> {
         let mut changed = Vec::new();
+        self.microphone_origins.retain(|site| {
+            let valid = crate::notifications::origin_of(site).as_ref() == Some(site);
+            if !valid {
+                changed.push(format!(
+                    "Ignored {site:?} in microphone_origins. Use an exact origin such as https://example.com without a path."
+                ));
+            }
+            valid
+        });
         at_least(&mut changed, "max_live_tabs", &mut self.max_live_tabs, 1);
         at_least(
             &mut changed,
@@ -588,6 +601,19 @@ fn at_least<T: PartialOrd + Copy + std::fmt::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphone_is_opt_in_and_never_expands_a_path_to_a_whole_site() {
+        assert!(Config::default().microphone_origins.is_empty());
+        let mut cfg: Config = toml::from_str(
+            r#"microphone_origins = ["http://127.0.0.1:8000", "https://example.com/chat", "*"]"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.sanitize().len(), 2);
+        assert_eq!(cfg.microphone_origins, ["http://127.0.0.1:8000"]);
+        let saved = toml::to_string(&cfg).unwrap();
+        assert_eq!(toml::from_str::<Config>(&saved).unwrap(), cfg);
+    }
 
     #[test]
     fn an_unreadable_config_is_never_replaced_by_defaults() {
