@@ -149,12 +149,10 @@ if ($state -cne 'done: lint success; running: test; waiting for a runner: deskto
 $script:attempt = 1
 $script:reruns = 0
 $script:failedTest = $false
-function Get-CloudRun($Repo, $RunId) {
-    [pscustomobject]@{ status='completed'; run_attempt=$script:attempt; conclusion='cancelled'; html_url='https://example/run' }
-}
-function Get-CloudJobs($Repo, $RunId) {
-    New-Job 'desktop (macos-latest)' 'cancelled' '' 1
-    if ($script:failedTest) { New-Job 'test' 'failure' 'r1' 2 }
+function Get-CloudRunState($Repo, $RunId) {
+    $runJobs = @(New-Job 'desktop (macos-latest)' 'cancelled' '' 1)
+    if ($script:failedTest) { $runJobs += (New-Job 'test' 'failure' 'r1' 2) }
+    [pscustomobject]@{ status='completed'; run_attempt=$script:attempt; conclusion='cancelled'; html_url='https://example/run'; jobs=$runJobs }
 }
 function Start-CloudRerun($Repo, $RunId) { $script:reruns++; $script:attempt++; return $true }
 function Invoke-CompleteTest([int]$Attempt, [switch]$FailedTest, [switch]$NoRetry) {
@@ -299,6 +297,8 @@ $runningJobs = @([pscustomobject]@{ name = 'test'; status = 'in_progress' }, [ps
 $queuedOnly = @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' }, [pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'queued' })
 if ((Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 1 -BaseSeconds 0) -ne 0) { throw 'Base 0 must not sleep' }
 if ((Get-CloudPollInterval -Jobs $runningJobs -ElapsedMinutes 1 -BaseSeconds 30 -NoJitter) -ne 30) { throw 'Running poll changed' }
+if ((Get-CloudPollInterval -Jobs $runningJobs -ElapsedMinutes 4 -BaseSeconds 30 -NoJitter) -ne 45) { throw '4m running poll must be 45s' }
+if ((Get-CloudPollInterval -Jobs $runningJobs -ElapsedMinutes 8 -BaseSeconds 30 -NoJitter) -ne 60) { throw '8m running poll must be 60s' }
 if ((Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 1 -BaseSeconds 30 -NoJitter) -ne 60) { throw 'Queued-only poll must be 60s' }
 if ((Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 12 -BaseSeconds 30 -NoJitter) -ne 90) { throw '12m queued poll must be 90s' }
 if ((Get-CloudPollInterval -Jobs $queuedOnly -ElapsedMinutes 25 -BaseSeconds 30 -NoJitter) -ne 120) { throw '25m queued poll must be 120s' }
@@ -350,9 +350,9 @@ function Invoke-Native($Exe, $Arguments) {
 $permErr = Invoke-GitHubNative -Arguments @('run', 'view', '1') -Action 'view' -NoSleep 6>$null
 if ($permErr.ExitCode -ne 1 -or $script:calls -ne 1) { throw 'Retried a non-transient error' }
 
-# Wait-CloudRun reports rate-limit reset immediately instead of staying silent for 8 polls.
+# Wait-CloudRun reports rate-limit reset immediately and uses a single Get-CloudRunState call per tick.
 $script:calls = 0
-function Get-CloudRun($Repo, $RunId) {
+function Get-CloudRunState($Repo, $RunId) {
     $script:calls++
     if ($script:calls -eq 1) {
         $script:LastCloudRateLimit = $true
@@ -361,9 +361,8 @@ function Get-CloudRun($Repo, $RunId) {
     }
     $script:LastCloudRateLimit = $false
     $script:LastCloudError = ''
-    [pscustomobject]@{ status = 'completed'; run_attempt = 1; conclusion = 'success'; html_url = 'https://example/1' }
+    [pscustomobject]@{ status = 'completed'; run_attempt = 1; conclusion = 'success'; html_url = 'https://example/1'; jobs = @() }
 }
-function Get-CloudJobs($Repo, $RunId) { @() }
 function Invoke-Native($Exe, $Arguments) {
     $global:LASTEXITCODE = 0
     $futureReset = [datetimeoffset]::UtcNow.AddMinutes(12).ToUnixTimeSeconds()
@@ -371,18 +370,24 @@ function Invoke-Native($Exe, $Arguments) {
 }
 $waitOut = (Wait-CloudRun -Repo org/repo -RunId 1 -PollSeconds 0 6>&1) -join "`n"
 if ($waitOut -notmatch 'rate limit exhausted' -or $waitOut -notmatch 'UTC') { throw "Wait-CloudRun hid rate limit: $waitOut" }
+if ($script:calls -ne 2) { throw "Expected 2 single-call polls, got $($script:calls)" }
 
-# Active PR/push run reuse and main build status.
+# Active PR/push/workflow_dispatch run reuse and main build status.
 $sha = 'a' * 40
+$treeHash = '1234567890ab' + ('0' * 28)
 $candidateRuns = @(
-    [pscustomobject]@{ databaseId = 1; event = 'workflow_dispatch'; headSha = $sha; status = 'in_progress'; createdAt = '2026-12-23T01:02:00Z'; url = 'https://example/1' },
-    [pscustomobject]@{ databaseId = 2; event = 'pull_request'; headSha = $sha; status = 'completed'; createdAt = '2026-12-23T01:01:00Z'; url = 'https://example/2' },
-    [pscustomobject]@{ databaseId = 3; event = 'push'; headSha = $sha; status = 'queued'; createdAt = '2026-12-23T01:00:00Z'; url = 'https://example/3' },
-    [pscustomobject]@{ databaseId = 4; event = 'pull_request'; headSha = $sha; status = 'in_progress'; createdAt = '2026-12-23T01:00:00Z'; url = 'https://example/4' },
-    [pscustomobject]@{ databaseId = 5; event = 'pull_request'; headSha = ('b' * 40); status = 'in_progress'; createdAt = '2026-12-23T01:03:00Z'; url = 'https://example/5' }
+    [pscustomobject]@{ databaseId = 1; event = 'workflow_dispatch'; headSha = $sha; status = 'in_progress'; createdAt = '2026-12-23T01:02:00Z'; url = 'https://example/1'; displayTitle = "tachyon-1234567890ab-lint-test-20261223-010200-abc123" },
+    [pscustomobject]@{ databaseId = 2; event = 'pull_request'; headSha = $sha; status = 'completed'; createdAt = '2026-12-23T01:01:00Z'; url = 'https://example/2'; displayTitle = 'PR' },
+    [pscustomobject]@{ databaseId = 3; event = 'push'; headSha = $sha; status = 'queued'; createdAt = '2026-12-23T01:00:00Z'; url = 'https://example/3'; displayTitle = 'push' },
+    [pscustomobject]@{ databaseId = 4; event = 'pull_request'; headSha = $sha; status = 'in_progress'; createdAt = '2026-12-23T01:00:00Z'; url = 'https://example/4'; displayTitle = 'PR' },
+    [pscustomobject]@{ databaseId = 5; event = 'pull_request'; headSha = ('b' * 40); status = 'in_progress'; createdAt = '2026-12-23T01:03:00Z'; url = 'https://example/5'; displayTitle = 'PR' }
 )
 $picked = Find-ActiveRunForCommit -Repo org/repo -Commit $sha -Runs $candidateRuns
 if (-not $picked -or $picked.databaseId -ne 4) { throw "Wrong active run selected: $($picked | ConvertTo-Json -Compress)" }
+$pickedDispatch = Find-ActiveRunForCommit -Repo org/repo -Commit ('c' * 40) -Tree $treeHash -Suites 'lint,test' -DispatchOnly -Runs $candidateRuns
+if (-not $pickedDispatch -or $pickedDispatch.databaseId -ne 1) { throw "Missed active workflow_dispatch run matching tree: $($pickedDispatch | ConvertTo-Json -Compress)" }
+$wrongSuite = Find-ActiveRunForCommit -Repo org/repo -Commit ('c' * 40) -Tree $treeHash -Suites 'lint' -DispatchOnly -Runs $candidateRuns
+if ($wrongSuite) { throw "Reused workflow_dispatch run for different suites: $($wrongSuite | ConvertTo-Json -Compress)" }
 
 $mainBuilds = @(
     [pscustomobject]@{ databaseId = 20; status = 'in_progress'; conclusion = ''; headSha = ('9' * 40); url = 'https://example/20' },
@@ -402,22 +407,19 @@ if ($table -notmatch '101\s+success\s+done: lint success' -or $table -notmatch '
     throw "Bad table output: $table"
 }
 $script:LastCloudRateLimit = $false
-function Get-CloudRun($Repo, $RunId) {
+function Get-CloudRunState($Repo, $RunId) {
     if ($RunId -eq '101') {
-        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/101' }
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/101'; run_attempt = 1; jobs = @() }
     }
-    return [pscustomobject]@{ status = 'queued'; conclusion = ''; html_url = 'https://example/102' }
+    return [pscustomobject]@{ status = 'queued'; conclusion = ''; html_url = 'https://example/102'; run_attempt = 1; jobs = @() }
 }
-function Get-CloudJobs($Repo, $RunId) { @() }
 $watchCode = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -NoWait -PollSeconds 0 6>$null
 if ($watchCode -ne 2) { throw "Expected exit 2 while 102 is queued, got $watchCode" }
-function Get-CloudRun($Repo, $RunId) {
-    if ($RunId -eq '101') { return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/101' } }
-    return [pscustomobject]@{ status = 'completed'; conclusion = 'cancelled'; html_url = 'https://example/102' }
-}
-function Get-CloudJobs($Repo, $RunId) {
-    if ($RunId -eq '102') { return @([pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'completed'; conclusion = 'cancelled'; runner_name = ''; steps = @(); check_run_url = 'https://api.github.com/repos/org/repo/check-runs/77' }) }
-    return @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' })
+function Get-CloudRunState($Repo, $RunId) {
+    if ($RunId -eq '101') {
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/101'; run_attempt = 1; jobs = @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' }) }
+    }
+    return [pscustomobject]@{ status = 'completed'; conclusion = 'cancelled'; html_url = 'https://example/102'; run_attempt = 1; jobs = @([pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'completed'; conclusion = 'cancelled'; databaseId = 77; steps = @() }) }
 }
 function Invoke-Native($Exe, $Arguments) {
     $global:LASTEXITCODE = 0
@@ -427,7 +429,7 @@ $watchNoRunner = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -NoWait 
 if ($watchNoRunner -ne 3) { throw "Expected exit 3 on multi-run no-runner outcome, got $watchNoRunner" }
 
 # A successful draft workflow may have skipped every suite. Missing runs must not hang.
-function Get-CloudRun($Repo, $RunId) {
+function Get-CloudRunState($Repo, $RunId) {
     $script:LastCloudRateLimit = $false
     $script:LastCloudError = 'HTTP 404: Not Found'
     return $null
@@ -475,11 +477,15 @@ try {
     if (Test-Path -LiteralPath $rustFixture) { Remove-Item -LiteralPath $rustFixture -Recurse -Force }
 }
 
-# check-rust.ps1 runs rustfmt at Normal priority and check/clippy at BelowNormal.
+# check-rust.ps1 runs rustfmt at Normal priority and check/clippy at BelowNormal, and -AutoFmt runs both.
 $fmtDry = (& (Join-Path $PSScriptRoot 'check-rust.ps1') -FmtCheck -DryRun 6>&1) -join "`n"
 if ($fmtDry -notmatch 'rust fmt --check \(Normal\)') { throw "rustfmt must run at Normal priority: $fmtDry" }
 $checkDry = (& (Join-Path $PSScriptRoot 'check-rust.ps1') -NoFmt -DryRun 6>&1) -join "`n"
 if ($checkDry -notmatch 'rust check \(BelowNormal\)') { throw "rust check must stay at BelowNormal priority: $checkDry" }
+$autoFmtDry = (& (Join-Path $PSScriptRoot 'check-rust.ps1') -AutoFmt -DryRun 6>&1) -join "`n"
+if ($autoFmtDry -notmatch 'rust fmt \(Normal\)' -or $autoFmtDry -notmatch 'rust check \(BelowNormal\)') {
+    throw "AutoFmt must run fmt then check in one pass: $autoFmtDry"
+}
 
 # CI exits with the last native exit code, which is the 1 of the merge that conflicted.
 $global:LASTEXITCODE = 0

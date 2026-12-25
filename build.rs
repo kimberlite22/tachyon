@@ -7,20 +7,24 @@ fn main() {
     // ("0.1.0.57") and the updater can tell them apart. Builds made anywhere else stay "0.1.0".
     println!("cargo:rerun-if-env-changed=TACHYON_BUILD");
     let mut version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the version");
-    if let Some(build) = std::env::var("TACHYON_BUILD")
+    let build = std::env::var("TACHYON_BUILD")
         .ok()
-        .filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()))
-    {
+        .filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()));
+    if let Some(build) = &build {
         version = format!("{version}.{build}");
     }
     println!("cargo:rustc-env=TACHYON_VERSION={version}");
-    // GitHub's builds also name their commit, so an agent can tell whether a merged fix runs.
-    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
-    if let Some(commit) = std::env::var("GITHUB_SHA")
-        .ok()
-        .filter(|s| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-    {
-        println!("cargo:rustc-env=TACHYON_COMMIT={commit}");
+    // GitHub's release builds also name their commit, so an agent can tell whether a merged fix
+    // runs. Gate on TACHYON_BUILD so CI test dispatches (where every snapshot commit changes
+    // GITHUB_SHA) reuse the cached crate and Slint build instead of recompiling from scratch.
+    if build.is_some() {
+        println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+        if let Some(commit) = std::env::var("GITHUB_SHA")
+            .ok()
+            .filter(|s| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            println!("cargo:rustc-env=TACHYON_COMMIT={commit}");
+        }
     }
     println!("cargo:rerun-if-changed=Cargo.lock");
     let cef_version = cef_version_from_lock().unwrap_or_else(|| "unknown".into());

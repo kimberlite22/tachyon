@@ -17,14 +17,16 @@ agents read (tool descriptions, refusals).
 -CheckRun waits for that run too; add -NoWait to only look. Pass multiple run IDs separated by
 commas to wait on them together and print one status table (without automatic reruns).
 
-Before dispatching, it reuses an active pull request or push run of the same clean commit instead
-of queueing a duplicate (-NewRun dispatches a separate snapshot run), warns if a Rust change has
-no passing local check-rust.ps1 run recorded for that tree, and prints the conclusion of the
-newest completed main build.
+Before dispatching, it reuses an active pull request, push, or matching workflow_dispatch run for
+the same commit or git tree instead of queueing a duplicate (-NewRun dispatches a separate snapshot
+run), warns if a Rust change has no passing local check-rust.ps1 run recorded for that tree, and
+prints the conclusion of the newest completed main build.
 
-Polling backs off with jitter (60s or longer when only queued jobs remain) and waits on GitHub
-rate limits while reporting the next reset time. Transient network errors and rate limits during
-dispatch and lookup are retried; if dispatch still fails, the snapshot branch is deleted.
+Polling fetches run status and jobs in one gh run view call with adaptive backoff (45s initial wait
+on newly dispatched runs, then 30s -> 45s -> 60s, or 60s -> 90s -> 120s when only queued jobs
+remain) and waits on GitHub rate limits while reporting the next reset time. Transient network
+errors and rate limits during dispatch and lookup are retried; if dispatch still fails, the
+snapshot branch is deleted.
 
 GitHub cancels a job that no hosted runner takes within about 15 minutes (mostly macOS). When
 that is all that went wrong, the job is rerun once and passed jobs are kept (-NoRetry turns this
@@ -280,7 +282,7 @@ if ($checkRuns.Count -eq 1) {
         if ($NoWait) { exit 0 }
         Wait-CloudRun -Repo $repo -RunId $singleRun -Attempt ([int]$before.run_attempt + 1)
     } elseif (-not $NoWait) {
-        if (!(Get-CloudRun $repo $singleRun) -and -not $script:LastCloudRateLimit -and -not (Test-TransientGitHubError $script:LastCloudError)) {
+        if (!(Get-CloudRunState $repo $singleRun) -and -not $script:LastCloudRateLimit -and -not (Test-TransientGitHubError $script:LastCloudError)) {
             throw "Could not query run $singleRun : $script:LastCloudError"
         }
         Complete-CloudRun -Repo $repo -RunId $singleRun -NoRetry:$NoRetry
@@ -326,10 +328,11 @@ function New-SnapshotCommit {
     return [pscustomobject]@{ Commit = $commit; Tree = $tree; Clean = $false }
 }
 
-$runKey = "tachyon-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-" + ([Guid]::NewGuid().ToString('N').Substring(0, 6))
-$branch = "$branchPrefix$runKey"
+$suitesTag = ($Only -join '-')
 
 if ($DryRun) {
+    $runKey = "tachyon-dryrun-$suitesTag-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-" + ([Guid]::NewGuid().ToString('N').Substring(0, 6))
+    $branch = "$branchPrefix$runKey"
     Write-Host "[DryRun] repo=$repo suites=$suitesCsv no_cache=$([bool]$NoCache) new_run=$([bool]$NewRun) branch=$branch"
     exit 0
 }
@@ -337,6 +340,7 @@ if ($DryRun) {
 $snapshot = New-SnapshotCommit
 $commit = $snapshot.Commit
 $snapshotTree = $snapshot.Tree
+$effectiveTree = $snapshotTree
 $sourceCommit = $commit
 
 $main = Get-MainMerge -RepoRoot $repoRoot -Commit $commit
@@ -344,9 +348,22 @@ if ($Merged) {
     if (!$main) { Write-Host '-Merged needs a clean merge with origin/main.' -ForegroundColor Red; exit 1 }
     $commit = "$(Invoke-Native git @('-C', $repoRoot, 'commit-tree', $main.Tree, '-p', $commit, '-p', $main.Main, '-m', 'cloud test merge'))".Trim()
     if ($LASTEXITCODE -ne 0 -or -not $commit) { throw "git commit-tree failed. $script:NativeStderr" }
+    $effectiveTree = $main.Tree
     Write-Host "Testing this branch merged with origin/main $($main.Main.Substring(0, 8))."
 } elseif ($main -and $main.Both.Count) {
     Write-Host "origin/main also changed $($main.Both -join ', ') since this branch left it. This run does not include those changes; -Merged tests the two together." -ForegroundColor Yellow
+}
+$treePrefix = Get-RunKeyPrefix -Tree $effectiveTree -Suites $suitesCsv
+$runKey = "$treePrefix" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-" + ([Guid]::NewGuid().ToString('N').Substring(0, 6))
+$branch = "$branchPrefix$runKey"
+$concurrencyKey = ''
+if (-not $NewRun) {
+    $currentBranch = "$(Invoke-Native git @('-C', $repoRoot, 'symbolic-ref', '--quiet', '--short', 'HEAD'))".Trim()
+    if ($LASTEXITCODE -eq 0 -and $currentBranch) {
+        $safeBranch = ($currentBranch -replace '[^a-zA-Z0-9._-]+', '-').Trim('-')
+        if ($safeBranch.Length -gt 60) { $safeBranch = $safeBranch.Substring(0, 60) }
+        if ($safeBranch) { $concurrencyKey = "branch-$safeBranch-$suitesTag" }
+    }
 }
 if ($main) {
     $base = "$(Invoke-Native git @('-C', $repoRoot, 'merge-base', $commit, $main.Main))".Trim()
@@ -364,11 +381,11 @@ if ($suitesCsv -ne 'lint') {
 }
 Show-MainBuildStatus -Repo $repo
 
-if ($snapshot.Clean -and -not $Merged -and -not $NoCache -and -not $NewRun) {
-    $existing = Find-ActiveRunForCommit -Repo $repo -Commit $commit
+if (-not $NoCache -and -not $NewRun) {
+    $existing = Find-ActiveRunForCommit -Repo $repo -Commit $commit -Tree $effectiveTree -Suites $suitesCsv -DispatchOnly:(-not $snapshot.Clean -or $Merged)
     if ($existing) {
         $existingId = "$($existing.databaseId)"
-        Write-Host "Reusing active $($existing.event) run $existingId ($($existing.status)) for $($commit.Substring(0, 8)): $($existing.url)"
+        Write-Host "Reusing active $($existing.event) run $existingId ($($existing.status)) for tree $($effectiveTree.Substring(0, 12)): $($existing.url)"
         if ($existing.event -eq 'pull_request') {
             Write-Host 'Note: a pull request run tests GitHub merge preview with main. Pass -NewRun to dispatch a separate snapshot run.'
         } else {
@@ -379,7 +396,11 @@ if ($snapshot.Clean -and -not $Merged -and -not $NoCache -and -not $NewRun) {
             exit 0
         }
         Wait-CloudRun -Repo $repo -RunId $existingId
-        Show-RunResult -RunId $existingId -Repo $repo -ExpectedHead $commit -ExpectedTree $snapshotTree
+        if ($existing.event -eq 'pull_request') {
+            Show-RunResult -RunId $existingId -Repo $repo -ExpectedHead $commit -ExpectedTree $snapshotTree
+        } else {
+            Show-RunResult -RunId $existingId -Repo $repo
+        }
     }
 }
 
@@ -398,6 +419,9 @@ $dispatchArgs = @(
     '-f', "no_cache=$(if ($NoCache) { 'true' } else { 'false' })",
     '-f', "run_key=$runKey"
 )
+if ($concurrencyKey) {
+    $dispatchArgs += @('-f', "concurrency_key=$concurrencyKey")
+}
 $dispatchRes = Invoke-GitHubNative -Action "dispatching $workflow on $branch" -MaxAttempts 5 -MaxRateLimitWaitSeconds 1200 -Arguments $dispatchArgs -BeforeRetry {
     $check = Find-RunIdByKey -Repo $repo -Workflow $workflow -RunKey $runKey -Branch $branch -Limit 5 -MaxAttempts 2
     if ($check.RunId) { return $check }
@@ -434,7 +458,7 @@ if ($NoWait) {
 }
 
 Invoke-Interruptible -Work {
-    Complete-CloudRun -Repo $repo -RunId $runId -NoRetry:$NoRetry
+    Complete-CloudRun -Repo $repo -RunId $runId -NoRetry:$NoRetry -InitialWaitSeconds 45
 } -OnInterrupt {
     Write-Host "Stopped. Cancelling run $runId and deleting $branch." -ForegroundColor Yellow
     Invoke-Native gh @('run', 'cancel', $runId, '--repo', $repo) | Out-Null
