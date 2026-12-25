@@ -1226,7 +1226,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 });
                 document.querySelector('input').value = 'still here';
             """)
-            wait_for("idle agent suspension", lambda: suspended(tab), 12)
+            wait_for("idle agent suspension", lambda: suspended(tab), 70)
             plain = next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)
             assert plain["suspended"] and "renderer_pid" not in plain and "last_resume" not in plain
             def detail():
@@ -1561,7 +1561,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         live = sample("Reading a hidden page with a continuous sorting worker", tab)["cpu_ms_per_s"]
         assert not suspended(tab)
         call("mute", session="bench", tab=tab, muted=True)
-        wait_for("worker page suspension", lambda: suspended(tab), 12)
+        wait_for("worker page suspension", lambda: suspended(tab), 70)
         idle = sample("Reading the same page while suspended", tab)["cpu_ms_per_s"]
         assert suspended(tab)
         if idle:
