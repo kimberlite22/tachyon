@@ -575,7 +575,7 @@
     if (op === 'point' && target.matches(':disabled')) throw Error('Element disabled');
     target.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
     const probe = rect => {
-      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+      if (!rect || ![rect.left,rect.right,rect.top,rect.bottom].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return null;
       const left = Math.max(0,rect.left), right = Math.min(innerWidth,rect.right);
       const top = Math.max(0,rect.top), bottom = Math.min(innerHeight,rect.bottom);
       if (right <= left || bottom <= top) return null;
@@ -593,7 +593,7 @@
     if (first?.hit && target.contains(first.hit)) return {x:first.x,y:first.y};
     let fallback = first;
     const rects = typeof target.getClientRects === 'function' ? target.getClientRects() : [];
-    for (const box of rects) {
+    if (rects.length > 1) for (const box of rects) {
       const attempt = probe(box);
       if (!attempt) continue;
       if (attempt.hit && target.contains(attempt.hit)) return {x:attempt.x,y:attempt.y};

@@ -711,6 +711,20 @@ test('a covered target is centered once and identifies the covering dialog', asy
   assert.equal(scrolls[0].block,'center');
 });
 
+test('a wrapped inline link falls back to its client rects when bounding center misses', async () => {
+  const link = control({localName:'a'}, {scrollIntoView:()=>{},
+    getBoundingClientRect:()=>({left:0,top:10,right:100,bottom:50,width:100,height:40}),
+    getClientRects:()=>[
+      {left:70,top:10,right:100,bottom:30,width:30,height:20},
+      {left:0,top:30,right:40,bottom:50,width:40,height:20},
+    ]});
+  link.contains = node => node === link;
+  const main = control({localName:'main'}, {closest:()=>null});
+  const doc = {querySelector:()=>link,elementFromPoint:(x,y)=>(x >= 70 && y <= 30) || (x <= 40 && y >= 30) ? link : main};
+  const pt = await inspect('point',doc,{selector:'a'});
+  assert.deepEqual(pt, {x:85, y:20});
+});
+
 // Search fields at rows 10, 40 and 70 of a 100 pixel viewport. A dialog covers row 40.
 function searchPage(hiddenTarget) {
   const doc = {activeElement:null};
