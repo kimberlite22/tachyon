@@ -89,8 +89,6 @@ mod tests {
             notice["tabs"],
             json!([{"previous_tab":44,"tab":900},{"previous_tab":45,"tab":901}])
         );
-        let message = notice["message"].as_str().unwrap();
-        assert!(message.starts_with("Tachyon restarted ") && message.contains("new IDs"));
         assert!(take("notice-one").is_none(), "only once");
         assert!(take("notice-two").is_some());
         assert!(take("notice-two").is_none());

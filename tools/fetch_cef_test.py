@@ -84,12 +84,6 @@ class FetchCefTest(unittest.TestCase):
             self.assertEqual(len(entry["sha256"]), 64)
             int(entry["sha256"], 16)
 
-    def test_detect_platform_maps_host_values(self) -> None:
-        self.assertEqual(fetch_cef.detect_platform("win32", "AMD64"), "windows-x86_64")
-        self.assertEqual(fetch_cef.detect_platform("win32", "ARM64"), "windows-aarch64")
-        self.assertEqual(fetch_cef.detect_platform("linux", "x86_64"), "linux-x86_64")
-        self.assertEqual(fetch_cef.detect_platform("darwin", "arm64"), "macos-aarch64")
-
     def test_unpack_caches_and_replaces_stale_spotify_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

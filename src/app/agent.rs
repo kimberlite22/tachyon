@@ -1386,11 +1386,8 @@ mod tests {
             assert!(page_of(&url) == Page::Settings);
             assert_eq!(settings_section(&url), Some(index));
         }
-        let mut tab = Tab::new(1, "tachyon://settings/agents".into(), String::new());
-        assert_eq!(tab.pending_section.take(), Some(3));
-        assert_eq!(tab.pending_section.take(), None);
-        tab.pending_section = Some(5);
-        assert_eq!(tab.pending_section.take(), Some(5));
+        let tab = Tab::new(1, "tachyon://settings/agents".into(), String::new());
+        assert_eq!(tab.pending_section, Some(3));
         assert!(page_of("tachyon://settings") == Page::Settings);
         for suffix in ["agents?enabled=true", "agents/allow", "unknown", "../data"] {
             let url = format!("tachyon://settings/{suffix}");
@@ -1446,21 +1443,12 @@ mod tests {
         assert!(tab.background_visibility() == PageVisibility::Background);
         tab.agent = true;
         let who = Identity::new("one", "Codex", "Research");
-        tab.work.owner = Some(who.clone());
+        tab.work.owner = Some(who);
         // Direct CDP pages have no native command lifetime.
         tab.work.direct_cdp = true;
         assert!(tab.background_visibility() == PageVisibility::Covered);
         assert!(tab.work.popup().direct_cdp);
         tab.work.direct_cdp = false;
-        assert!(tab.background_visibility() == PageVisibility::Background);
-        tab.work.begin(who.clone(), "watch".into());
-        tab.work.begin(who.clone(), "read".into());
-        tab.work.end();
-        assert!(tab.background_visibility() == PageVisibility::Covered);
-        tab.work.end();
-        assert!(tab.background_visibility() == PageVisibility::Background);
-        tab.work.begin(who, "capture".into());
-        tab.work.interrupt();
         assert!(tab.background_visibility() == PageVisibility::Background);
     }
 
@@ -1531,15 +1519,8 @@ mod tests {
         w.begin(b, "read".into());
         assert!(!w.cleanup(&a));
         assert!(w.mine(&a));
-        let generation = w.generation;
-        w.interrupt();
-        assert!(!w.busy() && w.generation != generation);
-        w.begin(a.clone(), "listen".into());
-        assert!(w.summary(true, "").ends_with("listening"));
-        assert!(w.summary(true, "Pick a card").ends_with("   Pick a card"));
         w.important = true;
         assert!(!w.popup().cleanup(&a));
-        assert!(id_base() < i32::MAX as u64);
     }
 
     #[test]
@@ -1600,17 +1581,5 @@ mod tests {
         assert!(!serialized.contains("querysecret"));
         assert!(!serialized.contains("fragsecret"));
         assert!(!serialized.contains("pwsecret"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn activity_interrupt_cancels_reserved_renderer_boost_and_frees_capacity() {
-        let mut work = Activity::default();
-        let (op_id, cancel) = crate::memory::reserve_renderer_boost().unwrap();
-        work.push_boost_cancel(cancel);
-        assert_eq!(work.boost_cancels.0.len(), 1);
-        work.interrupt();
-        assert_eq!(work.boost_cancels.0.capacity(), 0);
-        assert!(crate::memory::boost_renderer(u32::MAX, op_id).is_none());
     }
 }

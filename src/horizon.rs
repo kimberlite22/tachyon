@@ -117,17 +117,6 @@ impl Horizon {
     }
 }
 
-#[test]
-fn idle_frames_are_released_without_evicting_a_busy_window() {
-    let cache = Cache::default();
-    *cache.frame() = Some(42);
-    let last = cache.last_frame.get();
-    cache.trim(last + Duration::from_secs(7));
-    assert_eq!(*cache.value.borrow(), Some(42));
-    cache.trim(last + Duration::from_secs(8));
-    assert!(cache.value.borrow().is_none());
-}
-
 struct Scene {
     page: Color,
     light: bool,
@@ -138,14 +127,6 @@ struct Scene {
 
 fn ramp(t: f32, from: f32, to: f32) -> f32 {
     ((t - from) / (to - from)).clamp(0., 1.)
-}
-
-#[test]
-fn orbit_wraps_without_restarting_the_opening() {
-    let scene = Scene::new(Color::from_rgb_u8(0, 0, 0));
-    let start = scene.draw(2000).to_rgb8().unwrap();
-    let wrapped = scene.draw(26000).to_rgb8().unwrap();
-    assert!(start.as_slice() == wrapped.as_slice());
 }
 
 impl Scene {

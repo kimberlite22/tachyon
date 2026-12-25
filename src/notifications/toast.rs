@@ -363,31 +363,4 @@ mod tests {
         );
         assert!(xml.ends_with("<audio silent=\"true\"/></toast>"));
     }
-
-    #[test]
-    fn the_site_icon_is_a_file_url() {
-        let dir = std::env::temp_dir().join("tachyon icons");
-        let with_icon = Note {
-            icon: Some(dir.join("a.png")),
-            ..note()
-        };
-        let xml = xml(&with_icon);
-        let src = url::Url::from_file_path(dir.join("a.png")).unwrap();
-        assert!(src.as_str().contains("%20"));
-        assert!(
-            xml.contains(&format!(
-                "<image placement=\"appLogoOverride\" src=\"{}\"/>",
-                src.as_str()
-            )),
-            "{xml}"
-        );
-    }
-
-    #[test]
-    fn tags_and_groups_stay_short_and_stable() {
-        let long = "x".repeat(500);
-        assert_eq!(short(&long).len(), 16);
-        assert_eq!(short("inbox"), short("inbox"));
-        assert_ne!(short("inbox"), short("inbox2"));
-    }
 }

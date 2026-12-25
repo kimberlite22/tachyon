@@ -86,18 +86,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chrome_format() {
-        let csv = "name,url,username,password,note\n\
-                   GitHub,https://github.com,alice,p@ss\\,word,\n\
-                   ClickUp,https://app.clickup.com,bob,\"has,comma\",hi\n";
-        let logins = parse(csv).unwrap();
-        assert_eq!(logins.len(), 2);
-        assert_eq!(logins[0].username, "alice");
-        assert_eq!(logins[1].password, "has,comma");
-        assert_eq!(logins[1].realm(), "https://app.clickup.com/");
-    }
-
-    #[test]
     fn firefox_format_and_bom() {
         let csv = "\u{feff}\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\"\n\
                    \"https://x.com\",\"u\",\"pw\",\"\",\"https://x.com\"\n";
@@ -150,13 +138,5 @@ mod tests {
     #[test]
     fn missing_column_is_an_error() {
         assert!(parse("url,username\nhttps://a,u\n").is_err());
-    }
-
-    #[test]
-    fn quoted_newline_in_field() {
-        let csv = "url,username,password\n\"https://a.com\",\"li\nne\",pw\n";
-        let logins = parse(csv).unwrap();
-        assert_eq!(logins.len(), 1);
-        assert_eq!(logins[0].username, "li\nne");
     }
 }

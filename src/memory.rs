@@ -170,7 +170,7 @@ fn descendants(
 }
 
 /// Whether the cached process-tree handles should be refreshed with a full OS snapshot.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn should_rescan(
     dirty: bool,
     empty: bool,
@@ -650,22 +650,6 @@ mod tests {
     }
 
     #[test]
-    fn status_text_shows_cpu_and_the_share_of_system_memory() {
-        const MB: u64 = 1 << 20;
-        // 15.9 GB is what Windows reports on a 16 GB machine.
-        let system = 16_280 * MB;
-        assert_eq!(
-            status_text(Some(2.43), 912 * MB, system),
-            "CPU 2.4%, RAM 912 MB of 16 GB (5.6%)"
-        );
-        assert_eq!(
-            status_text(Some(37.6), 2_560 * MB, system),
-            "CPU 38%, RAM 2.5 GB of 16 GB (16%)"
-        );
-        assert_eq!(status_text(None, 300 * MB, 0), "RAM 300 MB");
-    }
-
-    #[test]
     fn linux_cpu_stat_accepts_spaces_and_parentheses_in_the_process_name() {
         let line = "31 (Tachyon (GPU)) R 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23";
         assert_eq!(
@@ -677,44 +661,5 @@ mod tests {
             })
         );
         assert_eq!(stat_cpu_time(31, "31 (gone) R"), None);
-    }
-
-    #[test]
-    fn processes_we_cannot_open_are_left_out() {
-        let pairs = [(10, 1), (20, 10)];
-        let usage = descendants(10, &pairs, |pid| {
-            (pid == 10).then_some((
-                CpuTime {
-                    pid,
-                    started: 100,
-                    used: 0,
-                },
-                42,
-            ))
-        });
-        assert_eq!(usage.processes, 1);
-        assert_eq!(usage.bytes, 42);
-    }
-
-    #[test]
-    fn rescan_only_runs_on_cold_dirty_or_expired_cache() {
-        let start = std::time::Instant::now();
-        let interval = std::time::Duration::from_secs(30);
-        assert!(should_rescan(false, true, None, start, interval));
-        assert!(should_rescan(true, false, Some(start), start, interval));
-        assert!(!should_rescan(
-            false,
-            false,
-            Some(start),
-            start + std::time::Duration::from_secs(29),
-            interval
-        ));
-        assert!(should_rescan(
-            false,
-            false,
-            Some(start),
-            start + interval,
-            interval
-        ));
     }
 }

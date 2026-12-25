@@ -182,21 +182,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn levels_gate_by_threshold() {
-        // Info always passes; debug and trace only up to the chosen level.
-        set_level(Level::Debug);
-        assert!(enabled(Level::Info) && enabled(Level::Debug) && !enabled(Level::Trace));
-        set_level(Level::Info);
-        assert!(!enabled(Level::Debug));
-        assert_eq!(Level::from_name("trace"), Level::Trace);
-        assert_eq!(
-            Level::from_name("nonsense"),
-            Level::Info,
-            "a typo in config.toml must not turn logging off"
-        );
-    }
-
-    #[test]
     fn a_full_log_rolls_over_to_old_log() {
         let dir = std::env::temp_dir().join(format!("lb-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

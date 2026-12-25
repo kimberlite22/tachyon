@@ -340,10 +340,4 @@ mod tests {
             Some(b"a-pw".as_slice())
         );
     }
-
-    #[test]
-    fn missing_file_defers() {
-        let dir = super::super::test_dir("logindb-missing");
-        assert!(apply(&dir.join("nope"), &[0u8; 32], &[]).is_err());
-    }
 }

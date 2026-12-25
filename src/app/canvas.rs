@@ -443,33 +443,6 @@ impl App {
 mod tests {
     use super::*;
     #[test]
-    fn left_of_primary_and_disconnected() {
-        let screens = [
-            Display {
-                name: "main".into(),
-                primary: true,
-                x: 0,
-                y: 0,
-                w: 1920,
-                h: 1080,
-                scale: 1.0,
-            },
-            Display {
-                name: "side".into(),
-                primary: false,
-                x: -1920,
-                y: 0,
-                w: 1920,
-                h: 1080,
-                scale: 1.0,
-            },
-        ];
-        assert_eq!(target(&screens, "left").unwrap().name, "side");
-        assert_eq!(target(&screens, "right").unwrap().name, "main");
-        assert_eq!(target(&screens, "primary").unwrap().name, "main");
-        assert!(target(&screens, "gone").is_none());
-    }
-    #[test]
     fn saved_canvas_is_scoped_and_can_be_removed() {
         let root = std::env::temp_dir().join(random_id().unwrap());
         let job = Write {

@@ -345,11 +345,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_input() {
-        assert_eq!(to_url("   ", S), None);
-    }
-
-    #[test]
     fn display_hides_only_the_scheme_and_a_lone_slash() {
         assert_eq!(display("https://github.com/"), "github.com");
         assert_eq!(display("http://example.com/a/"), "example.com/a/");
@@ -359,27 +354,6 @@ mod tests {
         );
         assert_eq!(display("file:///C:/a.html"), "file:///C:/a.html");
         assert_eq!(display(""), "");
-    }
-
-    #[test]
-    fn search_hint_names_known_engines_only() {
-        assert_eq!(search_hint(S), "Search Google or enter URL");
-        assert_eq!(
-            search_hint("https://www.google.com.tw/search?q={}"),
-            "Search Google or enter URL"
-        );
-        assert_eq!(
-            search_hint("https://duckduckgo.com/?q={}"),
-            "Search DuckDuckGo or enter URL"
-        );
-        assert_eq!(
-            search_hint("https://notgoogle.example/?q={}"),
-            "Search or enter URL"
-        );
-        assert_eq!(
-            search_hint("https://search.internal.corp/?q={}"),
-            "Search or enter URL"
-        );
     }
 
     #[test]

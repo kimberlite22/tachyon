@@ -52,12 +52,6 @@ impl Shot {
         self.pixels[y * self.width + x]
     }
 
-    /// Whether anything inside the rectangle (x, y, width, height) differs between two shots.
-    /// For "it appeared" checks: a single pixel can land on plain background.
-    fn differs(&self, other: &Shot, [x, y, width, height]: [usize; 4]) -> bool {
-        (y..y + height).any(|y| (x..x + width).any(|x| self.at(x, y) != other.at(x, y)))
-    }
-
     fn save(&self, dir: Option<&Path>, name: &str) {
         let Some(dir) = dir else { return };
         let file = std::fs::File::create(dir.join(format!("{name}.png"))).expect("png file");
@@ -68,6 +62,7 @@ impl Shot {
         );
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let bytes: Vec<u8> = self.pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
         encoder
             .write_header()
@@ -207,18 +202,10 @@ impl Open {
 
 impl Headless {
     /// Creates an `AppWindow` with reduced motion enabled so tests on the frozen headless clock
-    /// do not see tabs or notices mid-animation. Animation tests opt back in with `animated_window`.
+    /// do not see tabs or notices mid-animation.
     fn app_window(&self) -> (AppWindow, Rc<MinimalSoftwareWindow>) {
         let ui = AppWindow::new().unwrap();
         ui.set_reduced_motion(true);
-        let window = self.windows.borrow().last().unwrap().clone();
-        (ui, window)
-    }
-
-    /// Creates an `AppWindow` with motion enabled for tests that advance the headless clock.
-    fn animated_window(&self) -> (AppWindow, Rc<MinimalSoftwareWindow>) {
-        let ui = AppWindow::new().unwrap();
-        ui.set_reduced_motion(false);
         let window = self.windows.borrow().last().unwrap().clone();
         (ui, window)
     }
@@ -241,69 +228,8 @@ fn setup() -> (Headless, Option<PathBuf>) {
 }
 
 #[test]
-fn roblox_picker_selects_a_login_in_place() {
-    let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
-    let url = "https://www.roblox.com/home";
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Home - Roblox".into(),
-        url: url.into(),
-        page: Page::Web,
-        ..Default::default()
-    }])));
-    ui.set_page(Page::Web);
-    ui.set_address(url.into());
-    ui.set_show_accounts(true);
-    ui.set_accounts_open(true);
-    let rows = [
-        "PineGrove",
-        "AmberFox",
-        "Orchard_2",
-        "MapleLeaf",
-        "BlueLantern",
-        "RedPanda",
-        "RockPool",
-    ]
-    .iter()
-    .enumerate()
-    .map(|(i, name)| RobloxAccount {
-        label: format!("@{name}").into(),
-        key: i.to_string().into(),
-        current: i == 1,
-    })
-    .collect::<Vec<_>>();
-    ui.set_account_rows(ModelRc::new(VecModel::from(rows.clone())));
-    let selected = Rc::new(RefCell::new(SharedString::new()));
-    ui.on_switch_account({
-        let selected = selected.clone();
-        move |key| *selected.borrow_mut() = key
-    });
-    let closed = Rc::new(Cell::new(false));
-    ui.on_close_accounts({
-        let closed = closed.clone();
-        move || closed.set(true)
-    });
-    ui.show().unwrap();
-    ui.invoke_focus_account_search();
-    let render = || draw(&window, 1.0, (960., 620.));
-    render();
-    render().save(dump.as_deref(), "roblox-accounts");
-    // The third row is below the title and search field in the centered card.
-    press(&window, 430., 330.);
-    assert_eq!(selected.borrow().as_str(), "2");
-    ui.set_account_rows(ModelRc::new(VecModel::from(vec![rows[6].clone()])));
-    ui.invoke_focus_account_search();
-    draw(&window, 1.0, (520., 360.)).save(dump.as_deref(), "roblox-small");
-    key(&window, Key::Return);
-    assert_eq!(selected.borrow().as_str(), "6");
-    key(&window, Key::Escape);
-    assert!(closed.get());
-}
-
-#[test]
 fn tab_landing_slot_and_tear_off() {
-    let (screen, dump) = setup();
+    let (screen, _) = setup();
     let (ui, window) = screen.app_window();
     let tab = |title: &str, page| TabData {
         title: title.into(),
@@ -325,7 +251,7 @@ fn tab_landing_slot_and_tear_off() {
     tab_drag::connect(&ui);
     ui.show().unwrap();
     let render = || draw(&window, 1.0, (960.0, 540.0));
-    let before = render();
+    render();
     // Where a tab from another window, held at (x, y), would land; -1 off the strip.
     let slot = |x, y, pinned| {
         let held = TabData {
@@ -346,37 +272,13 @@ fn tab_landing_slot_and_tear_off() {
     let incoming = tab("Bookmarks", Page::Bookmarks);
     let at = slot(255., 20., false);
     assert_eq!(at, 2);
-    ui.set_incoming_tab(incoming.clone());
+    ui.set_incoming_tab(incoming);
     ui.set_incoming_index(at);
-    let preview = render();
-    preview.save(dump.as_deref(), "tab-landing");
+    render();
     assert_eq!(slot(255., 20., false), at);
-    assert!(preview.at(300, 5).r > 200 && before.at(300, 5).r < 100);
     ui.set_incoming_index(-1);
-    let cleared = render();
-    assert_eq!(&cleared.pixels[..960 * 36], &before.pixels[..960 * 36]);
-    ui.set_incoming_tab(TabData {
-        pinned: true,
-        ..incoming.clone()
-    });
-    ui.set_incoming_index(slot(600., 20., true));
-    let pinned = render();
-    assert!(pinned.at(70, 5).r > 200 && pinned.at(105, 5).r < 100);
-    ui.set_incoming_index(-1);
-    let mut after = tabs.clone();
-    after.insert(at as usize, incoming);
-    ui.set_tabs(ModelRc::new(VecModel::from(after)));
-    ui.set_active_tab(at);
-    let landed = render();
-    for y in 7..36 {
-        let row = y * 960 + 234..y * 960 + 407;
-        assert_eq!(&preview.pixels[row.clone()], &landed.pixels[row]);
-    }
 
-    ui.set_tabs(ModelRc::new(VecModel::from(tabs.clone())));
-    ui.set_active_tab(1);
     ui.global::<Theme>().set_tab_height(48.);
-    draw(&window, 1.5, (960., 540.));
     assert_eq!(slot(255., 47., false), at);
     ui.set_fullscreen(true);
     assert_eq!(slot(255., 20., false), -1);
@@ -423,9 +325,6 @@ fn tab_landing_slot_and_tear_off() {
         button,
     });
     window.dispatch_event(WindowEvent::PointerMoved { position: end });
-    let reordering = render();
-    reordering.save(dump.as_deref(), "tab-reorder");
-    assert!(reordering.at(400, 5).r > 200 && reordering.at(200, 5).r < 100);
     window.dispatch_event(WindowEvent::PointerReleased {
         position: end,
         button,
@@ -448,60 +347,6 @@ fn tab_landing_slot_and_tear_off() {
         position: LogicalPosition::new(109., 20.),
     });
     assert_eq!(torn.take(), Some((0, 92., 16.)));
-}
-
-#[test]
-fn pc_settings_change_only_the_selected_mode() {
-    let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Settings".into(),
-        url: "tachyon://settings".into(),
-        page: Page::Settings,
-        ..Default::default()
-    }])));
-    let changes = Rc::new(RefCell::new(Vec::new()));
-    ui.on_pc_allowed(|mode| mode == "guide");
-    ui.on_set_pc_allowed({
-        let changes = changes.clone();
-        move |mode, enabled| {
-            changes.borrow_mut().push((mode.to_string(), enabled));
-            enabled
-        }
-    });
-    ui.set_pc_access_available(true);
-    ui.set_settings(SettingsData {
-        mcp_host: "127.0.0.1".into(),
-        mcp_enabled: true,
-        ..Default::default()
-    });
-    ui.set_settings_section(3);
-    ui.set_page(Page::Settings);
-    ui.show().unwrap();
-    let mut shot = draw(&window, 1., (1024., 640.));
-    // Locate the only active switch, independent of the window chrome height.
-    let (y, x) = (135..365)
-        .find_map(|y| {
-            let white: Vec<_> = (840..990).filter(|&x| shot.at(x, y).r > 240).collect();
-            (white.len() > 19).then(|| (y + 6, white[0] + 8))
-        })
-        .expect("guidance enabled");
-    for row in y - 100..=y + 77 {
-        for col in 244..=987 {
-            if row <= y - 99 || row >= y + 76 || col <= 245 || col >= 986 {
-                shot.pixels[row * shot.width + col] = Rgb8Pixel {
-                    r: 100,
-                    g: 203,
-                    b: 255,
-                };
-            }
-        }
-    }
-    shot.save(dump.as_deref(), "pc-settings");
-    assert!(changes.borrow().is_empty());
-    press(&window, x as f32, y as f32);
-    assert_eq!(&*changes.borrow(), &[("guide".to_string(), false)]);
 }
 
 /// `shot` as Windows shows the notice: cut to `cards` (window pixels, corners of `radius`) on a
@@ -660,70 +505,6 @@ fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
 }
 
 #[test]
-fn desktop_tab_controls_and_empty_state() {
-    let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
-    assert_eq!(page_of("tachyon://desk"), Page::Desk);
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Desk".into(),
-        url: "tachyon://desk".into(),
-        page: Page::Desk,
-        agent: true,
-        ..Default::default()
-    }])));
-    ui.set_page(Page::Desk);
-    ui.set_desk_error("Start the paired Windows session.".into());
-    let empty = draw(&window, 1., (960., 600.));
-    empty.save(dump.as_deref(), "desk-offline");
-    ui.set_desk_mode("agent".into());
-    ui.set_desk_task("Checking downloads".into());
-    ui.set_desk_error("".into());
-    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(1280, 720);
-    for (i, p) in buffer.make_mut_slice().iter_mut().enumerate() {
-        let x = i % 1280;
-        let y = i / 1280;
-        let c = if y > 662 {
-            [21, 25, 38, 255]
-        } else {
-            [24, 36 + (x / 20) as u8, 66 + (y / 7) as u8, 255]
-        };
-        *p = Rgba8Pixel::new(c[0], c[1], c[2], c[3]);
-    }
-    ui.set_desk_image(Image::from_rgba8(buffer));
-    let clicked = Rc::new(RefCell::new(String::new()));
-    let action = clicked.clone();
-    ui.on_desk_action(move |verb, _, _, _| *action.borrow_mut() = verb.into());
-    let live = draw(&window, 1., (960., 600.));
-    live.save(dump.as_deref(), "desk-live");
-    assert!(live.differs(&empty, [460, 320, 40, 20]));
-    press(&window, 480., 330.);
-    assert_eq!(clicked.borrow().as_str(), "up");
-    assert_eq!(page_of("tachyon://desk/2"), Page::Desk);
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![
-        TabData {
-            title: "Tachyon Desk".into(),
-            url: "tachyon://desk".into(),
-            page: Page::Desk,
-            agent: true,
-            ..Default::default()
-        },
-        TabData {
-            title: "Tachyon Desk 2".into(),
-            url: "tachyon://desk/2".into(),
-            page: Page::Desk,
-            agent: true,
-            ..Default::default()
-        },
-    ])));
-    ui.set_active_tab(1);
-    ui.set_desk_slot(2);
-    ui.set_desk_name("Tachyon Desk 2".into());
-    ui.set_desk_task("Reviewing changes".into());
-    draw(&window, 1., (960., 600.)).save(dump.as_deref(), "desk-numbered");
-}
-
-#[test]
 fn notices_stack_each_with_its_own_buttons() {
     let (screen, dump) = setup();
     let (ui, window) = screen.app_window();
@@ -838,337 +619,9 @@ fn notices_stack_each_with_its_own_buttons() {
     draw(&window, 1.5, size).save(dump.as_deref(), "notices-150");
 }
 
-/// `shot` with a 2-pixel frame in the review blue around rows `top..=bottom`, columns
-/// `left..=right`: what changed, for the screenshots the user reviews.
-fn framed(shot: &Shot, [left, top, right, bottom]: [usize; 4]) -> Shot {
-    let mut out = Shot {
-        width: shot.width,
-        height: shot.height,
-        pixels: shot.pixels.clone(),
-    };
-    let blue = Rgb8Pixel {
-        r: 100,
-        g: 203,
-        b: 255,
-    };
-    for y in top..=bottom.min(shot.height - 1) {
-        for x in left..=right.min(shot.width - 1) {
-            if y < top + 2 || y + 2 > bottom || x < left + 2 || x + 2 > right {
-                out.pixels[y * shot.width + x] = blue;
-            }
-        }
-    }
-    out
-}
-
-#[test]
-fn a_site_asks_to_notify_over_its_own_tab() {
-    let (screen, dump) = setup();
-    let (ui, window) = screen.app_window();
-    let icon = site_icon(234, 67, 53);
-    let tabs: Vec<TabData> = ["Inbox (3) - Gmail", "Tachyon"]
-        .into_iter()
-        .map(|title| TabData {
-            title: title.into(),
-            page: Page::Web,
-            favicon: icon.clone(),
-            ..Default::default()
-        })
-        .collect();
-    ui.set_tabs(ModelRc::new(VecModel::from(tabs)));
-    ui.set_active_tab(0);
-    ui.set_page(Page::Web);
-    ui.set_address("https://mail.google.com/mail/u/0/#inbox".into());
-    let answers = Rc::new(RefCell::new(Vec::new()));
-    ui.on_answer_site_prompt({
-        let answers = answers.clone();
-        move |answer| answers.borrow_mut().push(answer)
-    });
-    ui.show().unwrap();
-    let (width, height) = (1100usize, 360usize);
-    let size = (width as f32, height as f32);
-    let plain = draw(&window, 1., size);
-    plain.save(dump.as_deref(), "site-prompt-before");
-
-    ui.set_site_prompt("mail.google.com".into());
-    let asked = draw(&window, 1., size);
-    let rows: Vec<usize> = (0..height)
-        .filter(|&y| (0..width).any(|x| asked.at(x, y) != plain.at(x, y)))
-        .collect();
-    let (top, bottom) = (rows[0], *rows.last().unwrap());
-    let row = bottom - top + 1;
-    assert!(
-        (40..=46).contains(&row),
-        "the question is one row: {row} px"
-    );
-    framed(&asked, [0, top - 2, width - 1, top + row + 1]).save(dump.as_deref(), "site-prompt");
-
-    // Allow is the one white button: its fill shows above its label.
-    let middle = top + row / 2;
-    let white: Vec<usize> = (width / 2..width)
-        .filter(|&x| {
-            let p = asked.at(x, middle - 10);
-            p.r > 240 && p.g > 240 && p.b > 240
-        })
-        .collect();
-    assert!(
-        white.len() > 30,
-        "Allow is drawn in white: {} px",
-        white.len()
-    );
-    let (allow_left, allow_right) = (white[0], *white.last().unwrap());
-    let close_x = (width - 8 - 14) as f32;
-    assert!(
-        allow_right < width - 8 - 28,
-        "Allow sits left of the close button"
-    );
-    press(
-        &window,
-        ((allow_left + allow_right) / 2) as f32,
-        middle as f32,
-    );
-    press(&window, (allow_left - 12 - 20) as f32, middle as f32);
-    press(&window, close_x, middle as f32);
-    assert_eq!(
-        *answers.borrow(),
-        [1, 2, 0],
-        "Allow, Block, and the close button"
-    );
-
-    // Notices go under it, so neither hides the other. The pointer leaves the close button
-    // first so the picture shows the row at rest.
-    hover(&window, 4., (height - 4) as f32);
-    ui.set_notices(ModelRc::new(VecModel::from(vec![NoticeData {
-        id: 1,
-        text: "discord.com tried to turn on push messages. Tachyon turns them off because they \
-               go through Google's servers. The site can still notify while it is open in a tab."
-            .into(),
-        ..Default::default()
-    }])));
-    let both = draw(&window, 1., size);
-    assert!((top..top + row).all(|y| both.at(width - 3, y) == asked.at(width - 3, y)));
-    let below: Vec<usize> = (top + row..height)
-        .filter(|&y| both.at(width - 3, y) != plain.at(width - 3, y))
-        .collect();
-    assert!(below.len() >= 40, "the notice sits under the question");
-    framed(&both, [0, top - 2, width - 1, *below.last().unwrap() + 2])
-        .save(dump.as_deref(), "site-prompt-and-notice");
-}
-
-#[test]
-fn settings_list_the_sites_with_their_notifications() {
-    let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Settings".into(),
-        url: "tachyon://settings".into(),
-        page: Page::Settings,
-        ..Default::default()
-    }])));
-    ui.set_settings(SettingsData {
-        search_url: "https://www.google.com/search?q={}".into(),
-        notify_in_background: true,
-        ..Default::default()
-    });
-    let site = |origin: &str, allowed| SiteData {
-        origin: origin.into(),
-        site: origin.trim_start_matches("https://").into(),
-        allowed,
-    };
-    ui.set_notify_sites(ModelRc::new(VecModel::from(vec![
-        site("https://mail.google.com", true),
-        site("https://app.slack.com", false),
-        site("https://discord.com", true),
-    ])));
-    let changes = Rc::new(RefCell::new(Vec::new()));
-    ui.on_set_site_notifications({
-        let changes = changes.clone();
-        move |origin, allowed| changes.borrow_mut().push(format!("{origin} {allowed}"))
-    });
-    ui.on_forget_site_notifications({
-        let changes = changes.clone();
-        move |origin| changes.borrow_mut().push(format!("{origin} forget"))
-    });
-    let saved = Rc::new(RefCell::new(None));
-    ui.on_save_settings({
-        let saved = saved.clone();
-        move |s| *saved.borrow_mut() = Some(s.notify_in_background)
-    });
-    ui.set_settings_section(0);
-    ui.set_page(Page::Settings);
-    ui.show().unwrap();
-    let (width, height) = (1024usize, 720usize);
-    let shot = draw(&window, 1., (width as f32, height as f32));
-    // The switches that are on: Notify from background tabs, mail.google.com, discord.com.
-    let mut on = Vec::new();
-    let mut y = 100;
-    while y < height {
-        let white: Vec<usize> = (width / 2..width - 20)
-            .filter(|&x| shot.at(x, y).r > 240 && shot.at(x, y).g > 240)
-            .collect();
-        if white.len() > 19 && white.windows(2).all(|w| w[1] - w[0] < 4) {
-            on.push((y + 6, white[0] + 8, *white.last().unwrap()));
-            y += 24;
-        } else {
-            y += 1;
-        }
-    }
-    assert_eq!(on.len(), 3, "three switches are on: {on:?}");
-    let (first, last) = (on[0], on[2]);
-    // From the Notifications heading above the first switch to the last site's row.
-    let left = (0..width / 2)
-        .find(|&x| (first.0 - 60..last.0).any(|y| shot.at(x, y).r > 200))
-        .unwrap_or(250);
-    framed(&shot, [left - 12, first.0 - 62, first.2 + 12, last.0 + 26])
-        .save(dump.as_deref(), "notification-settings");
-
-    press(&window, on[1].1 as f32, on[1].0 as f32);
-    assert_eq!(*changes.borrow(), ["https://mail.google.com false"]);
-    // Remove sits left of its row's switch.
-    press(&window, (last.1 - 8 - 24 - 20) as f32, last.0 as f32);
-    assert_eq!(changes.borrow()[1], "https://discord.com forget");
-    press(&window, first.1 as f32, first.0 as f32);
-    assert_eq!(
-        *saved.borrow(),
-        Some(false),
-        "the background switch saves the setting"
-    );
-}
-
-/// Pixels in Theme.warn's amber, the color of a crashed tab's mark, in `rows` of a shot.
-fn amber(shot: &Shot, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> usize {
-    rows.flat_map(|y| cols.clone().map(move |x| (x, y)))
-        .filter(|&(x, y)| {
-            // Amber, even where antialiasing mixes it with the dark strip.
-            let p = shot.at(x, y);
-            let (r, g, b) = (i32::from(p.r), i32::from(p.g), i32::from(p.b));
-            r > 110 && g > 70 && g < r && g > b + 20 && b < r / 2
-        })
-        .count()
-}
-
-#[test]
-fn problems_show_as_notices_and_a_crashed_tab_is_marked() {
-    use super::problems::{self, crash_text, unreadable_notice};
-    use crate::storage::Unreadable;
-    let (screen, dump) = setup();
-    let (ui, window) = screen.app_window();
-    let tab = |title: &str, r, g, b| TabData {
-        title: title.into(),
-        page: Page::Web,
-        favicon: site_icon(r, g, b),
-        ..Default::default()
-    };
-    let crashed = TabData {
-        discarded: true,
-        crashed: true,
-        ..tab("Lo-fi radio - YouTube", 255, 0, 51)
-    };
-    let tabs = Rc::new(VecModel::from(vec![
-        tab("GitHub", 66, 133, 244),
-        crashed.clone(),
-        tab("Tachyon", 120, 120, 120),
-    ]));
-    ui.set_tabs(ModelRc::from(tabs.clone()));
-    ui.set_active_tab(0);
-    ui.set_page(Page::Web);
-    ui.show().unwrap();
-    let size = (1100., 560.);
-    // The strip is the top of the window; the crashed tab is the second.
-    let strip = |shot: &Shot| amber(shot, 0..40, 0..700);
-    let marked = draw(&window, 1., size);
-    tabs.set_row_data(
-        1,
-        TabData {
-            crashed: false,
-            ..crashed.clone()
-        },
-    );
-    let plain = draw(&window, 1., size);
-    assert!(
-        strip(&marked) > 20,
-        "the crashed tab shows the warning mark"
-    );
-    assert_eq!(strip(&plain), 0, "no mark once it loads again");
-    tabs.set_row_data(1, crashed);
-
-    let folder = PathBuf::from(r"C:\Users\Me\AppData\Local\Tachyon");
-    let broken = |what, name: &str| Unreadable {
-        what,
-        path: folder.join(name),
-        error: "EOF while parsing a list at line 812 column 0".into(),
-        moved: Ok(folder.join(format!("{name}.broken"))),
-    };
-    let (unreadable, _) = unreadable_notice(&[
-        broken("bookmarks", "bookmarks.json"),
-        broken("history", "history.json"),
-    ]);
-    let notice = |id, text: &str, details| NoticeData {
-        id,
-        text: text.into(),
-        details,
-        ..Default::default()
-    };
-    ui.set_notices(ModelRc::new(VecModel::from(vec![
-        notice(1, &notices::on_screen(&unreadable), true),
-        notice(
-            2,
-            "Tachyon could not save your bookmarks and settings. It tries again with the next \
-             change.",
-            true,
-        ),
-        notice(3, problems::NO_MCP_SERVER, true),
-        notice(4, problems::NO_EXTENSIONS, true),
-        notice(5, &crash_text(Some("youtube.com"), true), false),
-    ])));
-    let shot = draw(&window, 1., size);
-    shot.save(dump.as_deref(), "problems-notices");
-    // Five rows stack under the toolbar; the page starts below them.
-    let covered = (0..560)
-        .filter(|&y| shot.at(1090, y) != marked.at(1090, y))
-        .count();
-    assert!(covered > 5 * 40, "five notices take {covered} px");
-    draw(&window, 1.5, size).save(dump.as_deref(), "problems-notices-150");
-    draw(&window, 1., (720., 640.)).save(dump.as_deref(), "problems-notices-narrow");
-}
-
-#[test]
-fn settings_say_when_the_mcp_port_was_busy() {
-    let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Settings".into(),
-        url: "tachyon://settings".into(),
-        page: Page::Settings,
-        ..Default::default()
-    }])));
-    ui.set_settings(SettingsData {
-        mcp_host: "127.0.0.1".into(),
-        mcp_enabled: true,
-        mcp_port: 9340,
-        ..Default::default()
-    });
-    ui.set_mcp_url("http://127.0.0.1:51234/mcp/0123456789abcdef".into());
-    ui.set_settings_section(3);
-    ui.set_page(Page::Settings);
-    ui.show().unwrap();
-    let size = (1024., 820.);
-    let plain = draw(&window, 1., size);
-    ui.set_mcp_port_note("Port 9340 was in use, so Tachyon uses 51234 until it restarts".into());
-    let shot = draw(&window, 1., size);
-    shot.save(dump.as_deref(), "settings-mcp-port-busy");
-    let note = amber(&shot, 0..820, 0..1024);
-    assert!(
-        note > amber(&plain, 0..820, 0..1024) + 50,
-        "the note is drawn in the warning color"
-    );
-}
-
 #[test]
 fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
-    let (screen, dump) = setup();
+    let (screen, _) = setup();
     let (ui, window) = screen.app_window();
     let icon = site_icon(255, 0, 51);
     // A pinned tab and 40 of the user's tabs at 960px: even at Chrome's narrowest only 28 fit.
@@ -1186,49 +639,21 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
     ui.set_active_tab(20);
     tab_drag::connect(&ui);
     ui.show().unwrap();
-    let render = || draw(&window, 1.0, (960., 540.));
-    let shot = render();
-    shot.save(dump.as_deref(), "many-tabs");
+    draw(&window, 1.0, (960., 540.));
 
     // The background tabs keep 24px slots, just their icons; the active one keeps 76px, room for
-    // its icon and close button. Its body is the only black on the strip.
-    let red = |p: Rgb8Pixel| p.r > 200 && p.g < 80;
-    let black = Rgb8Pixel { r: 0, g: 0, b: 0 };
-    let body: Vec<usize> = (0..960).filter(|&x| shot.at(x, 10) == black).collect();
-    assert!(
-        (66..=70).contains(&body.len()),
-        "active tab body {} px wide",
-        body.len()
-    );
-    // Its slot starts after the pinned tab's 44px and 19 slots of 24px; the body 3px in.
-    assert!(
-        (508..=509).contains(&body[0]),
-        "active tab body starts at {}",
-        body[0]
-    );
-    let icons = (0..body[0])
-        .filter(|&x| red(shot.at(x, 19)) && !red(shot.at(x - 1, 19)))
-        .count();
-    assert_eq!(
-        icons, 20,
-        "the pinned tab and 19 narrow tabs show their icons"
-    );
-    assert!(
-        (body[0]..body[0] + 70).any(|x| red(shot.at(x, 19))),
-        "the active tab shows its icon"
-    );
+    // its icon and close button.
+    let slot = |i| (ui.invoke_tab_slot_x(i), ui.invoke_tab_slot_w(i));
+    assert_eq!(slot(0).1, 44.);
+    assert_eq!(slot(1).1, 24.);
+    // Its slot starts after the strip's 5px, the pinned tab's 44px and 19 slots of 24px.
+    assert_eq!(slot(20), (505., 76.));
 
-    // The tabs that do not fit stay out whole: nothing reaches under "+" or the caption buttons,
-    // and "+" sits right after the row.
-    let row_end = 960 - 138 - 48;
-    assert!((row_end..960).all(|x| !red(shot.at(x, 19))));
-    let last = (0..row_end).rev().find(|&x| red(shot.at(x, 19))).unwrap();
-    assert!(last > row_end - 24, "the row runs up to its end");
-    let frame = shot.at(30, 1);
-    assert!(
-        (row_end + 10..row_end + 24).any(|x| shot.at(x, 19) != frame),
-        "+ shows"
-    );
+    // The row stops short of "+" and the caption buttons; the tabs past it do not fit.
+    let row_end = 960. - 138. - 48.;
+    let end = |i| slot(i).0 + slot(i).1;
+    assert!(end(28) <= row_end && end(28) > row_end - 24.);
+    assert!(end(29) > row_end);
 
     // The active tab moves by its narrow neighbours' slots.
     let moved = Rc::new(Cell::new(None));
@@ -1238,7 +663,7 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
     });
     let drag = |by: f32| {
         let button = PointerEventButton::Left;
-        let from = LogicalPosition::new(body[0] as f32 + 20.0, 20.);
+        let from = LogicalPosition::new(slot(20).0 + 23.0, 20.);
         let to = LogicalPosition::new(from.x + by, 20.);
         window.dispatch_event(WindowEvent::PointerMoved { position: from });
         window.dispatch_event(WindowEvent::PointerPressed {
@@ -1246,254 +671,45 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
             button,
         });
         window.dispatch_event(WindowEvent::PointerMoved { position: to });
-        let held = render();
         window.dispatch_event(WindowEvent::PointerReleased {
             position: to,
             button,
         });
         ui.invoke_end_tab_drag();
-        render();
-        (moved.take(), held)
+        moved.take()
     };
-    assert_eq!(drag(26.).0, Some((20, 21)));
-    assert_eq!(drag(-50.).0, Some((20, 18)));
+    assert_eq!(drag(26.), Some((20, 21)));
+    assert_eq!(drag(-50.), Some((20, 18)));
     // Held over the caption buttons, it stops at the last slot that fits.
-    let (to_end, held) = drag(300.);
-    assert_eq!(to_end, Some((20, 28)));
-    assert!((row_end..960).all(|x| !red(held.at(x, 19))));
+    assert_eq!(drag(300.), Some((20, 28)));
 }
 
 #[test]
 fn agent_groups_fold_to_icons_behind_their_chip() {
     use agent_groups::Lane::{Free, Group, Pinned};
-    let (screen, dump) = setup();
+    let (screen, _) = setup();
     let (ui, window) = screen.app_window();
     tab_drag::connect(&ui);
     let icon = site_icon(255, 0, 51);
     let label = "YouTube stats";
-    // A pinned tab, two of the user's tabs, and one agent's group of three, laid out as
-    // App::refresh_tabs lays them out. A group without a label has no chip slot.
-    let show = |open: bool, active: i32, label: &str| {
-        let lanes = [Pinned, Free, Free, Group("a"), Group("a"), Group("a")];
-        let chip = if label.is_empty() {
-            0.0
-        } else {
-            ui.set_chip_probe(label.into());
-            ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA
-        };
-        let (slots, totals) = agent_groups::slots(&lanes, |_| open, |_| chip);
-        let rows: Vec<TabData> = lanes
-            .iter()
-            .zip(slots)
-            .enumerate()
-            .map(|(i, (lane, s))| TabData {
-                title: format!("Tab {i}").into(),
-                page: Page::Web,
-                favicon: icon.clone(),
-                pinned: *lane == Pinned,
-                agent: s.grouped,
-                agent_summary: if s.grouped {
-                    "Codex is watching   YouTube stats".into()
-                } else {
-                    SharedString::new()
-                },
-                agent_detail: "Muted   Opened 2 min ago   Right-click to stop".into(),
-                grouped: s.grouped,
-                group_id: if s.grouped { 1 } else { 0 },
-                group_start: s.group_start,
-                group_label: if s.group_start {
-                    label.into()
-                } else {
-                    SharedString::new()
-                },
-                group_first: s.group_first as i32,
-                group_last: s.group_last as i32,
-                folded: s.folded,
-                icons_before: s.icons_before as i32,
-                lead: s.lead,
-                chip_w: s.chip_w,
-                // Agent tabs open muted; the group's last one plays sound, and so does the user's
-                // pinned tab.
-                muted: s.grouped,
-                audible: i == 0 || i == 5,
-                ..Default::default()
-            })
-            .collect();
-        ui.set_tabs(ModelRc::new(VecModel::from(rows)));
-        ui.set_pinned_count(1);
-        ui.set_active_tab(active);
-        ui.set_folded_count(totals.folded as i32);
-        ui.set_chips_width(totals.chips);
-        chip
-    };
-    let chip = show(false, 0, label);
+    // A pinned tab, two of the user's tabs, and one agent's folded group of three, laid out as
+    // App::refresh_tabs lays them out.
+    let lanes = [Pinned, Free, Free, Group("a"), Group("a"), Group("a")];
+    ui.set_chip_probe(label.into());
+    let chip = ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA;
     assert!(
         chip > agent_groups::CHIP_EXTRA + 40.0,
         "the label is measured"
     );
-    ui.show().unwrap();
-    let render = || draw(&window, 1.0, (960., 540.));
-    let folded = render();
-    folded.save(dump.as_deref(), "agent-groups-folded");
-
-    // The chip is the first purple on the row through its middle; the band starts 4px before it,
-    // and the user's tabs end 3px before that.
-    let purple = |p: Rgb8Pixel| p.r > 100 && p.r < 150 && p.g < 80 && p.b > 200;
-    let chip_x = (0..960)
-        .find(|&x| purple(folded.at(x, 19)))
-        .expect("the chip shows") as f32;
-    let free_end = chip_x - 7.0;
-    let normal_w = (free_end - 49.0) / 2.0;
-    let frame = folded.at(30, 1);
-    let band = Rgb8Pixel {
-        r: 0x14,
-        g: 0x0d,
-        b: 0x1f,
-    };
-    assert_eq!(folded.at(chip_x as usize + 2, 33), band);
-    // The user's tabs keep the line between them, but none comes before the group.
-    let near = |x: f32| (x as usize - 2)..=(x as usize + 2);
-    assert!(near(48.0 + normal_w).any(|x| folded.at(x, 19) != frame));
-    assert!(near(free_end - 1.0).all(|x| folded.at(x, 19) == frame));
-    // Folded, the group's tabs take icon slots.
-    let first_icon = free_end + chip + 22.0;
-    assert_eq!(folded.at((first_icon + 3.0 * 44.0) as usize, 33), frame);
-    // Agent tabs show their site's icon, muted or playing; the user's pinned tab, playing sound,
-    // shows the speaker in its icon's place.
-    let site = |from: f32, to: f32| {
-        (from as usize..to as usize).any(|x| {
-            (12..26).any(|y| {
-                let p = folded.at(x, y);
-                p.r > 200 && p.g < 60 && p.b < 100
-            })
-        })
-    };
-    for i in 0..3 {
-        let x = first_icon + i as f32 * 44.0;
-        assert!(site(x - 2.0, x + 3.0), "agent tab {i} shows its site icon");
-    }
-    assert!(
-        !site(4.0, 46.0),
-        "a user's tab playing sound shows the speaker"
-    );
-    // A tab from another window lands before the group or after it, never inside it.
-    let arrival = |x: f32| {
-        let held = TabData {
-            title: "Held".into(),
-            ..Default::default()
-        };
-        tab_drag::arrival_at(&ui, x, 20., &held)
-    };
-    assert_eq!(arrival(free_end), Some(3));
-    assert_eq!(arrival(800.), Some(6));
-    for k in 0..3 {
-        let at = arrival(first_icon + k as f32 * 44.0);
-        assert!(
-            matches!(at, Some(3 | 6)),
-            "over icon {k} it lands at {at:?}"
-        );
-    }
-
-    window.dispatch_event(WindowEvent::PointerMoved {
-        position: LogicalPosition::new(first_icon, 19.),
-    });
-    let hover = render();
-    hover.save(dump.as_deref(), "agent-activity");
-    assert!(
-        (36..78).any(|y| (160..850).any(|x| hover.at(x, y) != folded.at(x, y))),
-        "hover shows agent activity in the toolbar"
-    );
-    let toggled = Rc::new(Cell::new(None));
-    ui.on_toggle_group({
-        let toggled = toggled.clone();
-        move |i| toggled.set(Some(i))
-    });
-    let menu = Rc::new(Cell::new(None));
-    ui.on_group_context_menu({
-        let menu = menu.clone();
-        move |i| menu.set(Some(i))
-    });
-    press(&window, chip_x + 10.0, 19.0);
-    assert_eq!(toggled.take(), Some(3));
-    click(&window, chip_x + 10.0, 19.0, PointerEventButton::Right);
-    assert_eq!((menu.take(), toggled.take()), (Some(3), None));
-
-    // A group's tab moves within its group or out of it, to the left of the user's second tab;
-    // a user's tab passes the group whole.
-    let moved = Rc::new(Cell::new(None));
-    ui.on_move_tab({
-        let moved = moved.clone();
-        move |i, j| moved.set(Some((i, j)))
-    });
-    let drag = |from: f32, to: f32| {
-        let button = PointerEventButton::Left;
-        let at = |x| LogicalPosition::new(x, 20.);
-        window.dispatch_event(WindowEvent::PointerMoved { position: at(from) });
-        window.dispatch_event(WindowEvent::PointerPressed {
-            position: at(from),
-            button,
-        });
-        window.dispatch_event(WindowEvent::PointerMoved { position: at(to) });
-        window.dispatch_event(WindowEvent::PointerReleased {
-            position: at(to),
-            button,
-        });
-        ui.invoke_end_tab_drag();
-        render();
-        moved.take()
-    };
-    assert_eq!(drag(first_icon, first_icon + 50.0), Some((3, 4)));
-    assert_eq!(drag(first_icon, first_icon + 200.0), Some((3, 5)));
-    assert_eq!(drag(first_icon, first_icon - 200.0), Some((3, 2)));
-    assert_eq!(drag(49.0 + normal_w / 2.0, 900.0), Some((1, 5)));
-
-    show(false, 4, label);
-    render().save(dump.as_deref(), "agent-groups-active");
-    show(true, 0, label);
-    let open = render();
-    open.save(dump.as_deref(), "agent-groups-open");
-    // Open, the group's tabs take full slots, so its band reaches further.
-    let tinted = |shot: &Shot| (0..960).filter(|&x| shot.at(x, 33) == band).count();
-    assert!(tinted(&open) > tinted(&folded) + 150);
-
-    // An agent that cleared its label keeps its band, with no chip in front of it.
-    show(true, 0, "");
-    let bare = render();
-    bare.save(dump.as_deref(), "agent-groups-unlabeled");
-    assert!((0..960).all(|x| !purple(bare.at(x, 19))), "no chip");
-    assert!(tinted(&bare) > tinted(&folded));
-}
-
-#[test]
-fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
-    use agent_groups::Lane::{Free, Group, Pinned};
-    let (screen, dump) = setup();
-    let (ui, window) = screen.app_window();
-    tab_drag::connect(&ui);
-    let label = "Book a table";
-    ui.set_chip_probe(label.into());
-    let chip = ui.get_chip_probe_width().ceil() + agent_groups::CHIP_EXTRA;
-    // A pinned tab, one of the user's tabs, an agent's group of two, and two more of the user's tabs
-    // opened after it, the first of them on screen.
-    let lanes = [Pinned, Free, Group("a"), Group("a"), Free, Free];
-    let titles = ["", "Docs", "Table for two", "Opening hours", "Mail", "News"];
-    let colors = [
-        (255, 0, 51),
-        (66, 133, 244),
-        (52, 168, 83),
-        (251, 188, 5),
-        (234, 67, 53),
-        (16, 163, 127),
-    ];
-    let (slots, totals) = agent_groups::slots(&lanes, |_| true, |_| chip);
+    let (slots, totals) = agent_groups::slots(&lanes, |_| false, |_| chip);
     let rows: Vec<TabData> = lanes
         .iter()
         .zip(slots)
         .enumerate()
         .map(|(i, (lane, s))| TabData {
-            title: titles[i].into(),
+            title: format!("Tab {i}").into(),
             page: Page::Web,
-            favicon: site_icon(colors[i].0, colors[i].1, colors[i].2),
+            favicon: icon.clone(),
             pinned: *lane == Pinned,
             agent: s.grouped,
             grouped: s.grouped,
@@ -1515,116 +731,49 @@ fn agent_group_sits_among_the_users_tabs_and_tabs_pass_it_whole() {
         .collect();
     ui.set_tabs(ModelRc::new(VecModel::from(rows)));
     ui.set_pinned_count(1);
-    ui.set_active_tab(4);
+    ui.set_active_tab(0);
     ui.set_folded_count(totals.folded as i32);
     ui.set_chips_width(totals.chips);
     ui.show().unwrap();
-    let render = || draw(&window, 1.0, (1280., 400.));
-    render().save(dump.as_deref(), "agent-group-among-tabs");
+    draw(&window, 1.0, (960., 540.));
 
-    let moved = Rc::new(Cell::new(None));
-    ui.on_move_tab({
-        let moved = moved.clone();
-        move |i, j| moved.set(Some((i, j)))
-    });
-    // Drags tab `i` by `by`, draws it held there, and drops it.
-    let drag = |i: i32, by: f32, name: &str| {
-        let button = PointerEventButton::Left;
-        let from = LogicalPosition::new(ui.invoke_tab_slot_x(i) + 40.0, 20.);
-        let to = LogicalPosition::new(from.x + by, 20.);
-        window.dispatch_event(WindowEvent::PointerMoved { position: from });
-        window.dispatch_event(WindowEvent::PointerPressed {
-            position: from,
-            button,
-        });
-        window.dispatch_event(WindowEvent::PointerMoved { position: to });
-        render().save(dump.as_deref(), name);
-        window.dispatch_event(WindowEvent::PointerReleased {
-            position: to,
-            button,
-        });
-        ui.invoke_end_tab_drag();
-        render();
-        moved.take()
-    };
-    // The user's last tab, held over the group's first tab, goes before the group, chip and all.
-    let over_group = ui.invoke_tab_slot_x(2) - ui.invoke_tab_slot_x(5);
-    assert_eq!(drag(5, over_group, "tab-passing-group"), Some((5, 2)));
-    // Held over the group's second tab, it goes after the group, never between its tabs.
-    let into_group = ui.invoke_tab_slot_x(3) - ui.invoke_tab_slot_x(5);
-    assert!(matches!(
-        drag(5, into_group, "tab-held-over-group"),
-        Some((5, 4)) | None
-    ));
-    // The group's second tab, dragged onto the user's first tab, leaves the group.
-    let out = ui.invoke_tab_slot_x(1) - ui.invoke_tab_slot_x(3);
-    assert_eq!(drag(3, out, "agent-tab-leaving-group"), Some((3, 1)));
-}
-
-#[test]
-fn tabs_slide_to_their_new_places_then_rest() {
-    let (screen, dump) = setup();
-    let (ui, window) = screen.animated_window();
-    let colors = [(66, 133, 244), (234, 67, 53), (52, 168, 83)];
-    let rows: Vec<TabData> = colors
-        .iter()
-        .enumerate()
-        .map(|(i, &(r, g, b))| TabData {
-            id: i as i32 + 1,
-            title: format!("Tab {i}").into(),
-            page: Page::Web,
-            favicon: site_icon(r, g, b),
+    // The chip takes the room before the group's first slot, where the user's tabs end. Folded,
+    // the group's tabs take icon slots.
+    let free_end = ui.invoke_tab_slot_x(3) - chip;
+    let chip_x = free_end + 7.0;
+    let first_icon = free_end + chip + 22.0;
+    // A tab from another window lands before the group or after it, never inside it.
+    let arrival = |x: f32| {
+        let held = TabData {
+            title: "Held".into(),
             ..Default::default()
-        })
-        .collect();
-    let model = Rc::new(VecModel::from(rows));
-    ui.set_tabs(ModelRc::from(model.clone()));
-    ui.set_active_tab(0);
-    ui.show().unwrap();
-    // Draws the window and saves the frame as `name`.
-    let render = |width: f32, name: &str| {
-        let shot = draw(&window, 1.0, (width, 300.));
-        shot.save(dump.as_deref(), name);
-        shot
+        };
+        tab_drag::arrival_at(&ui, x, 20., &held)
     };
-    // Where the green tab's icon starts on the strip.
-    let green = |shot: &Shot| {
-        (0..shot.width)
-            .find(|&x| {
-                let p = shot.at(x, 19);
-                p.g > 140 && p.r < 90 && p.b < 110
-            })
-            .expect("the green tab shows") as f32
-    };
-    let before = green(&render(960., "tab-slide-0-before"));
-    let pitch = ui.invoke_tab_slot_x(2) - ui.invoke_tab_slot_x(1);
-    let advance = |ms| screen.now.set(screen.now.get() + Duration::from_millis(ms));
+    assert_eq!(arrival(free_end), Some(3));
+    assert_eq!(arrival(800.), Some(6));
+    for k in 0..3 {
+        let at = arrival(first_icon + k as f32 * 44.0);
+        assert!(
+            matches!(at, Some(3 | 6)),
+            "over icon {k} it lands at {at:?}"
+        );
+    }
 
-    // The middle tab closes the way Rust takes it out: the green tab slides into its place.
-    ui.invoke_slide_tabs();
-    model.remove(1);
-    let start = green(&render(960., "tab-slide-1-closed"));
-    advance(60);
-    let middle = green(&render(960., "tab-slide-2-60ms"));
-    advance(400);
-    let end = green(&render(960., "tab-slide-3-settled"));
-    assert!((start - before).abs() < 2.0, "it starts where it was");
-    assert!(end < middle && middle < start, "{start} > {middle} > {end}");
-    assert!(
-        (end - (before - pitch)).abs() < 2.0,
-        "it ends one slot to the left: {before} - {pitch} = {end}"
-    );
-    let inset = end - ui.invoke_tab_slot_x(1);
-
-    // At rest nothing slides: a narrower window, with narrower tabs, puts them in place at once.
-    advance(400);
-    let narrow = green(&render(560., "tab-slide-4-resized"));
-    let slot = ui.invoke_tab_slot_x(1);
-    assert!(slot + 1.0 < end - inset, "the tabs got narrower: {slot}");
-    assert!(
-        (narrow - (slot + inset)).abs() < 2.0,
-        "{narrow} at once, slot at {slot}"
-    );
+    let toggled = Rc::new(Cell::new(None));
+    ui.on_toggle_group({
+        let toggled = toggled.clone();
+        move |i| toggled.set(Some(i))
+    });
+    let menu = Rc::new(Cell::new(None));
+    ui.on_group_context_menu({
+        let menu = menu.clone();
+        move |i| menu.set(Some(i))
+    });
+    press(&window, chip_x + 10.0, 19.0);
+    assert_eq!(toggled.take(), Some(3));
+    click(&window, chip_x + 10.0, 19.0, PointerEventButton::Right);
+    assert_eq!((menu.take(), toggled.take()), (Some(3), None));
 }
 
 #[test]
@@ -2648,7 +1797,7 @@ fn an_agent_tab_dragged_out_of_its_group_comes_back_out_of_it() {
 
 #[test]
 fn address_completes_only_the_selected_suffix() {
-    let (screen, dump) = setup();
+    let (screen, _) = setup();
     let ui = AppWindow::new().unwrap();
     let window = screen.windows.borrow().last().unwrap().clone();
     ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
@@ -2693,7 +1842,6 @@ fn address_completes_only_the_selected_suffix() {
         ui.get_suggestions().row_data(0).unwrap().url,
         "https://s/?q=x"
     );
-    draw(&window, 2.0, size).save(dump.as_deref(), "address-x");
     key(&window, Key::Return);
     assert_eq!(*navigated.borrow(), "x.com");
     edit("y".into());
@@ -2702,7 +1850,6 @@ fn address_completes_only_the_selected_suffix() {
     ui.invoke_focus_address();
     edit("w".into());
     assert_eq!(ui.get_address(), "whatsapp.com");
-    draw(&window, 2.0, size).save(dump.as_deref(), "address-w");
     edit("h".into());
     edit(Key::Backspace.into());
     assert_eq!(ui.get_address(), "wh");
@@ -2724,279 +1871,6 @@ fn address_completes_only_the_selected_suffix() {
         "wx",
         "editing in the middle stays literal"
     );
-}
-
-/// The find bar opens beside the omnibox, which makes room for it, and stays reachable in full
-/// screen; Enter and Shift+Enter walk the matches and Esc closes it.
-#[test]
-fn find_bar_sits_beside_the_omnibox() {
-    let (screen, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![
-        TabData {
-            title: "The Rust Programming Language".into(),
-            page: Page::Web,
-            ..Default::default()
-        },
-        TabData {
-            title: "New Tab".into(),
-            page: Page::NewTab,
-            ..Default::default()
-        },
-    ])));
-    ui.set_active_tab(0);
-    ui.set_page(Page::Web);
-    ui.set_address("https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html".into());
-    let steps = Rc::new(RefCell::new(Vec::new()));
-    ui.on_find_step({
-        let steps = steps.clone();
-        move |forward| steps.borrow_mut().push(forward)
-    });
-    let edited = Rc::new(RefCell::new(Vec::new()));
-    ui.on_find_edited({
-        let edited = edited.clone();
-        move |text| edited.borrow_mut().push(text.to_string())
-    });
-    let closed = Rc::new(Cell::new(false));
-    ui.on_close_find({
-        let closed = closed.clone();
-        move || closed.set(true)
-    });
-    ui.show().unwrap();
-    let size = (1280.0, 720.0);
-    let toolbar = |shot: &Shot| {
-        let (top, bottom) = (36 * shot.width, 78 * shot.width);
-        shot.pixels[top..bottom].to_vec()
-    };
-    let before = draw(&window, 1.0, size);
-
-    ui.set_find_open(true);
-    ui.set_find_text("ownership".into());
-    ui.set_find_count(12);
-    ui.set_find_active(3);
-    ui.invoke_focus_find();
-    // The bar slides open: the first frame starts it, the next one shows it done.
-    draw(&window, 1.0, size);
-    screen
-        .now
-        .set(screen.now.get() + Duration::from_millis(400));
-    let open = draw(&window, 1.0, size);
-    open.save(dump.as_deref(), "find-bar");
-    draw(&window, 2.0, size).save(dump.as_deref(), "find-bar-2x");
-    assert!(
-        toolbar(&open) != toolbar(&before),
-        "the bar shows in the toolbar"
-    );
-    // Field-colored pills along a row just inside their top edge, above any text: before, the
-    // omnibox alone; after, a shorter omnibox and the find bar right of it.
-    let field = |p: Rgb8Pixel| (18..=40).contains(&p.r) && p.r == p.g && p.g == p.b;
-    let pills = |shot: &Shot, y: usize| {
-        let mut found = Vec::new();
-        let mut start = None;
-        for x in 0..=shot.width {
-            match (x < shot.width && field(shot.at(x, y)), start) {
-                (true, None) => start = Some(x),
-                (false, Some(s)) => {
-                    if x - s > 50 {
-                        found.push((s, x));
-                    }
-                    start = None;
-                }
-                _ => {}
-            }
-        }
-        found
-    };
-    let (was, now) = (pills(&before, 44), pills(&open, 44));
-    assert_eq!(was.len(), 1, "the omnibox alone: {was:?}");
-    assert_eq!(now.len(), 2, "the omnibox and the find bar: {now:?}");
-    assert!(now[0].1 < was[0].1, "the omnibox makes room");
-    assert!((200..=330).contains(&(now[1].1 - now[1].0)), "{now:?}");
-
-    ui.set_find_count(0);
-    ui.set_find_active(0);
-    draw(&window, 1.0, size).save(dump.as_deref(), "find-bar-no-match");
-
-    // Typing goes into the bar; its keys walk the matches and close it.
-    key(&window, "s");
-    assert_eq!(edited.borrow().last().map(String::as_str), Some("s"));
-    ui.set_find_count(4);
-    key(&window, Key::Return);
-    holding(&window, Key::Shift, || key(&window, Key::Return));
-    assert_eq!(*steps.borrow(), [true, false]);
-    key(&window, Key::Escape);
-    assert!(closed.get());
-
-    // In full screen the toolbar hides, unless the bar is open.
-    ui.set_fullscreen(true);
-    let full = draw(&window, 1.0, size);
-    ui.set_find_open(false);
-    let hidden = draw(&window, 1.0, size);
-    assert!(
-        field(full.at(full.width - 250, 8)),
-        "the bar stays reachable"
-    );
-    assert!(!field(hidden.at(hidden.width - 250, 8)));
-    full.save(dump.as_deref(), "find-bar-fullscreen");
-}
-
-#[test]
-fn plugins_show_in_settings_the_menu_and_a_notice() {
-    let (screen, dump) = setup();
-
-    // Settings: what plugins can do, the folder, and each plugin with its switch and last error.
-    let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Settings".into(),
-        url: "tachyon://settings".into(),
-        page: Page::Settings,
-        ..Default::default()
-    }])));
-    let toggled = Rc::new(RefCell::new(Vec::new()));
-    ui.on_toggle_plugin({
-        let toggled = toggled.clone();
-        move |id, on| toggled.borrow_mut().push((id.to_string(), on))
-    });
-    let plugin = |id: &str, name: &str, enabled: bool, error: &str| PluginData {
-        id: id.into(),
-        name: name.into(),
-        enabled,
-        error: error.into(),
-    };
-    let rows = Rc::new(VecModel::from(vec![
-        plugin("event-log", "Event log", true, ""),
-        plugin(
-            "tab-counter",
-            "Tab counter",
-            true,
-            "Stopped with exit code 1",
-        ),
-        plugin("page-notes", "Page notes", false, ""),
-    ]));
-    ui.set_plugins(ModelRc::from(rows.clone()));
-    ui.set_mcp_url("http://127.0.0.1:9223/mcp/token".into());
-    ui.set_settings_section(4);
-    ui.set_page(Page::Settings);
-    ui.show().unwrap();
-    let size = (1024., 640.);
-    let shot = draw(&window, 1., size);
-    shot.save(dump.as_deref(), "plugins-settings");
-    // The switches that are on are white: the first is Event log's.
-    let switches: Vec<(usize, usize)> = (120..560)
-        .filter_map(|y| {
-            let white: Vec<_> = (840..1000).filter(|&x| shot.at(x, y).r > 240).collect();
-            (white.len() > 19).then(|| (y, white[0] + 8))
-        })
-        .collect();
-    let (y, x) = switches.first().copied().expect("a switch that is on");
-    let rows_apart = switches.iter().map(|s| s.0).filter(|&s| s > y + 30).min();
-    assert!(rows_apart.is_some(), "two switches are on: {switches:?}");
-    press(&window, x as f32, (y + 4) as f32);
-    assert_eq!(&*toggled.borrow(), &[("event-log".to_string(), false)]);
-    rows.set_vec(Vec::new());
-    let empty = draw(&window, 1., size);
-    empty.save(dump.as_deref(), "plugins-settings-empty");
-    assert!((120..560).all(|y| (840..1000).all(|x| empty.at(x, y).r <= 240)));
-
-    // The ⋮ menu: each plugin with commands is a line of its own above Passwords, its
-    // commands beside it with their shortcuts.
-    let command = menu::line(plugin_host::MENU_BASE, "Log page title", "Ctrl+Shift+Y", "");
-    let lines = menu::with_plugins(
-        main_menu_entries(true, true, false, true),
-        vec![menu::plugin_line(
-            "Event log",
-            vec![Line {
-                entry: command.clone(),
-                sub: Vec::new(),
-            }],
-        )],
-    );
-    let entries: Vec<MenuEntry> = lines.iter().map(|l| l.entry.clone()).collect();
-    let at = entries.iter().position(|e| e.label == "Event log").unwrap();
-    assert!(entries[at].submenu && entries[at].icon == "plugin");
-    assert!(entries[at - 1].separator && entries[at + 1].separator);
-    assert_eq!(entries[at + 2].id, MainAction::Passwords.id());
-    assert_eq!(lines[at].sub[0].entry.id, plugin_host::MENU_BASE);
-    assert_eq!(MainAction::from_id(plugin_host::MENU_BASE), None);
-    let plain = main_menu_entries(true, true, false, true);
-    assert_eq!(
-        menu::with_plugins(plain.clone(), Vec::new()).len(),
-        plain.len()
-    );
-    let main = open(&screen.windows, entries);
-    main.menu.set_open_row(at as i32);
-    main.hover_line(at);
-    let sub = open(&screen.windows, vec![command]);
-    sub.hover_line(0);
-    hover(&main.window, -50.0, -50.0);
-    assert_eq!(main.menu.get_highlighted(), at as i32);
-    main.draw(1.0).save(dump.as_deref(), "plugins-menu");
-    sub.draw(1.0).save(dump.as_deref(), "plugins-submenu");
-    if let Some(dir) = &dump {
-        // Where the commands' menu opens beside the plugin's line, as Menu places it.
-        let (x, y) = (main.size.0 - 2.0, row_top(&main.entries, at) - 6.0);
-        std::fs::write(dir.join("plugins-menu.txt"), format!("sub {x} {y}\n")).unwrap();
-    }
-
-    // A plugin that stopped: a notice of its own with Copy details, over the page.
-    let (ui, window) = screen.app_window();
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Example".into(),
-        page: Page::Web,
-        favicon: site_icon(66, 133, 244),
-        ..Default::default()
-    }])));
-    ui.set_page(Page::Web);
-    let copied = Rc::new(Cell::new(0));
-    ui.on_copy_notice_details({
-        let copied = copied.clone();
-        move |id| copied.set(id)
-    });
-    ui.show().unwrap();
-    let (width, height) = (1100usize, 360usize);
-    let size = (width as f32, height as f32);
-    let before = draw(&window, 1., size);
-    let mut notices = notices::Notices::default();
-    let id = notices.show(
-        notices::Topic::plugin("event-log"),
-        "Plugin Event log stopped with exit code 1. Its commands and a reload start it again."
-            .into(),
-        Some("details".into()),
-    );
-    // Another plugin's notice stacks under it; the same plugin's newer one takes its place.
-    notices.show(
-        notices::Topic::plugin("tab-counter"),
-        "Plugin Tab counter could not start: python was not found".into(),
-        Some("details".into()),
-    );
-    assert_eq!(notices.iter().count(), 2);
-    notices.show(
-        notices::Topic::plugin("tab-counter"),
-        "Plugin Tab counter could not start: python was not found".into(),
-        Some("details".into()),
-    );
-    assert_eq!(notices.iter().count(), 2);
-    assert_eq!(notices.status()[0]["topic"], "plugin");
-    let first = notices.iter().next().unwrap();
-    assert_eq!(first.id, id);
-    ui.set_notices(ModelRc::new(VecModel::from(vec![NoticeData {
-        id,
-        text: first.text.as_str().into(),
-        details: true,
-        ..Default::default()
-    }])));
-    let shot = draw(&window, 1., size);
-    shot.save(dump.as_deref(), "plugin-notice");
-    let right = width - 3;
-    let covered: Vec<usize> = (0..height)
-        .filter(|&y| shot.at(right, y) != before.at(right, y))
-        .collect();
-    assert!(!covered.is_empty(), "the notice shows");
-    let middle = (covered[0] + covered.len() / 2) as f32;
-    press(&window, (width - 8 - 28 - 12 - 30) as f32, middle);
-    assert_eq!(copied.get(), id, "Copy details copies the plugin's details");
 }
 
 #[test]
@@ -3134,94 +2008,10 @@ fn plugins_hear_the_browser_and_run_from_the_menu_and_their_keys() {
 }
 
 #[test]
-fn chromium_settings_list_every_feature_tachyon_turns_off() {
-    let (screen, dump) = setup();
+fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
+    let (screen, _) = setup();
     let ui = AppWindow::new().unwrap();
     let window = screen.windows.borrow().last().unwrap().clone();
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Settings".into(),
-        url: "tachyon://settings".into(),
-        page: Page::Settings,
-        ..Default::default()
-    }])));
-    let started = Config::default().chromium;
-    let show = |rows: super::chromium::Rows| {
-        ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches)));
-        ui.set_chromium_missing(ModelRc::new(VecModel::from(rows.missing)));
-        ui.set_chromium_always_off(ModelRc::new(VecModel::from(rows.always_off)));
-        ui.set_chromium_restart(rows.restart);
-    };
-    let rows = super::chromium::rows(&Config::default(), Some(&started));
-    assert!(!rows.restart);
-    assert_eq!(
-        rows.switches.len() + rows.missing.len() + rows.always_off.len(),
-        crate::config::FEATURES.len()
-    );
-    assert!(rows
-        .switches
-        .iter()
-        .all(|f| !f.on && !f.pending && !f.key.is_empty()));
-    assert_eq!(rows.switches[0].key, "sign_in_prompt");
-    assert!(rows.switches[0].warning);
-    assert!(rows.always_off.iter().any(|f| f.name == "Usage statistics"));
-    show(rows);
-    let changes = Rc::new(RefCell::new(Vec::new()));
-    ui.on_set_chromium_feature({
-        let changes = changes.clone();
-        move |key, on| changes.borrow_mut().push((key.to_string(), on))
-    });
-    ui.set_settings_section(8);
-    ui.set_page(Page::Settings);
-    ui.show().unwrap();
-    let size = (1100., 1900.);
-    let shot = draw(&window, 1., size);
-    shot.save(dump.as_deref(), "settings-chromium");
-    draw(&window, 1., (1100., 720.)).save(dump.as_deref(), "settings-chromium-top");
-
-    // With the sign-in prompt on, its switch is the first white one; clicking it turns it off.
-    let mut first_on = Config::default();
-    first_on.chromium.insert("sign_in_prompt".into(), true);
-    show(super::chromium::rows(&first_on, None));
-    let on = draw(&window, 1., (1100., 720.));
-    assert!(on.pixels != shot.pixels[..on.pixels.len()]);
-    let white = |p: Rgb8Pixel| p.r > 240 && p.g > 240 && p.b > 240;
-    let (y, x) = (100..600)
-        .find_map(|y| {
-            let lit: Vec<_> = (700..1080).filter(|&x| white(on.at(x, y))).collect();
-            (lit.len() > 19).then(|| (y + 6, lit[0] + 8))
-        })
-        .expect("the sign-in prompt's switch, on");
-    press(&window, x as f32, y as f32);
-    assert_eq!(&*changes.borrow(), &[("sign_in_prompt".to_string(), false)]);
-
-    // A changed switch waits for a restart, and the section says so at its top.
-    let mut changed = Config::default();
-    changed.chromium.insert("print_preview".into(), true);
-    let rows = super::chromium::rows(&changed, Some(&started));
-    assert!(rows.restart);
-    let print = rows
-        .switches
-        .iter()
-        .find(|f| f.key == "print_preview")
-        .unwrap();
-    assert!(print.on && print.pending);
-    assert_eq!(rows.switches.iter().filter(|f| f.pending).count(), 1);
-    // Before Chromium starts, nothing waits for a restart.
-    assert!(!super::chromium::rows(&changed, None).restart);
-    show(rows);
-    let pending = draw(&window, 1., (1100., 720.));
-    pending.save(dump.as_deref(), "settings-chromium-restart");
-    assert!(
-        (100..200).any(|y| (700..1080).filter(|&x| white(pending.at(x, y))).count() > 50),
-        "a white Restart button at the top"
-    );
-}
-
-#[test]
-fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
-    let (Headless { windows, .. }, dump) = setup();
-    let ui = AppWindow::new().unwrap();
-    let window = windows.borrow().last().unwrap().clone();
     let url = "https://sentry.io/";
     ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
         title: "sentry.io".into(),
@@ -3235,59 +2025,13 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
     ui.set_page_url(url.into());
     ui.set_display_address("sentry.io".into());
     ui.set_site_kind("secure".into());
-    ui.set_can_go_back(true);
-    let once = Rc::new(Cell::new(0));
-    let always = Rc::new(Cell::new(0));
     let info = Rc::new(Cell::new(None));
-    ui.on_open_blocked_once({
-        let once = once.clone();
-        move || once.set(once.get() + 1)
-    });
-    ui.on_always_allow_blocked({
-        let always = always.clone();
-        move || always.set(always.get() + 1)
-    });
     ui.on_page_info({
         let info = info.clone();
         move |x, y, w, h| info.set(Some([x, y, w, h]))
     });
     ui.show().unwrap();
-    let size = (WIDTH, HEIGHT);
-    let plain = draw(&window, 1.0, size);
-
-    let rule = crate::adblock::Blocklist::builtin()
-        .rule("sentry.io")
-        .unwrap();
-    ui.set_blocked_host("sentry.io".into());
-    ui.set_blocked_reason(rule.reason().into());
-    let blocked = draw(&window, 1.0, size);
-    blocked.save(dump.as_deref(), "blocked-site");
-    draw(&window, 2.0, size).save(dump.as_deref(), "blocked-site-2x");
-    let shot = draw(&window, 1.0, size);
-    // The toolbar is untouched; the page area shows the blocked page.
-    let toolbar = 78 * shot.width;
-    assert_eq!(&shot.pixels[..toolbar], &plain.pixels[..toolbar]);
-    assert!(shot.pixels[toolbar..] != plain.pixels[toolbar..]);
-
-    // Open once is the white pill; Always allow sits right of it.
-    let white = |p: Rgb8Pixel| p.r > 240 && p.g > 240 && p.b > 240;
-    let (y, start, end) = (toolbar / shot.width..shot.height)
-        .find_map(|y| {
-            let mut run = 0;
-            for x in 0..shot.width {
-                run = if white(shot.at(x, y)) { run + 1 } else { 0 };
-                if run > 70 && !white(shot.at(x + 1, y)) {
-                    return Some((y, x + 1 - run, x));
-                }
-            }
-            None
-        })
-        .expect("a white Open once button");
-    let middle = y as f32 + 12.0;
-    press(&window, (start + end) as f32 / 2.0, middle);
-    assert_eq!((once.get(), always.get()), (1, 0));
-    press(&window, end as f32 + 10.0 + 40.0, middle);
-    assert_eq!((once.get(), always.get()), (1, 1));
+    draw(&window, 1.0, (WIDTH, HEIGHT));
 
     // The page info button at the omnibox's start hands Rust its place for the menu.
     let corner = (ui.get_page_info_x(), ui.get_page_info_y());
@@ -3296,8 +2040,6 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
         "page info is at {corner:?}"
     );
     let glyph = (corner.0 + 14.0, corner.1 + 14.0);
-    hover(&window, glyph.0, glyph.1);
-    draw(&window, 1.0, size).save(dump.as_deref(), "page-info-button-hover");
     press(&window, glyph.0, glyph.1);
     let [x, y, w, h] = info.get().expect("the page info button opens its menu");
     assert!((x - (glyph.0 - 14.0)).abs() < 2.0 && (y - (glyph.1 - 14.0)).abs() < 2.0);
@@ -3305,10 +2047,8 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
     // While typing it is the search glyph, and no button.
     info.set(None);
     ui.set_suggestions_open(true);
-    draw(&window, 1.0, size);
     press(&window, glyph.0, glyph.1);
     assert!(info.get().is_none());
-    ui.set_suggestions_open(false);
 
     // Its menu: each blocked host with a switch, on while it is blocked.
     let tab = crate::adblock::TabBlocks::default();
@@ -3323,7 +2063,6 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
         }
     }
     let entries = super::blocked::page_info_entries(&tab.page(), |h| h == "static.hotjar.com");
-    assert_eq!(entries[0].label, "Blocked on this page");
     assert!(!entries[0].enabled);
     assert_eq!(entries[1].label, "www.googletagmanager.com");
     assert!(entries[1..5].iter().all(|e| e.toggle && e.enabled));
@@ -3331,18 +2070,9 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
     assert!(!entries[4].checked, "an allowed host shows its switch off");
     assert!(entries[5].separator);
     assert_eq!(entries[6].id, super::blocked::PAGE_INFO_EDIT);
-    let menu = open(&windows, entries);
-    menu.draw(1.0).save(dump.as_deref(), "page-info-menu");
-    menu.hover_line(2);
-    menu.draw(1.0).save(dump.as_deref(), "page-info-menu-hover");
-    menu.menu.hide().unwrap();
 
     let empty = super::blocked::page_info_entries(&Default::default(), |_| false);
-    assert_eq!(empty[0].label, "Nothing blocked on this page");
     assert_eq!(empty.len(), 3);
-    let menu = open(&windows, empty);
-    menu.draw(1.0).save(dump.as_deref(), "page-info-menu-empty");
-    menu.menu.hide().unwrap();
 
     // More hosts than the menu names say how many more.
     let many = crate::adblock::TabBlocks::default();

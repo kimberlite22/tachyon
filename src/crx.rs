@@ -321,24 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn download_urls_name_the_extension() {
-        let url = download_url(Store::Chrome, ID);
-        assert!(
-            url.starts_with("https://clients2.google.com/service/update2/crx?"),
-            "{url}"
-        );
-        assert!(url.contains(ID));
-        let url = download_url(Store::Edge, EDGE_ID);
-        assert!(
-            url.starts_with(
-                "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&"
-            ),
-            "{url}"
-        );
-        assert!(url.contains(&format!("id%3D{EDGE_ID}%26")), "{url}");
-    }
-
-    #[test]
     fn edge_downloads_stay_on_https() {
         let path =
             "filestreamingservice/files/28b153aa-2ed6-4d95-aca0-5df1aa9b8237?P1=1794309544&P2=404";

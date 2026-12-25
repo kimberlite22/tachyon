@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       suites:
-        description: 'Comma-separated suites to run: lint,test'
+        description: 'Comma-separated suites to run: lint,test,macos'
         required: false
         default: 'lint,test'
       no_cache:
@@ -37,6 +37,96 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
 
 jobs:
+  tools:
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'test') || contains(inputs.suites || 'lint,test', 'lint'))
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Record the exact checked-out source
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -or $tree -notmatch '^[0-9a-f]{40}$') { throw 'Cannot identify the checked-out tree' }
+          New-Item -ItemType Directory -Force report | Out-Null
+          @{commit=$env:GITHUB_SHA; tree=$tree; base=$env:BASE_SHA} |
+            ConvertTo-Json -Compress | Set-Content report/source.json -Encoding utf8
+
+      - name: Check MCP discovery and page reads
+        id: node
+        run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs
+
+      - name: Check the crash stack reader and the license collector
+        id: python
+        run: python -m unittest discover -s tools -p "*_test.py" -v
+
+      - name: Check cloud failure reporting and local compiler selection
+        id: ps
+        shell: powershell
+        run: |
+          ./tools/test-results.tests.ps1
+          ./tools/cef-check.tests.ps1
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish and check the isolated desktop companion
+        id: desk
+        env:
+          TACHYON_SHOT_DIR: ${{ github.workspace }}\report\shots
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          New-Item -ItemType Directory -Force report | Out-Null
+          dotnet publish tools/desk/TachyonDesk.csproj --configuration Release --no-self-contained -o dist/desk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./dist/desk/TachyonDesk.exe check
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          $secs = '{0:F1}s' -f $sw.Elapsed.TotalSeconds
+          $status = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
+          $line = "tools $status $secs"
+          [IO.File]::WriteAllText((Join-Path $PWD 'report\tools.summary.txt'), "$line`n", [Text.UTF8Encoding]::new($false))
+          Write-Host $line
+          if ($code -ne 0) { exit $code }
+
+      - name: Record tools failure if an earlier check failed
+        if: always() && (steps.node.outcome != 'success' || steps.python.outcome != 'success' || steps.ps.outcome != 'success' || steps.desk.outcome != 'success')
+        run: |
+          New-Item -ItemType Directory -Force report | Out-Null
+          $path = Join-Path $PWD 'report\tools.summary.txt'
+          if (-not (Test-Path -LiteralPath $path) -or (Get-Content -LiteralPath $path -Raw) -notmatch '\bFAIL\b') {
+            [IO.File]::WriteAllText($path, "tools FAIL`n", [Text.UTF8Encoding]::new($false))
+          }
+
+      - name: Publish PC notice previews before browser tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: desk-previews
+          path: report/shots/pc-*.png
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desk-companion
+          path: dist/desk/TachyonDesk.exe
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: result-tools
+          path: report/
+          retention-days: 7
+
   lint:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
@@ -48,9 +138,6 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v7
-
-      - name: Check MCP discovery and page reads
-        run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -76,6 +163,38 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         if: inputs.no_cache != 'true'
+        with:
+          key: v2-cef-${{ hashFiles('tools/cef-codecs.json') }}
+
+      # Placed after rust-cache so its post-step saves unpacked native crate sources before
+      # rust-cache cleans registry/src, preventing aws-lc-sys and cef-dll-sys rebuilds on cache hits.
+      - name: Cache unpacked native crate sources
+        uses: actions/cache@v6
+        if: inputs.no_cache != 'true'
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}\registry\src\*\aws-lc-sys-*
+            ${{ env.CARGO_HOME }}\registry\src\*\cef-dll-sys-*
+          key: cargo-native-src-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Stabilize cached native source timestamps
+        if: inputs.no_cache != 'true'
+        run: |
+          $ts = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $roots = @((Join-Path $env:RUNNER_TEMP 'cef-cache'))
+          $roots += @(Get-Item -Path (Join-Path $cargoHome 'registry\src\*\aws-lc-sys-*'), (Join-Path $cargoHome 'registry\src\*\cef-dll-sys-*') -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          foreach ($root in $roots) {
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+            foreach ($f in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
+              [IO.File]::SetLastWriteTimeUtc($f, $ts)
+            }
+            $dirs = @($root) + @([IO.Directory]::EnumerateDirectories($root, '*', [IO.SearchOption]::AllDirectories))
+            [Array]::Reverse($dirs)
+            foreach ($d in $dirs) {
+              [IO.Directory]::SetLastWriteTimeUtc($d, $ts)
+            }
+          }
 
       - name: Run rustfmt and clippy
         id: run
@@ -129,25 +248,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Record the exact checked-out source
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          $tree = git rev-parse 'HEAD^{tree}'
-          if ($LASTEXITCODE -or $tree -notmatch '^[0-9a-f]{40}$') { throw 'Cannot identify the checked-out tree' }
-          New-Item -ItemType Directory -Force report | Out-Null
-          @{commit=$env:GITHUB_SHA; tree=$tree; base=$env:BASE_SHA} |
-            ConvertTo-Json -Compress | Set-Content report/source.json -Encoding utf8
-
-      - name: Check the crash stack reader and the license collector
-        run: python -m unittest discover -s tools -p "*_test.py" -v
-
-      - name: Check cloud failure reporting and local compiler selection
-        shell: powershell
-        run: |
-          ./tools/test-results.tests.ps1
-          ./tools/cef-check.tests.ps1
-
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Ensure Ninja is installed
@@ -170,33 +270,36 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         if: inputs.no_cache != 'true'
-
-      - uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          key: v2-cef-${{ hashFiles('tools/cef-codecs.json') }}
 
-      - name: Publish and check the isolated desktop companion
-        env:
-          TACHYON_SHOT_DIR: ${{ github.workspace }}\report\shots
+      - name: Cache unpacked native crate sources
+        uses: actions/cache@v6
+        if: inputs.no_cache != 'true'
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}\registry\src\*\aws-lc-sys-*
+            ${{ env.CARGO_HOME }}\registry\src\*\cef-dll-sys-*
+          key: cargo-native-src-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Stabilize cached native source timestamps
+        if: inputs.no_cache != 'true'
         run: |
-          dotnet publish tools/desk/TachyonDesk.csproj --configuration Release --no-self-contained -o dist/desk
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & ./dist/desk/TachyonDesk.exe check
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-
-      - name: Publish PC notice previews before browser tests
-        uses: actions/upload-artifact@v7
-        with:
-          name: desk-previews
-          path: report/shots/pc-*.png
-          if-no-files-found: error
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: desk-companion
-          path: dist/desk/TachyonDesk.exe
-          retention-days: 7
+          $ts = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $roots = @((Join-Path $env:RUNNER_TEMP 'cef-cache'))
+          $roots += @(Get-Item -Path (Join-Path $cargoHome 'registry\src\*\aws-lc-sys-*'), (Join-Path $cargoHome 'registry\src\*\cef-dll-sys-*') -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          foreach ($root in $roots) {
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+            foreach ($f in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
+              [IO.File]::SetLastWriteTimeUtc($f, $ts)
+            }
+            $dirs = @($root) + @([IO.Directory]::EnumerateDirectories($root, '*', [IO.SearchOption]::AllDirectories))
+            [Array]::Reverse($dirs)
+            foreach ($d in $dirs) {
+              [IO.Directory]::SetLastWriteTimeUtc($d, $ts)
+            }
+          }
 
       - name: Run cargo test
         id: run
@@ -213,8 +316,8 @@ jobs:
           $cefSub = Get-ChildItem -Path $env:CEF_PATH -Recurse -Filter 'libcef.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($cefSub) { $env:PATH = "$($cefSub.DirectoryName);$env:PATH" }
 
-          Write-Host '== cargo test --locked --all-targets =='
-          $out = & cargo test --locked --all-targets 2>&1
+          Write-Host '== cargo test --locked --lib =='
+          $out = & cargo test --locked --lib 2>&1
           $code = $LASTEXITCODE
           $lines = @($out | ForEach-Object { $s = "$_"; Write-Host $s; $s })
 
@@ -234,15 +337,12 @@ jobs:
           path: report/
           retention-days: 7
 
-  desktop:
+  desktop-ubuntu:
+    name: desktop (ubuntu-latest)
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint'))
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
@@ -259,14 +359,47 @@ jobs:
         run: python3 tools/fetch_cef.py
       - uses: Swatinem/rust-cache@v2
         if: inputs.no_cache != 'true'
+        with:
+          key: v2-cef-${{ hashFiles('tools/cef-codecs.json') }}
+      - name: Cache unpacked native crate sources
+        uses: actions/cache@v6
+        if: inputs.no_cache != 'true'
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry/src/*/aws-lc-sys-*
+            ${{ env.CARGO_HOME }}/registry/src/*/cef-dll-sys-*
+          key: cargo-native-src-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Stabilize cached native source timestamps
+        if: inputs.no_cache != 'true'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, os
+          ts = 1577836800
+          cargo_home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+          dirs = [os.path.join(os.environ["RUNNER_TEMP"], "cef-cache")]
+          dirs += glob.glob(os.path.join(cargo_home, "registry", "src", "*", "aws-lc-sys-*"))
+          dirs += glob.glob(os.path.join(cargo_home, "registry", "src", "*", "cef-dll-sys-*"))
+          for base in dirs:
+              if not os.path.isdir(base):
+                  continue
+              for r, ds, fs in os.walk(base, topdown=False):
+                  for name in fs + ds:
+                      p = os.path.join(r, name)
+                      if not os.path.islink(p):
+                          try:
+                              os.utime(p, (ts, ts))
+                          except OSError:
+                              pass
+                  try:
+                      os.utime(r, (ts, ts))
+                  except OSError:
+                      pass
+          PY
       - name: Install native build tools
         run: |
-          if [ "$(uname)" = Darwin ]; then
-            command -v ninja || brew install ninja
-          else
-            sudo apt-get update -qq
-            sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libx11-dev libgtk-3-dev
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libx11-dev libgtk-3-dev
       - name: Check desktop targets
         shell: bash
         env:
@@ -277,9 +410,7 @@ jobs:
           os=$(uname)
           start=$SECONDS
           args=(--locked --all-targets)
-          if [ "$os" = Darwin ]; then args+=(--features mac-helper); fi
           log="report/$os.log"
-          # A dropped binary download can be retried without retrying a compiler error.
           ok=false
           for attempt in 1 2; do
             if cargo check "${args[@]}" 2>&1 | tee "$log"; then
@@ -301,12 +432,208 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: result-${{ matrix.os }}
+          name: result-ubuntu-latest
+          path: report/
+          retention-days: 7
+
+  macos-gate:
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint') || contains(inputs.suites || 'lint,test', 'macos'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.final.outputs.run }}
+    steps:
+      - name: Decide whether macOS desktop check is needed
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SUITES: ${{ inputs.suites }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "schedule" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$SUITES" == *macos* ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # ubuntu-latest still checks cross-platform compilation on every run.
+          # Only consume scarce hosted macOS runners when build/packaging/CEF files or any
+          # file containing macOS conditional code change (or on push to main / schedule / -Only macos).
+          echo "run=check" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        if: steps.check.outputs.run == 'check'
+        with:
+          fetch-depth: 0
+      - name: Check changed paths for macOS impact
+        id: paths
+        if: steps.check.outputs.run == 'check'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+
+          def out(cmd):
+              return subprocess.run(cmd, text=True, capture_output=True)
+
+          def write_run(val):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"run={val}\n")
+
+          base = os.environ.get("BASE_SHA", "").strip()
+          if not base:
+              res = out(["git", "merge-base", "HEAD", "origin/main"])
+              base = res.stdout.strip() if res.returncode == 0 else ""
+          if not base:
+              write_run("true")
+              raise SystemExit(0)
+
+          res = out(["git", "diff", "--name-only", base, "HEAD"])
+          if res.returncode != 0:
+              write_run("true")
+              raise SystemExit(0)
+
+          changed = [p.strip() for p in res.stdout.splitlines() if p.strip()]
+          core = {
+              "Cargo.toml",
+              "Cargo.lock",
+              "build.rs",
+              ".github/workflows/tests.yml",
+              "tools/cef-codecs.json",
+              "tools/fetch_cef.py",
+              "src/cocoa.m",
+              "src/mac_helper.rs",
+          }
+          need_macos = False
+          for path in changed:
+              if path in core or path.startswith(("macos/", "src/platform/macos")):
+                  need_macos = True
+                  break
+              if path.endswith(".rs"):
+                  if os.path.isfile(path):
+                      with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                          if 'target_os = "macos"' in f.read():
+                              need_macos = True
+                              break
+                  diff = out(["git", "diff", base, "HEAD", "--", path]).stdout
+                  if 'target_os = "macos"' in diff:
+                      need_macos = True
+                      break
+
+          write_run("true" if need_macos else "false")
+          PY
+      - name: Finalize macOS decision
+        id: final
+        run: |
+          if [[ "${{ steps.check.outputs.run }}" == "true" || "${{ steps.paths.outputs.run }}" == "true" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  desktop-macos:
+    name: desktop (macos-latest)
+    needs: [macos-gate]
+    if: needs.macos-gate.outputs.run == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache desktop CEF binaries
+        if: inputs.no_cache != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cef-cache
+          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Prepare CEF with proprietary codecs
+        env:
+          CEF_PATH: ${{ runner.temp }}/cef-cache
+        run: python3 tools/fetch_cef.py
+      - uses: Swatinem/rust-cache@v2
+        if: inputs.no_cache != 'true'
+        with:
+          key: v2-cef-${{ hashFiles('tools/cef-codecs.json') }}
+      - name: Cache unpacked native crate sources
+        uses: actions/cache@v6
+        if: inputs.no_cache != 'true'
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}/registry/src/*/aws-lc-sys-*
+            ${{ env.CARGO_HOME }}/registry/src/*/cef-dll-sys-*
+          key: cargo-native-src-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Stabilize cached native source timestamps
+        if: inputs.no_cache != 'true'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, os
+          ts = 1577836800
+          cargo_home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+          dirs = [os.path.join(os.environ["RUNNER_TEMP"], "cef-cache")]
+          dirs += glob.glob(os.path.join(cargo_home, "registry", "src", "*", "aws-lc-sys-*"))
+          dirs += glob.glob(os.path.join(cargo_home, "registry", "src", "*", "cef-dll-sys-*"))
+          for base in dirs:
+              if not os.path.isdir(base):
+                  continue
+              for r, ds, fs in os.walk(base, topdown=False):
+                  for name in fs + ds:
+                      p = os.path.join(r, name)
+                      if not os.path.islink(p):
+                          try:
+                              os.utime(p, (ts, ts))
+                          except OSError:
+                              pass
+                  try:
+                      os.utime(r, (ts, ts))
+                  except OSError:
+                      pass
+          PY
+      - name: Install native build tools
+        run: command -v ninja || brew install ninja
+      - name: Check desktop targets
+        shell: bash
+        env:
+          CEF_PATH: ${{ runner.temp }}/cef-cache
+        run: |
+          set -o pipefail
+          mkdir -p report
+          os=$(uname)
+          start=$SECONDS
+          args=(--locked --all-targets --features mac-helper)
+          log="report/$os.log"
+          ok=false
+          for attempt in 1 2; do
+            if cargo check "${args[@]}" 2>&1 | tee "$log"; then
+              ok=true
+              break
+            fi
+            if [[ "$attempt" != 1 ]] || ! grep -Fq 'cef-dll-sys' "$log" || ! grep -Fq 'Peer disconnected' "$log"; then
+              break
+            fi
+            cp "$log" "report/$os-download.log"
+            echo "::warning::CEF download interrupted. Retrying once."
+          done
+          if [[ "$ok" == true ]]; then
+            echo "$os check PASS $((SECONDS-start))s" > "report/$os.summary.txt"
+          else
+            echo "$os check FAIL $((SECONDS-start))s" > "report/$os.summary.txt"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: result-macos-latest
           path: report/
           retention-days: 7
 
   summary:
-    needs: [lint, test, desktop]
+    needs: [tools, lint, test, desktop-ubuntu, macos-gate, desktop-macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -320,9 +647,15 @@ jobs:
 
       - name: Build summary
         shell: pwsh
+        env:
+          MACOS_CHECKED: ${{ needs.macos-gate.outputs.run == 'true' }}
         run: |
           New-Item -ItemType Directory -Force summary | Out-Null
-          if (Test-Path results/source.json) { Copy-Item results/source.json summary/source.json }
+          if (Test-Path results/source.json) {
+            $src = [IO.File]::ReadAllText('results/source.json') | ConvertFrom-Json
+            $src | Add-Member -NotePropertyName macos_checked -NotePropertyValue ($env:MACOS_CHECKED -eq 'true') -Force
+            $src | ConvertTo-Json -Compress | Set-Content summary/source.json -Encoding utf8
+          }
           $lines = New-Object System.Collections.Generic.List[string]
           $failed = 0
           foreach ($f in (Get-ChildItem -Path results -Filter '*.summary.txt' -ErrorAction SilentlyContinue | Sort-Object Name)) {

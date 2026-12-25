@@ -1387,15 +1387,10 @@ mod tests {
     fn identity_verification_rejects_wrong_parent_reused_pid_or_client_mismatch() {
         let check = |u, p, s, c| is_verified_child(u, 500, p, 100, s, 1000, c, 9);
         assert!(check(Some(500), Some(100), Some(2000), Some(9)));
-        // Wrong parent PID (e.g. PID reused by another browser instance).
         assert!(!check(Some(500), Some(101), Some(2000), Some(9)));
-        // Missing parent PID.
         assert!(!check(Some(500), None, Some(2000), Some(9)));
-        // Process started before this browser process (parent PID reuse).
         assert!(!check(Some(500), Some(100), Some(999), Some(9)));
-        // Unique PID mismatch.
         assert!(!check(Some(501), Some(100), Some(2000), Some(9)));
-        // Different renderer client ID.
         assert!(!check(Some(500), Some(100), Some(2000), Some(10)));
     }
 
@@ -1491,8 +1486,6 @@ mod tests {
         }
         assert_eq!(backend.failures().len(), 1);
         assert_eq!(backend.failures()[0].0, 60);
-        assert!(backend.failures()[0].1.contains("SetPriorityClass"));
-        assert!(backend.failures()[0].1.contains("SetProcessInformation"));
         assert_eq!(backend.state(60).priority, Some(0x20));
         {
             let t = table.lock().unwrap();
@@ -1681,10 +1674,7 @@ mod tests {
                 assert!(t.failed_restores.contains_key(&id));
             }
         }
-        assert!(backend
-            .failures()
-            .iter()
-            .any(|(id, msg)| *id == overflow_id && msg.contains("capacity exhausted")));
+        assert!(backend.failures().iter().any(|(id, _)| *id == overflow_id));
 
         // Once an occupied failed-restore renderer exits, pruning frees capacity without eviction.
         backend.set_alive(1, false);

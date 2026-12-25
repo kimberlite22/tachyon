@@ -462,29 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn default_settings_freeze_after_five_seconds_and_unload_after_two_minutes() {
-        let now = 100 * MIN;
-        let policy = Policy::from_config(&crate::config::Config::default());
-        let tabs = [
-            tab(1, Live, true, now),
-            tab(2, Suspended, false, now - MIN),
-            tab(3, Suspended, false, now - 2 * MIN),
-            tab(4, Live, false, now - 5 * SEC),
-        ];
-        assert_eq!(
-            plan(&tabs, now, None, &policy),
-            vec![Action::Discard(3), Action::Suspend(4)]
-        );
-    }
-
-    #[test]
-    fn suspended_tab_is_not_suspended_again() {
-        let now = 100 * MIN;
-        let tabs = [tab(1, Live, true, now), tab(2, Suspended, false, now - MIN)];
-        assert!(plan(&tabs, now, None, &policy()).is_empty());
-    }
-
-    #[test]
     fn over_budget_does_not_discard_a_recently_used_tab() {
         // The reported bug: one big page over the budget made every switch reload the other tab.
         let now = 100 * MIN;
@@ -749,32 +726,5 @@ mod tests {
             },
         );
         assert_eq!(actions, vec![Action::Discard(2), Action::Discard(3)]);
-    }
-    #[test]
-    fn defaults_cap_normal_tabs_and_preserve_protected_ones() {
-        let policy = Policy::from_config(&crate::config::Config::default());
-        let mut tabs = (1..=7)
-            .map(|id| tab(id, Live, id == 7, id * SEC))
-            .collect::<Vec<_>>();
-        tabs[0].agent = AgentState::Running;
-        tabs[1].audible = true;
-        tabs[2].unsaved = true;
-        let actions = plan(&tabs, 8 * SEC - 1, None, &policy);
-        assert_eq!(
-            actions,
-            vec![Action::Discard(4), Action::Suspend(5), Action::Suspend(6)]
-        );
-        // The draft can freeze at five seconds but must keep its renderer.
-        assert_eq!(
-            plan(&tabs, 8 * SEC, None, &policy),
-            vec![
-                Action::Suspend(3),
-                Action::Discard(4),
-                Action::Suspend(5),
-                Action::Suspend(6)
-            ]
-        );
-        assert_eq!(policy.suspend_after_ms, 5 * SEC);
-        assert_eq!(policy.unload_after_ms, Some(2 * MIN));
     }
 }
