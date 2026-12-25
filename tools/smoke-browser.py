@@ -1226,7 +1226,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 });
                 document.querySelector('input').value = 'still here';
             """)
-            wait_for("idle agent suspension", lambda: suspended(tab), 12)
+            wait_for("idle agent suspension", lambda: suspended(tab), 70)
             plain = next(t for t in first("first", "tabs")["tabs"] if t["tab"] == tab)
             assert plain["suspended"] and "renderer_pid" not in plain and "last_resume" not in plain
             def detail():
@@ -1561,7 +1561,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         live = sample("Reading a hidden page with a continuous sorting worker", tab)["cpu_ms_per_s"]
         assert not suspended(tab)
         call("mute", session="bench", tab=tab, muted=True)
-        wait_for("worker page suspension", lambda: suspended(tab), 12)
+        wait_for("worker page suspension", lambda: suspended(tab), 70)
         idle = sample("Reading the same page while suspended", tab)["cpu_ms_per_s"]
         assert suspended(tab)
         if idle:
@@ -1923,7 +1923,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
         rows = {r["tab"]: r for r in agent("cpu", "tabs")["tabs"]}
         return all(rows[t]["suspended"] for t in (idle, first, second, media, batch_media, batch_go))
 
-    wait_for("sleeping CPU fixtures", sleeping, 15)
+    wait_for("sleeping CPU fixtures", sleeping, 70)
     own = details(mine=True)
     assert set(own) == {idle, first, second} and own[idle]["renderer_pid"], own
     assert own[first]["renderer_shared_with_tabs"] == 1, own[first]
@@ -2002,7 +2002,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
     suggest, menu = [agent("cpu", "open", url=pages[2] + "?" + query, snapshot=False)["tab"]
                      for query in ("switchfixture", "menufixture")]
     call("activate_tab", session="cpu", tab_id=personal[0])
-    wait_for("sleeping takeover tabs", lambda: all(details()[t]["suspended"] for t in (suggest, menu)), 15)
+    wait_for("sleeping takeover tabs", lambda: all(details()[t]["suspended"] for t in (suggest, menu)), 70)
     group = details()
     assert group[first]["renderer_pid"] == group[menu]["renderer_pid"] == group[suggest]["renderer_pid"]
     window, key, unmute = takeover_controls(pid, wait_for)

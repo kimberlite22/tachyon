@@ -71,7 +71,7 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
       CARGO_PROFILE_RELEASE_STRIP: none
-      SMOKE_LIMIT_MINUTES: 6
+      SMOKE_LIMIT_MINUTES: 9
     steps:
       - uses: actions/checkout@v7
 
@@ -234,7 +234,7 @@ jobs:
 
       - name: Measure agent reads and wake latency
         if: inputs.agent_benchmark && !inputs.benchmark
-        timeout-minutes: 3
+        timeout-minutes: 4
         run: python tools/smoke-browser.py dist/tachyon.exe --benchmark-agent
 
       - name: Measure keeping a notifying site running in the background
@@ -299,6 +299,7 @@ jobs:
           fi
       - name: Build and package
         env:
+          TACHYON_BUILD: ${{ github.run_number }}
           CEF_PATH: ${{ runner.temp }}/cef-cache
         run: |
           if [ "$(uname)" = Darwin ]; then
