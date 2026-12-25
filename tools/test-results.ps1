@@ -449,14 +449,15 @@ function Find-ActiveRunForCommit {
     }
     $treePrefix = Get-RunKeyPrefix -Tree $Tree -Suites $Suites
     $treeAnyPrefix = Get-RunKeyPrefix -Tree $Tree
+    $treePattern = if ($treePrefix) { '^' + [regex]::Escape($treePrefix) + '\d{8}-' } else { '' }
     $active = @($Runs | Where-Object {
         if (-not $_ -or $_.status -eq 'completed') { return $false }
         if (-not $DispatchOnly -and $_.event -in 'pull_request', 'push' -and $_.headSha -ceq $Commit) { return $true }
         if ($_.event -eq 'workflow_dispatch') {
             $title = [string]$_.displayTitle
-            if ($treePrefix -and $title.StartsWith($treePrefix, [StringComparison]::Ordinal)) { return $true }
+            if ($treePattern -and $title -cmatch $treePattern) { return $true }
             if (-not $Suites -and $treeAnyPrefix -and $title.StartsWith($treeAnyPrefix, [StringComparison]::Ordinal)) { return $true }
-            if (-not $DispatchOnly -and $_.headSha -ceq $Commit -and (-not $Suites -or $title.StartsWith($treePrefix, [StringComparison]::Ordinal) -or -not $title.StartsWith('tachyon-', [StringComparison]::Ordinal))) { return $true }
+            if (-not $DispatchOnly -and $_.headSha -ceq $Commit -and (-not $Suites -or ($treePattern -and $title -cmatch $treePattern) -or -not $title.StartsWith('tachyon-', [StringComparison]::Ordinal))) { return $true }
         }
         return $false
     } | Sort-Object @{ Expression = {
