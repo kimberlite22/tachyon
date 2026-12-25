@@ -413,19 +413,33 @@ function Find-RunIdByKey {
     return [pscustomobject]@{ RunId = ''; Url = ''; RateLimitMessage = $lastRateLimitMessage; Stderr = $lastStderr }
 }
 
+function Get-RunKeyPrefix {
+    param([string]$Tree = '', [string]$Suites = '')
+    $treeTag = if ($Tree -and $Tree.Length -ge 12) { $Tree.Substring(0, 12) } else { '' }
+    $suitesTag = ($Suites -replace '[^a-zA-Z0-9]+', '-').Trim('-')
+    if ($treeTag -and $suitesTag) { return "tachyon-$treeTag-$suitesTag-" }
+    if ($treeTag) { return "tachyon-$treeTag-" }
+    return ''
+}
+
 function Find-ActiveRunForCommit {
     param(
         [Parameter(Mandatory)][string]$Repo,
         [Parameter(Mandatory)][string]$Commit,
+        [string]$Tree = '',
+        [string]$Suites = '',
+        [switch]$DispatchOnly,
         [object[]]$Runs = $null
     )
     if ($null -eq $Runs) {
         $short = if ($Commit.Length -ge 8) { $Commit.Substring(0, 8) } else { $Commit }
-        $res = Invoke-GitHubNative -Action "checking active runs for $short" -MaxAttempts 2 -Arguments @(
+        $listArgs = @(
             'run', 'list', '--repo', $Repo, '--workflow', 'tests.yml',
-            '--commit', $Commit, '--limit', '20',
+            '--limit', '20',
             '--json', 'databaseId,event,headSha,status,conclusion,url,displayTitle,createdAt'
         )
+        if (-not $Tree) { $listArgs += @('--commit', $Commit) }
+        $res = Invoke-GitHubNative -Action "checking active runs for $short" -MaxAttempts 2 -Arguments $listArgs
         if ($res.ExitCode -ne 0) {
             if ($res.RateLimitMessage) { Write-Host $res.RateLimitMessage -ForegroundColor Yellow }
             else { Write-Host "Could not check for existing runs of $short : $($res.Stderr)" -ForegroundColor Yellow }
@@ -433,11 +447,24 @@ function Find-ActiveRunForCommit {
         }
         $Runs = ($res.Output -join "`n") | ConvertFrom-Json
     }
+    $treePrefix = Get-RunKeyPrefix -Tree $Tree -Suites $Suites
+    $treeAnyPrefix = Get-RunKeyPrefix -Tree $Tree
+    $treePattern = if ($treePrefix) { '^' + [regex]::Escape($treePrefix) + '\d{8}-' } else { '' }
     $active = @($Runs | Where-Object {
-        $_ -and $_.headSha -ceq $Commit -and
-        $_.status -ne 'completed' -and
-        $_.event -in 'pull_request', 'push'
-    } | Sort-Object @{ Expression = { if ($_.event -eq 'pull_request') { 0 } else { 1 } } }, @{ Expression = { $_.createdAt }; Descending = $true })
+        if (-not $_ -or $_.status -eq 'completed') { return $false }
+        if (-not $DispatchOnly -and $_.event -in 'pull_request', 'push' -and $_.headSha -ceq $Commit) { return $true }
+        if ($_.event -eq 'workflow_dispatch') {
+            $title = [string]$_.displayTitle
+            if ($treePattern -and $title -cmatch $treePattern) { return $true }
+            if (-not $Suites -and $treeAnyPrefix -and $title.StartsWith($treeAnyPrefix, [StringComparison]::Ordinal)) { return $true }
+            if (-not $DispatchOnly -and $_.headSha -ceq $Commit -and (-not $Suites -or ($treePattern -and $title -cmatch $treePattern) -or -not $title.StartsWith('tachyon-', [StringComparison]::Ordinal))) { return $true }
+        }
+        return $false
+    } | Sort-Object @{ Expression = {
+        if ($_.event -eq 'pull_request') { 0 }
+        elseif ($_.event -eq 'push') { 1 }
+        else { 2 }
+    } }, @{ Expression = { $_.createdAt }; Descending = $true })
     if ($active.Count) { return $active[0] }
     return $null
 }
@@ -603,14 +630,38 @@ function Get-CloudPollInterval {
         if ($ElapsedMinutes -ge 20) { $seconds = [Math]::Max($BaseSeconds, 120) }
         elseif ($ElapsedMinutes -ge 10) { $seconds = [Math]::Max($BaseSeconds, 90) }
         else { $seconds = [Math]::Max($BaseSeconds, 60) }
-    } elseif ($ElapsedMinutes -ge 10) {
+    } elseif ($ElapsedMinutes -ge 7) {
         $seconds = [Math]::Max($BaseSeconds, 60)
+    } elseif ($ElapsedMinutes -ge 3) {
+        $seconds = [Math]::Max($BaseSeconds, 45)
     } else {
         $seconds = $BaseSeconds
     }
     if ($NoJitter -or $JitterFraction -le 0) { return [int]$seconds }
     $factor = 1.0 + ((Get-Random -Minimum -1000 -Maximum 1001) / 1000.0) * $JitterFraction
     return [int][Math]::Max(5, [Math]::Round($seconds * $factor))
+}
+
+# Fetches run status, attempt, URL and all jobs in a single gh run view call.
+function Get-CloudRunState {
+    param([string]$Repo, [string]$RunId)
+    $script:LastCloudRateLimit = $false
+    $script:LastCloudError = ''
+    $json = Invoke-Native gh @('run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,jobs,url,attempt')
+    if ($LASTEXITCODE -ne 0) {
+        $script:LastCloudError = $script:NativeStderr
+        $script:LastCloudRateLimit = Test-GitHubRateLimit $script:NativeStderr
+        return $null
+    }
+    $raw = ($json -join "`n") | ConvertFrom-Json
+    if (!$raw) { return $null }
+    [pscustomobject]@{
+        status = "$($raw.status)"
+        conclusion = "$($raw.conclusion)"
+        html_url = "$($raw.url)"
+        run_attempt = $(if ($null -ne $raw.attempt) { [int]$raw.attempt } else { 1 })
+        jobs = @($raw.jobs)
+    }
 }
 
 function Get-CloudRun {
@@ -653,7 +704,8 @@ function Format-JobState {
         else {
             $label = $job.name
             $created = [datetimeoffset]::MinValue
-            if ($job.created_at -and [datetimeoffset]::TryParse([string]$job.created_at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$created)) {
+            $ts = if ($job.created_at) { [string]$job.created_at } else { '' }
+            if ($ts -and [datetimeoffset]::TryParse($ts, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$created) -and $created.Year -ge 2000) {
                 $elapsed = [Math]::Max(0, ($Now - $created).TotalSeconds)
                 $mins = [int][Math]::Floor($elapsed / 60)
                 if ($mins -ge 1) { $label = "$label (${mins}m)" }
@@ -671,8 +723,11 @@ function Get-NoRunnerJobs {
     param([string]$Repo, [object[]]$Jobs)
     foreach ($job in $Jobs) {
         if (!$job -or $job.conclusion -notin 'cancelled', 'failure' -or $job.runner_name -or @($job.steps).Count) { continue }
-        if ($job.check_run_url -notmatch '/check-runs/(\d+)$') { continue }
-        $notes = Invoke-Native gh @('api', "repos/$Repo/check-runs/$($Matches[1])/annotations")
+        $checkId = ''
+        if ($job.check_run_url -and $job.check_run_url -match '/check-runs/(\d+)$') { $checkId = $Matches[1] }
+        elseif ($job.databaseId -and "$($job.databaseId)" -match '^\d+$') { $checkId = "$($job.databaseId)" }
+        if (-not $checkId) { continue }
+        $notes = Invoke-Native gh @('api', "repos/$Repo/check-runs/$checkId/annotations")
         if ($LASTEXITCODE -ne 0) {
             Write-Host "Could not read why $($job.name) got no runner: $script:NativeStderr" -ForegroundColor Yellow
             continue
@@ -689,19 +744,24 @@ function Get-BrokenJobs {
 }
 
 # Waits for attempt $Attempt of the run, printing each job as it finishes and once a minute what
-# the rest is doing. Backs off with jitter when only queued jobs remain and waits on rate limits.
+# the rest is doing. Uses a single gh run view call per tick, adaptive backoff (30s->45s->60s,
+# or 60s->90s->120s when only queued jobs remain), and waits on rate limits.
 function Wait-CloudRun {
     param(
         [string]$Repo, [string]$RunId, [int]$Attempt = 1,
         [hashtable]$Seen = @{}, [int]$PollSeconds = 30,
+        [int]$InitialWaitSeconds = 0,
         [int]$MaxRateLimitWaitSeconds = 3600
     )
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $lastMinute = -1
     $errors = 0
     $rateLimitHits = 0
+    if ($InitialWaitSeconds -gt 0 -and $PollSeconds -gt 0) {
+        Start-Sleep -Seconds $InitialWaitSeconds
+    }
     while ($true) {
-        $run = Get-CloudRun $Repo $RunId
+        $run = Get-CloudRunState $Repo $RunId
         if (!$run) {
             $errText = if ($script:LastCloudError) { $script:LastCloudError } else { $script:NativeStderr }
             if ($script:LastCloudRateLimit -or (Test-GitHubRateLimit $errText)) {
@@ -727,26 +787,15 @@ function Wait-CloudRun {
             continue
         }
         $errors = 0
-        $jobs = @()
+        $rateLimitHits = 0
         # Right after a rerun GitHub can still answer with the finished first attempt.
         $current = [int]$run.run_attempt -ge $Attempt
         if ($current) {
-            $jobs = @(Get-CloudJobs $Repo $RunId)
-            if (-not $jobs.Count -and $script:LastCloudRateLimit) {
-                $rateLimitHits++
-                $info = Get-GitHubRateLimitStatus -Stderr $script:LastCloudError
-                $wait = Get-RateLimitWaitSeconds -Info $info -Attempt $rateLimitHits -MaxWaitSeconds $MaxRateLimitWaitSeconds -NoJitter:($PollSeconds -le 0)
-                if ($null -eq $wait) {
-                    throw (Format-RateLimitMessage -Info $info -Action "reading jobs for run $RunId" -WaitSeconds 0)
-                }
-                Write-Host (Format-RateLimitMessage -Info $info -Action "reading jobs for run $RunId" -WaitSeconds $wait) -ForegroundColor Yellow
-                if ($PollSeconds -gt 0) { Start-Sleep -Seconds $wait }
-                continue
-            }
-            $rateLimitHits = 0
+            $jobs = @($run.jobs)
             foreach ($job in $jobs) {
                 if (!$job -or $job.status -ne 'completed') { continue }
-                $key = "$($job.name)|$($job.completed_at)"
+                $completedAt = if ($job.completed_at) { $job.completed_at } else { $job.completedAt }
+                $key = "$($job.name)|$completedAt"
                 if ($Seen.ContainsKey($key)) { continue }
                 $Seen[$key] = $true
                 Write-Host "  $($job.name) $($job.conclusion)"
@@ -821,7 +870,7 @@ function Watch-CloudRuns {
         foreach ($id in $RunIds) {
             $entry = $state[$id]
             if ($entry.Completed) { continue }
-            $run = Get-CloudRun $Repo $id
+            $run = Get-CloudRunState $Repo $id
             if (!$run) {
                 $errText = if ($script:LastCloudError) { $script:LastCloudError } else { $script:NativeStderr }
                 if ($script:LastCloudRateLimit -or (Test-GitHubRateLimit $errText)) {
@@ -838,12 +887,7 @@ function Watch-CloudRuns {
                 $changed = $true
                 continue
             }
-            $jobs = @(Get-CloudJobs $Repo $id)
-            if (-not $jobs.Count -and $script:LastCloudRateLimit) {
-                $hitRateLimit = $true
-                $rateErr = $script:LastCloudError
-                break
-            }
+            $jobs = @($run.jobs)
             $entry.Url = "$($run.html_url)"
             $entry.Jobs = $jobs
             $entry.JobsText = Format-JobState $jobs
@@ -922,13 +966,16 @@ function Start-CloudRerun {
 # Waits for a run to end. When all that went wrong is that GitHub gave a job no runner, reruns it
 # once. A run that is already on a later attempt is not rerun again.
 function Complete-CloudRun {
-    param([string]$Repo, [string]$RunId, [switch]$NoRetry, [int]$PollSeconds = 30)
+    param(
+        [string]$Repo, [string]$RunId, [switch]$NoRetry,
+        [int]$PollSeconds = 30, [int]$InitialWaitSeconds = 0
+    )
     $seen = @{}
-    Wait-CloudRun -Repo $Repo -RunId $RunId -Seen $seen -PollSeconds $PollSeconds
+    Wait-CloudRun -Repo $Repo -RunId $RunId -Seen $seen -PollSeconds $PollSeconds -InitialWaitSeconds $InitialWaitSeconds
     if ($NoRetry) { return }
-    $run = Get-CloudRun $Repo $RunId
+    $run = Get-CloudRunState $Repo $RunId
     if (!$run -or [int]$run.run_attempt -ne 1 -or $run.conclusion -eq 'success') { return }
-    $jobs = @(Get-CloudJobs $Repo $RunId)
+    $jobs = @($run.jobs)
     $missed = @(Get-NoRunnerJobs -Repo $Repo -Jobs $jobs)
     if (!$missed.Count -or @(Get-BrokenJobs -Jobs $jobs -NoRunner $missed).Count) { return }
     $names = ($missed | ForEach-Object { $_.name }) -join ', '
@@ -982,7 +1029,7 @@ function Save-TestShots {
 # nothing when they conflict or cannot be compared.
 function Get-MainMerge {
     param([string]$RepoRoot, [string]$Commit)
-    Invoke-Native git @('-C', $RepoRoot, 'fetch', '--quiet', 'origin', 'main') | Out-Null
+    Invoke-Native git @('-C', $RepoRoot, 'fetch', '--quiet', '--no-tags', 'origin', 'main') | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Could not fetch origin/main, comparing with the last fetched one. $script:NativeStderr" -ForegroundColor Yellow
     }

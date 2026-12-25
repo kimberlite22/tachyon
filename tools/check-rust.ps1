@@ -4,9 +4,14 @@ Guarded local Rust compile and lint check (cargo fmt --check + cargo check or ca
 
 .DESCRIPTION
 Runs fast local Rust checks without freezing Windows or filling C:\:
-- Serialized via a local named mutex (at most one agent checks Rust at a time).
-- Capped to -Jobs 4 (max 6) and BelowNormal CPU priority for check/clippy (Normal priority for rustfmt).
-- Uses one shared Cargo target folder (%USERPROFILE%\.cargo-target\tachyon) across worktrees.
+- Serialized via a local named mutex (at most one agent checks Rust at a time), printing the
+  holding PID and elapsed age while waiting.
+- Defaults to -Jobs 6 (capped at logical cores) and BelowNormal CPU priority for check/clippy
+  (Normal priority for rustfmt). Uses sccache automatically when installed (set
+  TACHYON_NO_SCCACHE=1 to bypass).
+- Uses one shared Cargo target folder (%USERPROFILE%\.cargo-target\tachyon) across worktrees
+  and caches the Windows toolchain/SDK probe in .env-cache.json there.
+- -AutoFmt runs cargo fmt --all and continues straight into check/clippy in one invocation.
 - Records passing check/clippy runs for the current code tree so tools\test.ps1 and
   tools\build-cloud.ps1 can tell when a Rust change has not been checked locally yet.
 - Never runs cargo test or cargo build --release (use tools\test.ps1 and tools\build-cloud.ps1).
@@ -17,6 +22,7 @@ Runs fast local Rust checks without freezing Windows or filling C:\:
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Clippy
+powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -AutoFmt -Clippy
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Fmt
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Clippy -CloudIfBusy
 #>
@@ -24,10 +30,11 @@ powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Clippy -CloudIfBu
 param(
     [switch]$Clippy,
     [switch]$Fmt,
+    [switch]$AutoFmt,
     [switch]$FmtCheck,
     [switch]$NoFmt,
     [switch]$CloudIfBusy,
-    [int]$Jobs = 4,
+    [int]$Jobs = 6,
     [switch]$DryRun
 )
 
@@ -36,12 +43,17 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'test-results.ps1')
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $cefToolchain = ''
+$sccachePath = ''
 
 if ($Fmt -and $NoFmt) { throw 'Pass either -Fmt or -NoFmt, not both.' }
+if ($AutoFmt -and $NoFmt) { throw 'Pass either -AutoFmt or -NoFmt, not both.' }
+if ($AutoFmt -and $Fmt) { throw 'Pass either -AutoFmt or -Fmt, not both.' }
+if ($AutoFmt -and $FmtCheck) { throw 'Pass either -AutoFmt or -FmtCheck, not both.' }
 if ($FmtCheck -and $NoFmt) { throw 'Pass either -FmtCheck or -NoFmt, not both.' }
 if ($Fmt -and $FmtCheck) { throw 'Pass either -Fmt or -FmtCheck, not both.' }
 
-$Jobs = [Math]::Max(1, [Math]::Min(6, $Jobs))
+$logicalCores = [Math]::Max(1, [Environment]::ProcessorCount)
+$Jobs = [Math]::Max(1, [Math]::Min($logicalCores, $Jobs))
 
 $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
 if (-not $cargoCmd) {
@@ -117,6 +129,9 @@ function Invoke-CargoStep {
     if ($SetTarget) {
         $psi.EnvironmentVariables['CARGO_TARGET_DIR'] = $targetDir
         if ($cefToolchain) { $psi.EnvironmentVariables['RUSTUP_TOOLCHAIN'] = $cefToolchain }
+        if ($sccachePath -and -not $psi.EnvironmentVariables['RUSTC_WRAPPER'] -and $env:TACHYON_NO_SCCACHE -ne '1') {
+            $psi.EnvironmentVariables['RUSTC_WRAPPER'] = $sccachePath
+        }
         if ($env:OS -eq 'Windows_NT') {
             Set-CefCheckEnvironment -Variables $psi.EnvironmentVariables -Target $targetDir -Jobs $Jobs
         }
@@ -133,9 +148,9 @@ function Invoke-CargoStep {
     return $code
 }
 
-$fmtOnly = ($Fmt -or $FmtCheck) -and (-not $Clippy)
+$fmtOnly = ($Fmt -or $FmtCheck) -and (-not $Clippy) -and (-not $AutoFmt)
 
-if ($Fmt) {
+if ($Fmt -or $AutoFmt) {
     $code = Invoke-CargoStep -Name 'rust fmt' -Args @('fmt', '--all') -NormalPriority
     if ($code -ne 0) { exit $code }
 } elseif (-not $NoFmt) {
@@ -145,35 +160,123 @@ if ($Fmt) {
 
 if ($fmtOnly) { exit 0 }
 
+function Find-CefSdkLibPaths {
+    param([string]$Arch, [string[]]$Roots, [string]$LibraryPath)
+    $kernel32 = ''
+    $ucrt = ''
+    foreach ($dir in ($LibraryPath -split ';')) {
+        if (-not $dir) { continue }
+        $k = Join-Path $dir 'kernel32.lib'
+        $u = Join-Path $dir 'ucrt.lib'
+        if (-not $kernel32 -and (Test-Path -LiteralPath $k -PathType Leaf)) { $kernel32 = $k }
+        if (-not $ucrt -and (Test-Path -LiteralPath $u -PathType Leaf)) { $ucrt = $u }
+    }
+    if ($kernel32 -and $ucrt) {
+        return [pscustomobject]@{ Kernel32 = $kernel32; Ucrt = $ucrt }
+    }
+    foreach ($root in ($Roots | Where-Object { $_ } | Select-Object -Unique)) {
+        $lib = Join-Path $root 'Lib'
+        if (-not (Test-Path -LiteralPath $lib -PathType Container)) { continue }
+        foreach ($version in (Get-ChildItem -LiteralPath $lib -Directory)) {
+            $k = Join-Path $version.FullName "um\$Arch\kernel32.lib"
+            $u = Join-Path $version.FullName "ucrt\$Arch\ucrt.lib"
+            if ((Test-Path -LiteralPath $k -PathType Leaf) -and (Test-Path -LiteralPath $u -PathType Leaf)) {
+                return [pscustomobject]@{ Kernel32 = $k; Ucrt = $u }
+            }
+        }
+    }
+    return $null
+}
+
+$envCachePath = Join-Path $targetDir '.env-cache.json'
+$holderPath = Join-Path $targetDir '.check-rust-holder.json'
+
 if ($env:OS -eq 'Windows_NT') {
     . (Join-Path $PSScriptRoot 'cef-check.ps1')
     try {
-        $hostLine = & rustc -vV | Where-Object { $_ -like 'host: *' }
-        if (-not $hostLine) { throw 'Could not identify the Windows Rust compiler.' }
-        $triple = $hostLine.Substring(6).Trim()
-        $installed = @()
-        if ($triple -notmatch '-windows-msvc$' -and (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            $installed = @(& rustup toolchain list | ForEach-Object { ($_ -split '\s+')[0] })
+        $rustcCmd = Get-Command rustc -ErrorAction SilentlyContinue
+        $rustcPath = if ($rustcCmd) { $rustcCmd.Source } else { Join-Path $env:USERPROFILE '.cargo\bin\rustc.exe' }
+        $rustcMtime = if ($rustcPath -and (Test-Path -LiteralPath $rustcPath -PathType Leaf)) {
+            (Get-Item -LiteralPath $rustcPath).LastWriteTimeUtc.Ticks
+        } else { 0 }
+        $targetEnv = if ($env:CARGO_BUILD_TARGET) { $env:CARGO_BUILD_TARGET } else { '' }
+        $libEnv = if ($env:LIB) { $env:LIB } else { '' }
+
+        $cacheHit = $false
+        if ($rustcMtime -gt 0 -and (Test-Path -LiteralPath $envCachePath -PathType Leaf)) {
+            try {
+                $cached = [IO.File]::ReadAllText($envCachePath) | ConvertFrom-Json
+                $sccacheOk = (-not $cached.sccachePath) -or (Test-Path -LiteralPath $cached.sccachePath -PathType Leaf)
+                if ($cached.version -eq 1 -and
+                    $cached.rustcPath -ceq $rustcPath -and
+                    [long]$cached.rustcMtime -eq $rustcMtime -and
+                    $cached.cargoBuildTarget -ceq $targetEnv -and
+                    $cached.libEnv -ceq $libEnv -and
+                    $cached.kernel32Lib -and (Test-Path -LiteralPath $cached.kernel32Lib -PathType Leaf) -and
+                    $cached.ucrtLib -and (Test-Path -LiteralPath $cached.ucrtLib -PathType Leaf) -and
+                    $sccacheOk) {
+                    $cefToolchain = if ($cached.cefToolchain) { [string]$cached.cefToolchain } else { '' }
+                    $sccachePath = if ($cached.sccachePath) { [string]$cached.sccachePath } else { '' }
+                    $cacheHit = $true
+                }
+            } catch {}
         }
-        $cefToolchain = Get-CefRustToolchain $triple $installed
+
+        if (-not $cacheHit) {
+            $hostLine = & rustc -vV | Where-Object { $_ -like 'host: *' }
+            if (-not $hostLine) { throw 'Could not identify the Windows Rust compiler.' }
+            $triple = $hostLine.Substring(6).Trim()
+            $installed = @()
+            if ($triple -notmatch '-windows-msvc$' -and (Get-Command rustup -ErrorAction SilentlyContinue)) {
+                $installed = @(& rustup toolchain list | ForEach-Object { ($_ -split '\s+')[0] })
+            }
+            $cefToolchain = Get-CefRustToolchain $triple $installed
+            $target = if ($targetEnv) { $targetEnv } else { $triple }
+            if ($targetEnv -and $target -notmatch '-windows-msvc$') {
+                throw "CARGO_BUILD_TARGET points to $target. CEF on Windows needs MSVC."
+            }
+            $arch = if ($target -like 'aarch64-*') { 'arm64' } else { 'x64' }
+            $roots = @($env:WindowsSdkDir, $env:UniversalCRTSdkDir, "$([Environment]::GetFolderPath('ProgramFilesX86'))\Windows Kits\10")
+            foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots') {
+                $roots += (Get-ItemProperty -LiteralPath $key -Name KitsRoot10 -ErrorAction SilentlyContinue).KitsRoot10
+            }
+            $sdkLibs = Find-CefSdkLibPaths $arch $roots $libEnv
+            if (-not $sdkLibs -or -not (Test-CefSdk $arch $roots $libEnv)) {
+                throw "Incomplete Windows SDK for $arch. Missing kernel32.lib or ucrt.lib."
+            }
+            $sccacheCmd = Get-Command sccache -ErrorAction SilentlyContinue
+            $sccachePath = if ($sccacheCmd) { $sccacheCmd.Source } else { '' }
+            if ($rustcMtime -gt 0) {
+                try {
+                    if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+                        $null = New-Item -ItemType Directory -Force -Path $targetDir
+                    }
+                    $payload = [pscustomobject]@{
+                        version = 1
+                        rustcPath = $rustcPath
+                        rustcMtime = $rustcMtime
+                        cargoBuildTarget = $targetEnv
+                        libEnv = $libEnv
+                        cefToolchain = $cefToolchain
+                        kernel32Lib = $sdkLibs.Kernel32
+                        ucrtLib = $sdkLibs.Ucrt
+                        sccachePath = $sccachePath
+                    } | ConvertTo-Json -Compress
+                    $tmpCache = "$envCachePath.$PID.tmp"
+                    [IO.File]::WriteAllText($tmpCache, $payload, [Text.UTF8Encoding]::new($false))
+                    Move-Item -LiteralPath $tmpCache -Destination $envCachePath -Force
+                } catch {}
+            }
+        }
         if ($cefToolchain) { Write-Host "Using $cefToolchain for this CEF check." }
-        $target = if ($env:CARGO_BUILD_TARGET) { $env:CARGO_BUILD_TARGET } else { $triple }
-        if ($env:CARGO_BUILD_TARGET -and $target -notmatch '-windows-msvc$') {
-            throw "CARGO_BUILD_TARGET points to $target. CEF on Windows needs MSVC."
-        }
-        $arch = if ($target -like 'aarch64-*') { 'arm64' } else { 'x64' }
-        $roots = @($env:WindowsSdkDir, $env:UniversalCRTSdkDir, "$([Environment]::GetFolderPath('ProgramFilesX86'))\Windows Kits\10")
-        foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots') {
-            $roots += (Get-ItemProperty -LiteralPath $key -Name KitsRoot10 -ErrorAction SilentlyContinue).KitsRoot10
-        }
-        if (-not (Test-CefSdk $arch $roots $env:LIB)) {
-            throw "Incomplete Windows SDK for $arch. Missing kernel32.lib or ucrt.lib."
-        }
     } catch {
         $reason = "$_ Run tools\test.ps1 -Only lint for GitHub lint."
         if ($DryRun) { Write-Warning $reason }
         else { Write-Host $reason -ForegroundColor Red; exit 1 }
     }
+} else {
+    $sccacheCmd = Get-Command sccache -ErrorAction SilentlyContinue
+    if ($sccacheCmd) { $sccachePath = $sccacheCmd.Source }
 }
 
 if ($DryRun) {
@@ -185,14 +288,58 @@ if ($DryRun) {
     exit $code
 }
 
+function Format-MutexWaitMessage {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try {
+            $holder = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+            if ($holder -and $holder.pid) {
+                $age = ''
+                $started = [datetimeoffset]::MinValue
+                if ($holder.startedUtc -and [datetimeoffset]::TryParse([string]$holder.startedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$started)) {
+                    $secs = [Math]::Max(0, ([datetimeoffset]::UtcNow - $started).TotalSeconds)
+                    $age = ", age $(Format-Duration $secs)"
+                }
+                $mode = if ($holder.mode) { ", $($holder.mode)" } else { '' }
+                return "Waiting for Local\TachyonRustCheck mutex (held by PID $($holder.pid)$age$mode)..."
+            }
+        } catch {}
+    }
+    return 'Waiting for Local\TachyonRustCheck mutex (held by another Tachyon Rust check)...'
+}
+
 $mutex = [Threading.Mutex]::new($false, 'Local\TachyonRustCheck')
 $acquired = $false
 try {
-    $acquired = $mutex.WaitOne([TimeSpan]::FromMinutes(15))
+    try {
+        $acquired = $mutex.WaitOne(0)
+    } catch [Threading.AbandonedMutexException] {
+        $acquired = $true
+    }
+    if (-not $acquired) {
+        Write-Host (Format-MutexWaitMessage $holderPath) -ForegroundColor Yellow
+        try {
+            $acquired = $mutex.WaitOne([TimeSpan]::FromMinutes(15))
+        } catch [Threading.AbandonedMutexException] {
+            $acquired = $true
+        }
+    }
     if (-not $acquired) {
         Write-Host 'Timed out waiting for another Tachyon Rust check to finish.' -ForegroundColor Red
         exit 1
     }
+    try {
+        if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+            $null = New-Item -ItemType Directory -Force -Path $targetDir
+        }
+        $holderInfo = [pscustomobject]@{
+            pid = $PID
+            startedUtc = [datetimeoffset]::UtcNow.ToString('o')
+            mode = $(if ($Clippy) { 'rust clippy' } else { 'rust check' })
+            repo = $repoRoot
+        } | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($holderPath, $holderInfo, [Text.UTF8Encoding]::new($false))
+    } catch {}
     $before = $null
     try { $before = Get-CodeTreeHash -RepoRoot $repoRoot }
     catch { Write-Host "Could not identify source before checking: $_" -ForegroundColor Yellow }
@@ -212,6 +359,14 @@ try {
     }
     exit $code
 } finally {
-    if ($acquired) { try { $mutex.ReleaseMutex() } catch {} }
+    if ($acquired) {
+        try {
+            if (Test-Path -LiteralPath $holderPath -PathType Leaf) {
+                $existing = [IO.File]::ReadAllText($holderPath) | ConvertFrom-Json
+                if ([int]$existing.pid -eq $PID) { Remove-Item -LiteralPath $holderPath -Force -ErrorAction SilentlyContinue }
+            }
+        } catch {}
+        try { $mutex.ReleaseMutex() } catch {}
+    }
     $mutex.Dispose()
 }

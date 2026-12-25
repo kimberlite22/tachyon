@@ -23,14 +23,18 @@ on:
         description: 'Caller run key for matching this run'
         required: false
         default: ''
+      concurrency_key:
+        description: 'Optional branch-stable concurrency group key'
+        required: false
+        default: ''
 
 permissions:
   contents: read
   actions: write
 
 concurrency:
-  group: tests-${{ github.event.pull_request.number || inputs.run_key || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: tests-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
 
 jobs:
   lint:
