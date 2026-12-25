@@ -37,7 +37,8 @@ feature so it can be extended or replaced that way.
     priority, using shared target dir `%USERPROFILE%\.cargo-target\tachyon`). Local PS AST checks
     and `cargo metadata --offline` are also allowed.
   - Test command: `powershell -ExecutionPolicy Bypass -File tools\test.ps1` in the background, then
-    wait (supports `-Only lint,test`, `-NoWait`, `-CheckRun <id>`, `-NoCache`; pushes a throwaway
+    wait (supports `-Only lint,test,macos`, `-NoWait`, `-CheckRun <id>`, `-NoCache`; `macos` is
+    auto-skipped unless macOS/build/CEF files change; pushes a throwaway
     `test-run/<id>` snapshot branch to GitHub Windows runners and deletes it afterward). A change
     that touches only Markdown files runs nothing and returns at once.
   - Release builds and local installs (cloud-only): Build via
