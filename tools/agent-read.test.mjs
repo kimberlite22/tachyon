@@ -1822,3 +1822,10 @@ test('a price shared by identical rows cannot borrow the first table heading', (
   assert.equal(matches.length, 2);
   assert.ok(matches.every(m => m.row_ambiguous && !m.heading && !m.row));
 });
+
+test('overlapping find excerpts merge instead of duplicating surrounding context', async () => {
+  const res = await read('alpha word beta word gamma', {find:'word', context:20});
+  assert.equal(res.matches.length, 1);
+  assert.equal(res.matches[0].text, 'alpha word beta word gamma');
+  assert.equal(res.matches[0].merged_matches, 2);
+});
