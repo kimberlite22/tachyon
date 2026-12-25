@@ -283,10 +283,12 @@ pub fn early_init(args: cef::args::Args, sandbox: *mut u8) -> Option<i32> {
     None
 }
 
-// Some native/IPC work doesn't schedule a wake. Keep the 30 Hz safety
-// timer while busy. On Windows, back off up to 2 s when views are quiet and
-// stop the fallback timer completely when no web views are open.
+// Some native/IPC work doesn't schedule a wake. Keep a responsive 8 ms pump
+// while agent CDP/frame work is in flight and the 30 Hz safety timer while
+// otherwise busy. On Windows, back off up to 2 s when views are quiet and stop
+// the fallback timer completely when no web views are open.
 // GLib and Cocoa still need frequent servicing on the other platforms.
+const AGENT_PUMP_DELAY: Duration = Duration::from_millis(8);
 const BUSY_PUMP_DELAY: Duration = Duration::from_millis(1000 / 30);
 const MAX_PUMP_DELAY: Duration = if cfg!(windows) {
     Duration::from_millis(2_000)
@@ -296,6 +298,36 @@ const MAX_PUMP_DELAY: Duration = if cfg!(windows) {
 const MAX_PUMP_BATCH: usize = 16;
 const MAX_PUMP_BUDGET: Duration = Duration::from_millis(4);
 static POSTED_PUMP: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+/// Number of in-flight agent CDP or frame evaluations waiting for a renderer reply.
+/// While > 0, the external message pump stays at `AGENT_PUMP_DELAY` instead of backing off.
+static AGENT_CDP_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct AgentPumpLease;
+
+impl AgentPumpLease {
+    fn acquire() -> Self {
+        AGENT_CDP_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for AgentPumpLease {
+    fn drop(&mut self) {
+        AGENT_CDP_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn agent_pump_active() -> bool {
+    AGENT_CDP_IN_FLIGHT.load(Ordering::Relaxed) > 0
+}
+
+fn pump_step_interval(current: Duration, busy: bool, agent_active: bool) -> (Duration, Duration) {
+    if agent_active {
+        return (AGENT_PUMP_DELAY, BUSY_PUMP_DELAY);
+    }
+    let interval = if busy { BUSY_PUMP_DELAY } else { current };
+    (interval, (interval * 4).min(MAX_PUMP_DELAY))
+}
 /// True while the fallback timer is active (views exist or CEF is still initializing), so
 /// background threads can drop distant timer wakes without touching the UI event loop.
 static PUMP_KEEP_ALIVE: AtomicBool = AtomicBool::new(false);
@@ -404,7 +436,11 @@ fn schedule_pump(delay_ms: i64) {
 }
 
 fn arm_pump(deadline: Instant) {
-    PUMP_INTERVAL.set(BUSY_PUMP_DELAY);
+    PUMP_INTERVAL.set(if agent_pump_active() {
+        AGENT_PUMP_DELAY
+    } else {
+        BUSY_PUMP_DELAY
+    });
     arm_timer(deadline);
 }
 
@@ -463,12 +499,10 @@ fn pump_once() {
     }
     let requested = PUMP_DEADLINE.take();
     let now = Instant::now();
-    let interval = if drained > 1 || requested.is_some_and(|d| d <= now) {
-        BUSY_PUMP_DELAY
-    } else {
-        PUMP_INTERVAL.get()
-    };
-    PUMP_INTERVAL.set((interval * 4).min(MAX_PUMP_DELAY));
+    let busy = drained > 1 || requested.is_some_and(|d| d <= now);
+    let (interval, next_interval) =
+        pump_step_interval(PUMP_INTERVAL.get(), busy, agent_pump_active());
+    PUMP_INTERVAL.set(next_interval);
     if let Some(next) = next_pump_deadline(requested, now, sync_pump_keep_alive(), interval) {
         arm_timer(next);
     }
@@ -2535,12 +2569,14 @@ impl WebView {
         let Some(host) = self.host() else {
             return done(Err("Browser host unavailable".into()));
         };
+        let lease = AgentPumpLease::acquire();
         send_cdp(
             &host,
             &self.cdp,
             method,
             params,
             Some(Box::new(move |result| {
+                drop(lease);
                 done(
                     result.and_then(|body| serde_json::from_str(&body).map_err(|e| e.to_string())),
                 );
@@ -2576,7 +2612,9 @@ impl WebView {
         let Some(registration) = host.add_dev_tools_message_observer(Some(&mut observer)) else {
             return done(Err("Could not observe the PDF frame".into()));
         };
+        let lease = AgentPumpLease::acquire();
         track_frame_call(&self.cdp, id, session, registration, move |result| {
+            drop(lease);
             done(result.and_then(|body| serde_json::from_str(&body).map_err(|e| e.to_string())))
         });
         let mut message =
@@ -3053,6 +3091,18 @@ mod tests {
         ));
         assert!(skip_distant_wake(MAX_PUMP_DELAY, 100, 0, true));
         assert!(!skip_distant_wake(MAX_PUMP_DELAY, 100, 0, false));
+    }
+
+    #[test]
+    fn agent_in_flight_keeps_pump_at_8ms_and_resumes_idle_backoff_after() {
+        let (use_now, next) = pump_step_interval(MAX_PUMP_DELAY, false, true);
+        assert_eq!(use_now, AGENT_PUMP_DELAY);
+        assert_eq!(next, BUSY_PUMP_DELAY);
+
+        // Once agent work completes, idle backoff resumes from BUSY_PUMP_DELAY up to MAX_PUMP_DELAY.
+        let (use_now, next) = pump_step_interval(next, false, false);
+        assert_eq!(use_now, BUSY_PUMP_DELAY);
+        assert_eq!(next, (BUSY_PUMP_DELAY * 4).min(MAX_PUMP_DELAY));
     }
 
     #[test]

@@ -94,9 +94,26 @@
     return actual === a.expected ? 'matched' : 'changed';
   }
   if (extra) return extra({op, a, target, id, visible, fullLabel, resolve});
+  const hasWaitText = (el, needle) => {
+    if (!el) return false;
+    if (el.textContent != null && needle) {
+      const raw = el.textContent;
+      if (!raw) return false;
+      if (!raw.includes(needle)) {
+        const tokens = needle.trim().split(/\s+/);
+        if (tokens.length === 1) {
+          if (!raw.toLowerCase().includes(tokens[0].toLowerCase())) return false;
+        } else if (!tokens.every(t => raw.includes(t))) {
+          const lower = raw.toLowerCase();
+          if (!tokens.every(t => lower.includes(t.toLowerCase()))) return false;
+        }
+      }
+    }
+    return !!el.innerText?.includes(needle);
+  };
   if (op === 'wait') {
     const missing = [];
-    if (a.text != null && !document.body?.innerText.includes(a.text)) missing.push('text');
+    if (a.text != null && !hasWaitText(document.body, a.text)) missing.push('text');
     if (a.url != null && !location.href.includes(a.url)) missing.push('url');
     if (a.selector != null && !visible(target)) missing.push('selector');
     if (a.text == null && a.url == null && a.selector == null && document.readyState !== 'complete')
@@ -127,7 +144,8 @@
           skipSubtree(walker, node);
           continue;
         }
-        if (canSkipDisplayNone && !visible(node) && getComputedStyle(node)?.display === 'none') {
+        const hasBox = typeof node.checkVisibility === 'function' ? node.checkVisibility() : visible(node);
+        if (!hasBox && canSkipDisplayNone && getComputedStyle(node)?.display === 'none') {
           skipSubtree(walker, node);
           continue;
         }

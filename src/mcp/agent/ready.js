@@ -13,6 +13,18 @@
     if (!visible(active) || !active.matches(':checked,[aria-checked=true],[aria-pressed=true],[aria-selected=true],[aria-current=page]'))
       return {...status, reason:'control not selected'};
   }
+  if (text && !min_chars && root.textContent != null) {
+    const raw = root.textContent;
+    if (!raw) return {...status, reason:'text missing'};
+    if (!raw.includes(text)) {
+      const tokens = text.trim().split(/\s+/);
+      const missing = tokens.length === 1
+        ? !raw.toLowerCase().includes(tokens[0].toLowerCase())
+        : !tokens.every(t => raw.includes(t)) &&
+          !tokens.every(t => raw.toLowerCase().includes(t.toLowerCase()));
+      if (missing) return {...status, reason:'text missing'};
+    }
+  }
   const content = (root.innerText ?? root.textContent ?? '').trim();
   // Skeleton tables often fill cells with zero-width spaces that should not satisfy min_chars.
   const visibleContent = content.replace(/[\u200b-\u200d\u2060\ufeff\u00ad]+/g, '').trim();
