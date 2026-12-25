@@ -1873,8 +1873,11 @@ test('wait and ready skip innerText layout when textContent lacks the awaited te
 
 test('snapshot walk skips getComputedStyle for visible and box-bearing nodes while still pruning display:none', () => {
   let computedCalls = 0;
-  const hidden = tree('div', {display: 'none'}, tree('p', {}, 'Should skip'));
+  const hiddenChild = tree('p', {}, 'Should skip');
+  const hidden = tree('div', {display: 'none'}, hiddenChild);
   hidden.checkVisibility = () => false;
+  hidden.lastChild = hiddenChild;
+  hiddenChild.lastChild = hiddenChild.childNodes.at(-1);
   const visHidden = tree('div', {display: 'block'}, tree('p', {}, 'Child visible'));
   visHidden.checkVisibility = opts => !opts?.visibilityProperty;
   const body = tree('body', {}, tree('p', {}, 'Shown'), hidden, visHidden);
