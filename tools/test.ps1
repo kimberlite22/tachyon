@@ -139,7 +139,7 @@ function Show-RunResult {
         [string]$ExpectedTree = ''
     )
     $metaRes = Invoke-GitHubNative -Action "reading run $RunId" -Arguments @(
-        'run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,headSha,url,number,jobs'
+        'run', 'view', $RunId, '--repo', $Repo, '--json', 'status,conclusion,headBranch,headSha,url,number,jobs,workflowName'
     )
     if ($metaRes.ExitCode -ne 0 -or -not $metaRes.Output) {
         if ($metaRes.RateLimitMessage) { Write-Host $metaRes.RateLimitMessage -ForegroundColor Red }
@@ -165,12 +165,15 @@ function Show-RunResult {
     $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("tachyon-test-$RunId-" + [guid]::NewGuid().ToString('N'))
     if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-    $dlRes = Invoke-GitHubNative -Action "downloading report for run $RunId" -MaxAttempts 3 -Arguments @(
-        'run', 'download', $RunId, '--repo', $Repo, '--name', 'test-report', '--dir', $tmpDir
-    )
-    if ($dlRes.ExitCode -ne 0) {
-        if ($dlRes.RateLimitMessage) { Write-Host $dlRes.RateLimitMessage -ForegroundColor Yellow }
-        else { Write-Host "Could not download the report of run $RunId : $($dlRes.Stderr)" -ForegroundColor Yellow }
+    $isTestsWorkflow = (-not $meta.workflowName) -or ($meta.workflowName -eq 'tests')
+    if ($isTestsWorkflow) {
+        $dlRes = Invoke-GitHubNative -Action "downloading report for run $RunId" -MaxAttempts 3 -Arguments @(
+            'run', 'download', $RunId, '--repo', $Repo, '--name', 'test-report', '--dir', $tmpDir
+        )
+        if ($dlRes.ExitCode -ne 0) {
+            if ($dlRes.RateLimitMessage) { Write-Host $dlRes.RateLimitMessage -ForegroundColor Yellow }
+            else { Write-Host "Could not download the report of run $RunId : $($dlRes.Stderr)" -ForegroundColor Yellow }
+        }
     }
 
     $summary = ''

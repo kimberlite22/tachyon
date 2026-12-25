@@ -411,6 +411,20 @@ function Get-CloudRun($Repo, $RunId) {
 function Get-CloudJobs($Repo, $RunId) { @() }
 $watchCode = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -NoWait -PollSeconds 0 6>$null
 if ($watchCode -ne 2) { throw "Expected exit 2 while 102 is queued, got $watchCode" }
+function Get-CloudRun($Repo, $RunId) {
+    if ($RunId -eq '101') { return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/101' } }
+    return [pscustomobject]@{ status = 'completed'; conclusion = 'cancelled'; html_url = 'https://example/102' }
+}
+function Get-CloudJobs($Repo, $RunId) {
+    if ($RunId -eq '102') { return @([pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'completed'; conclusion = 'cancelled'; runner_name = ''; steps = @(); check_run_url = 'https://api.github.com/repos/org/repo/check-runs/77' }) }
+    return @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' })
+}
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    return '["not acquired by Runner"]' -replace '^\["', '[{"message":"' -replace '"]$', '"}]'
+}
+$watchNoRunner = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -NoWait -PollSeconds 0 6>$null
+if ($watchNoRunner -ne 3) { throw "Expected exit 3 on multi-run no-runner outcome, got $watchNoRunner" }
 
 # A successful draft workflow may have skipped every suite. Missing runs must not hang.
 function Get-CloudRun($Repo, $RunId) {
