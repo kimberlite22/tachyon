@@ -722,7 +722,7 @@ test('a wrapped inline link falls back to its client rects when bounding center 
   const main = control({localName:'main'}, {closest:()=>null});
   const doc = {querySelector:()=>link,elementFromPoint:(x,y)=>(x >= 70 && y <= 30) || (x <= 40 && y >= 30) ? link : main};
   const pt = await inspect('point',doc,{selector:'a'});
-  assert.deepEqual(pt, {x:85, y:20});
+  assert.deepEqual(plain(pt), {x:85, y:20});
 });
 
 // Search fields at rows 10, 40 and 70 of a 100 pixel viewport. A dialog covers row 40.
