@@ -84,6 +84,7 @@ pub struct ImportedLogin {
     pub password: String,
 }
 
+#[cfg(test)]
 impl ImportedLogin {
     /// Chromium's grouping key, e.g. "https://github.com/".
     pub fn realm(&self) -> String {
@@ -263,6 +264,7 @@ impl PendingImport {
         crate::paths::write_atomic(path, &bytes)
     }
 
+    #[cfg(test)]
     pub fn add_csv(&mut self, path: PathBuf) {
         if !self.password_csvs.contains(&path) {
             self.password_csvs.push(path);

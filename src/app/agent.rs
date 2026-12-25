@@ -675,6 +675,9 @@ impl App {
                 self.request_approval(&who, reason, seconds, answer.clone())?;
                 return Ok(None);
             }
+            Op::Autofill(args) => {
+                return self.mcp_autofill(&who, &args, answer);
+            }
             Op::Tabs { scope, details } => {
                 let mut tabs = Vec::new();
                 let listed = |t: &Tab| match scope {

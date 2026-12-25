@@ -1,0 +1,1940 @@
+//! Tachyon's encrypted autofill store: saved passwords, payment methods, and addresses.
+//!
+//! Replaces Chromium's Alloy autofill UI (which has no Chrome toolbar/bubbles and locks its
+//! SQLite databases while running) with a live, editable, encrypted local store:
+//! - Secrets (passwords, card numbers, CVCs, detailed address fields) are encrypted with
+//!   AES-256-GCM using a random 32-byte key wrapped via Windows DPAPI (or 0600 key file on Unix).
+//! - Each entry has an access tier: `Agent` (agents may read and fill directly) or `Protected`
+//!   (requires the user's approval on Tachyon's approval notice before an agent can read or fill it).
+//! - Migrates existing entries once from CEF's `Login Data` and `Web Data`, and supports live
+//!   CSV password imports without restarting Tachyon.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::import;
+use crate::paths::{write_atomic, Paths};
+use crate::platform;
+
+/// The page-side field detector, filler, and form-capture script.
+pub const PAGE_SCRIPT: &str = include_str!("autofill/page.js");
+
+/// Access tier for an autofill entry, matching the Automatoes vault model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    /// Any agent session can read and fill this entry directly.
+    #[default]
+    Agent,
+    /// Requires the user's approval before an agent can read or fill this entry.
+    Protected,
+}
+
+impl Tier {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agent" => Some(Tier::Agent),
+            "protected" => Some(Tier::Protected),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    Password,
+    Card,
+    Address,
+}
+
+impl EntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntryKind::Password => "password",
+            EntryKind::Card => "card",
+            EntryKind::Address => "address",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PasswordEntry {
+    pub id: String,
+    pub site: String,
+    pub username: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub tier: Tier,
+    #[serde(default)]
+    pub updated_at: u64,
+    pub secret_enc: String,
+}
+
+impl PasswordEntry {
+    pub fn display_site(&self) -> &str {
+        import::login_db::site_of(&self.site)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PasswordSecret {
+    pub password: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardEntry {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub holder: String,
+    #[serde(default)]
+    pub brand: String,
+    #[serde(default)]
+    pub last4: String,
+    #[serde(default)]
+    pub exp_month: u8,
+    #[serde(default)]
+    pub exp_year: u16,
+    #[serde(default)]
+    pub billing_zip: String,
+    #[serde(default = "default_card_tier")]
+    pub tier: Tier,
+    #[serde(default)]
+    pub updated_at: u64,
+    pub secret_enc: String,
+}
+
+fn default_card_tier() -> Tier {
+    Tier::Protected
+}
+
+impl CardEntry {
+    pub fn display_name(&self) -> String {
+        if !self.label.trim().is_empty() {
+            if self.last4.is_empty() {
+                self.label.trim().to_string()
+            } else {
+                format!("{} ending {}", self.label.trim(), self.last4)
+            }
+        } else {
+            mask_card(&self.brand, &self.last4)
+        }
+    }
+
+    pub fn expiry_text(&self) -> String {
+        if self.exp_month == 0 || self.exp_year == 0 {
+            String::new()
+        } else {
+            format!("{:02}/{:02}", self.exp_month, self.exp_year % 100)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardSecret {
+    pub number: String,
+    #[serde(default)]
+    pub cvc: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddressEntry {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub full_name: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub tier: Tier,
+    #[serde(default)]
+    pub updated_at: u64,
+    pub secret_enc: String,
+}
+
+impl AddressEntry {
+    pub fn display_title(&self) -> String {
+        if !self.label.trim().is_empty() {
+            self.label.trim().to_string()
+        } else if !self.full_name.trim().is_empty() {
+            self.full_name.trim().to_string()
+        } else {
+            "Saved address".into()
+        }
+    }
+
+    pub fn display_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.full_name.trim().is_empty() && self.label.trim() != self.full_name.trim() {
+            parts.push(self.full_name.trim());
+        }
+        if !self.city.trim().is_empty() {
+            parts.push(self.city.trim());
+        }
+        if !self.country.trim().is_empty() {
+            parts.push(self.country.trim());
+        }
+        parts.join(", ")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AddressSecret {
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub street: String,
+    #[serde(default)]
+    pub street2: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub postal_code: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PasswordInput {
+    pub site: String,
+    pub username: String,
+    pub password: String,
+    pub note: String,
+    pub tier: Tier,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardInput {
+    pub label: String,
+    pub holder: String,
+    pub number: String,
+    pub exp_month: u8,
+    pub exp_year: u16,
+    pub cvc: String,
+    pub billing_zip: String,
+    pub tier: Tier,
+}
+
+impl Default for CardInput {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            holder: String::new(),
+            number: String::new(),
+            exp_month: 0,
+            exp_year: 0,
+            cvc: String::new(),
+            billing_zip: String::new(),
+            tier: Tier::Protected,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AddressInput {
+    pub label: String,
+    pub full_name: String,
+    pub email: String,
+    pub phone: String,
+    pub organization: String,
+    pub street: String,
+    pub street2: String,
+    pub city: String,
+    pub state: String,
+    pub postal_code: String,
+    pub country: String,
+    pub tier: Tier,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecryptedEntry {
+    Password {
+        entry: PasswordEntry,
+        secret: PasswordSecret,
+    },
+    Card {
+        entry: CardEntry,
+        secret: CardSecret,
+    },
+    Address {
+        entry: AddressEntry,
+        secret: AddressSecret,
+    },
+}
+
+impl DecryptedEntry {
+    pub fn fill_payload(&self) -> Value {
+        match self {
+            DecryptedEntry::Password { entry, secret } => json!({
+                "kind": "password",
+                "username": entry.username,
+                "password": secret.password,
+            }),
+            DecryptedEntry::Card { entry, secret } => json!({
+                "kind": "card",
+                "holder": entry.holder,
+                "number": secret.number,
+                "exp_month": entry.exp_month,
+                "exp_year": entry.exp_year,
+                "cvc": secret.cvc,
+                "billing_zip": entry.billing_zip,
+            }),
+            DecryptedEntry::Address { entry, secret } => json!({
+                "kind": "address",
+                "full_name": entry.full_name,
+                "email": secret.email,
+                "phone": secret.phone,
+                "organization": secret.organization,
+                "street": secret.street,
+                "street2": secret.street2,
+                "city": entry.city,
+                "state": secret.state,
+                "postal_code": secret.postal_code,
+                "country": entry.country,
+            }),
+        }
+    }
+
+    pub fn agent_json(&self) -> Value {
+        match self {
+            DecryptedEntry::Password { entry, secret } => json!({
+                "id": entry.id,
+                "kind": "password",
+                "tier": entry.tier,
+                "site": entry.display_site(),
+                "origin": entry.site,
+                "username": entry.username,
+                "password": secret.password,
+                "note": entry.note,
+            }),
+            DecryptedEntry::Card { entry, secret } => json!({
+                "id": entry.id,
+                "kind": "card",
+                "tier": entry.tier,
+                "label": entry.label,
+                "holder": entry.holder,
+                "brand": entry.brand,
+                "last4": entry.last4,
+                "number": secret.number,
+                "exp_month": entry.exp_month,
+                "exp_year": entry.exp_year,
+                "cvc": secret.cvc,
+                "billing_zip": entry.billing_zip,
+            }),
+            DecryptedEntry::Address { entry, secret } => json!({
+                "id": entry.id,
+                "kind": "address",
+                "tier": entry.tier,
+                "label": entry.label,
+                "full_name": entry.full_name,
+                "email": secret.email,
+                "phone": secret.phone,
+                "organization": secret.organization,
+                "street": secret.street,
+                "street2": secret.street2,
+                "city": entry.city,
+                "state": secret.state,
+                "postal_code": secret.postal_code,
+                "country": entry.country,
+            }),
+        }
+    }
+}
+
+/// One candidate shown in Tachyon's autofill dropdown popup.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    pub id: String,
+    pub kind: EntryKind,
+    pub title: String,
+    pub subtitle: String,
+}
+
+/// What Tachyon offers to save or update in its bar under the toolbar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SavePrompt {
+    NewPassword {
+        site: String,
+        username: String,
+        password: String,
+    },
+    UpdatePassword {
+        id: String,
+        site: String,
+        username: String,
+        password: String,
+    },
+    NewCard(CardInput),
+    UpdateCard {
+        id: String,
+        card: CardInput,
+    },
+    NewAddress(AddressInput),
+}
+
+impl SavePrompt {
+    pub fn headline(&self) -> String {
+        match self {
+            SavePrompt::NewPassword { site, username, .. } => {
+                let host = import::login_db::site_of(site);
+                if username.is_empty() {
+                    format!("Save password for {host}?")
+                } else {
+                    format!("Save password for {username} on {host}?")
+                }
+            }
+            SavePrompt::UpdatePassword { site, username, .. } => {
+                let host = import::login_db::site_of(site);
+                if username.is_empty() {
+                    format!("Update password for {host}?")
+                } else {
+                    format!("Update password for {username} on {host}?")
+                }
+            }
+            SavePrompt::NewCard(card) => {
+                let digits = digits_only(&card.number);
+                let brand = detect_card_brand(&digits);
+                let last4 = last4_of(&digits);
+                format!("Save {}?", mask_card(brand, &last4))
+            }
+            SavePrompt::UpdateCard { card, .. } => {
+                let digits = digits_only(&card.number);
+                let brand = detect_card_brand(&digits);
+                let last4 = last4_of(&digits);
+                format!("Update {}?", mask_card(brand, &last4))
+            }
+            SavePrompt::NewAddress(addr) => {
+                let summary = if addr.city.is_empty() {
+                    addr.street.clone()
+                } else {
+                    format!("{}, {}", addr.street, addr.city)
+                };
+                format!("Save address {summary}?")
+            }
+        }
+    }
+
+    pub fn primary_label(&self) -> &'static str {
+        match self {
+            SavePrompt::UpdatePassword { .. } | SavePrompt::UpdateCard { .. } => "Update",
+            _ => "Save",
+        }
+    }
+
+    pub fn never_site(&self) -> Option<&str> {
+        match self {
+            SavePrompt::NewPassword { site, .. } => Some(import::login_db::site_of(site)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoreFile {
+    #[serde(default = "store_version")]
+    version: u32,
+    #[serde(default)]
+    migrated_cef: bool,
+    #[serde(default)]
+    passwords: Vec<PasswordEntry>,
+    #[serde(default)]
+    cards: Vec<CardEntry>,
+    #[serde(default)]
+    addresses: Vec<AddressEntry>,
+    #[serde(default)]
+    never_save_sites: BTreeSet<String>,
+}
+
+fn store_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MigrationReport {
+    pub passwords: usize,
+    pub passwords_failed: usize,
+    pub cards: usize,
+    pub cards_failed: usize,
+    pub addresses: usize,
+}
+
+impl MigrationReport {
+    pub fn total(&self) -> usize {
+        self.passwords + self.cards + self.addresses
+    }
+
+    pub fn failed(&self) -> usize {
+        self.passwords_failed + self.cards_failed
+    }
+}
+
+pub struct AutofillStore {
+    key: [u8; 32],
+    file: StoreFile,
+    dirty: bool,
+}
+
+impl AutofillStore {
+    /// Opens (or creates) Tachyon's autofill store in `paths`.
+    pub fn open(paths: &Paths) -> Result<Self, String> {
+        Self::open_with(
+            &paths.autofill(),
+            &paths.autofill_key(),
+            &platform::dpapi_protect,
+            &platform::dpapi_unprotect,
+        )
+    }
+
+    pub fn open_with(
+        data_path: &Path,
+        key_path: &Path,
+        protect: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+        unprotect: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Self, String> {
+        let key = load_or_create_key(key_path, protect, unprotect)?;
+        let file = if data_path.is_file() {
+            let bytes = std::fs::read(data_path)
+                .map_err(|e| format!("Could not read {}: {e}", data_path.display()))?;
+            serde_json::from_slice::<StoreFile>(&bytes)
+                .map_err(|e| format!("Could not parse {}: {e}", data_path.display()))?
+        } else {
+            StoreFile {
+                version: 1,
+                ..Default::default()
+            }
+        };
+        Ok(Self {
+            key,
+            file,
+            dirty: false,
+        })
+    }
+
+    pub fn save_if_dirty(&mut self, paths: &Paths) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.save_to(&paths.autofill())
+    }
+
+    pub fn save_to(&mut self, data_path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&self.file)
+            .map_err(|e| format!("Could not encode autofill store: {e}"))?;
+        write_atomic(data_path, &bytes)
+            .map_err(|e| format!("Could not save {}: {e}", data_path.display()))?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn passwords(&self) -> &[PasswordEntry] {
+        &self.file.passwords
+    }
+
+    pub fn cards(&self) -> &[CardEntry] {
+        &self.file.cards
+    }
+
+    pub fn addresses(&self) -> &[AddressEntry] {
+        &self.file.addresses
+    }
+
+    pub fn migrated_cef(&self) -> bool {
+        self.file.migrated_cef
+    }
+
+    pub fn never_save_sites(&self) -> Vec<String> {
+        self.file.never_save_sites.iter().cloned().collect()
+    }
+
+    pub fn never_save_site(&mut self, site: &str) {
+        let host = normalize_host(site);
+        if !host.is_empty() && self.file.never_save_sites.insert(host) {
+            self.dirty = true;
+        }
+    }
+
+    pub fn remove_never_save_site(&mut self, site: &str) -> bool {
+        let host = normalize_host(site);
+        if !host.is_empty() && self.file.never_save_sites.remove(&host) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_never_save(&self, site: &str) -> bool {
+        let host = normalize_host(site);
+        !host.is_empty() && self.file.never_save_sites.contains(&host)
+    }
+
+    pub fn add_password(&mut self, input: PasswordInput) -> Result<String, String> {
+        let site = normalize_site(&input.site);
+        if site.is_empty() {
+            return Err("Enter a site for the password".into());
+        }
+        if input.password.is_empty() {
+            return Err("Enter a password".into());
+        }
+        let id = new_id("pw");
+        let secret_enc = seal(
+            &self.key,
+            EntryKind::Password,
+            &id,
+            &PasswordSecret {
+                password: input.password,
+            },
+        )?;
+        self.file.never_save_sites.remove(&normalize_host(&site));
+        self.file.passwords.push(PasswordEntry {
+            id: id.clone(),
+            site,
+            username: input.username.trim().to_string(),
+            note: input.note.trim().to_string(),
+            tier: input.tier,
+            updated_at: now_secs(),
+            secret_enc,
+        });
+        self.sort_passwords();
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub fn update_password(&mut self, id: &str, input: PasswordInput) -> Result<(), String> {
+        let site = normalize_site(&input.site);
+        if site.is_empty() {
+            return Err("Enter a site for the password".into());
+        }
+        if input.password.is_empty() {
+            return Err("Enter a password".into());
+        }
+        let secret_enc = seal(
+            &self.key,
+            EntryKind::Password,
+            id,
+            &PasswordSecret {
+                password: input.password,
+            },
+        )?;
+        let entry = self
+            .file
+            .passwords
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| format!("No saved password with id {id}"))?;
+        entry.site = site;
+        entry.username = input.username.trim().to_string();
+        entry.note = input.note.trim().to_string();
+        entry.tier = input.tier;
+        entry.updated_at = now_secs();
+        entry.secret_enc = secret_enc;
+        self.sort_passwords();
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn add_card(&mut self, input: CardInput) -> Result<String, String> {
+        let digits = digits_only(&input.number);
+        if digits.is_empty() {
+            return Err("Enter a card number".into());
+        }
+        if input.exp_month > 12 {
+            return Err("Expiration month must be 1 to 12".into());
+        }
+        let id = new_id("card");
+        let brand = detect_card_brand(&digits).to_string();
+        let last4 = last4_of(&digits);
+        let secret_enc = seal(
+            &self.key,
+            EntryKind::Card,
+            &id,
+            &CardSecret {
+                number: digits,
+                cvc: digits_only(&input.cvc),
+            },
+        )?;
+        self.file.cards.push(CardEntry {
+            id: id.clone(),
+            label: input.label.trim().to_string(),
+            holder: input.holder.trim().to_string(),
+            brand,
+            last4,
+            exp_month: input.exp_month,
+            exp_year: normalize_year(input.exp_year),
+            billing_zip: input.billing_zip.trim().to_string(),
+            tier: input.tier,
+            updated_at: now_secs(),
+            secret_enc,
+        });
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub fn update_card(&mut self, id: &str, input: CardInput) -> Result<(), String> {
+        let digits = digits_only(&input.number);
+        if digits.is_empty() {
+            return Err("Enter a card number".into());
+        }
+        if input.exp_month > 12 {
+            return Err("Expiration month must be 1 to 12".into());
+        }
+        let brand = detect_card_brand(&digits).to_string();
+        let last4 = last4_of(&digits);
+        let secret_enc = seal(
+            &self.key,
+            EntryKind::Card,
+            id,
+            &CardSecret {
+                number: digits,
+                cvc: digits_only(&input.cvc),
+            },
+        )?;
+        let entry = self
+            .file
+            .cards
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| format!("No saved card with id {id}"))?;
+        entry.label = input.label.trim().to_string();
+        entry.holder = input.holder.trim().to_string();
+        entry.brand = brand;
+        entry.last4 = last4;
+        entry.exp_month = input.exp_month;
+        entry.exp_year = normalize_year(input.exp_year);
+        entry.billing_zip = input.billing_zip.trim().to_string();
+        entry.tier = input.tier;
+        entry.updated_at = now_secs();
+        entry.secret_enc = secret_enc;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn add_address(&mut self, input: AddressInput) -> Result<String, String> {
+        if input.full_name.trim().is_empty()
+            && input.street.trim().is_empty()
+            && input.email.trim().is_empty()
+        {
+            return Err("Enter at least a name, email, or street address".into());
+        }
+        let id = new_id("addr");
+        let secret_enc = seal(
+            &self.key,
+            EntryKind::Address,
+            &id,
+            &AddressSecret {
+                email: input.email.trim().to_string(),
+                phone: input.phone.trim().to_string(),
+                organization: input.organization.trim().to_string(),
+                street: input.street.trim().to_string(),
+                street2: input.street2.trim().to_string(),
+                state: input.state.trim().to_string(),
+                postal_code: input.postal_code.trim().to_string(),
+            },
+        )?;
+        self.file.addresses.push(AddressEntry {
+            id: id.clone(),
+            label: input.label.trim().to_string(),
+            full_name: input.full_name.trim().to_string(),
+            city: input.city.trim().to_string(),
+            country: input.country.trim().to_string(),
+            tier: input.tier,
+            updated_at: now_secs(),
+            secret_enc,
+        });
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub fn update_address(&mut self, id: &str, input: AddressInput) -> Result<(), String> {
+        if input.full_name.trim().is_empty()
+            && input.street.trim().is_empty()
+            && input.email.trim().is_empty()
+        {
+            return Err("Enter at least a name, email, or street address".into());
+        }
+        let secret_enc = seal(
+            &self.key,
+            EntryKind::Address,
+            id,
+            &AddressSecret {
+                email: input.email.trim().to_string(),
+                phone: input.phone.trim().to_string(),
+                organization: input.organization.trim().to_string(),
+                street: input.street.trim().to_string(),
+                street2: input.street2.trim().to_string(),
+                state: input.state.trim().to_string(),
+                postal_code: input.postal_code.trim().to_string(),
+            },
+        )?;
+        let entry = self
+            .file
+            .addresses
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or_else(|| format!("No saved address with id {id}"))?;
+        entry.label = input.label.trim().to_string();
+        entry.full_name = input.full_name.trim().to_string();
+        entry.city = input.city.trim().to_string();
+        entry.country = input.country.trim().to_string();
+        entry.tier = input.tier;
+        entry.updated_at = now_secs();
+        entry.secret_enc = secret_enc;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: &str) -> bool {
+        let before = self.file.passwords.len() + self.file.cards.len() + self.file.addresses.len();
+        self.file.passwords.retain(|p| p.id != id);
+        self.file.cards.retain(|c| c.id != id);
+        self.file.addresses.retain(|a| a.id != id);
+        let after = self.file.passwords.len() + self.file.cards.len() + self.file.addresses.len();
+        if after < before {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_tier(&mut self, id: &str, tier: Tier) -> bool {
+        if let Some(p) = self.file.passwords.iter_mut().find(|p| p.id == id) {
+            if p.tier != tier {
+                p.tier = tier;
+                self.dirty = true;
+            }
+            return true;
+        }
+        if let Some(c) = self.file.cards.iter_mut().find(|c| c.id == id) {
+            if c.tier != tier {
+                c.tier = tier;
+                self.dirty = true;
+            }
+            return true;
+        }
+        if let Some(a) = self.file.addresses.iter_mut().find(|a| a.id == id) {
+            if a.tier != tier {
+                a.tier = tier;
+                self.dirty = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Metadata lookup for tier enforcement and approval prompt text.
+    pub fn describe(&self, id: &str) -> Option<(EntryKind, Tier, String)> {
+        if let Some(p) = self.file.passwords.iter().find(|p| p.id == id) {
+            let label = if p.username.is_empty() {
+                format!("password for {}", p.display_site())
+            } else {
+                format!("password for {} on {}", p.username, p.display_site())
+            };
+            return Some((EntryKind::Password, p.tier, label));
+        }
+        if let Some(c) = self.file.cards.iter().find(|c| c.id == id) {
+            return Some((
+                EntryKind::Card,
+                c.tier,
+                format!("card {}", c.display_name()),
+            ));
+        }
+        if let Some(a) = self.file.addresses.iter().find(|a| a.id == id) {
+            return Some((
+                EntryKind::Address,
+                a.tier,
+                format!("address {}", a.display_title()),
+            ));
+        }
+        None
+    }
+
+    pub fn decrypt_password(&self, id: &str) -> Option<PasswordSecret> {
+        let entry = self.file.passwords.iter().find(|p| p.id == id)?;
+        open(&self.key, EntryKind::Password, &entry.id, &entry.secret_enc).ok()
+    }
+
+    pub fn decrypt_card(&self, id: &str) -> Option<CardSecret> {
+        let entry = self.file.cards.iter().find(|c| c.id == id)?;
+        open(&self.key, EntryKind::Card, &entry.id, &entry.secret_enc).ok()
+    }
+
+    pub fn decrypt_address(&self, id: &str) -> Option<AddressSecret> {
+        let entry = self.file.addresses.iter().find(|a| a.id == id)?;
+        open(&self.key, EntryKind::Address, &entry.id, &entry.secret_enc).ok()
+    }
+
+    pub fn decrypt(&self, id: &str) -> Result<DecryptedEntry, String> {
+        if let Some(entry) = self.file.passwords.iter().find(|p| p.id == id) {
+            let secret = open(&self.key, EntryKind::Password, &entry.id, &entry.secret_enc)?;
+            return Ok(DecryptedEntry::Password {
+                entry: entry.clone(),
+                secret,
+            });
+        }
+        if let Some(entry) = self.file.cards.iter().find(|c| c.id == id) {
+            let secret = open(&self.key, EntryKind::Card, &entry.id, &entry.secret_enc)?;
+            return Ok(DecryptedEntry::Card {
+                entry: entry.clone(),
+                secret,
+            });
+        }
+        if let Some(entry) = self.file.addresses.iter().find(|a| a.id == id) {
+            let secret = open(&self.key, EntryKind::Address, &entry.id, &entry.secret_enc)?;
+            return Ok(DecryptedEntry::Address {
+                entry: entry.clone(),
+                secret,
+            });
+        }
+        Err(format!("No autofill entry with id {id}"))
+    }
+
+    /// Suggestions for a focused page input on `page_url`.
+    pub fn suggestions(&self, page_url: &str, category: EntryKind, query: &str) -> Vec<Suggestion> {
+        let q = query.trim().to_ascii_lowercase();
+        match category {
+            EntryKind::Password => {
+                let mut matched: Vec<(u8, &PasswordEntry)> = self
+                    .file
+                    .passwords
+                    .iter()
+                    .filter_map(|p| {
+                        let score = site_match_score(page_url, &p.site);
+                        if score == 0 {
+                            return None;
+                        }
+                        if !q.is_empty()
+                            && !p.username.to_ascii_lowercase().contains(&q)
+                            && !p.display_site().to_ascii_lowercase().contains(&q)
+                        {
+                            return None;
+                        }
+                        Some((score, p))
+                    })
+                    .collect();
+                matched.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+                        .then_with(|| a.1.username.cmp(&b.1.username))
+                });
+                matched
+                    .into_iter()
+                    .map(|(_, p)| Suggestion {
+                        id: p.id.clone(),
+                        kind: EntryKind::Password,
+                        title: if p.username.is_empty() {
+                            p.display_site().to_string()
+                        } else {
+                            p.username.clone()
+                        },
+                        subtitle: p.display_site().to_string(),
+                    })
+                    .collect()
+            }
+            EntryKind::Card => self
+                .file
+                .cards
+                .iter()
+                .filter(|c| {
+                    q.is_empty()
+                        || c.label.to_ascii_lowercase().contains(&q)
+                        || c.holder.to_ascii_lowercase().contains(&q)
+                        || c.brand.to_ascii_lowercase().contains(&q)
+                        || c.last4.contains(&q)
+                })
+                .map(|c| {
+                    let exp = c.expiry_text();
+                    let subtitle = match (c.holder.is_empty(), exp.is_empty()) {
+                        (false, false) => format!("{}, {}", c.holder, exp),
+                        (false, true) => c.holder.clone(),
+                        (true, false) => exp,
+                        (true, true) => c.brand.clone(),
+                    };
+                    Suggestion {
+                        id: c.id.clone(),
+                        kind: EntryKind::Card,
+                        title: c.display_name(),
+                        subtitle,
+                    }
+                })
+                .collect(),
+            EntryKind::Address => self
+                .file
+                .addresses
+                .iter()
+                .filter(|a| {
+                    q.is_empty()
+                        || a.label.to_ascii_lowercase().contains(&q)
+                        || a.full_name.to_ascii_lowercase().contains(&q)
+                        || a.city.to_ascii_lowercase().contains(&q)
+                        || a.country.to_ascii_lowercase().contains(&q)
+                })
+                .map(|a| Suggestion {
+                    id: a.id.clone(),
+                    kind: EntryKind::Address,
+                    title: a.display_title(),
+                    subtitle: a.display_summary(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Best matching entry ID for an agent `autofill` fill call when `id` is omitted.
+    pub fn best_match(&self, page_url: &str, kind: EntryKind) -> Option<String> {
+        self.suggestions(page_url, kind, "")
+            .into_iter()
+            .next()
+            .map(|s| s.id)
+    }
+
+    /// Lists entries as metadata JSON for the MCP `autofill` tool (never includes raw secrets).
+    pub fn list_for_agent(
+        &self,
+        kind: Option<EntryKind>,
+        site: Option<&str>,
+        query: Option<&str>,
+    ) -> Value {
+        let q = query.unwrap_or("").trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+        if kind.is_none() || kind == Some(EntryKind::Password) {
+            let mut matched: Vec<(u8, &PasswordEntry)> = self
+                .file
+                .passwords
+                .iter()
+                .filter_map(|p| {
+                    let score = match site {
+                        Some(s) if !s.trim().is_empty() => site_match_score(s, &p.site),
+                        _ => 1,
+                    };
+                    if score == 0 {
+                        return None;
+                    }
+                    if !q.is_empty()
+                        && !p.display_site().to_ascii_lowercase().contains(&q)
+                        && !p.username.to_ascii_lowercase().contains(&q)
+                        && !p.note.to_ascii_lowercase().contains(&q)
+                    {
+                        return None;
+                    }
+                    Some((score, p))
+                })
+                .collect();
+            matched.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.display_site().cmp(b.1.display_site()))
+                    .then_with(|| a.1.username.cmp(&b.1.username))
+            });
+            for (_, p) in matched {
+                items.push(json!({
+                    "id": p.id,
+                    "kind": "password",
+                    "tier": p.tier,
+                    "site": p.display_site(),
+                    "origin": p.site,
+                    "username": p.username,
+                    "note": p.note,
+                }));
+            }
+        }
+        if kind.is_none() || kind == Some(EntryKind::Card) {
+            for c in &self.file.cards {
+                if !q.is_empty()
+                    && !c.label.to_ascii_lowercase().contains(&q)
+                    && !c.holder.to_ascii_lowercase().contains(&q)
+                    && !c.brand.to_ascii_lowercase().contains(&q)
+                    && !c.last4.contains(&q)
+                {
+                    continue;
+                }
+                items.push(json!({
+                    "id": c.id,
+                    "kind": "card",
+                    "tier": c.tier,
+                    "label": c.label,
+                    "holder": c.holder,
+                    "brand": c.brand,
+                    "last4": c.last4,
+                    "exp_month": c.exp_month,
+                    "exp_year": c.exp_year,
+                    "billing_zip": c.billing_zip,
+                }));
+            }
+        }
+        if kind.is_none() || kind == Some(EntryKind::Address) {
+            for a in &self.file.addresses {
+                if !q.is_empty()
+                    && !a.label.to_ascii_lowercase().contains(&q)
+                    && !a.full_name.to_ascii_lowercase().contains(&q)
+                    && !a.city.to_ascii_lowercase().contains(&q)
+                    && !a.country.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                items.push(json!({
+                    "id": a.id,
+                    "kind": "address",
+                    "tier": a.tier,
+                    "label": a.label,
+                    "full_name": a.full_name,
+                    "city": a.city,
+                    "country": a.country,
+                }));
+            }
+        }
+        let mut out = json!({
+            "count": items.len(),
+            "entries": items,
+        });
+        if (kind.is_none() || kind == Some(EntryKind::Password))
+            && !self.file.never_save_sites.is_empty()
+        {
+            out["never_save_sites"] = json!(self.never_save_sites());
+        }
+        out
+    }
+
+    /// Evaluates a login captured from a web page and returns a Save/Update prompt if warranted.
+    pub fn check_captured_password(
+        &self,
+        origin: &str,
+        username: &str,
+        password: &str,
+    ) -> Option<SavePrompt> {
+        let site = normalize_site(origin);
+        let password = password.trim();
+        let username = username.trim();
+        if site.is_empty() || password.is_empty() || self.is_never_save(&site) {
+            return None;
+        }
+        let host = normalize_host(&site);
+        for existing in &self.file.passwords {
+            if normalize_host(&existing.site) == host
+                && existing.username.eq_ignore_ascii_case(username)
+            {
+                let cur = self.decrypt_password(&existing.id).map(|s| s.password);
+                if cur.as_deref() == Some(password) {
+                    return None;
+                }
+                return Some(SavePrompt::UpdatePassword {
+                    id: existing.id.clone(),
+                    site,
+                    username: username.to_string(),
+                    password: password.to_string(),
+                });
+            }
+        }
+        Some(SavePrompt::NewPassword {
+            site,
+            username: username.to_string(),
+            password: password.to_string(),
+        })
+    }
+
+    /// Evaluates a payment card captured from a checkout form.
+    pub fn check_captured_card(&self, mut card: CardInput) -> Option<SavePrompt> {
+        let digits = digits_only(&card.number);
+        if digits.len() < 13 || digits.len() > 19 || !luhn_valid(&digits) {
+            return None;
+        }
+        card.number = digits.clone();
+        card.exp_year = normalize_year(card.exp_year);
+        card.tier = Tier::Protected;
+        for existing in &self.file.cards {
+            if let Some(secret) = self.decrypt_card(&existing.id) {
+                if secret.number == digits {
+                    let same = (card.exp_month == 0 || existing.exp_month == card.exp_month)
+                        && (card.exp_year == 0 || existing.exp_year == card.exp_year)
+                        && (card.holder.is_empty() || existing.holder == card.holder)
+                        && (card.cvc.is_empty() || secret.cvc == digits_only(&card.cvc));
+                    if same {
+                        return None;
+                    }
+                    if card.label.is_empty() {
+                        card.label = existing.label.clone();
+                    }
+                    if card.holder.is_empty() {
+                        card.holder = existing.holder.clone();
+                    }
+                    if card.exp_month == 0 {
+                        card.exp_month = existing.exp_month;
+                    }
+                    if card.exp_year == 0 {
+                        card.exp_year = existing.exp_year;
+                    }
+                    if card.cvc.is_empty() {
+                        card.cvc = secret.cvc;
+                    }
+                    if card.billing_zip.is_empty() {
+                        card.billing_zip = existing.billing_zip.clone();
+                    }
+                    card.tier = existing.tier;
+                    return Some(SavePrompt::UpdateCard {
+                        id: existing.id.clone(),
+                        card,
+                    });
+                }
+            }
+        }
+        Some(SavePrompt::NewCard(card))
+    }
+
+    /// Evaluates a shipping/billing address captured from a form.
+    pub fn check_captured_address(&self, addr: AddressInput) -> Option<SavePrompt> {
+        if addr.street.trim().is_empty()
+            || (addr.city.trim().is_empty() && addr.postal_code.trim().is_empty())
+        {
+            return None;
+        }
+        let street = addr.street.trim().to_ascii_lowercase();
+        let city = addr.city.trim().to_ascii_lowercase();
+        for existing in &self.file.addresses {
+            if let Some(secret) = self.decrypt_address(&existing.id) {
+                if secret.street.trim().to_ascii_lowercase() == street
+                    && existing.city.trim().to_ascii_lowercase() == city
+                {
+                    return None;
+                }
+            }
+        }
+        Some(SavePrompt::NewAddress(addr))
+    }
+
+    /// Applies an accepted [`SavePrompt`] into the store.
+    pub fn apply_prompt(&mut self, prompt: SavePrompt) -> Result<String, String> {
+        match prompt {
+            SavePrompt::NewPassword {
+                site,
+                username,
+                password,
+            } => self.add_password(PasswordInput {
+                site,
+                username,
+                password,
+                note: String::new(),
+                tier: Tier::Agent,
+            }),
+            SavePrompt::UpdatePassword {
+                id,
+                site,
+                username,
+                password,
+            } => {
+                let (note, tier) = self
+                    .file
+                    .passwords
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| (p.note.clone(), p.tier))
+                    .unwrap_or_else(|| (String::new(), Tier::Agent));
+                self.update_password(
+                    &id,
+                    PasswordInput {
+                        site,
+                        username,
+                        password,
+                        note,
+                        tier,
+                    },
+                )?;
+                Ok(id)
+            }
+            SavePrompt::NewCard(card) => self.add_card(card),
+            SavePrompt::UpdateCard { id, card } => {
+                self.update_card(&id, card)?;
+                Ok(id)
+            }
+            SavePrompt::NewAddress(addr) => self.add_address(addr),
+        }
+    }
+
+    /// Imports user-exported CSV logins directly into Tachyon's live store (no restart required).
+    pub fn import_csv_logins(&mut self, logins: &[import::ImportedLogin]) -> (usize, usize) {
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut seen: BTreeSet<(String, String)> = self
+            .file
+            .passwords
+            .iter()
+            .map(|p| (normalize_host(&p.site), p.username.to_ascii_lowercase()))
+            .collect();
+        for login in logins {
+            let site = normalize_site(&login.origin);
+            let host = normalize_host(&site);
+            if host.is_empty() || login.password.is_empty() {
+                continue;
+            }
+            let key = (host, login.username.trim().to_ascii_lowercase());
+            if seen.contains(&key) {
+                skipped += 1;
+                continue;
+            }
+            if self
+                .add_password(PasswordInput {
+                    site,
+                    username: login.username.clone(),
+                    password: login.password.clone(),
+                    note: String::new(),
+                    tier: Tier::Agent,
+                })
+                .is_ok()
+            {
+                seen.insert(key);
+                added += 1;
+            }
+        }
+        (added, skipped)
+    }
+
+    /// One-time non-destructive migration of saved logins and cards from CEF's `Login Data` and
+    /// `Web Data`. Uses copies so it works even while CEF holds locks.
+    pub fn migrate_cef(&mut self, paths: &Paths) -> MigrationReport {
+        let mut report = MigrationReport::default();
+        if self.file.migrated_cef {
+            return report;
+        }
+        let local_state = paths.webview_data().join("Local State");
+        let cef_key =
+            import::crypto::key_from_local_state(&local_state, &platform::dpapi_unprotect);
+        let scratch = paths.root.join("autofill-migrate-tmp");
+
+        if let Some(key) = cef_key {
+            let login_data = paths.webview_data().join("Default/Login Data");
+            if login_data.is_file() {
+                if let Ok(db) = import::copy_db(&login_data, &scratch, "Login Data") {
+                    let (added, failed) = self.import_cef_logins(&db, &key);
+                    report.passwords = added;
+                    report.passwords_failed = failed;
+                }
+            }
+            let web_data = paths.webview_data().join("Default/Web Data");
+            if web_data.is_file() {
+                if let Ok(db) = import::copy_db(&web_data, &scratch, "Web Data") {
+                    let (added, failed) = self.import_cef_cards(&db, &key);
+                    report.cards = added;
+                    report.cards_failed = failed;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        self.file.migrated_cef = true;
+        self.dirty = true;
+        report
+    }
+
+    fn import_cef_logins(&mut self, db: &Path, key: &import::crypto::Key) -> (usize, usize) {
+        let Ok(conn) = rusqlite::Connection::open(db) else {
+            return (0, 0);
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT signon_realm, username_value, password_value, blacklisted_by_user FROM logins",
+        ) else {
+            return (0, 0);
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
+                row.get::<_, i64>(3).unwrap_or(0),
+            ))
+        }) else {
+            return (0, 0);
+        };
+        let mut seen: BTreeSet<(String, String)> = self
+            .file
+            .passwords
+            .iter()
+            .map(|p| (normalize_host(&p.site), p.username.to_ascii_lowercase()))
+            .collect();
+        let mut added = 0usize;
+        let mut failed = 0usize;
+        for row in rows.flatten() {
+            let (realm, username, blob, blacklisted) = row;
+            if blacklisted != 0 {
+                self.never_save_site(&realm);
+                continue;
+            }
+            if blob.is_empty() {
+                continue;
+            }
+            let Some(plain) = import::crypto::decrypt_v10(key, &blob) else {
+                failed += 1;
+                continue;
+            };
+            let Ok(password) = String::from_utf8(plain) else {
+                failed += 1;
+                continue;
+            };
+            if password.is_empty() {
+                continue;
+            }
+            let site = normalize_site(&realm);
+            let k = (normalize_host(&site), username.trim().to_ascii_lowercase());
+            if k.0.is_empty() || seen.contains(&k) {
+                continue;
+            }
+            if self
+                .add_password(PasswordInput {
+                    site,
+                    username,
+                    password,
+                    note: String::new(),
+                    tier: Tier::Agent,
+                })
+                .is_ok()
+            {
+                seen.insert(k);
+                added += 1;
+            }
+        }
+        (added, failed)
+    }
+
+    fn import_cef_cards(&mut self, db: &Path, key: &import::crypto::Key) -> (usize, usize) {
+        let Ok(conn) = rusqlite::Connection::open(db) else {
+            return (0, 0);
+        };
+        let mut cvcs = std::collections::HashMap::<String, String>::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT guid, value_encrypted FROM local_stored_cvc") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
+                ))
+            }) {
+                for (guid, blob) in rows.flatten() {
+                    if let Some(plain) = import::crypto::decrypt_v10(key, &blob) {
+                        if let Ok(cvc) = String::from_utf8(plain) {
+                            cvcs.insert(guid, digits_only(&cvc));
+                        }
+                    }
+                }
+            }
+        }
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT guid, name_on_card, expiration_month, expiration_year, card_number_encrypted, nickname FROM credit_cards",
+        ) else {
+            return (0, 0);
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, i64>(2).unwrap_or(0),
+                row.get::<_, i64>(3).unwrap_or(0),
+                row.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            ))
+        }) else {
+            return (0, 0);
+        };
+        let mut added = 0usize;
+        let mut failed = 0usize;
+        for (guid, holder, month, year, blob, nickname) in rows.flatten() {
+            if blob.is_empty() {
+                continue;
+            }
+            let Some(plain) = import::crypto::decrypt_v10(key, &blob) else {
+                failed += 1;
+                continue;
+            };
+            let Ok(number) = String::from_utf8(plain) else {
+                failed += 1;
+                continue;
+            };
+            let digits = digits_only(&number);
+            if digits.is_empty() {
+                continue;
+            }
+            if self
+                .add_card(CardInput {
+                    label: nickname,
+                    holder,
+                    number: digits,
+                    exp_month: u8::try_from(month.clamp(0, 12)).unwrap_or(0),
+                    exp_year: u16::try_from(year.clamp(0, 9999)).unwrap_or(0),
+                    cvc: cvcs.remove(&guid).unwrap_or_default(),
+                    billing_zip: String::new(),
+                    tier: Tier::Protected,
+                })
+                .is_ok()
+            {
+                added += 1;
+            }
+        }
+        (added, failed)
+    }
+
+    fn sort_passwords(&mut self) {
+        self.file.passwords.sort_by(|a, b| {
+            a.display_site()
+                .to_ascii_lowercase()
+                .cmp(&b.display_site().to_ascii_lowercase())
+                .then_with(|| {
+                    a.username
+                        .to_ascii_lowercase()
+                        .cmp(&b.username.to_ascii_lowercase())
+                })
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Key management & authenticated encryption
+
+fn load_or_create_key(
+    key_path: &Path,
+    protect: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    unprotect: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Result<[u8; 32], String> {
+    if key_path.is_file() {
+        let bytes =
+            std::fs::read(key_path).map_err(|e| format!("Could not read autofill key: {e}"))?;
+        let raw = if let Some(rest) = bytes.strip_prefix(b"DPAPI") {
+            unprotect(rest).ok_or("Could not unlock autofill key with Windows DPAPI")?
+        } else if let Some(rest) = bytes.strip_prefix(b"RAW") {
+            rest.to_vec()
+        } else {
+            return Err("Unrecognized autofill key format".into());
+        };
+        return raw
+            .try_into()
+            .map_err(|_| "Invalid autofill key length".to_string());
+    }
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key).map_err(|e| format!("Could not generate autofill key: {e}"))?;
+    let wrapped = if let Some(dpapi) = protect(&key) {
+        let mut out = b"DPAPI".to_vec();
+        out.extend_from_slice(&dpapi);
+        out
+    } else if cfg!(windows) {
+        return Err("Windows DPAPI could not protect the autofill key".into());
+    } else {
+        let mut out = b"RAW".to_vec();
+        out.extend_from_slice(&key);
+        out
+    };
+    if let Some(parent) = key_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    write_atomic(key_path, &wrapped).map_err(|e| format!("Could not save autofill key: {e}"))?;
+    Ok(key)
+}
+
+fn aad(kind: EntryKind, id: &str) -> Vec<u8> {
+    format!("tachyon-autofill-v1\0{}\0{id}", kind.as_str()).into_bytes()
+}
+
+fn seal<T: Serialize>(
+    key: &[u8; 32],
+    kind: EntryKind,
+    id: &str,
+    secret: &T,
+) -> Result<String, String> {
+    let plaintext =
+        serde_json::to_vec(secret).map_err(|e| format!("Could not encode autofill secret: {e}"))?;
+    let mut nonce = [0u8; 12];
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("Could not generate nonce: {e}"))?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "Invalid autofill key")?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &aad(kind, id),
+            },
+        )
+        .map_err(|_| "Could not encrypt autofill secret")?;
+    let mut out = Vec::with_capacity(12 + ciphertext.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(base64::engine::general_purpose::STANDARD.encode(out))
+}
+
+fn open<T: for<'de> Deserialize<'de>>(
+    key: &[u8; 32],
+    kind: EntryKind,
+    id: &str,
+    encoded: &str,
+) -> Result<T, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| "Corrupted autofill secret")?;
+    if bytes.len() < 12 + 16 {
+        return Err("Corrupted autofill secret".into());
+    }
+    let (nonce, ciphertext) = bytes.split_at(12);
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "Invalid autofill key")?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad: &aad(kind, id),
+            },
+        )
+        .map_err(|_| "Could not decrypt autofill secret")?;
+    serde_json::from_slice(&plaintext).map_err(|_| "Corrupted autofill secret".into())
+}
+
+fn new_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::getrandom(&mut bytes);
+    let mut hex = String::with_capacity(prefix.len() + 1 + 16);
+    hex.push_str(prefix);
+    hex.push('_');
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Domain, card, and formatting helpers
+
+pub fn normalize_site(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(origin) = import::origin_of(trimmed) {
+        return format!("{origin}/");
+    }
+    let candidate = format!("https://{trimmed}");
+    if let Some(origin) = import::origin_of(&candidate) {
+        return format!("{origin}/");
+    }
+    trimmed.to_string()
+}
+
+pub fn normalize_host(url_or_host: &str) -> String {
+    let trimmed = url_or_host.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let host = if trimmed.contains("://") {
+        url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default()
+    } else {
+        url::Url::parse(&format!("https://{trimmed}"))
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default()
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Scores how well a saved login site matches the current page URL:
+/// 3 = exact host, 2 = same host ignoring leading `www.`, 1 = same registrable domain, 0 = none.
+pub fn site_match_score(page_url: &str, saved_site: &str) -> u8 {
+    let a = normalize_host(page_url);
+    let b = normalize_host(saved_site);
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    if a == b {
+        return 3;
+    }
+    let aw = a.strip_prefix("www.").unwrap_or(&a);
+    let bw = b.strip_prefix("www.").unwrap_or(&b);
+    if aw == bw {
+        return 2;
+    }
+    match (registrable_domain(&a), registrable_domain(&b)) {
+        (Some(ra), Some(rb)) if ra == rb => 1,
+        _ => 0,
+    }
+}
+
+fn registrable_domain(host: &str) -> Option<String> {
+    if host.is_empty() || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    const MULTI_TLD: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp",
+        "or.jp", "com.br", "com.cn", "co.kr", "co.nz", "co.in", "com.mx", "com.tr", "com.tw",
+        "com.hk", "com.sg", "co.za", "co.il", "com.ar", "com.pl", "com.ua",
+    ];
+    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if labels.len() >= 3 && MULTI_TLD.contains(&last2.as_str()) {
+        Some(format!("{}.{last2}", labels[labels.len() - 3]))
+    } else {
+        Some(last2)
+    }
+}
+
+pub fn digits_only(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+pub fn last4_of(digits: &str) -> String {
+    let n = digits.len();
+    digits[n.saturating_sub(4)..].to_string()
+}
+
+pub fn normalize_year(year: u16) -> u16 {
+    if year > 0 && year < 100 {
+        2000 + year
+    } else {
+        year
+    }
+}
+
+pub fn detect_card_brand(digits: &str) -> &'static str {
+    if digits.starts_with('4') {
+        "Visa"
+    } else if digits.starts_with("34") || digits.starts_with("37") {
+        "Amex"
+    } else if digits.len() >= 2 {
+        let p2: u32 = digits[..2].parse().unwrap_or(0);
+        let p4: u32 = digits.get(..4).and_then(|s| s.parse().ok()).unwrap_or(0);
+        if (51..=55).contains(&p2) || (2221..=2720).contains(&p4) {
+            "Mastercard"
+        } else if digits.starts_with("6011")
+            || digits.starts_with("65")
+            || (644..=649).contains(
+                &(digits
+                    .get(..3)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0)),
+            )
+        {
+            "Discover"
+        } else if (3528..=3589).contains(&p4) {
+            "JCB"
+        } else if digits.starts_with("62") {
+            "UnionPay"
+        } else if digits.starts_with("36")
+            || digits.starts_with("38")
+            || (300..=305).contains(
+                &(digits
+                    .get(..3)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0)),
+            )
+        {
+            "Diners"
+        } else {
+            "Card"
+        }
+    } else {
+        "Card"
+    }
+}
+
+pub fn mask_card(brand: &str, last4: &str) -> String {
+    let brand = if brand.is_empty() { "Card" } else { brand };
+    if last4.is_empty() {
+        brand.to_string()
+    } else {
+        format!("{brand} ending {last4}")
+    }
+}
+
+pub fn luhn_valid(digits: &str) -> bool {
+    if digits.len() < 12 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for b in digits.bytes().rev() {
+        let mut d = u32::from(b - b'0');
+        if double {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store(name: &str) -> (std::path::PathBuf, AutofillStore) {
+        let dir = std::env::temp_dir().join(format!("tachyon-af-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("autofill.json");
+        let key = dir.join("autofill.key");
+        let id_fn = |b: &[u8]| Some(b.to_vec());
+        let store = AutofillStore::open_with(&data, &key, &id_fn, &id_fn).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn roundtrip_encrypted_entries_and_tiers() {
+        let (dir, mut store) = test_store("roundtrip");
+        let pw_id = store
+            .add_password(PasswordInput {
+                site: "github.com".into(),
+                username: "alice".into(),
+                password: "secret-password".into(),
+                note: "work".into(),
+                tier: Tier::Agent,
+            })
+            .unwrap();
+        let card_id = store
+            .add_card(CardInput {
+                label: "Personal".into(),
+                holder: "Alice Example".into(),
+                number: "4111 1111 1111 1111".into(),
+                exp_month: 8,
+                exp_year: 28,
+                cvc: "123".into(),
+                billing_zip: "10115".into(),
+                tier: Tier::Protected,
+            })
+            .unwrap();
+        let addr_id = store
+            .add_address(AddressInput {
+                label: "Home".into(),
+                full_name: "Alice Example".into(),
+                email: "alice@example.com".into(),
+                phone: "+49 123 456".into(),
+                organization: String::new(),
+                street: "Main St 1".into(),
+                street2: String::new(),
+                city: "Berlin".into(),
+                state: "BE".into(),
+                postal_code: "10115".into(),
+                country: "Germany".into(),
+                tier: Tier::Agent,
+            })
+            .unwrap();
+
+        let data = dir.join("autofill.json");
+        let key = dir.join("autofill.key");
+        store.save_to(&data).unwrap();
+
+        // Raw file must never contain plaintext secrets.
+        let raw = std::fs::read_to_string(&data).unwrap();
+        assert!(!raw.contains("secret-password"));
+        assert!(!raw.contains("4111111111111111"));
+        assert!(!raw.contains("Main St 1"));
+
+        // Reopen and verify decryption.
+        let id_fn = |b: &[u8]| Some(b.to_vec());
+        let reopened = AutofillStore::open_with(&data, &key, &id_fn, &id_fn).unwrap();
+        assert_eq!(
+            reopened.decrypt_password(&pw_id).unwrap().password,
+            "secret-password"
+        );
+        let card = reopened.decrypt_card(&card_id).unwrap();
+        assert_eq!(card.number, "4111111111111111");
+        assert_eq!(card.cvc, "123");
+        assert_eq!(reopened.cards()[0].brand, "Visa");
+        assert_eq!(reopened.cards()[0].last4, "1111");
+        assert_eq!(reopened.cards()[0].exp_year, 2028);
+        assert_eq!(reopened.cards()[0].tier, Tier::Protected);
+        assert_eq!(
+            reopened.decrypt_address(&addr_id).unwrap().street,
+            "Main St 1"
+        );
+    }
+
+    #[test]
+    fn site_matching_ranks_exact_www_and_registrable_domain() {
+        assert_eq!(
+            site_match_score("https://github.com/login", "https://github.com/"),
+            3
+        );
+        assert_eq!(
+            site_match_score("https://www.github.com/login", "https://github.com/"),
+            2
+        );
+        assert_eq!(
+            site_match_score("https://dashboard.stripe.com/", "https://stripe.com/"),
+            1
+        );
+        assert_eq!(
+            site_match_score("https://evil-stripe.com/", "https://stripe.com/"),
+            0
+        );
+        assert_eq!(site_match_score("https://a.co.uk/", "https://b.co.uk/"), 0);
+        assert_eq!(
+            site_match_score(
+                "https://shop.example.co.uk/",
+                "https://login.example.co.uk/"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn capture_prompts_dedupe_and_offer_updates() {
+        let (_dir, mut store) = test_store("capture");
+        let first = store
+            .check_captured_password("https://github.com", "alice", "pw1")
+            .unwrap();
+        assert!(matches!(first, SavePrompt::NewPassword { .. }));
+        store.apply_prompt(first).unwrap();
+
+        // Identical password produces no prompt.
+        assert!(store
+            .check_captured_password("https://github.com", "alice", "pw1")
+            .is_none());
+
+        // Changed password produces an Update prompt.
+        let update = store
+            .check_captured_password("https://github.com", "alice", "pw2")
+            .unwrap();
+        assert!(matches!(update, SavePrompt::UpdatePassword { .. }));
+        store.apply_prompt(update).unwrap();
+        assert_eq!(store.passwords().len(), 1);
+        assert_eq!(
+            store
+                .decrypt_password(&store.passwords()[0].id)
+                .unwrap()
+                .password,
+            "pw2"
+        );
+
+        // Never-save suppresses prompts for that host.
+        store.never_save_site("https://never.example");
+        assert!(store
+            .check_captured_password("https://never.example", "bob", "pw")
+            .is_none());
+    }
+
+    #[test]
+    fn card_brand_and_luhn() {
+        assert_eq!(detect_card_brand("4111111111111111"), "Visa");
+        assert_eq!(detect_card_brand("5500000000000004"), "Mastercard");
+        assert_eq!(detect_card_brand("378282246310005"), "Amex");
+        assert!(luhn_valid("4111111111111111"));
+        assert!(!luhn_valid("4111111111111112"));
+    }
+}

@@ -14,12 +14,20 @@ pub struct Guardrail {
 }
 
 pub const DEVTOOLS_SCOPE: &str = "devtools_scope";
+pub const AUTOFILL_PROTECTED: &str = "autofill_protected";
 
-pub const ALL: &[Guardrail] = &[Guardrail {
-    id: DEVTOOLS_SCOPE,
-    what: "The devtools tool refuses Target.* and Browser.* methods.",
-    why: "Those reach other tabs, including the user's and other agents', and the whole browser.",
-}];
+pub const ALL: &[Guardrail] = &[
+    Guardrail {
+        id: DEVTOOLS_SCOPE,
+        what: "The devtools tool refuses Target.* and Browser.* methods.",
+        why: "Those reach other tabs, including the user's and other agents', and the whole browser.",
+    },
+    Guardrail {
+        id: AUTOFILL_PROTECTED,
+        what: "Protected autofill entries ask the user for approval before agents read, fill, edit, or delete them.",
+        why: "Protected entries include payment methods and credentials marked protected by the user.",
+    },
+];
 
 struct Off {
     session: String,

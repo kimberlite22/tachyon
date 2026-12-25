@@ -175,6 +175,8 @@ pub enum Op {
     RequestApproval(String, u64),
     /// List, switch, reload or run Tachyon's plugins.
     Plugins(PluginAction),
+    /// List, read, fill or save Tachyon autofill entries (passwords, payment methods, addresses).
+    Autofill(Value),
 }
 
 /// What the `plugins` tool asks.
@@ -222,7 +224,7 @@ pub const REASON_LIMIT: usize = 120;
 /// How long the user has to answer a [`Op::RequestApproval`] before the agent hears they did not.
 pub const APPROVAL_SECONDS: u64 = 45;
 /// Maximum single timer in the stdio bridge, less the usual transport allowance.
-const MAX_WAIT_MS: u64 = i32::MAX as u64 - 125_000;
+pub const MAX_WAIT_MS: u64 = i32::MAX as u64 - 125_000;
 /// UTF-16 budget for automatic follow-up snapshots returned by open, go, and actions.
 const AUTO_SNAPSHOT_LIMIT: usize = 6000;
 
@@ -604,6 +606,7 @@ pub(crate) fn call_as(
         }
         "review_tab" => return job.send(Op::Review(args["keep"] == true)).map(result),
         "plugins" => return job.send(Op::Plugins(PluginAction::of(args)?)).map(result),
+        "autofill" => return job.send(Op::Autofill(args.clone())).map(result),
         "cleanup" => {
             return job
                 .send(Op::Cleanup(CleanupOptions {

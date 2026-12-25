@@ -50,6 +50,7 @@ const TICK_MS: u64 = 2_000;
 mod agent;
 mod agent_groups;
 mod approval;
+mod autofill_ui;
 mod blocked;
 mod canvas;
 #[cfg(test)]
@@ -139,6 +140,9 @@ fn page_of(url: &str) -> Page {
     }
     if settings_section(url).is_some() {
         return Page::Settings;
+    }
+    if url == "tachyon://autofill" {
+        return Page::Passwords;
     }
     INTERNAL_PAGES
         .iter()
@@ -369,10 +373,24 @@ pub enum UiEvent {
         history: bool,
     },
     ImportPasswordsCsv,
+    AutofillTabChanged(i32),
     PasswordSearch(String),
-    /// A row's eye button on the passwords page, by index into the saved logins.
-    TogglePassword(usize),
-    CopyPassword(usize),
+    TogglePassword(String),
+    CopyPassword(String),
+    ToggleCard(String),
+    CopyCard(String),
+    CopyAddress(String),
+    ToggleAutofillTier(String),
+    DeleteAutofillEntry(String),
+    StartAutofillAdd,
+    StartAutofillEdit(String),
+    SaveAutofillEdit,
+    CancelAutofillEdit,
+    RemoveNeverSaveSite(String),
+    AutofillPrompt(i32),
+    AutofillPopupPick(usize),
+    AutofillPopupPlace,
+    AutofillFillTimeout(u64),
     /// A second launch asked this instance to open a URL.
     OpenUrlFromOtherInstance(String),
 }
@@ -534,8 +552,7 @@ pub fn run() {
             purge_errors.join("\n"),
         ));
     }
-    // Apply queued password imports before CEF locks its Login Data.
-    early.extend(apply_pending_password_imports(&paths));
+    // CEF migration and any queued CSV password imports happen in App::init_autofill.
 
     #[cfg(windows)]
     platform::create_singleton_window(|url| {
@@ -771,62 +788,6 @@ fn start_mcp_server() {
     }
 }
 
-/// Writes any CSV-exported passwords queued earlier into our own CEF store, before the
-/// environment is created (CEF locks `Login Data` once it runs). Says what did not import.
-fn apply_pending_password_imports(paths: &Paths) -> Vec<Problem> {
-    let pending_path = paths.root.join("pending-import.json");
-    let pending = import::PendingImport::load(&pending_path);
-    if pending.password_csvs.is_empty() {
-        return Vec::new();
-    }
-    const DEFERRED: &str =
-        "Tachyon could not import your saved passwords yet. It tries again the next time it starts.";
-    let login_data = login_data_path(paths);
-    let Some(key) = webview_password_key(paths) else {
-        log!("pending password import deferred: CEF key not available yet");
-        return vec![Problem::new(
-            notices::Topic::Passwords,
-            DEFERRED,
-            "Tachyon's password key is not readable yet.",
-        )];
-    };
-    let mut problems = Vec::new();
-    let mut logins = Vec::new();
-    for csv in &pending.password_csvs {
-        match import::csv::read_logins_file(csv) {
-            Ok(mut found) => logins.append(&mut found),
-            Err(e) => problems.push(Problem::new(
-                notices::Topic::Passwords,
-                "Some passwords were not imported, because a file you chose could not be read.",
-                format!("{}: {e}", csv.display()),
-            )),
-        }
-    }
-    match import::login_db::apply(&login_data, &key, &logins) {
-        Ok(applied) => {
-            log!(
-                "imported {} passwords ({} already present)",
-                applied.added,
-                applied.skipped_existing
-            );
-            let _ = import::PendingImport::default().save(&pending_path);
-        }
-        Err(e) => problems.push(Problem::new(notices::Topic::Passwords, DEFERRED, e)),
-    }
-    problems
-}
-
-/// CEF's own saved-passwords database.
-fn login_data_path(paths: &Paths) -> PathBuf {
-    paths.webview_data().join("Default/Login Data")
-}
-
-/// The AES key Chromium/CEF encrypts saved passwords with; `None` before first run.
-fn webview_password_key(paths: &Paths) -> Option<import::crypto::Key> {
-    let local_state = paths.webview_data().join("Local State");
-    import::crypto::key_from_local_state(&local_state, &platform::dpapi_unprotect)
-}
-
 /// Hands theme.toml to one window's Theme: each Slint window has its own.
 fn theme_globals(config: &ThemeConfig, g: &Theme) {
     // A color theme.toml gets wrong falls back to the default's.
@@ -1014,6 +975,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
     ui.on_dismiss_notice(move |id| ui_post(UiEvent::DismissNotice(id)));
     ui.on_answer_site_prompt(move |answer| ui_post(UiEvent::SitePrompt(answer)));
+    ui.on_answer_autofill_prompt(move |answer| ui_post(UiEvent::AutofillPrompt(answer)));
     ui.on_set_site_notifications(move |origin, allowed| {
         ui_post(UiEvent::SiteNotifications(origin.into(), Some(allowed)))
     });
@@ -1031,8 +993,19 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_import_run(move |bookmarks, history| ui_post(UiEvent::ImportRun { bookmarks, history }));
     ui.on_import_passwords_csv(move || ui_post(UiEvent::ImportPasswordsCsv));
     ui.on_password_search(move |q| ui_post(UiEvent::PasswordSearch(q.into())));
-    ui.on_toggle_password(move |id| ui_post(UiEvent::TogglePassword(id.max(0) as usize)));
-    ui.on_copy_password(move |id| ui_post(UiEvent::CopyPassword(id.max(0) as usize)));
+    ui.on_autofill_tab_changed(move |tab| ui_post(UiEvent::AutofillTabChanged(tab)));
+    ui.on_toggle_password(move |id| ui_post(UiEvent::TogglePassword(id.into())));
+    ui.on_copy_password(move |id| ui_post(UiEvent::CopyPassword(id.into())));
+    ui.on_toggle_card(move |id| ui_post(UiEvent::ToggleCard(id.into())));
+    ui.on_copy_card(move |id| ui_post(UiEvent::CopyCard(id.into())));
+    ui.on_copy_address(move |id| ui_post(UiEvent::CopyAddress(id.into())));
+    ui.on_toggle_autofill_tier(move |id| ui_post(UiEvent::ToggleAutofillTier(id.into())));
+    ui.on_delete_autofill_entry(move |id| ui_post(UiEvent::DeleteAutofillEntry(id.into())));
+    ui.on_start_autofill_add(move || ui_post(UiEvent::StartAutofillAdd));
+    ui.on_start_autofill_edit(move |id| ui_post(UiEvent::StartAutofillEdit(id.into())));
+    ui.on_save_autofill_edit(move || ui_post(UiEvent::SaveAutofillEdit));
+    ui.on_cancel_autofill_edit(move || ui_post(UiEvent::CancelAutofillEdit));
+    ui.on_remove_never_save_site(move |site| ui_post(UiEvent::RemoveNeverSaveSite(site.into())));
     // Alt+F4, or "close window" from the taskbar or Task Manager: App closes the window (and
     // quits after the last one), so the window stays up until then.
     ui.window().on_close_requested(move || {
@@ -1069,6 +1042,17 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
             op: mcp::agent::Op::RequestApproval(_, seconds),
             ..
         }) => seconds + 15,
+        mcp::Call::Agent(mcp::agent::Command {
+            op: mcp::agent::Op::Autofill(args),
+            ..
+        }) => {
+            let max_secs = mcp::agent::MAX_WAIT_MS / 1000;
+            args.get("timeout_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&s| (1..=max_secs).contains(&s))
+                .unwrap_or(mcp::agent::APPROVAL_SECONDS)
+                + 15
+        }
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1175,6 +1159,8 @@ struct Tab {
     find_active: i32,
     /// The site in this tab asked to show notifications and waits for the user's answer: its origin.
     notify_ask: Option<String>,
+    /// Pending save/update prompt for a password, payment card, or address captured on this tab.
+    autofill_prompt: Option<crate::autofill::SavePrompt>,
     /// What the site in an agent's tab notified or asked for, for the agent's tool results.
     notify_notes: VecDeque<serde_json::Value>,
     _toasts: site_notify::TabToasts,
@@ -1225,6 +1211,7 @@ impl Tab {
             find_count: -1,
             find_active: 0,
             notify_ask: None,
+            autofill_prompt: None,
             notify_notes: VecDeque::new(),
             _toasts: site_notify::TabToasts(id),
             blocks: Arc::default(),
@@ -1341,6 +1328,9 @@ struct Models {
     extensions: Rc<VecModel<ExtensionData>>,
     import_profiles: Rc<VecModel<ImportProfileData>>,
     passwords: Rc<VecModel<PasswordData>>,
+    cards: Rc<VecModel<CardData>>,
+    addresses: Rc<VecModel<AddressData>>,
+    never_save_sites: Rc<VecModel<SharedString>>,
     notices: Rc<VecModel<NoticeData>>,
     plugins: Rc<VecModel<PluginData>>,
     notify_sites: Rc<VecModel<SiteData>>,
@@ -1524,10 +1514,8 @@ struct App {
     cpu_percent: Option<f64>,
     /// Detected browser profiles for the import page, in UI order.
     import_profiles: Vec<Profile>,
-    /// The passwords page's logins and the key to decrypt them, held only while the page shows.
-    saved_logins: Vec<import::login_db::SavedLogin>,
-    password_key: Option<import::crypto::Key>,
-    password_query: String,
+    /// Tachyon's encrypted autofill store, dropdown popup, and agent fill coordinator.
+    autofill: autofill_ui::AutofillState,
     /// Per window: the docked DevTools WebView, once attached.
     devtools_view: Option<WebView>,
     /// Per window.
@@ -1625,6 +1613,9 @@ impl App {
             extensions: Rc::new(VecModel::default()),
             import_profiles: Rc::new(VecModel::default()),
             passwords: Rc::new(VecModel::default()),
+            cards: Rc::new(VecModel::default()),
+            addresses: Rc::new(VecModel::default()),
+            never_save_sites: Rc::new(VecModel::default()),
             notices: Rc::new(VecModel::default()),
             plugins: Rc::new(VecModel::default()),
             notify_sites: Rc::new(VecModel::default()),
@@ -1652,6 +1643,9 @@ impl App {
         ui.set_plugins(ModelRc::from(models.plugins.clone()));
         ui.set_import_profiles(ModelRc::from(models.import_profiles.clone()));
         ui.set_password_items(ModelRc::from(models.passwords.clone()));
+        ui.set_card_items(ModelRc::from(models.cards.clone()));
+        ui.set_address_items(ModelRc::from(models.addresses.clone()));
+        ui.set_never_save_sites(ModelRc::from(models.never_save_sites.clone()));
         ui.set_data_dir(paths.root.display().to_string().into());
         ui.set_app_version(update::VERSION.into());
         ui.set_search_hint(url_input::search_hint(&cfg.search_url).into());
@@ -1723,9 +1717,7 @@ impl App {
             system_memory_total: 0,
             cpu_percent: None,
             import_profiles: Vec::new(),
-            saved_logins: Vec::new(),
-            password_key: None,
-            password_query: String::new(),
+            autofill: autofill_ui::AutofillState::default(),
             devtools_view: None,
             devtools_creating: false,
             devtools_generation: 0,
@@ -1777,6 +1769,7 @@ impl App {
         app.publish_notify_answers();
         webview::set_microphone_origins(&app.cfg.microphone_origins);
         app.refresh_notify_sites();
+        app.init_autofill();
         log!(
             "live tab limit {}, memory budget {} MB, default browser: {}",
             app.cfg.max_live_tabs,
@@ -2180,6 +2173,9 @@ impl App {
         ui.set_plugins(ModelRc::from(m.plugins.clone()));
         ui.set_import_profiles(ModelRc::from(m.import_profiles.clone()));
         ui.set_password_items(ModelRc::from(m.passwords.clone()));
+        ui.set_card_items(ModelRc::from(m.cards.clone()));
+        ui.set_address_items(ModelRc::from(m.addresses.clone()));
+        ui.set_never_save_sites(ModelRc::from(m.never_save_sites.clone()));
         let from = &self.ui;
         ui.set_data_dir(from.get_data_dir());
         ui.set_app_version(from.get_app_version());
@@ -3045,7 +3041,10 @@ impl App {
                 });
                 self.decide_site(&origin, false, decision);
             }
-            UiEvent::GeometryChanged => self.layout_views(),
+            UiEvent::GeometryChanged => {
+                self.close_autofill_popup();
+                self.layout_views();
+            }
             UiEvent::ToggleDevtools => self.toggle_devtools(),
             UiEvent::DockDevtools(side) => self.set_devtools_side(devtools_dock(side)),
             UiEvent::MinimizeWindow => self.ui.window().set_minimized(true),
@@ -3063,12 +3062,30 @@ impl App {
             UiEvent::RefreshImport => self.refresh_import(),
             UiEvent::ImportRun { bookmarks, history } => self.run_import(bookmarks, history),
             UiEvent::ImportPasswordsCsv => self.import_passwords_csv(),
-            UiEvent::PasswordSearch(q) => {
-                self.password_query = q;
-                self.refresh_passwords();
+            UiEvent::AutofillTabChanged(tab) => self.set_autofill_tab(tab),
+            UiEvent::PasswordSearch(q) => self.set_autofill_search(q),
+            UiEvent::TogglePassword(id) => self.toggle_autofill_reveal(id),
+            UiEvent::CopyPassword(id) => {
+                self.copy_autofill_secret(crate::autofill::EntryKind::Password, id)
             }
-            UiEvent::TogglePassword(id) => self.toggle_password(id),
-            UiEvent::CopyPassword(id) => self.copy_password(id),
+            UiEvent::ToggleCard(id) => self.toggle_autofill_reveal(id),
+            UiEvent::CopyCard(id) => {
+                self.copy_autofill_secret(crate::autofill::EntryKind::Card, id)
+            }
+            UiEvent::CopyAddress(id) => {
+                self.copy_autofill_secret(crate::autofill::EntryKind::Address, id)
+            }
+            UiEvent::ToggleAutofillTier(id) => self.toggle_autofill_tier(id),
+            UiEvent::DeleteAutofillEntry(id) => self.delete_autofill_entry(id),
+            UiEvent::StartAutofillAdd => self.start_autofill_add(),
+            UiEvent::StartAutofillEdit(id) => self.start_autofill_edit(id),
+            UiEvent::SaveAutofillEdit => self.save_autofill_edit(),
+            UiEvent::CancelAutofillEdit => self.cancel_autofill_edit(),
+            UiEvent::RemoveNeverSaveSite(site) => self.remove_never_save_site(site),
+            UiEvent::AutofillPrompt(answer) => self.answer_autofill_prompt(answer),
+            UiEvent::AutofillPopupPick(row) => self.pick_autofill_suggestion(row),
+            UiEvent::AutofillPopupPlace => self.place_autofill_popup(),
+            UiEvent::AutofillFillTimeout(req_id) => self.finish_agent_fill(req_id),
             UiEvent::OpenUrlFromOtherInstance(url) => {
                 // A link clicked in another app: the window comes up front, like Chrome's.
                 if let Some(hwnd) = self.hwnd {
@@ -3427,7 +3444,7 @@ impl App {
             Page::Web => self.reload_tab(self.active, false),
             Page::History => self.refresh_history(),
             Page::Extensions => self.request_extension_list(),
-            Page::Passwords => self.load_passwords(),
+            Page::Passwords => self.load_autofill_page(),
             _ => {}
         }
     }
@@ -3667,6 +3684,7 @@ impl App {
         if std::mem::take(&mut self.tabs[idx].crashed) {
             self.say_crashed(idx, true);
         }
+        self.close_autofill_popup();
         let tab = &mut self.tabs[idx];
         tab.last_active_ms = now;
         tab.resume(cause);
@@ -3680,7 +3698,7 @@ impl App {
         if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
             self.release_page_list();
             if self.ui.get_page() == Page::Passwords {
-                self.forget_passwords();
+                self.forget_autofill_page();
             }
             if self.ui.get_page() == Page::Desk {
                 desk::hide(&self.ui);
@@ -3716,7 +3734,7 @@ impl App {
                         self.refresh_import();
                     }
                 }
-                Page::Passwords => self.load_passwords(),
+                Page::Passwords => self.load_autofill_page(),
                 Page::NewTab | Page::Web => {}
             }
         }
@@ -4521,6 +4539,15 @@ impl App {
             }
             EngineEvent::CanvasStore(message) => self.keep_canvas(idx, message),
             EngineEvent::Notify(payload) => self.on_notify_call(idx, &payload),
+            EngineEvent::AutofillEvent { frame_id, payload } => {
+                self.on_autofill_event(idx, frame_id, &payload)
+            }
+            EngineEvent::AutofillFillDone { req_id, payload } => {
+                self.on_autofill_fill_done(req_id, &payload)
+            }
+            EngineEvent::AutofillFrameRect { seq, payload } => {
+                self.on_autofill_frame_rect(idx, seq, &payload)
+            }
             EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(idx, n, error, kept),
             EngineEvent::HumanInput => {
                 if is_active && self.focused == self.win && !self.tabs[idx].work.injecting() {
@@ -4586,6 +4613,7 @@ impl App {
                 self.tabs[idx].sound_stopped_ms = None;
                 self.refresh_tabs();
                 if is_active {
+                    self.close_autofill_popup();
                     self.refresh_toolbar();
                 }
             }
@@ -4653,6 +4681,7 @@ impl App {
                 self.tabs[idx].can_back = can_back;
                 self.tabs[idx].can_forward = can_forward;
                 if is_active {
+                    self.close_autofill_popup();
                     self.refresh_toolbar();
                 }
             }
@@ -5662,6 +5691,7 @@ impl App {
         self.ui.set_find_count(tab.find_count);
         self.ui.set_find_active(tab.find_active);
         self.refresh_site_prompt();
+        self.refresh_autofill_prompt();
         self.refresh_blocked();
     }
 
@@ -6503,154 +6533,6 @@ impl App {
             msg.push_str(&errors.join("\n"));
         }
         self.set_import_message(msg.into());
-    }
-
-    fn import_passwords_csv(&mut self) {
-        if !cfg!(windows) {
-            self.ui.set_import_message(
-                "Password import requires the Windows encrypted profile store.".into(),
-            );
-            return;
-        }
-        let Some(hwnd) = self.hwnd else { return };
-        let Some(path) = platform::open_csv_dialog(hwnd) else {
-            return;
-        };
-        // Validate the CSV now so the user gets immediate feedback.
-        match import::csv::read_logins_file(&path) {
-            Ok(logins) => {
-                let pending_path = self.paths.root.join("pending-import.json");
-                let mut pending = import::PendingImport::load(&pending_path);
-                pending.add_csv(path);
-                let message = match pending.save(&pending_path) {
-                    Ok(()) => format!(
-                        "Queued {} passwords. Restart Tachyon to finish importing.",
-                        logins.len()
-                    ),
-                    Err(e) => {
-                        log!("cannot queue the password import: {e}");
-                        format!("Could not queue the passwords: {e}")
-                    }
-                };
-                self.set_import_message(message.into());
-            }
-            Err(e) => self.set_import_message(format!("Could not read CSV: {e}").into()),
-        }
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Passwords page
-
-    /// Reads CEF's saved logins from a copy of `Login Data` (CEF keeps the file locked
-    /// while it runs, but copying it works). Passwords stay encrypted until one is revealed.
-    fn load_passwords(&mut self) {
-        self.password_query.clear();
-        self.set_passwords_message(SharedString::new());
-        let login_data = login_data_path(&self.paths);
-        self.saved_logins = if login_data.is_file() {
-            let scratch = self.paths.root.join("passwords-tmp");
-            let read = import::copy_db(&login_data, &scratch, "Login Data")
-                .and_then(|db| import::login_db::read(&db));
-            // The copy holds every saved password, encrypted; don't leave it lying around.
-            let _ = std::fs::remove_dir_all(&scratch);
-            match read {
-                Ok(logins) => logins,
-                Err(e) => {
-                    log!("cannot read saved passwords: {e}");
-                    self.set_passwords_message(
-                        "Could not read password database. Try again shortly.".into(),
-                    );
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        self.password_key = if self.saved_logins.is_empty() {
-            None
-        } else {
-            webview_password_key(&self.paths)
-        };
-        debug!(
-            "passwords page: {} saved logins, key {}",
-            self.saved_logins.len(),
-            self.password_key.is_some()
-        );
-        self.refresh_passwords();
-    }
-
-    fn refresh_passwords(&mut self) {
-        let query = self.password_query.trim().to_lowercase();
-        let rows: Vec<PasswordData> = self
-            .saved_logins
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                query.is_empty()
-                    || import::login_db::site_of(&l.realm)
-                        .to_lowercase()
-                        .contains(&query)
-                    || l.username.to_lowercase().contains(&query)
-            })
-            .map(|(i, l)| PasswordData {
-                id: i as i32,
-                site: import::login_db::site_of(&l.realm).into(),
-                username: l.username.as_str().into(),
-                password: SharedString::new(),
-                revealed: false,
-                favicon: self.favicons.borrow_mut().get(&l.realm).unwrap_or_default(),
-            })
-            .collect();
-        self.models.passwords.set_vec(rows);
-    }
-
-    /// Drops every saved login and the key once the passwords page is no longer showing.
-    fn forget_passwords(&mut self) {
-        self.saved_logins = Vec::new();
-        self.password_key = None;
-        self.models.passwords.set_vec(Vec::new());
-    }
-
-    fn decrypt_password(&self, id: usize) -> Option<String> {
-        let login = self.saved_logins.get(id)?;
-        let plain =
-            import::crypto::decrypt_v10(self.password_key.as_ref()?, &login.password_value)?;
-        String::from_utf8(plain).ok()
-    }
-
-    fn toggle_password(&mut self, id: usize) {
-        let model = &self.models.passwords;
-        let Some((row, mut data)) = (0..model.row_count())
-            .filter_map(|r| model.row_data(r).map(|d| (r, d)))
-            .find(|(_, d)| d.id as usize == id)
-        else {
-            return;
-        };
-        if data.revealed {
-            data.password = SharedString::new();
-        } else {
-            data.password = self
-                .decrypt_password(id)
-                .unwrap_or_else(|| "(could not decrypt)".into())
-                .into();
-        }
-        data.revealed = !data.revealed;
-        self.models.passwords.set_row_data(row, data);
-    }
-
-    fn copy_password(&mut self, id: usize) {
-        let Some(hwnd) = self.hwnd else { return };
-        match self.decrypt_password(id) {
-            Some(password) if platform::copy_secret_to_clipboard(hwnd, &password) => {
-                self.copied("Password copied")
-            }
-            Some(_) => self.clipboard_failed(),
-            None => self.show_notice(
-                notices::Topic::Password,
-                "Tachyon could not decrypt this password, so it was not copied.",
-                None,
-            ),
-        }
     }
 
     // -----------------------------------------------------------------------------------------

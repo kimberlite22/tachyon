@@ -24,6 +24,7 @@ pub fn key_from_local_state(local_state: &Path, unprotect: Unprotect) -> Option<
 }
 
 /// Encodes a password the way Chromium expects (`v10` + nonce + AES-GCM) so it autofills.
+#[cfg(test)]
 pub fn encrypt_v10(key: &Key, plaintext: &[u8]) -> Option<Vec<u8>> {
     let mut nonce = [0u8; 12];
     getrandom::getrandom(&mut nonce).ok()?;

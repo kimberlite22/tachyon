@@ -2317,3 +2317,47 @@ fn internal_background_renderer_metadata_is_stripped_before_replying() {
     assert!(!text.contains("999999"));
     assert!(!text.contains("777777"));
 }
+
+#[test]
+fn autofill_tool_dispatches_and_is_not_batchable() {
+    assert!(!catalog::batchable("autofill"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ops = seen.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Autofill(args) => {
+                ops.lock().unwrap().push(args);
+                Ok(
+                    json!({"count": 1, "entries": [{"id": "pw_1", "kind": "password", "tier": "agent"}]}),
+                )
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let reply = call(
+        "autofill",
+        &json!({"session": "s", "action": "list", "kind": "password", "site": "github.com"}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("pw_1"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(seen.lock().unwrap()[0]["action"], "list");
+    assert_eq!(seen.lock().unwrap()[0]["site"], "github.com");
+
+    let tool = tools()
+        .into_iter()
+        .find(|t| t["name"] == "autofill")
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["action"]["default"],
+        "list"
+    );
+    assert_eq!(tool["inputSchema"]["properties"]["kind"]["default"], "all");
+}

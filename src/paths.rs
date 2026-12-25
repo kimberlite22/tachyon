@@ -53,6 +53,12 @@ impl Paths {
     pub fn blocklist(&self) -> PathBuf {
         self.root.join("blocklist.txt")
     }
+    pub fn autofill(&self) -> PathBuf {
+        self.root.join("autofill.json")
+    }
+    pub fn autofill_key(&self) -> PathBuf {
+        self.root.join("autofill.key")
+    }
     /// Where the current MCP endpoint URL (including its per-run token) is written.
     pub fn mcp_url(&self) -> PathBuf {
         self.root.join("mcp-url.txt")

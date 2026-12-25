@@ -15,8 +15,8 @@ pub struct SystemMemory {
 pub use imp::{os_build, pc_allowed, set_pc_allowed};
 
 pub use imp::{
-    acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_unprotect, end_process,
-    is_default_browser, make_default_browser, open_csv_dialog, os_version,
+    acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_protect, dpapi_unprotect,
+    end_process, is_default_browser, make_default_browser, open_csv_dialog, os_version,
     refresh_browser_registration, set_dark_menus, show_error, system_memory,
 };
 
@@ -53,7 +53,9 @@ mod imp {
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
     };
-    use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -95,6 +97,34 @@ mod imp {
     }
 
     const WM_COPYDATA_OPEN_URL: usize = 0x4C42; // 'LB'
+
+    pub fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
+        unsafe {
+            let input = CRYPT_INTEGER_BLOB {
+                cbData: plain.len() as u32,
+                pbData: plain.as_ptr() as *mut u8,
+            };
+            let mut output = CRYPT_INTEGER_BLOB::default();
+            CryptProtectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+            .ok()?;
+            if output.pbData.is_null() {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            let _ = windows::Win32::Foundation::LocalFree(Some(
+                windows::Win32::Foundation::HLOCAL(output.pbData as *mut _),
+            ));
+            Some(data)
+        }
+    }
 
     pub fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
         unsafe {
@@ -741,6 +771,10 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+
+    pub fn dpapi_protect(_plain: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 
     pub fn dpapi_unprotect(_blob: &[u8]) -> Option<Vec<u8>> {
         None
