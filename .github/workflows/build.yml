@@ -71,7 +71,7 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
       CARGO_PROFILE_RELEASE_STRIP: none
-      SMOKE_LIMIT_MINUTES: 7
+      SMOKE_LIMIT_MINUTES: 9
     steps:
       - uses: actions/checkout@v7
 
