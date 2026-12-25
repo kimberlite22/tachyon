@@ -49,9 +49,9 @@ const GRACE_TABS: usize = 2;
 /// ad break or a stall while buffering would otherwise be enough to freeze or unload it.
 const SOUND_GRACE_MS: u64 = 60 * 1000;
 
-/// Native tools can wake their pages. Allow delayed actions and redirects
-/// to finish between commands without keeping scripts running indefinitely.
-const AGENT_IDLE_MS: u64 = 5_000;
+/// Native tools can wake their pages. Allow LLM turns, delayed actions and
+/// redirects to finish between commands without keeping scripts running indefinitely.
+const AGENT_IDLE_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentState {

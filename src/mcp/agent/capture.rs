@@ -1,11 +1,25 @@
 use super::{json, text, Duration, Instant, Job, ResultValue, Value};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+fn needs_capture_prepare(args: &Value) -> bool {
+    args.get("selector").is_some()
+        || args.get("element").is_some()
+        || args.get("region").is_some()
+        || args["hide_popups"] == true
+        || args.get("hide").is_some()
+        || args["stable_ms"].as_u64().is_some_and(|n| n > 0)
+}
+
 impl Job<'_> {
     /// Checks the page first, so an element capture never silently returns an
     /// error page or the dialog over the target. Popups made transparent on
     /// request come back right after the image, also when the capture fails.
     pub(super) fn checked_capture(&self, args: &Value) -> ResultValue {
+        // Plain viewport capture needs no DOM probe or popup restoration: skip injecting
+        // page.js + layers.js and capture directly via Page.captureScreenshot.
+        if !needs_capture_prepare(args) {
+            return Ok(Value::Array(vec![self.capture(args)?]));
+        }
         let token = super::super::generate_token();
         let mut prepare = args.clone();
         prepare["token"] = json!(token);
@@ -203,5 +217,21 @@ mod tests {
         assert_eq!((info.width, info.height), (3, 2));
         assert_eq!(data, [&raw[24..33], &raw[42..51]].concat());
         assert!(crop(&bytes, &view, &json!({"x":1,"y":50,"width":2,"height":1})).is_err());
+    }
+
+    #[test]
+    fn plain_viewport_capture_skips_prepare_while_targeted_or_hidden_captures_keep_it() {
+        assert!(!needs_capture_prepare(&json!({"session":"s","tab":1})));
+        assert!(!needs_capture_prepare(&json!({"hide_popups":false})));
+        for args in [
+            json!({"selector":"#btn"}),
+            json!({"element":"a-1"}),
+            json!({"region":{"x":0,"y":0,"width":10,"height":10}}),
+            json!({"hide_popups":true}),
+            json!({"hide":".banner"}),
+            json!({"stable_ms":200}),
+        ] {
+            assert!(needs_capture_prepare(&args), "expected prepare for {args}");
+        }
     }
 }

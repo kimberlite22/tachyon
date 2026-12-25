@@ -35,7 +35,7 @@ impl RendererBoostCancel {
 
 #[cfg(windows)]
 static BOOST_TABLE: std::sync::LazyLock<Arc<Mutex<BoostTable<RealBackend>>>> =
-    std::sync::LazyLock::new(|| Arc::new(Mutex::new(BoostTable::new(RealBackend))));
+    std::sync::LazyLock::new(|| Arc::new(Mutex::new(BoostTable::new(RealBackend::new()))));
 
 /// Reserves an operation token and returns a cloneable, idempotent release handle so
 /// tab cancellation or takeover can release (or prevent) the boost immediately on Windows.
@@ -401,8 +401,88 @@ fn is_verified_child(
         && client == Some(expected_client)
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedRenderer {
+    pid: u32,
+    started: u64,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct PidCache {
+    entries: Mutex<HashMap<u32, CachedRenderer>>,
+}
+
+#[cfg(any(windows, test))]
+impl PidCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn resolve<H>(
+        &self,
+        client_id: u32,
+        open_cached: impl FnOnce(CachedRenderer) -> Option<H>,
+        scan: impl FnOnce(&mut HashMap<u32, CachedRenderer>) -> Option<(H, CachedRenderer)>,
+    ) -> Option<H> {
+        let cached = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client_id)
+            .copied();
+        if let Some(entry) = cached {
+            if let Some(handle) = open_cached(entry) {
+                return Some(handle);
+            }
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&client_id).copied() == Some(entry) {
+                map.remove(&client_id);
+                if map.is_empty() {
+                    *map = HashMap::new();
+                }
+            }
+        }
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let found = scan(&mut map);
+        if let Some((handle, entry)) = found {
+            map.insert(client_id, entry);
+            Some(handle)
+        } else {
+            if map.is_empty() {
+                *map = HashMap::new();
+            }
+            None
+        }
+    }
+}
+
 #[cfg(windows)]
-struct RealBackend;
+struct RealBackend {
+    pid_cache: PidCache,
+    parent_started: std::sync::OnceLock<u64>,
+}
+
+#[cfg(windows)]
+impl RealBackend {
+    fn new() -> Self {
+        Self {
+            pid_cache: PidCache::new(),
+            parent_started: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn browser_started(&self, root: u32) -> Option<u64> {
+        if let Some(&started) = self.parent_started.get() {
+            return Some(started);
+        }
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let started = imp::cpu_time(root, unsafe { GetCurrentProcess() })?.started;
+        let _ = self.parent_started.set(started);
+        Some(started)
+    }
+}
 
 #[cfg(windows)]
 struct OwnedHandle(usize);
@@ -514,12 +594,43 @@ fn write_eco_qos(
 }
 
 #[cfg(windows)]
+fn open_cached_renderer(
+    entry: CachedRenderer,
+    root: u32,
+) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+            false,
+            entry.pid,
+        )
+        .ok()?;
+        let alive = !process_exited(handle);
+        let ids = alive.then(|| windows_basic_ids(handle)).flatten();
+        let started = ids
+            .is_some()
+            .then(|| imp::cpu_time(entry.pid, handle).map(|p| p.started))
+            .flatten();
+        if ids == Some((entry.pid as usize, root as usize)) && started == Some(entry.started) {
+            Some(handle)
+        } else {
+            let _ = CloseHandle(handle);
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
 fn open_verified_renderer(
     pid: u32,
     root: u32,
     parent_started: u64,
     client_id: u32,
-) -> Option<windows::Win32::Foundation::HANDLE> {
+) -> Option<(windows::Win32::Foundation::HANDLE, u64)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
@@ -531,6 +642,10 @@ fn open_verified_renderer(
             pid,
         )
         .ok()?;
+        if process_exited(handle) {
+            let _ = CloseHandle(handle);
+            return None;
+        }
         let ids = windows_basic_ids(handle);
         let started = imp::cpu_time(pid, handle).map(|p| p.started);
         let client = windows_client(handle);
@@ -544,7 +659,7 @@ fn open_verified_renderer(
             client,
             client_id,
         ) {
-            Some(handle)
+            Some((handle, started?))
         } else {
             let _ = CloseHandle(handle);
             None
@@ -558,20 +673,29 @@ impl PriorityBackend for RealBackend {
 
     fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>> {
         use windows::Win32::System::Threading::{
-            GetCurrentProcess, GetPriorityClass, SetPriorityClass, NORMAL_PRIORITY_CLASS,
+            GetPriorityClass, SetPriorityClass, NORMAL_PRIORITY_CLASS,
         };
         let root = std::process::id();
-        let parent = imp::cpu_time(root, unsafe { GetCurrentProcess() })?;
-        let mut found = None;
-        for (pid, ppid) in imp::process_pairs() {
-            if ppid != root {
-                continue;
-            }
-            if let Some(handle) = open_verified_renderer(pid, root, parent.started, client_id) {
-                found = Some(handle);
-                break;
-            }
-        }
+        let parent_started = self.browser_started(root)?;
+        let found = self.pid_cache.resolve(
+            client_id,
+            |entry| open_cached_renderer(entry, root),
+            |cache| {
+                let children: Vec<u32> = imp::process_pairs()
+                    .into_iter()
+                    .filter_map(|(pid, ppid)| (ppid == root).then_some(pid))
+                    .collect();
+                cache.retain(|_, entry| children.contains(&entry.pid));
+                for pid in children {
+                    if let Some((handle, started)) =
+                        open_verified_renderer(pid, root, parent_started, client_id)
+                    {
+                        return Some((handle, CachedRenderer { pid, started }));
+                    }
+                }
+                None
+            },
+        );
         let handle = OwnedHandle(found?.0 as usize);
         let raw = handle.raw();
         let priority = match unsafe { GetPriorityClass(raw) } {
@@ -1577,5 +1701,68 @@ mod tests {
                 assert!(t.failed_restores.contains_key(&id));
             }
         }
+    }
+
+    #[test]
+    fn pid_cache_reuses_verified_entry_and_invalidates_on_exit_or_reuse() {
+        let cache = PidCache::new();
+        let mut scans = 0usize;
+        let mut live = CachedRenderer {
+            pid: 4001,
+            started: 10_000,
+        };
+
+        // Cold lookup triggers a single scan and caches (pid, started).
+        let first = cache.resolve(
+            7,
+            |_| panic!("cold cache should not attempt fast path"),
+            |_| {
+                scans += 1;
+                Some((live.pid, live))
+            },
+        );
+        assert_eq!(first, Some(4001));
+        assert_eq!(scans, 1);
+
+        // Warm lookup hits the cache without running the process snapshot scan.
+        let warm = cache.resolve(
+            7,
+            |entry| (entry == live).then_some(entry.pid),
+            |_| {
+                scans += 1;
+                None
+            },
+        );
+        assert_eq!(warm, Some(4001));
+        assert_eq!(scans, 1);
+
+        // PID reuse or process replacement invalidates the stale entry and rescans.
+        live = CachedRenderer {
+            pid: 4001,
+            started: 20_000,
+        };
+        let refreshed = cache.resolve(
+            7,
+            |entry| (entry == live).then_some(entry.pid),
+            |_| {
+                scans += 1;
+                Some((live.pid, live))
+            },
+        );
+        assert_eq!(refreshed, Some(4001));
+        assert_eq!(scans, 2);
+
+        // Once the process exits and is gone, cache invalidates and returns None with zero capacity.
+        let gone = cache.resolve(
+            7,
+            |_| None,
+            |_| {
+                scans += 1;
+                None::<(u32, CachedRenderer)>
+            },
+        );
+        assert_eq!(gone, None);
+        assert_eq!(scans, 3);
+        assert_eq!(cache.entries.lock().unwrap().capacity(), 0);
     }
 }

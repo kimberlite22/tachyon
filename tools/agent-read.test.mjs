@@ -1829,3 +1829,88 @@ test('overlapping find excerpts merge instead of duplicating surrounding context
   assert.equal(res.matches[0].text, 'alpha word beta word gamma');
   assert.equal(res.matches[0].merged_matches, 2);
 });
+
+test('wait and ready skip innerText layout when textContent lacks the awaited text', () => {
+  let layoutReads = 0;
+  const body = {
+    textContent: 'Loading spinner...',
+    checkVisibility: () => true,
+    getClientRects: () => [{}],
+    get innerText() {
+      layoutReads++;
+      return 'Loading spinner...';
+    },
+  };
+  const doc = {
+    title: 'App',
+    documentElement: {},
+    readyState: 'complete',
+    body,
+    querySelector: () => null,
+  };
+  const ctx = {document: doc, window: {}, crypto: webcrypto, location: {href: 'https://a.test/'}, performance: {timeOrigin: 1}};
+  const runWait = args => plain(runInNewContext(`(${page})(${JSON.stringify({op:'wait',args})},null,null,null,null,${address})`, ctx));
+  const runReady = runInNewContext('(' + ready + ')', ctx);
+
+  assert.deepEqual(runWait({text: 'Dashboard'}).missing, ['text']);
+  assert.equal(layoutReads, 0, 'wait must not read innerText when textContent lacks the text');
+  assert.equal(runReady({text: 'Dashboard'}).reason, 'text missing');
+  assert.equal(layoutReads, 0, 'ready must not read innerText when textContent lacks the text');
+
+  // Once text is present (including across collapsed whitespace or case-transform), innerText is checked.
+  body.textContent = 'Welcome   to  DASHBOARD';
+  Object.defineProperty(body, 'innerText', {
+    get() {
+      layoutReads++;
+      return 'Welcome to Dashboard';
+    },
+  });
+  assert.equal(runWait({text: 'Welcome to Dashboard'}).matched, true);
+  assert.equal(layoutReads, 1);
+  assert.equal(runReady({text: 'Welcome to Dashboard'}).matched, true);
+  assert.equal(layoutReads, 2);
+});
+
+test('snapshot walk skips getComputedStyle for visible and box-bearing nodes while still pruning display:none', () => {
+  let computedCalls = 0;
+  const hidden = tree('div', {display: 'none'}, tree('p', {}, 'Should skip'));
+  hidden.checkVisibility = () => false;
+  const visHidden = tree('div', {display: 'block'}, tree('p', {}, 'Child visible'));
+  visHidden.checkVisibility = opts => !opts?.visibilityProperty;
+  const body = tree('body', {}, tree('p', {}, 'Shown'), hidden, visHidden);
+  const document = {
+    body,
+    createTreeWalker: root => {
+      const nodes = descendants(root);
+      let i = 0;
+      const walker = {
+        currentNode: root,
+        nextNode() {
+          if (walker.currentNode !== root) {
+            const idx = nodes.indexOf(walker.currentNode);
+            if (idx >= i) i = idx + 1;
+          }
+          const next = nodes[i++];
+          if (next) walker.currentNode = next;
+          return next;
+        },
+      };
+      return walker;
+    },
+  };
+  const code = `(${page})(${JSON.stringify({op:'snapshot', args:{}})},null,null)`;
+  const result = plain(runInNewContext(code, {
+    document,
+    window: {},
+    crypto: webcrypto,
+    location: {href: 'https://docs.test/page'},
+    getComputedStyle: el => {
+      computedCalls++;
+      return {display: el.display};
+    },
+  }));
+  assert.match(result.view, /Shown/);
+  assert.match(result.view, /Child visible/);
+  assert.doesNotMatch(result.view, /Should skip/);
+  assert.equal(computedCalls, 1, 'getComputedStyle should only run on nodes without a CSS box');
+});
