@@ -36,6 +36,10 @@ on:
         description: 'Measure what keeping a site that may notify running in the background costs'
         type: boolean
         default: false
+      frame_benchmark:
+        description: 'Measure CPU on an animated page at 240 Hz and at each frame rate limit'
+        type: boolean
+        default: false
       desktop:
         description: 'Also package and smoke-test Linux and macOS'
         type: boolean
@@ -212,6 +216,12 @@ jobs:
           $line = "Size against $($release.tagName): $($changes -join ', ')"
           Write-Host $line
           Add-Content $env:GITHUB_STEP_SUMMARY $line
+
+      # Before the smoke check, so a failure there does not hide the numbers.
+      - name: Measure CPU by frame rate
+        if: inputs.frame_benchmark
+        timeout-minutes: 5
+        run: python tools/frame_benchmark.py dist/tachyon.exe
 
       - name: Exercise packaged browser and measure process-tree memory
         env:

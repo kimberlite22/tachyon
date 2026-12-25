@@ -18,6 +18,7 @@ powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -Ref main -NoWait
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -Ref main -AgentBenchmark
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -Ref main -NotifyBenchmark
+powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -Ref main -FrameBenchmark
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -RunId 1234567890
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -Ref t3/my-branch -NoDownload
 powershell -ExecutionPolicy Bypass -File tools\build-cloud.ps1 -RunId 1234567890 -Symbols
@@ -32,6 +33,8 @@ param(
     [switch]$AgentBenchmark,
     # Measure what keeping a site that may notify running in the background costs.
     [switch]$NotifyBenchmark,
+    # Measure CPU on an animated page at 240 Hz and at each frame rate limit.
+    [switch]$FrameBenchmark,
     [switch]$NoWait,
     [switch]$NoDownload,
     [switch]$Symbols
@@ -246,6 +249,7 @@ if ($Desktop) { $dispatch += @('-f', 'desktop=true') }
 if ($Benchmark) { $dispatch += @('-f', 'benchmark=true') }
 if ($AgentBenchmark) { $dispatch += @('-f', 'agent_benchmark=true') }
 if ($NotifyBenchmark) { $dispatch += @('-f', 'notify_benchmark=true') }
+if ($FrameBenchmark) { $dispatch += @('-f', 'frame_benchmark=true') }
 $dispatchRes = Invoke-GitHubNative -Action "dispatching $workflow on $Ref" -MaxAttempts 5 -MaxRateLimitWaitSeconds 1200 -Arguments $dispatch -BeforeRetry {
     $check = Find-RunIdByKey -Repo $repo -Workflow $workflow -RunKey $runKey -Limit 10 -MaxAttempts 2
     if ($check.RunId) { return $check }

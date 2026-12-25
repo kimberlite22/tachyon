@@ -900,6 +900,7 @@ fn row_change(old: &[i32], new: &[i32]) -> RowChange {
 fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     horizon.connect(ui);
     desk::connect(ui);
+    ui.set_frame_rate_available(cfg!(windows));
     tab_drag::connect(ui);
 
     let ui_post = move |event: UiEvent| post(Event::Ui(win, event));
@@ -2526,7 +2527,23 @@ impl App {
         }
         self.engine_starting = true;
         self.engine_chromium = Some(self.cfg.chromium.clone());
-        let args = self.cfg.browser_args();
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut args = self.cfg.browser_args();
+        #[cfg(windows)]
+        {
+            let (limit, hz) = (self.cfg.frame_rate_limit, win::fastest_monitor_hz());
+            match crate::config::frame_rate_switch(limit, hz) {
+                Some(_) if self.cfg.disable_gpu => {
+                    log!("frame rate limit {limit} has no effect while the GPU is off");
+                }
+                Some(switch) => {
+                    log!("pages draw at most about {limit} frames a second (fastest monitor {hz} Hz)");
+                    // First, so the same switch in extra_browser_args wins.
+                    args = format!("{switch} {args}");
+                }
+                None => log!("pages draw at the monitor's rate ({hz} Hz, limit {limit})"),
+            }
+        }
         let extensions = webview::enabled_extension_paths(&self.paths.extensions_dir())
             .unwrap_or_else(|e| {
                 self.report(Problem::new(
@@ -5015,6 +5032,7 @@ impl App {
             memory_budget_mb: whole(self.cfg.memory_budget_mb),
             adblock: self.cfg.adblock,
             disable_gpu: self.cfg.disable_gpu,
+            frame_rate_limit: whole(u64::from(self.cfg.frame_rate_limit)),
             restore_session: self.cfg.restore_session,
             show_bookmarks_bar: self.cfg.show_bookmarks_bar,
             show_status_bar: self.cfg.show_status_bar,
@@ -5043,6 +5061,7 @@ impl App {
             memory_budget_mb: s.memory_budget_mb.max(0) as u64,
             adblock: s.adblock,
             disable_gpu: s.disable_gpu,
+            frame_rate_limit: s.frame_rate_limit.max(0) as u32,
             restore_session: s.restore_session,
             show_bookmarks_bar: s.show_bookmarks_bar,
             show_status_bar: s.show_status_bar,
@@ -5119,6 +5138,7 @@ impl App {
             }
         }
         let needs_restart = old.disable_gpu != self.cfg.disable_gpu
+            || old.frame_rate_limit != self.cfg.frame_rate_limit
             || old.adblock != self.cfg.adblock
             || old.mcp_enabled != self.cfg.mcp_enabled
             || old.mcp_host != self.cfg.mcp_host
@@ -5127,7 +5147,7 @@ impl App {
         self.set_status(match (written, needs_restart) {
             (false, _) => "Could not write config.toml",
             (true, true) => {
-                "Settings saved (restart Tachyon for GPU, adblock, MCP, or CDP changes)"
+                "Settings saved (restart Tachyon for GPU, frame rate, adblock, MCP, or CDP changes)"
             }
             (true, false) => "Settings saved",
         });
