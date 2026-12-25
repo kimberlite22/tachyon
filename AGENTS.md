@@ -8,14 +8,14 @@ disk, processes, threads, wakeups, network, and startup time. Unused features co
 active features minimize ongoing cost, and any new dependency, asset, or Chromium flag carries a
 permanent cost to weigh against lighter options. When costs trade off, favor idle CPU and RAM,
 then active CPU and RAM, then disk. Never trade away correctness, security, or site compatibility
-for resource savings, and ask Tim before removing a feature. Code PRs state what they add or save,
+for resource savings, and ask the user before removing a feature. Code PRs state what they add or save,
 measured when possible. When you spot waste outside your task, fix it in its own small PR if safe;
-otherwise tell Tim.
+otherwise tell the user.
 
 **Private and secure, always.** Tachyon never sends anything about its user or how they use it
 to anyone. It connects only where the user sends it. Logs, crash records, and dumps stay on the
 PC; debug symbols ship beside each release, and Tachyon itself never fetches them. Agent features
-stay local. Any new request Tachyon would make on its own needs Tim's OK. Never weaken Chromium's
+stay local. Any new request Tachyon would make on its own needs the user's OK. Never weaken Chromium's
 sandbox or other security protections to save resources, which exposes the host PC to untrusted
 web content. Tachyon is open source: anything committed is permanently public, so keep sensitive
 data out of the repo.
@@ -30,10 +30,11 @@ feature so it can be extended or replaced that way.
 
 ### Machine safety and CI
 
-- **Tests:** Never run `cargo test`, `cargo build --release`, `npm test`, or `*.tests.ps1` /
-  `test-*.ps1` locally (they saturate Tim's PC).
+- **Tests:** Never run `cargo test`, `cargo build --release`, `npm test`, or Chromium/CEF
+  integration tests locally (they saturate the PC). Lightweight pure-script unit tests
+  (`node --test`, `python -m unittest`, `*.tests.ps1`) may run locally.
   - Local Rust checks: `powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1` (add
-    `-Clippy`, `-Fmt`, or `-FmtCheck`; serialized by mutex, capped to 4 jobs at BelowNormal
+    `-Clippy`, `-Fmt`, or `-FmtCheck`; serialized by mutex, default 6 jobs at BelowNormal
     priority, using shared target dir `%USERPROFILE%\.cargo-target\tachyon`). Local PS AST checks
     and `cargo metadata --offline` are also allowed.
   - Test command: `powershell -ExecutionPolicy Bypass -File tools\test.ps1` in the background, then
