@@ -2436,7 +2436,9 @@ export component AppWindow inherits Window {
     property <bool> show-horizon: root.page == Page.new-tab && root.settings.home-animation;
     changed show-horizon => { if !root.show-horizon { root.release-home-frame(); } }
     callback release-home-frame();
-    pure callback home-frame(int, color, HorizonView) -> image;
+    // Milliseconds into Horizon's scene, which carries on from one new tab to the next.
+    property <float> home-clock;
+    pure callback home-frame(color, HorizonView) -> image;
     in property <string> app-version;
     // Windows opens http/https links from other apps in Tachyon.
     in property <bool> default-browser;
@@ -4155,29 +4157,28 @@ export component AppWindow inherits Window {
                     background: Theme.page;
                     clip: true;
                     property <bool> minimal: root.settings.minimal-new-tab;
-                    property <bool> light: Theme.page.red * 0.3 + Theme.page.green * 0.59 + Theme.page.blue * 0.11 > 140;
                     // Rows of up to five; eight tiles split evenly into 4 + 4.
                     property <int> cols: root.top-sites.length <= 5 ? root.top-sites.length : Math.ceil(root.top-sites.length / 2);
                     // Reserve space before playback. Shrink the mark first on short windows.
                     property <length> space: !root.settings.home-animation ? 0px
-                        : self.minimal ? self.height : self.height < 416px ? 0px : min(self.height - 336px, 194px);
+                        : self.minimal ? self.height : self.height < 416px ? 0px : min(self.height - 336px, self.height * 0.36);
                     property <length> top: self.minimal ? 0px : max(24px, (self.height - 300px - self.space) * 0.4);
 
                     if root.show-horizon: Horizon {
                         width: ntp.width;
                         height: ntp.height;
                         gpu-sky: root.gpu-sky;
-                        center-y: ntp.space > 0px ? ntp.top + ntp.space / 2 : ntp.height / 2;
-                        size: ntp.minimal ? min(536px, self.height * 0.70, self.width * 0.54)
-                            : min(ntp.space * 0.96, self.width * 0.48);
+                        center-y: ntp.minimal ? self.height * 0.4 : ntp.top + ntp.space / 2;
+                        // The software renderer repaints all of the disk on every frame.
+                        radius: min(ntp.space * (ntp.minimal ? 0.2 : 0.37), self.width * 0.13, root.gpu-sky ? self.width : 150px);
+                        calm: ntp.minimal ? self.height : ntp.top + ntp.space;
                         lettering: ntp.minimal;
                         ink: Theme.text;
                         sky: Theme.page;
                         paused: root.home-paused;
-                        light: ntp.light;
                         reduced-motion: root.reduced-motion;
-                        tab: root.active-tab;
-                        render-frame(ms, sky, view) => { root.home-frame(ms, sky, view) }
+                        clock <=> root.home-clock;
+                        render-frame(sky, view) => { root.home-frame(sky, view) }
                     }
 
                     if !ntp.minimal: Rectangle {

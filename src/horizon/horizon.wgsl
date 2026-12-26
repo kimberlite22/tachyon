@@ -1,220 +1,254 @@
-@group(0) @binding(0) var sky: texture_2d<f32>;
-@group(0) @binding(1) var mark: texture_2d<f32>;
-@group(0) @binding(2) var linear_sampler: sampler;
+// The dimensions Horizon's renderers share are declared in front of this file by gpu.rs.
+// Lengths are in units of the hole's mass, and angles in radians.
 
 struct Frame {
-    // Page width, height, mark diameter and mark center Y in physical pixels.
-    view: vec4f,
-    // Milliseconds, light palette, compact layout and normalized 24 s orbit.
-    clock: vec4f,
+    // Page width and height, then the center of the hole, in physical pixels.
     page: vec4f,
+    // Physical pixels per unit of the image one unit from the camera, how far the scene has lit
+    // up, how far it is through its repeat, and where the page needs it calmer.
+    view: vec4f,
+    // Cosine and sine of the camera's roll, then sine and cosine of its height above the disk.
+    camera: vec4f,
+    paper: vec4f,
 }
-@group(0) @binding(3) var<uniform> frame: Frame;
-@group(0) @binding(4) var noise_map: texture_2d<f32>;
-@group(0) @binding(5) var repeat_sampler: sampler;
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var rays: texture_2d<f32>;
+@group(0) @binding(2) var lanes: texture_2d<f32>;
+@group(0) @binding(3) var wrapped: sampler;
+@group(0) @binding(4) var glow: texture_2d<f32>;
+@group(0) @binding(5) var clamped: sampler;
 
 const TAU = 6.28318530718;
+const PI = 3.14159265359;
 
-struct Quad {
+struct Pixel {
     @builtin(position) position: vec4f,
-    @location(0) local: vec2f,
-    @location(1) @interpolate(flat) data: vec4f,
-}
-
-fn center() -> vec2f {
-    return vec2f(frame.view.x * 0.5, frame.view.w);
-}
-
-fn screen(p: vec2f) -> vec4f {
-    return vec4f((p / frame.view.xy - 0.5) * vec2f(2.0, -2.0), 0.0, 1.0);
-}
-
-// A perspective star field. The far layer drifts slowly while nearby stars
-// stretch into radial trails as the disk ignites. Recycle only at zero opacity.
-fn star(corner: vec2f, seed: vec4f) -> Quad {
-    let ms = frame.clock.x;
-    let phase = frame.clock.w;
-    let z = fract(-seed.z + phase);
-    let alpha = smoothstep(0.0, 0.14, z) * (1.0 - smoothstep(0.88, 1.0, z));
-    let depth = 1.0 / (1.5 - z * 0.96);
-    let fall = smoothstep(0.0, 585.0, ms);
-    let burst = smoothstep(585.0, 1220.0, ms);
-    let rush = fall - burst;
-    let angle = (phase + seed.y) * TAU;
-    let tilt = 0.035 * sin(angle) + 0.15 * rush;
-    let base = (seed.xy - 0.5) * frame.view.xy * 1.33 + vec2f(0.0, 0.5 * frame.view.y - frame.view.w);
-    let offset = (base + tilt * vec2f(-base.y, base.x)) * depth * (1.0 - rush * 0.41);
-    let axis = offset / max(0.1, length(offset));
-    let sideways = vec2f(-axis.y, axis.x);
-    let radius = length(offset) / max(1.0, frame.view.z);
-    let visibility = smoothstep(0.21, 0.49, radius);
-    let near = seed.w * seed.w;
-    let glint = smoothstep(0.978, 1.0, seed.w);
-    let flicker = 0.72 + 0.28 * sin(5.0 * angle + 31.0 * seed.x);
-    let energy = alpha * visibility * (0.25 + 0.86 * near + glint) * flicker;
-    let scale = clamp(frame.view.y / 900.0, 0.85, 2.0);
-    let width = scale * (0.95 + 0.65 * near + 0.55 * z);
-    let streak = rush * rush * (4.0 + 62.0 * near) * scale;
-    let extent = width * (1.0 + 6.0 * glint);
-    let xy = corner * vec2f(extent + streak, extent);
-    let at = center() + offset + axis * xy.x + sideways * xy.y;
-    return Quad(screen(at), xy / width, vec4f(streak / width, glint, -1.0, energy));
+    @location(0) uv: vec2f,
 }
 
 @vertex
-fn vertex(@builtin(vertex_index) vertex_id: u32, @location(0) data: vec4f) -> Quad {
-    let corner = vec2f(f32(vertex_id & 1u), f32(vertex_id >> 1u)) * 2.0 - 1.0;
-    if data.z < 0.0 {
-        return star(corner, data);
+fn vertex(@builtin(vertex_index) id: u32) -> Pixel {
+    let uv = vec2f(f32((id << 1u) & 2u), f32(id & 2u));
+    return Pixel(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);
+}
+
+// From one down to zero.
+fn fade(from_x: f32, to_x: f32, x: f32) -> f32 {
+    return 1.0 - smoothstep(from_x, to_x, x);
+}
+
+// The same number for the same lane on every device.
+fn chance(lane: f32) -> f32 {
+    let a = u32(i32(lane)) * 747796405u + 2891336453u;
+    let b = ((a >> ((a >> 28u) + 4u)) ^ a) * 277803737u;
+    return f32((b >> 22u) ^ b) / 4294967295.0;
+}
+
+// How far from the hole light arriving `psi` off its center was after bending `phi` around it.
+// The threads are finer than a filtered texture's steps, so blend its samples here.
+fn distance_along(psi: f32, phi: f32) -> f32 {
+    let inside = 0.5 - 0.5 * sqrt(max(0.0, 1.0 - psi / RING));
+    let outside = 0.5 + 0.5 * sqrt(clamp((psi - RING) / (REACH - RING), 0.0, 1.0));
+    let column = select(outside, inside, psi < RING);
+    let at = clamp(vec2f(column, phi / TAU) * RAYS - 0.5, vec2f(0.0), RAYS - 1.001);
+    let i = vec2i(at);
+    let t = fract(at);
+    let near = mix(textureLoad(rays, i, 0).x, textureLoad(rays, i + vec2i(1, 0), 0).x, t.x);
+    let far = mix(textureLoad(rays, i + vec2i(0, 1), 0).x, textureLoad(rays, i + 1, 0).x, t.x);
+    return 1.0 / max(mix(near, far, t.y), 1e-3);
+}
+
+// Every lane keeps its own steady orbit, the inner ones faster. Blending neighbors instead of
+// shearing one image keeps them from winding up. Lanes too fine for a pixel even out.
+fn thread(r: f32, turn: f32, density: f32, row: f32, foot: f32) -> f32 {
+    let blur = smoothstep(0.3, 1.0, foot * density);
+    if blur == 1.0 {
+        return 0.0;
     }
-    if data.z > 0.0 {
-        let p = center() + (data.xy + corner * data.z) * (frame.view.z / 256.0);
-        return Quad(screen(p), corner, data);
+    let x = r * density;
+    let i = floor(x);
+    let t = fract(x);
+    var v = vec2f(0.0);
+    for (var k = 0; k < 2; k++) {
+        let lane = i + f32(k);
+        let orbit = max(INNER, lane / density);
+        let near = INNER / orbit;
+        let speed = round(TURNS * near * sqrt(near));
+        // Wide lanes repeat, so that their light stays as long as it is further in.
+        let repeats = max(1.0, round(orbit / 5.0));
+        let along = (turn + frame.view.z * speed) * repeats + chance(lane + row);
+        v[k] = textureSampleLevel(lanes, wrapped, vec2f(along, (lane + row + 0.5) / TABLE), 0.0).x;
     }
-    return Quad(vec4f(corner.x, -corner.y, 0.0, 1.0), corner, data);
+    return (mix(v.x, v.y, t * t * (3.0 - 2.0 * t)) - 0.5) * (1.0 - blur);
 }
 
-// Smoothly interpolate a tile of random values. Each channel is independent.
-fn noise(p: vec2f) -> vec4f {
-    let cell = floor(p);
-    let t = fract(p);
-    let uv = (cell + t * t * (3.0 - 2.0 * t) + 0.5) / 256.0;
-    return textureSampleLevel(noise_map, repeat_sampler, uv, 0.0) - 0.5;
-}
-
-// Half-width of a glowing filament is one unit.
-fn glow(x: f32) -> f32 {
-    return 1.0 / (1.0 + x * x);
-}
-
-fn space(p: vec2f) -> vec3f {
-    let ms = frame.clock.x;
-    let phase = frame.clock.w * TAU;
-    let drift = vec2f(cos(phase), sin(phase));
-    let r = length(p);
-    // Launch a refracting wave from the mark at the crossbar strike.
-    let sweep = clamp((ms - 590.0) / 1050.0, 0.0, 1.0);
-    let front = r - sweep * (1.7 - 0.48 * sweep);
-    let strength = smoothstep(0.0, 0.12, sweep) * (1.0 - smoothstep(0.38, 1.0, sweep));
-    let wave = glow(front * 28.0) * strength;
-    let bend = 0.042 * glow(3.0 * r) + 0.055 * wave;
-    let q = vec2f(dot(p, vec2f(0.95233, -0.30506)), dot(p, vec2f(0.30506, 0.95233)));
-    let disk = q + vec2f(-q.y, q.x) * bend;
-
-    // Shear the dust along the disk. Warp each layer with the larger clouds
-    // above it, so wisps curl and unfold as the two currents move past.
-    let broad = noise(disk * 3.1 + drift * 0.48);
-    let flow = disk * vec2f(4.5, 8.0) + broad.xy * 0.96 + drift * 0.55;
-    let a = noise(flow);
-    let b = noise(flow * 2.13 + a.yz * 1.28 - drift * 0.76);
-    let c = noise(flow * 4.67 + b.zw * 1.38 + a.yz * 1.65 + drift.yx);
-    let fine = noise(flow * 9.5 + c.xy + b.yz * 2.3 - drift);
-    let grit = noise(flow * 23.0 + c.xy * 2.0 + drift);
-    let dust = noise(flow * 55.0 + b.xy * 3.0 - drift.yx);
-    let field = a * 0.43 + b * 0.28 + c * 0.17 + fine * 0.11 + grit * 0.065 + dust * 0.034;
-
-    let x = disk.x;
-    let y = disk.y + 0.085 * sin(4.6 * x + 0.56 * drift.y) + 0.10 * broad.z;
-    let band = glow(y * 6.5);
-    let ridge = y + 0.17 * field.y;
-    let clouds = smoothstep(-0.15, 0.38, field.x + 0.13 * broad.w);
-    let veil = glow(ridge * 13.0) * (0.36 + clouds);
-    let lace = glow((ridge + 0.026 + 0.065 * field.z) * 55.0);
-    let shadow = 1.0 - 0.8 * glow((ridge - 0.018) * 43.0);
-    let violet = vec3f(0.31, 0.115, 0.70);
-    let blue = vec3f(0.045, 0.32, 0.86);
-    let tint = mix(violet, blue, smoothstep(-0.38, 0.36, broad.y + 0.38 * sin(x * 5.0 - phase)));
-    var light = vec3f(0.006, 0.012, 0.043) + tint * (0.034 + 0.16 * clouds);
-    light += tint * (band * (0.14 + 0.74 * clouds) + veil * 0.45) * shadow;
-    light += vec3f(0.28, 0.66, 1.0) * lace * clouds * (0.40 + field.w);
-    // Fine streams graze both sides of the disk, carrying a traveling flare.
-    let stream = disk.y - 0.014 + x * (0.07 * sin(6.0 * x + phase) + 0.07 * field.z);
-    let knot = 0.5 + 0.5 * cos(15.0 * x - phase * 4.0 + 0.54 * field.y);
-    light += vec3f(0.12, 0.52, 1.0) * (0.12 + 0.4 * knot) *
-             (glow(stream * 90.0) + 0.4 * glow((stream + 0.018) * 160.0));
-    // Keep the event horizon black and protect labels below it.
-    let distance = r * frame.view.y / max(1.0, frame.view.z);
-    let clear = smoothstep(0.17, 0.58, distance);
-    let below = smoothstep(0.13, 0.38, p.y) * glow(p.x * 3.5);
-    let strength_below = mix(0.84, 0.97, frame.clock.z);
-    light *= (0.25 + 0.75 * smoothstep(0.0, 980.0, ms)) * clear * (1.0 - strength_below * below);
-    light += (vec3f(0.22, 0.60, 1.0) * wave + vec3f(0.50, 0.29, 0.96) *
-              glow((front + 0.033) * 165.0) * strength) * (0.44 + clouds) * clear;
-    return light;
-}
-
-fn starlight(q: Quad) -> vec4f {
-    let p = abs(q.local);
-    let streak = q.data.x;
-    let d = vec2f(max(0.0, p.x - streak), p.y);
-    let point = max(0.0, 1.0 - dot(d, d));
-    let tail = 1.0 - 0.82 * smoothstep(0.0, 1.0 + streak, p.x);
-    let rays = glow(5.0 * min(d.x, d.y)) * glow(0.46 * max(d.x, d.y));
-    let halo = glow(1.15 * length(d));
-    let sparkle = (point * point + q.data.y * (0.32 * rays + 0.21 * halo)) * tail * q.data.w;
-    if frame.clock.y > 0.5 {
-        return vec4f(0.18, 0.24, 0.75, 1.0) * min(0.67, sparkle);
+// Pulses of light, each racing along a thread of its own with a long tail behind it.
+fn pulses(r: f32, turn: f32, foot: f32) -> f32 {
+    let seen = fade(0.12, 0.38, foot * PULSES);
+    let x = r * PULSES + 0.5;
+    let lane = floor(x);
+    let bright = chance(lane + 7.0);
+    if seen == 0.0 || bright < 0.35 {
+        return 0.0;
     }
-    return vec4f(0.64, 0.83, 1.0, 0.0) * sparkle;
+    let orbit = max(INNER, lane / PULSES);
+    let speed = round(RACE * pow(INNER / orbit, 1.2) * (0.8 + 0.4 * chance(lane + 3.0)));
+    let repeats = max(1.0, round(orbit / 9.0));
+    let ahead = fract((turn + frame.view.z * speed) * repeats + chance(lane + 11.0));
+    let behind = (1.0 - ahead) * TAU * orbit / repeats;
+    let tail = exp(-behind / (1.1 + 0.16 * orbit)) * smoothstep(0.0, 0.1 + 0.012 * orbit, behind);
+    let thin = 0.011 + 0.0009 * orbit;
+    let wide = max(thin, foot * 0.75);
+    let across = (fract(x) - 0.5) / PULSES / wide;
+    return tail * exp(-across * across) * thin / wide * (0.4 + 0.9 * bright) * seen;
 }
 
-// Four bilinear taps cover the pixel footprint on small windows. Start
-// from a prefiltered mip for the compact mark to keep thin rings continuous.
-fn sample_art(tex: texture_2d<f32>, uv: vec2f, size: f32) -> vec4f {
-    let ratio = f32(textureDimensions(tex).y) / size;
-    if ratio <= 1.25 {
-        return textureSampleLevel(tex, linear_sampler, uv, 0.0);
+// Violet through periwinkle to a white core.
+fn heat(v: f32) -> vec3f {
+    return vec3f(0.22 * v + 0.55 * v * v, 0.26 * v + 0.85 * v * v, 1.25 * v + 0.55 * v * v);
+}
+
+// The light of the disk at `gas`, which is to the right of the hole and toward the camera, seen
+// from this far away.
+fn disk(r: f32, gas: vec2f, apart: f32, foot: f32) -> vec3f {
+    if r < 2.6 || r > OUTER {
+        return vec3f(0.0);
     }
-    let lod = max(log2(ratio) - 1.0, 0.0);
-    let step = 0.25 * ratio / vec2f(textureDimensions(tex));
-    return 0.25 * (
-        textureSampleLevel(tex, linear_sampler, uv + step, lod) +
-        textureSampleLevel(tex, linear_sampler, uv - step, lod) +
-        textureSampleLevel(tex, linear_sampler, uv + vec2f(step.x, -step.y), lod) +
-        textureSampleLevel(tex, linear_sampler, uv + vec2f(-step.x, step.y), lod)
-    );
+    // Seen edge-on, a sliver of gas behind the hole is bent over the whole arch and would light
+    // up all at once. Spread the gas there evenly, so that it streams along the arch.
+    let turn = atan2(gas.x, max(gas.y, gas.y * frame.camera.z)) / TAU;
+    // What passes close to the camera is out of focus.
+    let blur = foot + 0.012 * fade(3.0, 14.0, apart);
+    let broad = 0.7 * thread(r, turn, LANES.x, 0.0, blur) + thread(r, turn, LANES.y, 60.0, blur);
+    let fine = 1.25 * thread(r, turn, LANES.z, 130.0, blur)
+        + 1.15 * thread(r, turn, LANES.w, 200.0, blur);
+    let line = min(exp(3.5 * (broad + fine) - 0.45), 5.0);
+    let near = INNER / r;
+    let inner = smoothstep(INNER - 0.35, INNER + 0.5, r);
+
+    let past = max(0.0, r - 6.7) / 0.95;
+    let core = exp(-past * past) * inner;
+    var light = 1.7 * heat(1.2 * core * (0.65 + 0.5 * line));
+    let body = inner * pow(near, 1.35) * fade(9.0, 18.0, r);
+    light += heat(1.0 * body * mix(0.55, line, 0.75));
+    // Further out only the hole lights the disk, most of all between it and the camera.
+    let side = sin(turn * PI);
+    let pool = 0.22 + 0.78 * exp(-22.0 * side * side);
+    let plain = pool * pow(near, 0.9) * smoothstep(7.0, 13.0, r) * fade(30.0, 80.0, r)
+        * smoothstep(0.0, 8.0, apart);
+    light += plain * (vec3f(0.008, 0.016, 0.10) * exp(2.6 * broad)
+        + vec3f(0.013, 0.047, 0.143) * line * line);
+    light += vec3f(1.43, 3.25, 5.46) * inner * pow(near, 0.55) * fade(26.0, 60.0, r)
+        * smoothstep(1.0, 9.0, apart) * pulses(r, turn, foot);
+    // Gas that has left the disk and is falling in.
+    light += vec3f(0.11, 0.055, 0.52) * smoothstep(3.0, 6.4, r) * (1.0 - inner);
+
+    // A slow swell of light circles the disk.
+    let crest = 0.5 + 0.5 * cos(TAU * ARMS * (turn + frame.view.z * SWEEP) + WIND * log(r / INNER));
+    // Matter coming toward the camera is brighter. Real beaming would leave the far side black.
+    let beam = pow(max(0.05, 1.0 + 0.8 * gas.x / sqrt(r)), 1.5);
+    return light * beam * (0.72 + 0.62 * crest * crest);
+}
+
+// Light arriving at this point of the page, and how much of the page it covers.
+fn scene(uv: vec2f) -> vec4f {
+    let at = (uv * frame.page.xy - frame.page.zw) / frame.view.x;
+    let px = fwidth(at.x);
+    // Along the disk, and up from it.
+    let roll = frame.camera.xy;
+    let p = vec2f(at.x * roll.x - at.y * roll.y, -at.x * roll.y - at.y * roll.x);
+    let off = max(length(p), 1e-5);
+    let psi = atan(off);
+    let way = p / off;
+
+    // Where the ray meets the plane of the disk: once directly, and again after the hole has
+    // bent it half a turn further around.
+    let height = frame.camera.zw;
+    let phi = atan2(height.x, -height.y * way.y);
+    let gas = vec2f(sin(phi) * way.x, cos(phi) * height.y - sin(phi) * way.y * height.x);
+    let r = vec2f(distance_along(psi, phi), distance_along(psi, phi + PI));
+    // Where a lane turns back the radius holds still for a pixel, but the pixel has a size.
+    let toward = vec2f(gas.y, -gas.y) * height.y;
+    let apart = sqrt(max(vec2f(0.0), CAMERA * CAMERA + r * r - 2.0 * CAMERA * r * toward));
+    let least = 0.9 * px * apart;
+    let foot = clamp(fwidth(r), min(least, vec2f(0.1)), vec2f(3.0));
+    let front = disk(r.x, gas, apart.x, foot.x);
+    let hidden = clamp(0.8 * max(front.g, front.b), 0.0, 1.0);
+    let around = smoothstep(RING, RING * 1.05, psi)
+        * fade(-1.7 * height.x, -1.05 * height.x, way.y);
+    var light = front;
+    if around > 0.0 {
+        light += 0.55 * (1.0 - hidden) * around * disk(r.y, -gas, apart.y, foot.y);
+    }
+
+    // The ring of light that circled the hole before escaping.
+    let sharp = max(0.0011, 0.75 * px);
+    let e = (psi - RING) / sharp;
+    light += vec3f(0.5, 1.05, 1.9) * (1.5 * exp(-e * e) + 0.05 / (1.0 + 0.05 * e * e))
+        * min(1.0, 0.0024 / sharp) * (1.0 - 0.8 * hidden);
+
+    // The stem of the T, a jet that leaves from the near edge of the disk.
+    let y = -p.y * CAMERA - INNER * height.x;
+    if y > 0.0 && y < STEM {
+        let k = y / STEM;
+        let width = 0.62 * pow(1.0 - k, 0.8) + 1.2 * exp(-1.9 * y);
+        let pixel = px * CAMERA;
+        let c = p.x * CAMERA / max(width, pixel);
+        let along = 0.5 * k - frame.view.z * vec2f(24.0, 36.0);
+        let row = (c * vec2f(9.0, 27.0) + vec2f(128.5, 40.5)) / TABLE;
+        let fibers = vec2f(textureSampleLevel(lanes, wrapped, vec2f(along.x, row.x), 0.0).x,
+            textureSampleLevel(lanes, wrapped, vec2f(along.y, row.y), 0.0).x) - 0.5;
+        let strands = 3.2 * fibers.x + 2.4 * fibers.y * smoothstep(20.0, 60.0, width / pixel);
+        let jet = (0.95 * exp(-4.0 * c * c) + 0.95 * exp(-1.1 * c * c + strands))
+            * pow(1.0 - k, 1.2) * smoothstep(0.0, 0.2, y);
+        light = light * (1.0 - 0.5 * min(jet, 1.0)) + vec3f(0.14, 0.62, 1.35) * jet
+            + vec3f(0.35, 0.45, 0.40) * jet * jet;
+    }
+    // Nothing shines through the hole, or through the dark between it and the disk.
+    let hole = max(fade(RING - px, RING, psi), 0.94 * fade(RING * 1.02, RING * 1.3, psi));
+    return vec4f(light, hole);
+}
+
+// The glow starts from a small copy of the scene, which is halved until only its light is left
+// and then added back up.
+@fragment
+fn gather(q: Pixel) -> @location(0) vec4f {
+    return vec4f(scene(q.uv).rgb, 1.0);
+}
+
+fn sampled(uv: vec2f) -> vec3f {
+    return textureSampleLevel(glow, clamped, uv, 0.0).rgb;
 }
 
 @fragment
-fn fragment(q: Quad) -> @location(0) vec4f {
-    if q.data.z < 0.0 {
-        return starlight(q);
-    }
-    if q.data.z > 0.0 {
-        let f = max(0.0, 1.0 - dot(q.local, q.local));
-        let v = abs(q.data.w) * f * f;
-        // A zero source alpha adds light. On pale themes blend toward indigo instead.
-        if q.data.w < 0.0 {
-            return vec4f(73.0 / 255.0, 121.0 / 255.0, 1.0, 1.0) * (v / (1.0 + v));
-        }
-        return vec4f(92.0 / 255.0, 184.0 / 255.0, 1.0, 0.0) * v;
-    }
+fn shrink(q: Pixel) -> @location(0) vec4f {
+    let d = 1.0 / vec2f(textureDimensions(glow));
+    let corners = sampled(q.uv + d) + sampled(q.uv - d)
+        + sampled(q.uv + vec2f(d.x, -d.y)) + sampled(q.uv + vec2f(-d.x, d.y));
+    return vec4f((4.0 * sampled(q.uv) + corners) / 8.0, 1.0);
+}
 
-    let ms = frame.clock.x;
-    let size = frame.view.z;
-    let offset = q.position.xy - center();
-    let gas = space(offset / frame.view.y);
-    let light = select(gas, -gas.bgr * 0.32, frame.clock.y > 0.5);
-    let local = offset / max(1.0, size) * vec2f(1.0, 2.0);
-    if size == 0.0 || any(abs(local) >= vec2f(1.0)) {
-        return vec4f(frame.page.rgb + light, 1.0);
-    }
-    let uv = local * 0.5 + 0.5;
-    let background = sample_art(sky, uv, size);
-    let base = background.rgb + light;
-    if abs(local.x) > 0.5 {
-        return vec4f(base, 1.0);
-    }
-    let logo = sample_art(mark, vec2f(local.x + 0.5, uv.y), size);
-    let color = logo.rgb + base * (1.0 - logo.a);
-    let fade = clamp((ms - background.a * 1275.0) / 128.0, 0.0, 1.0);
-    if fade >= 1.0 {
-        return vec4f(color, 1.0);
-    }
-    let d = local * vec2f(256.0, 128.0) + vec2f(0.0, 5.0);
-    let shadow = clamp((ms - 90.0) / 230.0, 0.0, 1.0);
-    let radius = 48.0 * (1.0 - pow(1.0 - shadow, 3.0));
-    let core = shadow * clamp((radius * radius - dot(d, d)) / 215.0, 0.0, 1.0);
-    let bg = mix(base, vec3f(2.0, 4.0, 12.0) / 255.0, core);
-    return vec4f(mix(bg, color, fade), 1.0);
+fn spread(uv: vec2f) -> vec3f {
+    let d = 0.5 / vec2f(textureDimensions(glow));
+    let corners = sampled(uv + d) + sampled(uv - d)
+        + sampled(uv + vec2f(d.x, -d.y)) + sampled(uv + vec2f(-d.x, d.y));
+    let sides = sampled(uv + vec2f(2.0 * d.x, 0.0)) + sampled(uv - vec2f(2.0 * d.x, 0.0))
+        + sampled(uv + vec2f(0.0, 2.0 * d.y)) + sampled(uv - vec2f(0.0, 2.0 * d.y));
+    return (2.0 * corners + sides) / 12.0;
+}
+
+@fragment
+fn grow(q: Pixel) -> @location(0) vec4f {
+    return vec4f(0.85 * spread(q.uv), 0.0);
+}
+
+@fragment
+fn show(q: Pixel) -> @location(0) vec4f {
+    let lit = scene(q.uv);
+    let halo = spread(q.uv) * vec3f(0.075, 0.070, 0.115);
+    let calm = 1.0 - 0.6 * smoothstep(-0.02, 0.06, q.uv.y - frame.view.w / frame.page.y);
+    let light = 1.0 - exp(-1.15 * frame.view.y * calm * (lit.rgb + halo));
+    let cover = max(lit.a * smoothstep(0.0, 0.3, frame.view.y), max(light.r, max(light.g, light.b)));
+    let grain = fract(52.9829189 * fract(dot(q.position.xy, vec2f(0.06711056, 0.00583715)))) - 0.5;
+    return vec4f(light + frame.paper.rgb * (1.0 - cover) + grain / 255.0, 1.0);
 }
