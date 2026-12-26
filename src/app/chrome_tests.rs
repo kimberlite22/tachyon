@@ -699,7 +699,7 @@ fn notices_stack_each_with_its_own_buttons() {
     });
     notices.push(NoticeData {
         id: 3,
-        text: "Could not open Roblox profile. The profile folder is in use.".into(),
+        text: "Tachyon could not open a page. The browser is shutting down.".into(),
         ..Default::default()
     });
     let three = draw(&window, 1., size);
@@ -2527,8 +2527,6 @@ fn bypassed_certificate_indicator_follows_the_host_and_request_context() {
     app.tabs[0].url = "http://router.test/".into();
     check(&mut app, "insecure");
     app.tabs[0].url = url.into();
-    app.tabs[0].roblox_profile = 7;
-    check(&mut app, "secure");
     app.tabs[0].private = true;
     check(&mut app, "secure");
     app.remember_cert_bypass("router.test".into());
@@ -2536,7 +2534,7 @@ fn bypassed_certificate_indicator_follows_the_host_and_request_context() {
     app.tabs[0].drop_view();
     check(&mut app, "secure");
     app.tabs[0].private = false;
-    check(&mut app, "secure");
+    check(&mut app, "cert-error");
     drop(app);
     let mut restarted = start();
     restarted.tabs = vec![Tab::new(1, url.into(), String::new())];
@@ -2697,6 +2695,7 @@ fn permission_bar_answers_the_displayed_request_and_settings_show_saved_choices(
     ui.show().unwrap();
     let size = (WIDTH, HEIGHT);
     let plain = draw(&window, 1., size);
+    plain.save(dump.as_deref(), "web-toolbar");
     let mut q = Question {
         id: 17,
         origin: origin.into(),

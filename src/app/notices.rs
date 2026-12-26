@@ -33,8 +33,6 @@ pub(super) enum Topic {
     Desk,
     /// A page stopped working and was reloaded.
     PageCrash,
-    /// A Roblox account action.
-    Roblox,
     /// A downloaded update waits for a restart.
     Update,
     /// A downloaded update did not install.
@@ -88,7 +86,6 @@ impl Topic {
             Topic::DevTools => "devtools",
             Topic::Desk => "desk",
             Topic::PageCrash => "page_crash",
-            Topic::Roblox => "roblox",
             Topic::Update => "update",
             Topic::UpdateFailed => "update_failed",
             Topic::LastRun => "last_run",
@@ -211,14 +208,14 @@ mod tests {
             Some("details".into()),
         );
         let update = notices.show(Topic::Update, "Downloaded Tachyon 2.".into(), None);
-        notices.show(Topic::Roblox, "Could not open Roblox profile.".into(), None);
+        notices.show(Topic::Page, "Could not open a page.".into(), None);
         let texts = |n: &Notices| n.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
         assert_eq!(
             texts(&notices),
             [
                 "Tachyon crashed at 01:48.",
                 "Downloaded Tachyon 2.",
-                "Could not open Roblox profile."
+                "Could not open a page."
             ]
         );
 
@@ -237,7 +234,7 @@ mod tests {
             notices.status(),
             json!([
                 {"topic": "update", "text": "Downloaded Tachyon 3."},
-                {"topic": "roblox", "text": "Could not open Roblox profile."}
+                {"topic": "page", "text": "Could not open a page."}
             ])
         );
     }

@@ -69,7 +69,6 @@ mod plugin_host;
 mod problems;
 mod protocol;
 mod restart;
-mod roblox;
 mod site_notify;
 mod site_permissions;
 pub(crate) mod tab_drag;
@@ -189,7 +188,6 @@ pub enum Event {
     /// A one-tab window was released over another window's tab strip.
     DropTab(NativeWindow, TabId, NativeWindow, usize),
     EnvironmentReady(Result<CefEnvironment, String>),
-    RobloxName(TabId, String),
     ViewCreated {
         tab: TabId,
         requested: String,
@@ -304,7 +302,6 @@ pub enum UiEvent {
     /// The bookmark editor window's buttons (its fields are read from the window).
     BookmarkEditor(EditorAction),
     HistorySearch(String),
-    Roblox(roblox::Action),
     RemoveHistory(String),
     ClearHistory,
     InstallExtension(String),
@@ -557,17 +554,6 @@ pub fn run() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let profile_root = paths.webview_data();
-    let purge_errors = webview::purge_removed_profiles(&profile_root);
-    if !purge_errors.is_empty() {
-        early.push(Problem::new(
-            notices::Topic::Roblox,
-            "Tachyon could not delete the site data of a removed Roblox account. It tries again \
-             the next time it starts.",
-            purge_errors.join("\n"),
-        ));
-    }
-
     #[cfg(windows)]
     platform::create_singleton_window(|url| {
         post(Event::Ui(
@@ -674,7 +660,7 @@ pub fn run() {
         app.shutdown();
     }
     QUEUE.with(|q| q.borrow_mut().clear());
-    webview::shutdown_engine(&profile_root);
+    webview::shutdown_engine();
     if let Some(app) = app {
         app.each_ui(|ui| {
             let _ = ui.hide();
@@ -984,7 +970,6 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
         ))
     });
     ui.on_history_search(move |q| ui_post(UiEvent::HistorySearch(q.into())));
-    roblox::wire(ui, ui_post);
     ui.on_remove_history(move |url| ui_post(UiEvent::RemoveHistory(url.into())));
     ui.on_clear_history(move || ui_post(UiEvent::ClearHistory));
     ui.on_install_extension(move |url| ui_post(UiEvent::InstallExtension(url.into())));
@@ -1170,8 +1155,6 @@ struct Tab {
     favicon: Image,
     /// A private tab: in-memory profile, and nothing is written to history or the session.
     private: bool,
-    /// Zero uses the ordinary profile. Other IDs select persistent, isolated CEF request contexts.
-    roblox_profile: u64,
     /// Opened by an AI agent (MCP / CDP): tinted in the tab bar, and saved with the session
     /// together with its owner (see `restart`).
     agent: bool,
@@ -1250,7 +1233,6 @@ impl Tab {
             recorded_url: String::new(),
             favicon: Image::default(),
             private: false,
-            roblox_profile: 0,
             agent: false,
             work: agent::Activity::default(),
             group: String::new(),
@@ -1567,9 +1549,8 @@ struct App {
     /// Recently closed agent tab IDs and their owning session, so close/read errors
     /// distinguish an already-closed tab from a stale pre-restart or unknown ID.
     closed_tabs: std::collections::VecDeque<(TabId, String)>,
-    roblox: roblox::Accounts,
-    /// Session-only warning indicators shared by windows using the same profile.
-    bypassed_cert_hosts: HashMap<u64, BTreeSet<String>>,
+    /// Session-only certificate warnings shared by ordinary tabs across windows.
+    bypassed_cert_hosts: BTreeSet<String>,
     bookmarks: Bookmarks,
     history: History,
     zoom: ZoomLevels,
@@ -1724,8 +1705,7 @@ impl App {
         let protocols =
             crate::external_protocol::Allowlist::load(&paths.root.join("external-protocols.json"));
         let mut app = Self {
-            roblox: roblox::Accounts::load(paths.root.join("roblox-accounts.json")),
-            bypassed_cert_hosts: HashMap::new(),
+            bypassed_cert_hosts: BTreeSet::new(),
             blocklist: Arc::new(Blocklist::load(&paths.blocklist())),
             bookmarks: Bookmarks::load(&paths.bookmarks(), &mut unreadable),
             history: History::load(&paths.history(), &mut unreadable),
@@ -1930,9 +1910,7 @@ impl App {
             Event::Ui(_, UiEvent::BookmarkEditor(_)) => Some(self.editor_window),
             Event::Ui(_, UiEvent::Menu(_)) => Some(self.menu.over),
             Event::Ui(win, _) if *win != ANY_WINDOW => Some(*win),
-            Event::Engine(tab, _) | Event::ViewCreated { tab, .. } | Event::RobloxName(tab, _) => {
-                self.window_of_tab(*tab)
-            }
+            Event::Engine(tab, _) | Event::ViewCreated { tab, .. } => self.window_of_tab(*tab),
             Event::Toast(
                 crate::notifications::toast::Feedback::Clicked(tab, _)
                 | crate::notifications::toast::Feedback::Closed(tab, _),
@@ -1959,7 +1937,6 @@ impl App {
             Event::Ui(_, e) => self.handle_ui(e),
             Event::AuthAnswer(_, id, credentials) => self.answer_auth(id, credentials),
             Event::Engine(tab, e) => self.handle_engine(tab, e),
-            Event::RobloxName(tab, name) => self.remember_roblox_name(tab, name),
             Event::InitNative | Event::WindowNative(_) => self.on_window_native(),
             Event::WindowActivated(_) => {
                 self.focused = self.win;
@@ -2764,7 +2741,6 @@ impl App {
                 | UiEvent::AutofillPromptUsername(_)
                 | UiEvent::FindEdited(_)
                 | UiEvent::HistorySearch(_)
-                | UiEvent::Roblox(_)
                 | UiEvent::PasswordSearch(_)
                 | UiEvent::RemoveHistory(_)
                 | UiEvent::SaveBookmark { .. }
@@ -2791,7 +2767,6 @@ impl App {
             }
             UiEvent::PlaceHuds => self.place_huds(),
             UiEvent::HudTimeout => self.hud_timeout(),
-            UiEvent::Roblox(action) => self.roblox_action(action),
             UiEvent::SelectTab(i) => self.select_by_user(i),
             UiEvent::MoveTab(from, to) => {
                 self.move_tab(from, to);
@@ -3140,7 +3115,6 @@ impl App {
                     let idx = self.insert_tab(at, t.url, t.title, None);
                     let id = self.tabs[idx].id;
                     self.tabs[idx].pinned = t.pinned;
-                    self.tabs[idx].roblox_profile = t.roblox_profile;
                     self.settle_tabs();
                     if let Some(idx) = self.index_of(id) {
                         self.activate(idx);
@@ -3523,10 +3497,6 @@ impl App {
     }
 
     fn focus_address(&mut self) {
-        if self.ui.get_accounts_open() {
-            self.ui.set_accounts_open(false);
-            self.layout_views();
-        }
         if let Some(hwnd) = self.hwnd {
             win::focus_main_window(hwnd);
         }
@@ -3617,7 +3587,6 @@ impl App {
         // A popup must never escape a private or agent session.
         if let Some(parent) = opener.and_then(|id| self.index_of(id)) {
             let parent = &self.tabs[parent];
-            tab.roblox_profile = parent.roblox_profile;
             tab.private = parent.private;
             tab.agent = parent.agent;
             tab.group = parent.group.clone();
@@ -3663,7 +3632,6 @@ impl App {
         if matches!(cause, ResumeCause::UserInput) && !self.tabs[idx].agent {
             self.user_touch(idx);
         }
-        self.ui.set_accounts_open(false);
         let now = self.now_ms();
         if idx != self.active {
             self.remember_zoom(self.active);
@@ -3879,7 +3847,6 @@ impl App {
                     url: tab.url.clone(),
                     title: tab.title.clone(),
                     pinned: tab.pinned,
-                    roblox_profile: tab.roblox_profile,
                     agent: None,
                 },
                 at,
@@ -3977,20 +3944,14 @@ impl App {
             return;
         };
         let id = tab.id;
-        // Start without a provisional navigation until mute and any dormant
-        // account's cached site permissions have been reconciled.
-        let defer_load = tab.muted || (!tab.private && tab.roblox_profile != 0);
+        // Apply mute before the first navigation can play audio.
+        let defer_load = tab.muted;
         let requested = if defer_load {
             String::new()
         } else {
             tab.url.clone()
         };
-        if let Err(e) = self.roblox.check_account(tab.roblox_profile) {
-            self.tabs[idx].loading = false;
-            self.show_view_error(idx, &e);
-            return;
-        }
-        let profile = webview::Profile::for_tab(tab.private, tab.roblox_profile, &self.paths);
+        let profile = webview::Profile::for_tab(tab.private);
         self.tabs[idx].creating = true;
         self.tabs[idx].loading = true;
         let bounds = self.effective_web_view_bounds();
@@ -4017,24 +3978,16 @@ impl App {
             log!("CEF create_view failed: {e}");
             self.tabs[idx].creating = false;
             self.tabs[idx].loading = false;
-            self.show_view_error(idx, &e);
+            self.show_view_error(&e);
         }
     }
 
-    fn show_view_error(&mut self, idx: usize, error: &str) {
-        if self.tabs[idx].roblox_profile != 0 {
-            self.show_notice(
-                notices::Topic::Roblox,
-                format!("Could not open Roblox profile. {error}"),
-                None,
-            );
-        } else {
-            self.show_notice(
-                notices::Topic::Page,
-                format!("Tachyon could not open a page: {error}"),
-                None,
-            );
-        }
+    fn show_view_error(&mut self, error: &str) {
+        self.show_notice(
+            notices::Topic::Page,
+            format!("Tachyon could not open a page: {error}"),
+            None,
+        );
     }
 
     fn on_view_created(&mut self, id: TabId, requested: String, result: Result<WebView, String>) {
@@ -4049,16 +4002,6 @@ impl App {
         self.tabs[idx].creating = false;
         let result = result.and_then(|view| {
             let tab = &self.tabs[idx];
-            if !tab.private
-                && tab.roblox_profile != 0
-                && !self.all_tabs().any(|other| {
-                    !other.private
-                        && other.roblox_profile == tab.roblox_profile
-                        && other.view.is_some()
-                })
-            {
-                view.reconcile_permissions(&self.cfg.site_permissions)?;
-            }
             if tab.muted {
                 view.set_muted(true, tab.agent)?;
             }
@@ -4102,14 +4045,14 @@ impl App {
                 self.apply_zoom(idx);
                 self.layout_views();
                 // Focus the page unless the user has started typing a new address meanwhile.
-                if idx == self.active && !self.address_edited && !self.ui.get_accounts_open() {
+                if idx == self.active && !self.address_edited {
                     self.with_active_view(WebView::focus);
                 }
             }
             Err(e) => {
                 log!("tab {id}: cannot create WebView: {e}");
                 self.tabs[idx].loading = false;
-                self.show_view_error(idx, &e);
+                self.show_view_error(&e);
                 self.tabs[idx].work.load_error = Some(e);
             }
         }
@@ -4124,7 +4067,6 @@ impl App {
                 .get(self.active)
                 .is_some_and(|t| t.blocked.is_none() && t.cert_error.is_none())
             && !self.suggestions_open
-            && !self.ui.get_accounts_open()
             && !self.minimized
             && !self.occluded
             && self.hwnd.is_some()
@@ -4738,9 +4680,6 @@ impl App {
                         self.tabs[idx].work.load_error = Some(error);
                     }
                     None => {
-                        if self.tabs[idx].roblox_profile != 0 {
-                            self.read_roblox_name(idx);
-                        }
                         if let Some(view) = &self.tabs[idx].view {
                             if let Some(board) = self.tabs[idx]
                                 .work
@@ -5833,7 +5772,6 @@ impl App {
         self.ui
             .set_can_go_forward(web && tab.view.is_some() && tab.can_forward);
         self.ui.set_loading(web && tab.loading);
-        self.ui.set_show_accounts(tab.has_account_picker());
         self.ui
             .set_bookmarked(web && self.bookmarks.contains(&tab.url));
         // The find bar belongs to the tab: it comes and goes with it. Its text is the field's
@@ -6541,13 +6479,11 @@ impl App {
         }
         let (url, title) = (tab.url.clone(), tab.title.clone());
         let private = tab.private;
-        let profile = tab.roblox_profile;
         let id = tab.id;
         // Right after it, as in Chrome, opened from it; past an agent's group it cannot join.
         self.forget_openers();
         let new_idx = self.insert_tab(idx + 1, url, title, None);
         self.tabs[new_idx].private = private;
-        self.tabs[new_idx].roblox_profile = profile;
         self.tabs[new_idx].strip_opener = Some(id);
         self.activate(new_idx);
     }
