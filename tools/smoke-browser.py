@@ -1263,7 +1263,7 @@ def check_pdf(call, personal, root):
             assert watcher.stdout.readline().strip() == "armed"
             with ThreadPoolExecutor(max_workers=1) as pool:
                 started = time.monotonic()
-                request = pool.submit(refused, "read", "PDF decoding timed out", session="pdf", tab=tab, page=3)
+                request = pool.submit(refused, "read", message="PDF decoding timed out", session="pdf", tab=tab, page=3)
                 pid = watcher.stdout.readline().strip()
                 assert pid.startswith("decoder PID"), pid
                 time.sleep(.5)
