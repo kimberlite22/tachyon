@@ -4,7 +4,10 @@ export struct HorizonView {
     height: int,
     size: int,
     center-y: int,
-    compact: bool,
+    // Physical pixels in a logical one.
+    density: float,
+    // Milliseconds until the sky and the disk repeat.
+    period: int,
 }
 
 // The timer only exists while this new tab is on screen.
@@ -23,9 +26,12 @@ export component Horizon inherits Rectangle {
 
     property <duration> last-tick;
     property <int> ms;
-    property <int> time: root.reduced-motion ? 2000 : root.ms;
-    // Let the wordmark drop out of the repaint region once it has landed.
+    // The opening has landed by now, before app.rs pauses a window in the background.
+    property <int> landed: 1600;
+    property <int> time: root.reduced-motion ? root.landed : root.ms;
+    // Let the wordmark and stars drop out of the repaint region once they have landed.
     property <int> reveal;
+    property <int> shown: root.reduced-motion ? root.landed : root.reveal;
     property <length> unit: root.size / 256;
     property <length> middle: root.center-y - (root.lettering ? 21 * root.unit : 0px);
     property <HorizonView> view: {
@@ -33,7 +39,8 @@ export component Horizon inherits Rectangle {
         height: Math.round(root.height / 1phx),
         size: Math.round(root.size / 1phx),
         center-y: Math.round(root.middle / 1phx),
-        compact: !root.lettering,
+        density: 1px / 1phx,
+        period: 480000,
     };
 
     function play() {
@@ -47,43 +54,38 @@ export component Horizon inherits Rectangle {
     changed paused => { root.last-tick = animation-tick(); }
     Timer {
         // The opening needs faster motion than the steady orbit. Keep the
-        // clock bounded, wrapping only the 24-second orbital phase.
-        interval: root.ms < 1480 ? 16ms : 32ms;
+        // clock bounded without replaying the opening.
+        interval: root.ms < root.landed ? 16ms : 32ms;
         running: !root.reduced-motion && !root.paused;
         triggered => {
             // A tick can already be queued when the window pauses.
             if !root.paused && !root.reduced-motion {
                 root.ms += Math.clamp((animation-tick() - root.last-tick) / 1ms, 0, 100);
                 root.last-tick = animation-tick();
-                if root.reveal < 1480 { root.reveal = min(1480, root.ms); }
-                if root.ms >= 26000 { root.ms -= 24000; }
+                if root.reveal < root.landed { root.reveal = min(root.landed, root.ms); }
+                if root.ms >= root.landed + root.view.period { root.ms -= root.view.period; }
             }
         }
     }
 
-    // Software mode keeps the expensive bitmap small. Drift the surrounding
-    // stars at different depths on the same clock, including the opening rush.
+    // Software mode draws only the hole. Its stars hold still so nothing else repaints.
     if !root.gpu-sky: Rectangle {
-        property <angle> phase: root.time / 24000 * 360deg;
-        property <float> pull: Math.clamp(root.time / 600, 0, 1) * Math.clamp((1300 - root.time) / 700, 0, 1);
-        for i in 324: Rectangle {
+        opacity: Math.clamp(root.shown / 1000, 0, 1);
+        for i in Math.round((root.width / 1px) * (root.height / 1px) / 3200): Rectangle {
             property <float> u: Math.abs(Math.sin((i + 1) * 31.7deg) * 437.3);
             property <float> v: Math.abs(Math.sin((i + 1) * 113.1deg) * 235.7);
-            property <float> depth: 0.35 + Math.mod(i, 9) * 0.08;
-            property <angle> orbit: parent.phase + i * 77deg;
-            property <float> spread: 1.06 + self.depth * (0.09 * Math.sin(self.orbit) - 0.32 * parent.pull);
-            x: (0.5 + (self.u - Math.floor(self.u) - 0.5) * self.spread) * parent.width;
-            y: (0.5 + (self.v - Math.floor(self.v) - 0.5) * self.spread) * parent.height + self.depth * 15px * Math.cos(self.orbit);
-            width: Math.mod(i, 11) == 0 ? 2px : 1px;
+            x: (self.u - Math.floor(self.u)) * parent.width;
+            y: (self.v - Math.floor(self.v)) * parent.height;
+            width: Math.mod(i, 13) == 0 ? 2px : 1px;
             height: self.width;
             border-radius: self.width / 2;
-            background: (root.light ? #3547cf : #c1d9ff).with-alpha(self.depth * (0.48 + 0.28 * Math.sin(5 * self.orbit)));
+            background: (root.light ? #3345a0 : #aecfff).with-alpha(0.12 + 0.05 * Math.mod(i, 9));
         }
     }
 
     if root.gpu-sky || root.size > 0px: Image {
         source: root.render-frame(root.time, root.sky, root.view);
-        width: root.gpu-sky ? parent.width : self.height * 2;
+        width: root.gpu-sky ? parent.width : self.height * 1.25;
         height: root.gpu-sky ? parent.height : root.view.size * 1phx;
         x: root.gpu-sky ? 0px : Math.round((parent.width - self.width) / 2 / 1phx) * 1phx;
         y: root.gpu-sky ? 0px : Math.round((root.middle - self.height / 2) / 1phx) * 1phx;
@@ -100,7 +102,7 @@ export component Horizon inherits Rectangle {
         clicked => { root.play(); }
     }
 
-    // Outlines from the Ion wordmark. The letters spread out from the impact.
+    // Outlines from the Ion wordmark. The name comes up as one and settles into place.
     if root.lettering: Rectangle {
         width: 238 * root.unit;
         height: self.width * 60 / 850;
@@ -115,16 +117,15 @@ export component Horizon inherits Rectangle {
             { left: 623, w: 102, d: "M32 0H69C91 0 102 10 102 30S91 60 69 60H32C10 60 0 50 0 30S10 0 32 0Z M33 10C18 10 12 16 12 30S18 50 33 50H68C83 50 90 44 90 30S83 10 68 10Z" },
             { left: 755, w: 95, d: "M0 60V0H12L83 46V0H95V60H83L12 14V60H0Z" }
         ]: Path {
-            property <float> age: root.reduced-motion ? 1 : Math.clamp((root.reveal - 800 - 64 * Math.abs(i - 3)) / 488, 0, 1);
+            property <float> age: Math.clamp((root.shown - 600) / 1000, 0, 1);
             property <float> drift: (1 - self.age) * (1 - self.age) * (1 - self.age);
             width: parent.width * glyph.w / 850;
             height: parent.height;
-            x: parent.width * glyph.left / 850 - (i - 3) * self.drift * 5 * root.unit;
-            y: -7 * self.drift * root.unit;
+            x: parent.width * glyph.left / 850 - (i - 3) * self.drift * 1.5 * root.unit;
             viewbox-width: glyph.w;
             viewbox-height: 60;
             commands: glyph.d;
-            fill: root.ink.mix(root.light ? #4146f8 : #70ddff, self.age).with-alpha(min(1, self.age * 2));
+            fill: root.ink.with-alpha(self.age * self.age * (3 - 2 * self.age));
         }
     }
 }

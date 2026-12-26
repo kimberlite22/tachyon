@@ -214,7 +214,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
     let first = draw(1., "orbit");
     advance();
     let second = draw(1., "drift");
-    // All four corners must continue moving well after the opening burst.
+    // The few stars in each corner keep drifting after the opening has landed.
     for y in [PAGE_TOP, 700] {
         for x in [0, WIDTH - 100] {
             let changed = (y..y + 100)
@@ -223,7 +223,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
                     first.as_slice()[i..i + 100] != second.as_slice()[i..i + 100]
                 })
                 .count();
-            assert!(changed > 50, "static sky at {x},{y}");
+            assert!(changed > 5, "static sky at {x},{y}");
         }
     }
     ui.set_reduced_motion(true);
@@ -246,7 +246,8 @@ fn direct3d_draws_horizon_at_display_resolution() {
             height: 900,
             size: 630,
             center_y: 398,
-            compact: false,
+            density: 1.,
+            period: 480_000,
         };
         ui.invoke_home_frame(ms, Color::from_rgb_u8(0, 0, 0), view)
             .to_wgpu_30_texture()
