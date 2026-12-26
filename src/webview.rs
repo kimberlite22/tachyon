@@ -27,7 +27,6 @@ use std::rc::Weak;
 
 mod audio;
 mod microphone;
-pub use microphone::set_microphone_origins;
 mod page_process;
 mod pdf;
 mod profiles;
@@ -140,6 +139,7 @@ pub enum EngineEvent {
     },
     NewWindow(NewWindowRequest),
     HumanInput,
+    MicrophoneRequested,
     CanvasStore(String),
     CanvasSaved(u64, String, bool),
     CloseRequested,
@@ -598,6 +598,7 @@ fn apply_switches(command_line: &mut CommandLine, args: &str) {
 wrap_app! {
     struct TachyonApp {
         switches: String,
+        crl_path: String,
         extensions_arg: String,
         cdp_port: u16,
     }
@@ -629,16 +630,18 @@ wrap_app! {
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(TachyonBrowserProcessHandler::new(self.cdp_port))
+            Some(TachyonBrowserProcessHandler::new(self.cdp_port, self.crl_path.clone()))
         }
     }
 }
 
 wrap_browser_process_handler! {
-    struct TachyonBrowserProcessHandler { cdp_port: u16, }
+    struct TachyonBrowserProcessHandler { cdp_port: u16, crl_path: String, }
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
+            // --disable-component-update skips Chromium's CRLSet registration too.
+            load_crlsets_file(Some(&CefString::from(self.crl_path.as_str())));
             if let Some(ctx) = request_context_get_global_context() {
                 profiles::disable_chromium_autofill(&ctx);
             }
@@ -748,7 +751,20 @@ pub fn create_environment(
         .collect::<Vec<_>>()
         .join(",");
 
-    let mut app = TachyonApp::new(browser_args, extensions_arg, cdp_port);
+    // Older Windows updaters only install files they already know about. Keep the
+    // release snapshot in the binary and materialize it for CEF's file-only API.
+    let crl_path = user_data.join("tachyon-crl-set");
+    let crl = include_bytes!("../assets/crl-set");
+    if std::fs::read(&crl_path).as_deref().ok() != Some(crl.as_slice()) {
+        crate::paths::write_atomic(&crl_path, crl)
+            .map_err(|e| format!("Cannot install certificate revocations: {e}"))?;
+    }
+    let mut app = TachyonApp::new(
+        browser_args,
+        crl_path.to_string_lossy().into_owned(),
+        extensions_arg,
+        cdp_port,
+    );
     let cache_str = user_data.to_string_lossy().into_owned();
     let bg = if dark { 0xFF111317 } else { 0xFFF3F6FB };
 
@@ -905,6 +921,7 @@ struct CdpState {
     tab: TabId,
     parent: NativeWindow,
     pending: HashMap<i32, CdpCallback>,
+    microphone: Option<Box<microphone::Request>>,
     /// The one outstanding request to this view's PDF frame: its callback key and CDP session.
     pdf_call: Option<(i32, Box<str>)>,
     dialog: Option<serde_json::Value>,
@@ -924,6 +941,7 @@ impl CdpState {
             tab,
             parent,
             pending: HashMap::new(),
+            microphone: None,
             pdf_call: None,
             dialog: None,
             audio: Default::default(),
@@ -1374,6 +1392,7 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            microphone::cancel(&self.cdp);
             BROWSERS.with_borrow_mut(|views| views.retain(|v| !Rc::ptr_eq(v, &self.cdp)));
             let mut state = self.cdp.borrow_mut();
             if !state.closing {
@@ -1487,6 +1506,7 @@ wrap_load_handler! {
             transition_type: TransitionType,
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
+                microphone::cancel(&self.cdp);
                 // Chromium can reset the speaker at document commit. Do this
                 // synchronously, even if nobody ever sends a command to this tab.
                 if self.cdp.borrow().speaker_muted {
@@ -1703,6 +1723,7 @@ wrap_request_handler! {
             error_code: ::std::os::raw::c_int,
             error_string: Option<&CefString>,
         ) {
+            microphone::cancel(&self.cdp);
             let reason = match status {
                 TerminationStatus::PROCESS_CRASHED => "crashed",
                 TerminationStatus::PROCESS_OOM => "out of memory",
@@ -2081,12 +2102,12 @@ mod client {
             keyboard: KeyboardHandler,
             audio: AudioHandler,
             find: FindHandler,
-            default_tab: bool,
+            microphone: Option<PermissionHandler>,
         }
 
         impl Client {
             fn permission_handler(&self) -> Option<PermissionHandler> {
-                self.default_tab.then(microphone::handler).flatten()
+                self.microphone.clone()
             }
             fn frame_handler(&self) -> Option<FrameHandler> {
                 Some(TachyonFrameHandler::new())
@@ -2183,6 +2204,7 @@ pub struct WebView {
 
 impl Drop for WebView {
     fn drop(&mut self) {
+        microphone::cancel(&self.cdp);
         self.close_pdf_decoder(None);
         self._cdp_reg = None;
         let mut state = self.cdp.borrow_mut();
@@ -2231,7 +2253,7 @@ pub fn create_view(
         TachyonKeyboardHandler::new(tab),
         audio::TabAudio::new(cdp.borrow().audio.clone()),
         TachyonFindHandler::new(tab),
-        tab != 0 && matches!(profile, Profile::Default),
+        (tab != 0 && matches!(profile, Profile::Default)).then(|| microphone::handler(cdp.clone())),
     );
 
     let rect = bounds.to_cef_rect();

@@ -91,7 +91,7 @@ def main(argv=None):
                    "--format", "{p}")
     metadata = json.loads(cargo("metadata", "--format-version", "1", "--filter-platform", target))
     packages = shipped(metadata, tree_packages(linked))
-    text = render(packages)
+    text = render(packages) + "\nChromium CRLSet\n" + Path("assets/CRLSet-LICENSE.txt").read_text(encoding="utf-8")
     Path(args.out).write_text(text, encoding="utf-8", newline="\n")
     print(f"{len(packages)} Rust libraries, {len(text.encode()) / 1024:.0f} KB of license text -> {args.out}")
 

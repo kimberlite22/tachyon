@@ -386,6 +386,7 @@ global Icons {
     out property <string> print: "M 7 9 L 7 4 L 17 4 L 17 9 M 7 17 L 4.5 17 L 4.5 9 L 19.5 9 L 19.5 17 L 17 17 M 7 14 L 17 14 L 17 20 L 7 20 Z";
     // A plug, for a plugin's line in the ⋮ menu.
     out property <string> plugin: "M 9 3.5 L 9 8 M 15 3.5 L 15 8 M 6.5 8 L 17.5 8 L 17.5 11.5 A 5.5 5.5 0 0 1 6.5 11.5 Z M 12 17 L 12 20.5";
+    out property <string> microphone: "M9 5 A3 3 0 0 1 15 5 V11 A3 3 0 0 1 9 11 Z M5 10 V11 A7 7 0 0 0 19 11 V10 M12 18 V22 M9 22 H15";
     out property <string> bell: "M 6 16.5 L 6 11 A 6 6 0 0 1 18 11 L 18 16.5 L 19.5 18 L 4.5 18 Z M 10 20.5 L 14 20.5";
     // A shield with a bar across it, for a site the ad blocker turned away.
     out property <string> blocked: "M 12 3 L 19.5 6 L 19.5 11.5 Q 19.5 17.8 12 21 Q 4.5 17.8 4.5 11.5 L 4.5 6 Z M 8.5 12 L 15.5 12";
@@ -2504,6 +2505,17 @@ export component AppWindow inherits Window {
     in property <[NoticeData]> notices;
     // The site over the active tab that asks to show notifications, or "" when none asks.
     in property <string> site-prompt;
+    in property <string> microphone-prompt;
+    in property <[SiteData]> microphone-sites;
+    callback answer-microphone(string, int);
+    callback set-microphone(string, int);
+    function answer-permission(answer: int) {
+        if root.microphone-prompt != "" {
+            root.answer-microphone(root.microphone-prompt, answer);
+        } else {
+            root.answer-site-prompt(answer);
+        }
+    }
     // Active tab's autofill save or update prompt, or "" when none is pending.
     in property <string> autofill-prompt-text;
     in property <string> autofill-prompt-action: "Save";
@@ -3662,8 +3674,8 @@ export component AppWindow inherits Window {
             // Each row keeps its natural height; the page below takes the rest.
             if !root.fullscreen: VerticalLayout {
                 vertical-stretch: 0;
-                // A site over the active tab asks to show notifications. It stays with its tab.
-                if root.site-prompt != "" && root.page == Page.web: VerticalLayout {
+                // Keep permission prompts with their tab. Show a pending notification request after the microphone.
+                if (root.microphone-prompt != "" || root.site-prompt != "") && root.page == Page.web: VerticalLayout {
                     vertical-stretch: 0;
                     Rectangle {
                         vertical-stretch: 0;
@@ -3683,7 +3695,7 @@ export component AppWindow inherits Window {
                                     height: 16px;
                                     viewbox-width: 24;
                                     viewbox-height: 24;
-                                    commands: Icons.bell;
+                                    commands: root.microphone-prompt != "" ? Icons.microphone : Icons.bell;
                                     stroke: Theme.text;
                                     stroke-width: 1.7px;
                                     stroke-line-cap: round;
@@ -3692,7 +3704,8 @@ export component AppWindow inherits Window {
                             }
 
                             Text {
-                                text: "Allow notifications from " + root.site-prompt + "?";
+                                text: root.microphone-prompt != "" ? "Allow " + root.microphone-prompt + " to use your microphone?"
+                                    : "Allow notifications from " + root.site-prompt + "?";
                                 wrap: word-wrap;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
@@ -3704,7 +3717,7 @@ export component AppWindow inherits Window {
                                 Button {
                                     text: "Block";
                                     clicked => {
-                                        root.answer-site-prompt(2);
+                                        root.answer-permission(2);
                                     }
                                 }
                             }
@@ -3715,7 +3728,7 @@ export component AppWindow inherits Window {
                                     text: "Allow";
                                     primary: true;
                                     clicked => {
-                                        root.answer-site-prompt(1);
+                                        root.answer-permission(1);
                                     }
                                 }
                             }
@@ -3727,7 +3740,7 @@ export component AppWindow inherits Window {
                                     size: 28px;
                                     icon-size: 16px;
                                     clicked => {
-                                        root.answer-site-prompt(0);
+                                        root.answer-permission(0);
                                     }
                                 }
                             }
@@ -5096,7 +5109,7 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     width: 168px;
                                     padding-bottom: 24px;
-                                    for name[i] in ["General", "Appearance", "Performance", "Agents", "Plugins", "Developer", "Data", "Updates", "Chromium"]: SideItem {
+                                    for name[i] in ["General", "Appearance", "Performance", "Agents", "Plugins", "Developer", "Data", "Updates", "Chromium", "Privacy"]: SideItem {
                                         text: name;
                                         selected: i == root.settings-section;
                                         clicked => {
@@ -5760,6 +5773,51 @@ export component AppWindow inherits Window {
                                                         clicked => {
                                                             root.restart-app();
                                                         }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if root.settings-section == 9: VerticalLayout {
+                                            Heading { text: "Protected media"; }
+                                            for f in root.chromium-switches: VerticalLayout {
+                                                if f.key == "widevine": SettingRow {
+                                                    label: f.name;
+                                                    status: f.why;
+                                                    plain: true;
+                                                    Toggle {
+                                                        checked: f.on;
+                                                        toggled => { root.set-chromium-feature(f.key, self.checked); }
+                                                    }
+                                                }
+                                                if f.key == "widevine" && f.pending: SettingRow {
+                                                    label: f.on ? "Widevine will turn on after restart" : "Widevine will turn off after restart";
+                                                    Button {
+                                                        text: root.restarting ? "Restarting" : "Restart";
+                                                        enabled: !root.restarting;
+                                                        clicked => { root.restart-app(); }
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                padding-top: 24px;
+                                                spacing: 6px;
+                                                Heading { text: "Microphone"; }
+                                                Text {
+                                                    text: "Sites ask before using your microphone. Choose Ask to forget a saved answer.";
+                                                    font-size: 13px;
+                                                    color: Theme.text;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            for site in root.microphone-sites: SettingRow {
+                                                label: site.origin;
+                                                HorizontalLayout {
+                                                    spacing: 20px;
+                                                    for name[i] in ["Ask", "Allow", "Block"]: Choice {
+                                                        text: name;
+                                                        selected: i == (site.allowed ? 1 : 2);
+                                                        clicked => { root.set-microphone(site.origin, i); }
                                                     }
                                                 }
                                             }
