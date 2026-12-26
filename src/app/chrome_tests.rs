@@ -2946,3 +2946,140 @@ fn a_captured_login_waits_for_its_answer_on_its_own_site() {
     assert_eq!(app.ui.get_autofill_prompt_text(), "");
     assert!(!app.ui.get_show_passwords_key());
 }
+
+#[test]
+fn unresponsive_label_prefers_host_then_title_then_fallback() {
+    assert_eq!(
+        super::unresponsive_label("https://Example.COM/path", "Heavy page"),
+        "Page unresponsive: example.com is not responding."
+    );
+    assert_eq!(
+        super::unresponsive_label("data:text/html,loop", "  Busy tab  "),
+        "Page unresponsive: Busy tab is not responding."
+    );
+    assert_eq!(
+        super::unresponsive_label("about:blank", "   "),
+        "Page unresponsive: This page is not responding."
+    );
+}
+
+#[test]
+fn unresponsive_prompt_bar_renders_and_answers_wait_or_exit() {
+    let (screen, dump) = setup();
+    let (ui, window) = screen.app_window();
+    let icon = site_icon(66, 133, 244);
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![
+        TabData {
+            title: "Example".into(),
+            url: "https://example.com".into(),
+            page: Page::Web,
+            favicon: icon.clone(),
+            ..Default::default()
+        },
+        TabData {
+            title: "Other".into(),
+            url: "https://other.example".into(),
+            page: Page::Web,
+            favicon: icon,
+            ..Default::default()
+        },
+    ])));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_address("https://example.com".into());
+    ui.set_page_url("https://example.com".into());
+    ui.set_display_address("example.com".into());
+
+    let answers = Rc::new(RefCell::new(Vec::<bool>::new()));
+    ui.on_answer_unresponsive({
+        let answers = answers.clone();
+        move |terminate| answers.borrow_mut().push(terminate)
+    });
+
+    ui.show().unwrap();
+    let (width, height) = (1100usize, 360usize);
+    let size = (width as f32, height as f32);
+    let plain = draw(&window, 1., size);
+
+    ui.set_unresponsive_prompt("Page unresponsive: example.com is not responding.".into());
+    let bar = draw(&window, 1., size);
+    bar.save(dump.as_deref(), "unresponsive-prompt");
+
+    // Measure the warning bar rows from the toolbar down along the right edge.
+    let right = width - 3;
+    let rows: Vec<usize> = (0..height)
+        .filter(|&y| bar.at(right, y) != plain.at(right, y))
+        .collect();
+    assert!(
+        (40..=46).contains(&rows.len()),
+        "unresponsive bar is {} px tall",
+        rows.len()
+    );
+    let mid_y = (rows[0] + rows.len() / 2) as f32;
+
+    // Exit page is the right-most primary button (12px right padding); Wait sits to its left.
+    let exit_x = (width - 12 - 40) as f32;
+    let wait_x = (width - 12 - 86 - 12 - 30) as f32;
+    press(&window, wait_x, mid_y);
+    press(&window, exit_x, mid_y);
+    assert_eq!(*answers.borrow(), vec![false, true]);
+
+    // Clearing the prompt (tab switch or page recovery) hides the bar back to plain chrome.
+    ui.set_unresponsive_prompt(SharedString::new());
+    let recovered = draw(&window, 1., size);
+    assert!(recovered.pixels == plain.pixels);
+
+    // Stacking with a notice renders a divider and keeps both rows visible.
+    ui.set_unresponsive_prompt("Page unresponsive: example.com is not responding.".into());
+    ui.set_notices(ModelRc::new(VecModel::from(vec![NoticeData {
+        id: 1,
+        text: "Another notice below.".into(),
+        ..Default::default()
+    }])));
+    let stacked = draw(&window, 1., size);
+    stacked.save(dump.as_deref(), "unresponsive-prompt-stacked");
+    let stacked_rows: Vec<usize> = (0..height)
+        .filter(|&y| stacked.at(right, y) != plain.at(right, y))
+        .collect();
+    // A plain notice row without pill buttons is 40 px tall (28 px close button + padding),
+    // plus the 1 px divider below the 42 px unresponsive bar.
+    assert!(
+        stacked_rows.len() >= rows.len() + 40,
+        "stacked rows: {} px for {} px single bar",
+        stacked_rows.len(),
+        rows.len()
+    );
+
+    // Stacking with a microphone prompt renders a divider and keeps both rows visible.
+    ui.set_notices(ModelRc::new(VecModel::default()));
+    ui.set_microphone_prompt("https://meet.example.org".into());
+    let stacked_mic = draw(&window, 1., size);
+    let stacked_mic_rows: Vec<usize> = (0..height)
+        .filter(|&y| stacked_mic.at(right, y) != plain.at(right, y))
+        .collect();
+    assert!(
+        stacked_mic_rows.len() >= rows.len() + 40,
+        "stacked mic rows: {} px for {} px single bar",
+        stacked_mic_rows.len(),
+        rows.len()
+    );
+    let divider_y = rows[rows.len() - 1] + 1;
+    assert_ne!(
+        stacked_mic.at(right, divider_y),
+        stacked_mic.at(right, divider_y - 1),
+        "expected divider between unresponsive and microphone prompts"
+    );
+    ui.set_microphone_prompt(SharedString::new());
+
+    // Internal pages hide the web-tab warning bar.
+    ui.set_page(Page::Settings);
+    let settings_with_prompt = draw(&window, 1., size);
+    ui.set_unresponsive_prompt(SharedString::new());
+    let settings_plain = draw(&window, 1., size);
+    assert!(settings_with_prompt.pixels == settings_plain.pixels);
+
+    // Narrow layout check.
+    ui.set_page(Page::Web);
+    ui.set_unresponsive_prompt("Page unresponsive: example.com is not responding.".into());
+    draw(&window, 1., (720., 360.)).save(dump.as_deref(), "unresponsive-prompt-narrow");
+}
