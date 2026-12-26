@@ -1301,7 +1301,7 @@ function imageFixture() {
   return [shown, lazy, scripted, broken, empty];
 }
 
-async function runPass(list, scroll, {restore = true, input = () => {}} = {}) {
+async function runPass(list, scroll, {restore = true, input = () => {}, stepScroll = scroll} = {}) {
   const moves = [];
   const listeners = new Map();
   const context = {document: {querySelector: () => null, querySelectorAll: () => list, documentElement: box(), body: box()},
@@ -1314,7 +1314,7 @@ async function runPass(list, scroll, {restore = true, input = () => {}} = {}) {
   assert.equal(listeners.size, scroll ? 4 : 0, 'input is watched only while the pass may scroll');
   input(type => listeners.get(type)?.({isTrusted: true}));
   let step;
-  do step = await run('images_step', {token: 'p', budget: 2000, scroll}); while (!step.done);
+  do step = await run('images_step', {token: 'p', budget: 2000, scroll: stepScroll}); while (!step.done);
   const report = await run('images_finish', {token: 'p', restore});
   assert.equal(listeners.size, 0);
   return {report, moves};
@@ -1338,6 +1338,9 @@ test('an image pass loads lazy images in place and scrolls only when allowed, th
   assert.equal(withdrawn.report.scroll_status, 'left_in_place');
   assert.equal(withdrawn.report.interrupted_by, 'tab_changed');
   assert.doesNotMatch(withdrawn.report.left_scrolled, /input/i);
+  // Scrolling can also be withdrawn between steps, again without any input.
+  const stopped = await runPass(imageFixture(), true, {restore: false, stepScroll: false});
+  assert.doesNotMatch(stopped.report.not_scrolled, /input/i);
   assert.deepEqual(withdrawn.moves, []);
 });
 

@@ -59,7 +59,8 @@ async ({op, a, id, visible, resolve, cut}) => {
     if (missing.some(m => m.reason === 'no source')) {
       if (!held.requested) report.not_scrolled = 'Scrolling disabled by scroll=false';
       else if (!held.scroll) report.not_scrolled = 'Scrolling was interrupted before the pass started';
-      else if (held.stopped) report.not_scrolled = 'Scrolling stopped on user input';
+      else if (held.stopped) report.not_scrolled = held.touched ? 'Scrolling stopped on user input' :
+        'Scrolling stopped because the pass was stopped or the tab changed';
     }
     return report;
   };
