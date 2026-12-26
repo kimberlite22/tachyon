@@ -366,11 +366,13 @@ pub struct Config {
     pub dark_mode: bool,
     /// Extra Chromium command-line switches for CEF. Needs a restart.
     pub extra_browser_args: String,
-    /// Exact origins with microphone access in top-level pages of the default profile.
+    /// Legacy lists consumed by sanitize. Only site_permissions is written after migration.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub microphone_origins: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blocked_microphone_origins: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub site_permissions: crate::webview::permissions::Decisions,
     /// How much goes into tachyon.log: "info", "debug" or "trace".
     pub log_level: String,
     /// Address bar `!bang` shortcuts (e.g. `!yt rust` -> YouTube search). `{}` is replaced by query.
@@ -427,6 +429,7 @@ impl Default for Config {
             extra_browser_args: String::new(),
             microphone_origins: Vec::new(),
             blocked_microphone_origins: Vec::new(),
+            site_permissions: BTreeMap::new(),
             log_level: "info".into(),
             bangs: default_bangs(),
             // Every switch, off, so config.toml shows what can be turned on.
@@ -482,35 +485,48 @@ impl Config {
     /// Replaces values Tachyon cannot use and says what it changed, one message per value.
     /// Nothing has an upper limit: a larger number only waits, keeps or allows more.
     pub fn sanitize(&mut self) -> Vec<String> {
+        use crate::notifications::{origin_of, Decision};
+        use crate::webview::permissions::Permission;
+
+        fn valid(site: &str, name: &str, changed: &mut Vec<String>) -> bool {
+            let exact = origin_of(site).as_deref() == Some(site);
+            if !exact {
+                changed.push(format!(
+                    "Ignored {site:?} in {name}. Use an exact origin without a path."
+                ));
+            }
+            exact
+        }
+
         let mut changed = Vec::new();
-        for (name, sites) in [
-            ("microphone_origins", &mut self.microphone_origins),
+        self.site_permissions
+            .retain(|site, _| valid(site, "site_permissions", &mut changed));
+        for (name, sites, answer) in [
+            (
+                "microphone_origins",
+                &mut self.microphone_origins,
+                Decision::Allow,
+            ),
             (
                 "blocked_microphone_origins",
                 &mut self.blocked_microphone_origins,
+                Decision::Block,
             ),
         ] {
-            sites.retain(|site| {
-                let valid = crate::notifications::origin_of(site).as_ref() == Some(site);
-                if !valid {
+            for origin in std::mem::take(sites) {
+                if !valid(&origin, name, &mut changed) {
+                    continue;
+                }
+                let permissions = self.site_permissions.entry(origin.clone()).or_default();
+                let saved = permissions.entry(Permission::Microphone).or_insert(answer);
+                if *saved != answer {
+                    *saved = Decision::Block;
                     changed.push(format!(
-                        "Ignored {site:?} in {name}. Use an exact origin without a path."
+                        "Microphone access for {origin} was both allowed and blocked. Kept Block."
                     ));
                 }
-                valid
-            });
-            sites.sort();
-            sites.dedup();
-        }
-        self.microphone_origins.retain(|site| {
-            if self.blocked_microphone_origins.binary_search(site).is_ok() {
-                changed.push(format!(
-                    "Microphone access for {site} was both allowed and blocked. Kept Block."
-                ));
-                return false;
             }
-            true
-        });
+        }
         at_least(&mut changed, "max_live_tabs", &mut self.max_live_tabs, 1);
         at_least(
             &mut changed,
@@ -566,27 +582,6 @@ impl Config {
             known
         });
         changed
-    }
-
-    pub fn microphone(&self, origin: &str) -> Option<bool> {
-        if self.blocked_microphone_origins.iter().any(|s| s == origin) {
-            Some(false)
-        } else {
-            self.microphone_origins
-                .iter()
-                .any(|s| s == origin)
-                .then_some(true)
-        }
-    }
-
-    pub fn set_microphone(&mut self, origin: &str, answer: Option<bool>) {
-        self.microphone_origins.retain(|s| s != origin);
-        self.blocked_microphone_origins.retain(|s| s != origin);
-        match answer {
-            Some(true) => self.microphone_origins.push(origin.into()),
-            Some(false) => self.blocked_microphone_origins.push(origin.into()),
-            None => (),
-        }
     }
 
     /// Whether the feature with this `[chromium]` name is turned back on.
@@ -683,16 +678,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn microphone_is_opt_in_and_never_expands_a_path_to_a_whole_site() {
-        assert!(Config::default().microphone_origins.is_empty());
+    fn legacy_microphone_lists_migrate_and_round_trip_as_site_permissions() {
+        use crate::notifications::Decision::{Allow, Block};
+        use crate::webview::permissions::Permission::Microphone;
         let mut cfg: Config = toml::from_str(
-            r#"microphone_origins = ["http://127.0.0.1:8000", "https://example.com/chat", "*"]"#,
+            r#"
+            microphone_origins = ["http://127.0.0.1:8000", "https://both.test"]
+            blocked_microphone_origins = ["https://deny.test", "https://both.test"]
+        "#,
         )
         .unwrap();
-        assert_eq!(cfg.sanitize().len(), 2);
-        assert_eq!(cfg.microphone_origins, ["http://127.0.0.1:8000"]);
-        let saved = toml::to_string(&cfg).unwrap();
+        assert_eq!(cfg.sanitize().len(), 1);
+        assert_eq!(cfg.site_permissions.len(), 3);
+        assert_eq!(
+            cfg.site_permissions["http://127.0.0.1:8000"][&Microphone],
+            Allow
+        );
+        assert_eq!(
+            cfg.site_permissions["https://deny.test"][&Microphone],
+            Block
+        );
+        assert_eq!(
+            cfg.site_permissions["https://both.test"][&Microphone],
+            Block
+        );
+        assert!(cfg.microphone_origins.is_empty() && cfg.blocked_microphone_origins.is_empty());
+        let saved = toml::to_string_pretty(&cfg).unwrap();
         assert_eq!(toml::from_str::<Config>(&saved).unwrap(), cfg);
+    }
+
+    #[test]
+    fn permission_migration_never_expands_a_path_or_wildcard_to_a_site() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            microphone_origins = ["https://example.com/chat", "*"]
+            blocked_microphone_origins = ["https://example.com/", "file:///path"]
+            [site_permissions."https://example.com/chat"]
+            camera = "allow"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.sanitize().len(), 5);
+        assert!(cfg.site_permissions.is_empty());
     }
 
     #[test]
@@ -712,24 +739,6 @@ mod tests {
         let missing = dir.join("new.toml");
         assert_eq!(Config::load(&missing).1, Vec::<String>::new());
         assert!(missing.is_file(), "a missing config is created");
-    }
-
-    #[test]
-    fn microphone_answers_round_trip_and_block_wins_conflicts() {
-        let origin = "https://example.com";
-        let mut cfg = Config::default();
-        for answer in [Some(true), Some(false), None] {
-            cfg.set_microphone(origin, answer);
-            cfg = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
-            assert_eq!(cfg.microphone(origin), answer);
-            assert_eq!(cfg.microphone("https://example.com:444"), None);
-        }
-        cfg.microphone_origins.push(origin.into());
-        cfg.blocked_microphone_origins
-            .extend([origin.into(), "*".into()]);
-        assert_eq!(cfg.sanitize().len(), 2);
-        assert!(cfg.microphone_origins.is_empty());
-        assert_eq!(cfg.microphone(origin), Some(false));
     }
 
     #[test]

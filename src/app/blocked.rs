@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::adblock::{self, Rule};
+use crate::notifications::{origin_of, Decision};
 use serde_json::{json, Value};
 
 /// Hosts the page info menu names before it says how many more there are.
@@ -185,8 +186,7 @@ impl App {
             .set_blocked_reason(site.map_or_else(SharedString::new, |s| s.rule.reason().into()));
     }
 
-    /// The page info button: what the ad blocker stopped on this page, each host with a switch
-    /// that lets it through from now on, and the list itself.
+    /// Site permission switches, then the hosts blocked on this page and the blocklist.
     pub(super) fn page_info_menu(&mut self, at: [f32; 4]) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -194,14 +194,22 @@ impl App {
         let Some(button) = self.screen_rect(at) else {
             return;
         };
-        let kind = MenuKind::PageInfo(tab.id);
+        let origin = origin_of(&tab.url);
+        let kind = MenuKind::PageInfo(tab.id, origin.clone());
         if self.menu.press_closed_it(self.win, &kind, button) {
             return;
         }
         let page = tab.blocks.page();
-        let lines = Line::flat(page_info_entries(&page, |host| {
+        let mut entries = Vec::new();
+        if let Some(origin) = origin {
+            let permissions = self.permission_rows(&origin, tab.private);
+            let notifications = self.decisions(tab.private).get(&origin);
+            entries.extend(permission_entries(&permissions, notifications));
+        }
+        entries.extend(page_info_entries(&page, |host| {
             self.blocklist.is_allowed(host)
         }));
+        let lines = Line::flat(entries);
         let anchor = Anchor::Below {
             button,
             right_aligned: false,
@@ -210,7 +218,46 @@ impl App {
     }
 
     /// A line of the page info menu: a host's switch flips where it is, so the menu stays.
-    pub(super) fn page_info_picked(&mut self, tab: TabId, id: i32) -> bool {
+    pub(super) fn page_info_picked(&mut self, tab: TabId, origin: Option<&str>, id: i32) -> bool {
+        if id <= RESET {
+            let Some(active) = self.tabs.get(self.active).filter(|t| t.id == tab) else {
+                return false;
+            };
+            let Some(origin) = origin.filter(|o| origin_of(&active.url).as_deref() == Some(*o))
+            else {
+                return false;
+            };
+            let private = active.private;
+            let rows = self.permission_rows(origin, private);
+            if id == RESET || id == NOTIFY {
+                if let Some(old) = self.decisions(private).get(origin) {
+                    let allowed = old == Decision::Block;
+                    self.decide_site(
+                        origin,
+                        private,
+                        (id == NOTIFY).then_some(if allowed {
+                            Decision::Allow
+                        } else {
+                            Decision::Block
+                        }),
+                    );
+                    self.menu.set_checked(id, allowed);
+                }
+            }
+            if id == RESET {
+                self.reset_permissions(rows, private);
+                return false;
+            }
+            for row in rows {
+                if id == FIRST_PERMISSION - row.kind {
+                    let allow = !row.allowed;
+                    self.edit_permission(row, private, if allow { 1 } else { 2 });
+                    self.menu.set_checked(id, allow);
+                    return true;
+                }
+            }
+            return id == NOTIFY;
+        }
         if id == PAGE_INFO_EDIT {
             self.menu.close();
             self.ui.set_menu_open(false);
@@ -264,7 +311,39 @@ impl App {
     }
 }
 
-/// The page info menu's line that opens blocklist.txt; the others are host indexes.
+const RESET: i32 = -3;
+const NOTIFY: i32 = -4;
+const FIRST_PERMISSION: i32 = -5;
+
+pub(super) fn permission_entries(
+    rows: &[PermissionData],
+    notifications: Option<Decision>,
+) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    if rows.is_empty() && notifications.is_none() {
+        return entries;
+    }
+    let mut heading = menu::line(-1, "Site permissions", "", "");
+    heading.enabled = false;
+    entries.push(heading);
+    let mut switch = |id, label: &str, checked| {
+        let mut line = menu::line(id, label, "", "");
+        line.toggle = true;
+        line.checked = checked;
+        entries.push(line);
+    };
+    for row in rows {
+        switch(FIRST_PERMISSION - row.kind, &row.label, row.allowed);
+    }
+    if let Some(answer) = notifications {
+        switch(NOTIFY, "Notifications", answer == Decision::Allow);
+    }
+    entries.push(menu::line(RESET, "Reset site permissions", "", ""));
+    entries.push(menu::gap());
+    entries
+}
+
+/// Nonnegative IDs are ad blocker host indexes.
 pub(super) const PAGE_INFO_EDIT: i32 = -2;
 
 /// The page info menu: a heading, the hosts blocked on the page with a switch that is on while

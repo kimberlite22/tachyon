@@ -32,9 +32,9 @@ mod cert_error;
 #[cfg(test)]
 pub(crate) use cert_error::info_from_cef;
 pub use cert_error::CertErrorInfo;
-mod microphone;
 mod page_process;
 mod pdf;
+pub mod permissions;
 mod profiles;
 pub use profiles::{purge_removed_profiles, Profile};
 
@@ -158,6 +158,7 @@ pub enum EngineEvent {
     StatusMessage(String),
     ScaleChanged,
     AuthChanged,
+    PermissionChanged,
     TitleChanged(String),
     SourceChanged(String),
     /// A new document starts loading in the main frame; `reload` when it is the same one again.
@@ -184,7 +185,6 @@ pub enum EngineEvent {
     },
     NewWindow(NewWindowRequest),
     HumanInput,
-    MicrophoneRequested,
     CanvasStore(String),
     CanvasSaved(u64, String, bool),
     CloseRequested,
@@ -1060,8 +1060,8 @@ struct CdpState {
     tab: TabId,
     parent: NativeWindow,
     is_agent: bool,
+    permissions: Vec<permissions::Pending>,
     pending: HashMap<i32, CdpCallback>,
-    microphone: Option<Box<microphone::Request>>,
     cert_nav_url: Option<String>,
     cert_error: Option<Box<cert_error::Pending>>,
     canceled_cert_url: Option<String>,
@@ -1087,8 +1087,8 @@ impl CdpState {
             tab,
             parent,
             is_agent: false,
+            permissions: Vec::new(),
             pending: HashMap::new(),
-            microphone: None,
             cert_nav_url: None,
             cert_error: None,
             canceled_cert_url: None,
@@ -1569,7 +1569,6 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             cert_error::cancel_nav(&self.cdp);
-            microphone::cancel(&self.cdp);
             BROWSERS.with_borrow_mut(|views| views.retain(|v| !Rc::ptr_eq(v, &self.cdp)));
             let mut state = self.cdp.borrow_mut();
             state.unresponsive.clear();
@@ -1578,6 +1577,8 @@ wrap_life_span_handler! {
                 state.closing = true;
                 post_engine(self.tab, EngineEvent::CloseRequested);
             }
+            drop(state);
+            permissions::cancel(&self.cdp);
         }
     }
 }
@@ -1679,7 +1680,7 @@ wrap_load_handler! {
             transition_type: TransitionType,
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
-                microphone::cancel(&self.cdp);
+                permissions::cancel(&self.cdp);
                 // Chromium can reset the speaker at document commit. Do this
                 // synchronously, even if nobody ever sends a command to this tab.
                 if self.cdp.borrow().speaker_muted {
@@ -1907,6 +1908,7 @@ wrap_request_handler! {
             if crate::external_protocol::leaves_browser(&url) {
                 return 0;
             }
+            permissions::cancel(&self.cdp);
             self.shared.cancel_auth(self.tab);
             let host = crate::url_input::host_of(&url);
             cert_error::cancel_nav(&self.cdp);
@@ -2075,7 +2077,7 @@ wrap_request_handler! {
             error_code: ::std::os::raw::c_int,
             error_string: Option<&CefString>,
         ) {
-            microphone::cancel(&self.cdp);
+            permissions::cancel(&self.cdp);
             self.cdp.borrow_mut().unresponsive.clear();
             self.shared.cancel_auth(self.tab);
             let reason = match status {
@@ -2517,12 +2519,12 @@ mod client {
             keyboard: KeyboardHandler,
             audio: AudioHandler,
             find: FindHandler,
-            microphone: Option<PermissionHandler>,
+            permissions: Option<PermissionHandler>,
         }
 
         impl Client {
             fn permission_handler(&self) -> Option<PermissionHandler> {
-                self.microphone.clone()
+                self.permissions.clone()
             }
             fn frame_handler(&self) -> Option<FrameHandler> {
                 Some(TachyonFrameHandler::new())
@@ -2618,7 +2620,6 @@ pub struct WebView {
 impl Drop for WebView {
     fn drop(&mut self) {
         cert_error::cancel_nav(&self.cdp);
-        microphone::cancel(&self.cdp);
         self.cdp.borrow().shared.close_auth();
         self.close_pdf_decoder(None);
         self._cdp_reg = None;
@@ -2629,6 +2630,7 @@ impl Drop for WebView {
         }
         state.closing = true;
         drop(state);
+        permissions::cancel(&self.cdp);
         if let Some(host) = self.browser.host() {
             host.close_browser(1);
             arm_pump(Instant::now());
@@ -2677,7 +2679,7 @@ pub fn create_view(
         TachyonKeyboardHandler::new(tab),
         audio::TabAudio::new(shared),
         TachyonFindHandler::new(tab),
-        (tab != 0 && matches!(profile, Profile::Default)).then(|| microphone::handler(cdp.clone())),
+        (tab != 0).then(|| permissions::handler(cdp.clone())),
     );
 
     let rect = bounds.to_cef_rect();
@@ -3459,6 +3461,9 @@ impl WebView {
         }
         if closed_auth {
             post_engine(tab, EngineEvent::AuthChanged);
+        }
+        if agent {
+            permissions::cancel(&self.cdp);
         }
         cert_error::set_agent(&self.cdp, agent);
     }

@@ -64,7 +64,6 @@ mod downloads;
 mod horizon_tests;
 mod hud;
 mod menu;
-mod microphone;
 mod notices;
 mod plugin_host;
 mod problems;
@@ -72,6 +71,7 @@ mod protocol;
 mod restart;
 mod roblox;
 mod site_notify;
+mod site_permissions;
 pub(crate) mod tab_drag;
 mod tab_order;
 
@@ -340,10 +340,9 @@ pub enum UiEvent {
     CopyNoticeDetails(i32),
     /// The user answered the active tab's unresponsive prompt: true exits, false waits.
     AnswerUnresponsive(bool),
-    /// The user answered the active tab's notification question: 1 Allow, 2 Block, 0 neither.
-    SitePrompt(i32),
-    MicrophonePrompt(String, i32),
-    SetMicrophone(String, i32),
+    /// The user answered the active tab's permission or notification prompt: 1 Allow, 2 Block, 0 neither.
+    SitePrompt(i32, i32),
+    SetPermission(PermissionData, i32),
     /// The user answered the external protocol prompt with this ID: 1 Open, 2 Always allow, 0 Cancel.
     ProtocolPrompt(u64, i32),
     /// Remove one saved `(origin, scheme)` external protocol allow rule from Settings.
@@ -990,13 +989,8 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
     ui.on_dismiss_notice(move |id| ui_post(UiEvent::DismissNotice(id)));
     ui.on_answer_unresponsive(move |terminate| ui_post(UiEvent::AnswerUnresponsive(terminate)));
-    ui.on_answer_site_prompt(move |answer| ui_post(UiEvent::SitePrompt(answer)));
-    ui.on_answer_microphone(move |origin, answer| {
-        ui_post(UiEvent::MicrophonePrompt(origin.into(), answer))
-    });
-    ui.on_set_microphone(move |origin, answer| {
-        ui_post(UiEvent::SetMicrophone(origin.into(), answer))
-    });
+    ui.on_answer_site_prompt(move |id, answer| ui_post(UiEvent::SitePrompt(id, answer)));
+    ui.on_set_permission(move |row, answer| ui_post(UiEvent::SetPermission(row, answer)));
     ui.on_answer_protocol_prompt(move |id, answer| {
         // Slint has no 64-bit integer, so the ID crosses it as text. No prompt has ID 0.
         ui_post(UiEvent::ProtocolPrompt(id.parse().unwrap_or(0), answer))
@@ -1421,6 +1415,7 @@ struct Models {
     plugins: Rc<VecModel<PluginData>>,
     notify_sites: Rc<VecModel<SiteData>>,
     protocol_sites: Rc<VecModel<ProtocolSiteData>>,
+    permissions: Rc<VecModel<PermissionData>>,
 }
 
 impl Models {
@@ -1437,6 +1432,7 @@ impl Models {
         ui.set_notices(ModelRc::from(self.notices.clone()));
         ui.set_notify_sites(ModelRc::from(self.notify_sites.clone()));
         ui.set_protocol_sites(ModelRc::from(self.protocol_sites.clone()));
+        ui.set_permissions(ModelRc::from(self.permissions.clone()));
     }
 }
 
@@ -1685,6 +1681,7 @@ struct App {
     /// Saved `(origin, scheme)` external protocol allowlist, and private-tab in-memory choices.
     protocols: crate::external_protocol::Allowlist,
     protocols_private: crate::external_protocol::Allowlist,
+    private_permissions: webview::permissions::Decisions,
     /// Sites whose push messages the user heard about this run.
     push_told: HashSet<String>,
     /// Why the last notification could not be shown, said once a run.
@@ -1840,6 +1837,7 @@ impl App {
             notify_private: crate::notifications::Decisions::in_memory(),
             protocols,
             protocols_private: crate::external_protocol::Allowlist::in_memory(),
+            private_permissions: Default::default(),
             push_told: HashSet::new(),
             toast_error: None,
             downloads_running: HashMap::new(),
@@ -1857,6 +1855,7 @@ impl App {
         // Before any page opens, so each finds its site's answer.
         app.publish_notify_answers();
         webview::set_ask_where_to_save(app.cfg.ask_where_to_save);
+        app.refresh_permissions();
         app.refresh_notify_sites();
         app.refresh_protocol_sites();
         app.init_autofill();
@@ -3102,11 +3101,8 @@ impl App {
             }
             UiEvent::CopyNoticeDetails(id) => self.copy_notice_details(id),
             UiEvent::AnswerUnresponsive(terminate) => self.answer_unresponsive(terminate),
-            UiEvent::SitePrompt(answer) => self.answer_site_prompt(answer),
-            UiEvent::MicrophonePrompt(origin, answer) => {
-                self.answer_microphone_prompt(&origin, answer)
-            }
-            UiEvent::SetMicrophone(origin, answer) => self.set_microphone(&origin, answer),
+            UiEvent::SitePrompt(id, answer) => self.answer_site_prompt(id, answer),
+            UiEvent::SetPermission(row, answer) => self.edit_permission(row, false, answer),
             UiEvent::ProtocolPrompt(id, answer) => self.answer_protocol_prompt(id, answer),
             UiEvent::RemoveProtocolAllow(origin, scheme) => {
                 self.remove_protocol_allow(&origin, &scheme)
@@ -3833,7 +3829,6 @@ impl App {
                     let settings = self.settings_data();
                     self.each_ui(|ui| ui.set_settings(settings.clone()));
                     self.refresh_chromium();
-                    self.refresh_microphone_sites();
                     self.ui.set_default_browser(platform::is_default_browser());
                 }
                 Page::Import => {
@@ -4065,9 +4060,9 @@ impl App {
             return;
         };
         let id = tab.id;
-        // Don't give Chromium a playable URL until the speaker mute is confirmed.
-        // An empty initial URL creates the view without a provisional navigation.
-        let defer_load = tab.muted;
+        // Start without a provisional navigation until mute and any dormant
+        // account's cached site permissions have been reconciled.
+        let defer_load = tab.muted || (!tab.private && tab.roblox_profile != 0);
         let requested = if defer_load {
             String::new()
         } else {
@@ -4137,6 +4132,16 @@ impl App {
         self.tabs[idx].creating = false;
         let result = result.and_then(|view| {
             let tab = &self.tabs[idx];
+            if !tab.private
+                && tab.roblox_profile != 0
+                && !self.all_tabs().any(|other| {
+                    !other.private
+                        && other.roblox_profile == tab.roblox_profile
+                        && other.view.is_some()
+                })
+            {
+                view.reconcile_permissions(&self.cfg.site_permissions)?;
+            }
             if tab.muted {
                 view.set_muted(true, tab.agent)?;
             }
@@ -4168,13 +4173,14 @@ impl App {
                 }
                 view.set_dark(self.cfg.dark_mode);
                 let tab = &mut self.tabs[idx];
-                // Navigate muted tabs for the first time here. Other tabs only
+                // Navigate deferred tabs for the first time here. Other tabs only
                 // need this when the URL changed while creating the view.
                 tab.view = Some(view);
                 if tab.url != requested {
                     tab.navigate_view();
                 }
                 tab.suspended = false;
+                self.resolve_permissions(idx);
                 self.memory_sampler.invalidate();
                 self.apply_zoom(idx);
                 self.layout_views();
@@ -4706,7 +4712,7 @@ impl App {
                 }
             }
             EngineEvent::CanvasStore(message) => self.keep_canvas(idx, message),
-            EngineEvent::MicrophoneRequested => self.microphone_requested(idx),
+            EngineEvent::PermissionChanged => self.resolve_permissions(idx),
             EngineEvent::Notify(payload) => self.on_notify_call(idx, &payload),
             EngineEvent::AutofillEvent { frame_id, payload } => {
                 self.on_autofill_event(idx, frame_id, &payload)
@@ -5965,7 +5971,6 @@ impl App {
         self.ui.set_find_active(tab.find_active);
         self.refresh_unresponsive_prompt();
         self.refresh_site_prompt();
-        self.refresh_microphone_prompt();
         self.refresh_protocol_prompt();
         self.refresh_autofill_prompt();
         self.refresh_blocked();
@@ -7313,8 +7318,8 @@ impl App {
     /// A line of the open menu was picked.
     fn menu_picked(&mut self, id: i32, new_tab: bool) {
         let kind = self.menu.kind.clone();
-        if let MenuKind::PageInfo(tab) = kind {
-            if !self.page_info_picked(tab, id) {
+        if let MenuKind::PageInfo(tab, origin) = kind {
+            if !self.page_info_picked(tab, origin.as_deref(), id) {
                 self.menu.close();
                 self.ui.set_menu_open(false);
             }
@@ -7384,7 +7389,7 @@ impl App {
                 };
                 self.ui.invoke_address_action(action.into());
             }
-            MenuKind::PageInfo(_) => {}
+            MenuKind::PageInfo(..) => {}
             MenuKind::Passwords { tab, logins } => self.passwords_menu_picked(tab, &logins, id),
             MenuKind::Bookmarks(_) => {
                 let Some(url) = usize::try_from(id)
