@@ -70,14 +70,14 @@ pub fn read(profile: &Profile, what: Selection, scratch: &Path) -> ImportData {
         }
     };
     if what.bookmarks {
-        match read_bookmarks(&conn) {
-            Ok(mut b) => data.bookmarks.append(&mut b),
+        match read_bookmarks(&conn, &mut data.errors) {
+            Ok(b) => data.bookmarks = b,
             Err(e) => data.errors.push(e),
         }
     }
     if what.history {
-        match read_history(&conn) {
-            Ok(mut h) => data.history.append(&mut h),
+        match read_history(&conn, &mut data.errors) {
+            Ok(h) => data.history = h,
             Err(e) => data.errors.push(e),
         }
     }
@@ -95,13 +95,16 @@ pub fn read(profile: &Profile, what: Selection, scratch: &Path) -> ImportData {
     data
 }
 
-fn read_bookmarks(conn: &rusqlite::Connection) -> Result<Vec<ImportedBookmark>, String> {
+fn read_bookmarks(
+    conn: &rusqlite::Connection,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ImportedBookmark>, String> {
     let err = |e: rusqlite::Error| format!("Failed to read bookmarks: {e}");
     // moz_bookmarks.type 2 = folder: id → (parent, title, guid), to spell out full folder paths.
     let mut stmt = conn
         .prepare("SELECT id, parent, title, guid FROM moz_bookmarks WHERE type = 2")
         .map_err(err)?;
-    let folders: HashMap<i64, (i64, String, String)> = stmt
+    let folder_rows = stmt
         .query_map([], |row| {
             let title: Option<String> = row.get(2)?;
             Ok((
@@ -109,9 +112,11 @@ fn read_bookmarks(conn: &rusqlite::Connection) -> Result<Vec<ImportedBookmark>, 
                 (row.get(1)?, title.unwrap_or_default(), row.get(3)?),
             ))
         })
-        .map_err(err)?
-        .filter_map(Result::ok)
-        .collect();
+        .map_err(err)?;
+    let folders: HashMap<i64, (i64, String, String)> =
+        super::collect_rows(folder_rows, "bookmark folder", warnings)
+            .into_iter()
+            .collect();
     // type 1 = bookmark.
     let mut stmt = conn
         .prepare(
@@ -130,7 +135,7 @@ fn read_bookmarks(conn: &rusqlite::Connection) -> Result<Vec<ImportedBookmark>, 
             Ok(ImportedBookmark { title, url, folder })
         })
         .map_err(err)?;
-    Ok(rows.filter_map(Result::ok).collect())
+    Ok(super::collect_rows(rows, "bookmark", warnings))
 }
 
 /// Walks up to a built-in root: the toolbar is our bookmarks bar, the other roots become folders
@@ -160,29 +165,25 @@ fn folder_path(folders: &HashMap<i64, (i64, String, String)>, mut id: i64) -> St
     names.join("/")
 }
 
-fn read_history(conn: &rusqlite::Connection) -> Result<Vec<ImportedVisit>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT url, title, visit_count, last_visit_date FROM moz_places \
-             WHERE url LIKE 'http%' AND visit_count > 0 ORDER BY last_visit_date DESC LIMIT 20000",
-        )
-        .map_err(|e| format!("Failed to read history: {e}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            let url: String = row.get(0)?;
-            let title: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-            let visits: i64 = row.get(2)?;
+fn read_history(
+    conn: &rusqlite::Connection,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ImportedVisit>, String> {
+    let sql = format!(
+        "SELECT url, title, visit_count, last_visit_date FROM moz_places \
+         WHERE url LIKE 'http%' AND visit_count > 0 ORDER BY last_visit_date DESC LIMIT {}",
+        super::HISTORY_LIMIT
+    );
+    super::query_history(
+        conn,
+        &sql,
+        |row, i| {
             // last_visit_date is microseconds since the Unix epoch; may be NULL.
-            let micros: Option<i64> = row.get(3)?;
-            Ok(ImportedVisit {
-                url,
-                title,
-                visits: visits.max(0) as u32,
-                last_visit: micros.map(|m| (m / 1_000_000).max(0) as u64).unwrap_or(0),
-            })
-        })
-        .map_err(|e| format!("Failed to read history: {e}"))?;
-    Ok(rows.filter_map(Result::ok).collect())
+            let micros: Option<i64> = row.get(i)?;
+            Ok(micros.map(|m| (m / 1_000_000).max(0) as u64).unwrap_or(0))
+        },
+        warnings,
+    )
 }
 
 #[cfg(test)]
@@ -252,6 +253,26 @@ mod tests {
         // Only visited pages (visit_count > 0) appear in history, newest first.
         let urls: Vec<&str> = data.history.iter().map(|v| v.url.as_str()).collect();
         assert_eq!(urls, vec!["https://clickup.com", "https://a.com"]);
+    }
+
+    #[test]
+    fn reports_unreadable_bookmark_folder_rows() {
+        let dir = super::super::test_dir("ff-bad-folder");
+        let places = make_places(&dir);
+        let conn = rusqlite::Connection::open(&places).unwrap();
+        conn.execute(
+            "INSERT INTO moz_bookmarks VALUES(200,2,NULL,'bad-parent',0,'Broken','f-broken')",
+            [],
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let bookmarks = read_bookmarks(&conn, &mut warnings).unwrap();
+        assert_eq!(bookmarks.len(), 3);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("Skipped 1 unreadable bookmark folder row(s)"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

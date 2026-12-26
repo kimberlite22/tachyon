@@ -1,4 +1,4 @@
-//! Chrome / Edge / Brave: bookmarks (`Bookmarks` JSON) and history (`History` SQLite).
+//! Chrome / Edge / Brave / Vivaldi: bookmarks (`Bookmarks` JSON) and history (`History` SQLite).
 //! Both are stored unencrypted.
 
 use std::path::Path;
@@ -69,13 +69,13 @@ pub fn read(profile: &Profile, what: Selection, scratch: &Path) -> ImportData {
     let mut data = ImportData::default();
     if what.bookmarks {
         match read_bookmarks(&profile.dir.join("Bookmarks")) {
-            Ok(mut b) => data.bookmarks.append(&mut b),
+            Ok(b) => data.bookmarks = b,
             Err(e) => data.errors.push(e),
         }
     }
     if what.history {
-        match read_history(&profile.dir.join("History"), scratch) {
-            Ok(mut h) => data.history.append(&mut h),
+        match read_history(&profile.dir.join("History"), scratch, &mut data.errors) {
+            Ok(h) => data.history = h,
             Err(e) => data.errors.push(e),
         }
     }
@@ -155,36 +155,29 @@ fn walk_bookmarks(node: &serde_json::Value, folder: &str, out: &mut Vec<Imported
     }
 }
 
-fn read_history(path: &Path, scratch: &Path) -> Result<Vec<ImportedVisit>, String> {
+fn read_history(
+    path: &Path,
+    scratch: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ImportedVisit>, String> {
     let db = copy_db(path, scratch, "chromium-history.sqlite")?;
     let conn = open_db(&db)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT url, title, visit_count, last_visit_time FROM urls \
-             WHERE hidden = 0 AND url LIKE 'http%' ORDER BY last_visit_time DESC LIMIT 20000",
-        )
-        .map_err(|e| format!("Failed to read history: {e}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            let url: String = row.get(0)?;
-            let title: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-            let visits: i64 = row.get(2)?;
-            let ts: i64 = row.get(3)?;
-            Ok(ImportedVisit {
-                url,
-                title,
-                visits: visits.max(0) as u32,
-                last_visit: chromium_time(ts),
-            })
-        })
-        .map_err(|e| format!("Failed to read history: {e}"))?;
-    Ok(rows.filter_map(Result::ok).collect())
+    let sql = format!(
+        "SELECT url, title, visit_count, last_visit_time FROM urls \
+         WHERE hidden = 0 AND url LIKE 'http%' ORDER BY last_visit_time DESC LIMIT {}",
+        super::HISTORY_LIMIT
+    );
+    super::query_history(
+        &conn,
+        &sql,
+        |row, i| Ok(chromium_time(row.get::<_, i64>(i)?)),
+        warnings,
+    )
 }
 
 /// Chromium timestamps are microseconds since 1601-01-01 UTC.
 fn chromium_time(micros: i64) -> u64 {
-    const WINDOWS_TO_UNIX_SECS: i64 = 11_644_473_600;
-    (micros / 1_000_000 - WINDOWS_TO_UNIX_SECS).max(0) as u64
+    (micros / 1_000_000 - super::WINDOWS_TO_UNIX_SECS).max(0) as u64
 }
 
 #[cfg(test)]
@@ -236,7 +229,9 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let visits = read_history(&src, &dir.join("scratch")).unwrap();
+        let mut warnings = Vec::new();
+        let visits = read_history(&src, &dir.join("scratch"), &mut warnings).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
         let urls: Vec<&str> = visits.iter().map(|v| v.url.as_str()).collect();
         assert_eq!(urls, vec!["https://b.com", "https://a.com"]);
         assert!(visits[1].last_visit > 1_600_000_000);
