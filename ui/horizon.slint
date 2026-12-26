@@ -54,8 +54,8 @@ export component Horizon inherits Rectangle {
     init => { root.play(); }
     changed paused => { root.last-tick = animation-tick(); }
     Timer {
-        // Only the opening needs every frame.
-        interval: root.age < root.opening ? 16ms : 32ms;
+        // Only the opening needs every frame. Without a GPU each one costs the processor more.
+        interval: root.age < root.opening ? 16ms : root.gpu-sky ? 32ms : 48ms;
         running: !root.reduced-motion && (!root.paused || root.pace > 0);
         triggered => {
             let step = Math.clamp((animation-tick() - root.last-tick) / 1ms, 0, 100);
