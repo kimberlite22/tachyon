@@ -344,7 +344,7 @@ impl App {
                 "effective": renderer_limit,
                 "requested_max_live_tabs": self.cfg.max_live_tabs,
                 "clamped": renderer_clamped,
-                "range": [2, 8],
+                "range": Config::RENDERER_PROCESS_LIMIT_RANGE,
             },
             "started_seconds_ago": self.started.elapsed().as_secs(),
             "update": {

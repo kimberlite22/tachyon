@@ -17,7 +17,7 @@ pub(super) struct BlockedSite {
     pub host: String,
     pub rule: Rule,
     /// The title of the page the tab stays on underneath, for Back.
-    title: String,
+    pub(super) title: String,
     /// The address Chromium last reported for the page underneath: a cancelled navigation can
     /// report the old page's address again, which must not replace the blocked one on screen.
     pub under: Option<String>,
@@ -173,7 +173,7 @@ impl App {
         true
     }
 
-    /// The blocked page's text and the toolbar's Back, for the active tab.
+    /// The blocked page's text, for the active tab.
     pub(super) fn refresh_blocked(&self) {
         let site = self
             .tabs
@@ -293,13 +293,14 @@ impl App {
         let Some(host) = url_input::host_of(&unblock.url) else {
             return;
         };
-        if unblock.always && self.blocklist.rule(&host).is_some() {
+        let blocked = self.blocklist.is_blocked_host(&host);
+        if unblock.always && blocked {
             let tab = self.tabs[idx].id;
             self.allow_always(tab, adblock::site_domain(&host), &who.name);
             return;
         }
         let tab = &self.tabs[idx];
-        if self.blocklist.rule(&host).is_some() {
+        if blocked {
             log!(
                 "tab {}: {} opens {} once past the ad blocker",
                 tab.id,

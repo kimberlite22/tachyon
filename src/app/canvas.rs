@@ -120,9 +120,6 @@ fn write(root: &Path, job: &Write, snapshot: &Value) -> Result<(), String> {
             Err(e) => Err(e.to_string()),
         };
     }
-    if job.message.len() > LIMIT {
-        return Err("Canvas exceeds the 6 MiB local save limit".into());
-    }
     let saved = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -134,6 +131,48 @@ fn write(root: &Path, job: &Write, snapshot: &Value) -> Result<(), String> {
     serde_json::to_writer(&mut bytes, snapshot).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     crate::paths::write_atomic(&file, &bytes).map_err(|e| e.to_string())
+}
+
+/// Acts on a page's save message, `{n, snapshot}`, where a null snapshot removes the kept copy.
+/// Returns the save's number, what went wrong (empty if nothing) and whether a copy stays.
+fn save(root: &Path, job: &Write) -> (u64, String, bool) {
+    if job.message.len() > LIMIT {
+        // Skip the snapshot without allocating its tree. A removal still works and the page
+        // can ignore this reply if it has already sent a newer version.
+        #[derive(serde::Deserialize)]
+        struct Header {
+            #[serde(default)]
+            n: u64,
+            #[serde(rename = "snapshot", default, deserialize_with = "is_null")]
+            remove: bool,
+        }
+        fn is_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+            use serde::{de::IgnoredAny, Deserialize};
+            Option::<IgnoredAny>::deserialize(d).map(|value| value.is_none())
+        }
+        return match serde_json::from_str::<Header>(&job.message) {
+            Ok(Header { n, remove: true }) => {
+                let error = write(root, job, &Value::Null).err().unwrap_or_default();
+                (n, error, false)
+            }
+            Ok(header) => (
+                header.n,
+                "Canvas exceeds the 6 MiB local save limit".into(),
+                true,
+            ),
+            Err(e) => (0, format!("Invalid Canvas content: {e}"), true),
+        };
+    }
+    let data = match serde_json::from_str::<Value>(&job.message) {
+        Ok(data) => data,
+        Err(e) => return (0, format!("Invalid Canvas content: {e}"), true),
+    };
+    let version = data["n"].as_u64().unwrap_or_default();
+    let Some(snapshot) = data.get("snapshot") else {
+        return (version, "Invalid Canvas content".into(), true);
+    };
+    let error = write(root, job, snapshot).err().unwrap_or_default();
+    (version, error, !snapshot.is_null())
 }
 
 impl Archive {
@@ -150,17 +189,8 @@ impl Archive {
                         let _ = answer.send(library(&root, &session, key.as_deref()));
                     }
                     Task::Save(job) => {
-                        let data = serde_json::from_str::<Value>(&job.message).unwrap_or_default();
-                        let version = data["n"].as_u64().unwrap_or_default();
-                        let error = if data.get("snapshot").is_none() {
-                            "Invalid Canvas content".into()
-                        } else {
-                            write(&root, &job, &data["snapshot"])
-                                .err()
-                                .unwrap_or_default()
-                        };
+                        let (version, error, kept) = save(&root, &job);
                         let tab = job.tab;
-                        let kept = !data["snapshot"].is_null();
                         let _ = slint::invoke_from_event_loop(move || {
                             post(Event::Engine(
                                 tab,
@@ -187,7 +217,29 @@ impl App {
         // Use the ordinary session-checked path, which also handles another
         // agent reconnecting while startup is still in progress.
         std::thread::spawn(move || {
-            let dispatch: mcp::Dispatcher = Arc::new(mcp_dispatch);
+            // The final error can contain private script text. Record the original cause only
+            // for operations that cannot evaluate the page.
+            let dispatch: mcp::Dispatcher = Arc::new(|call| {
+                use mcp::agent::{Command, Op};
+                let stage = match &call {
+                    mcp::Call::Agent(Command {
+                        op: Op::CanvasLibrary(_),
+                        ..
+                    }) => "reading the saved file",
+                    mcp::Call::Agent(Command {
+                        op: Op::Open { .. },
+                        ..
+                    }) => "opening the tab",
+                    mcp::Call::Agent(Command {
+                        op: Op::Begin(_) | Op::End,
+                        ..
+                    }) => "accessing the tab",
+                    _ => return mcp_dispatch(call),
+                };
+                mcp_dispatch(call).inspect_err(|error| {
+                    log!("Canvas restore failed while {stage}: {error}");
+                })
+            });
             for (session, key) in boards {
                 let result = mcp::agent::call_as(
                     "canvas",
@@ -233,15 +285,18 @@ impl App {
         let (Some(board), Some(owner)) = (&t.work.board, &t.work.owner) else {
             return;
         };
-        let Some(message) = payload.strip_prefix(&board.token) else {
+        if !payload.starts_with(&board.token) {
             return;
-        };
+        }
+        // The page's message, without the token and without copying the rest of it.
+        let mut message = payload;
+        message.drain(..board.token.len());
         let task = Write {
             tab: t.id,
             id: board.id.clone(),
             session: owner.session.clone(),
             geometry: self.canvas_window(),
-            message: message.to_owned(),
+            message,
         };
         if let Err(e) = self.queue_canvas(Task::Save(task)) {
             self.canvas_saved(idx, 0, e, false)
@@ -266,6 +321,14 @@ impl App {
             }
         }
     }
+}
+
+/// A monitor's name, or one made from where it is when the system gives none.
+fn monitor_name(monitor: &slint::winit_030::winit::monitor::MonitorHandle) -> String {
+    monitor.name().filter(|n| !n.is_empty()).unwrap_or_else(|| {
+        let at = monitor.position();
+        format!("screen-{}-{}", at.x, at.y)
+    })
 }
 
 // Physical coordinates can be negative. The window size Slint takes is logical.
@@ -304,10 +367,7 @@ impl App {
                         let p = m.position();
                         let size = m.size();
                         Display {
-                            name: m
-                                .name()
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or_else(|| format!("screen-{}-{}", p.x, p.y)),
+                            name: monitor_name(&m),
                             primary: primary.as_ref() == Some(&m),
                             x: p.x,
                             y: p.y,
@@ -335,14 +395,7 @@ impl App {
         let pos = w.position();
         let size = self.restored_size();
         let display = w
-            .with_winit_window(|w| {
-                w.current_monitor().map(|m| {
-                    let p = m.position();
-                    m.name()
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| format!("screen-{}-{}", p.x, p.y))
-                })
-            })
+            .with_winit_window(|w| w.current_monitor().map(|m| monitor_name(&m)))
             .flatten()
             .or_else(|| {
                 let cx = pos.x + w.size().width as i32 / 2;
@@ -445,7 +498,7 @@ mod tests {
     #[test]
     fn saved_canvas_is_scoped_and_can_be_removed() {
         let root = std::env::temp_dir().join(random_id().unwrap());
-        let job = Write {
+        let mut job = Write {
             tab: 14,
             id: random_id().unwrap(),
             session: "one".into(),
@@ -468,8 +521,34 @@ mod tests {
             library(&root, "one", Some(&job.id)).unwrap()["window"]["x"],
             -1850
         );
-        write(&root, &job, &Value::Null).unwrap();
+        job.message = r#"{"n":1}"#.into();
+        assert!(!save(&root, &job).1.is_empty());
+        assert!(library(&root, "one", Some(&job.id)).is_ok());
+        job.message = r#"{"n":2,"snapshot":null}"#.into();
+        assert_eq!(save(&root, &job), (2, String::new(), false));
         assert!(library(&root, "one", Some(&job.id)).is_err());
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_refused_save_keeps_its_number_and_says_why() {
+        let root = std::env::temp_dir().join(random_id().unwrap());
+        let mut job = Write {
+            tab: 14,
+            id: random_id().unwrap(),
+            session: "one".into(),
+            geometry: Value::Null,
+            message: format!(r#"{{"n":3,"snapshot":"{}"}}"#, "x".repeat(LIMIT)),
+        };
+        let (version, error, _) = save(&root, &job);
+        assert_eq!(version, 3);
+        assert!(!error.is_empty());
+        job.message = format!(r#"{{"n":4,"snapshot":null}}{}"#, " ".repeat(LIMIT));
+        assert_eq!(save(&root, &job), (4, String::new(), false));
+        job.message = "{".into();
+        let (_, error, _) = save(&root, &job);
+        let cause = serde_json::from_str::<Value>(&job.message).unwrap_err();
+        assert!(error.contains(&cause.to_string()), "{error}");
+        assert!(!root.exists());
     }
 }

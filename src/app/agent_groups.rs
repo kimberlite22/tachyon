@@ -234,7 +234,7 @@ impl App {
     /// Makes `idx` a tab of the agent session `key`, naming its group when the agent gave a
     /// label, and moves it into the group. Returns where the tab is then.
     pub(super) fn join_group(&mut self, idx: usize, key: &str, label: Option<&str>) -> usize {
-        let group = self.agent_groups.entry(key.to_string()).or_default();
+        let group = self.group_mut(key);
         if let Some(label) = label.map(clean_label).filter(|l| !l.is_empty()) {
             group.label = label;
             self.session_dirty = true;
@@ -260,6 +260,23 @@ impl App {
         at
     }
 
+    /// The group `key`, made on first use. The key is copied only then.
+    fn group_mut(&mut self, key: &str) -> &mut AgentGroup {
+        if self.agent_groups.contains_key(key) {
+            self.agent_groups.get_mut(key).unwrap()
+        } else {
+            self.agent_groups.entry(key.to_owned()).or_default()
+        }
+    }
+
+    /// Whether the group `key` shows its tabs in full. A group without a label has no chip to
+    /// unfold it by, so it stays open.
+    pub(super) fn group_expanded(&self, key: &str) -> bool {
+        self.agent_groups
+            .get(key)
+            .is_none_or(|g| !g.folded || g.label.is_empty())
+    }
+
     /// The group's label; empty while its agent has given none or cleared it.
     pub(super) fn group_label(&self, key: &str) -> String {
         self.agent_groups
@@ -281,7 +298,7 @@ impl App {
     /// takes the chip away. Returns the label as the chip shows it.
     pub(super) fn label_group(&mut self, key: &str, label: &str) -> String {
         let label = clean_label(label);
-        self.agent_groups.entry(key.to_string()).or_default().label = label.clone();
+        self.group_mut(key).label = label.clone();
         self.session_dirty = true;
         self.for_each_window(|app| app.refresh_tabs());
         label
@@ -303,20 +320,18 @@ impl App {
         w
     }
 
-    /// Where this window's tabs sit among its agent groups. A group without a label has no chip
-    /// to unfold it by, so it stays open.
+    /// Where this window's tabs sit among its agent groups.
     pub(super) fn group_slots(&self) -> (Vec<Slot>, Totals) {
         let lanes: Vec<Lane> = self.tabs.iter().map(Tab::lane).collect();
         slots(
             &lanes,
+            |key| self.group_expanded(key),
             |key| {
                 self.agent_groups
                     .get(key)
-                    .is_none_or(|g| !g.folded || g.label.is_empty())
-            },
-            |key| match self.group_label(key) {
-                label if label.is_empty() => 0.0,
-                label => self.chip_width(&label),
+                    .map(|g| g.label.as_str())
+                    .filter(|label| !label.is_empty())
+                    .map_or(0.0, |label| self.chip_width(label))
             },
         )
     }
@@ -331,7 +346,7 @@ impl App {
 
     /// Folds the group `key` to its icons, or opens it, in every window it has tabs in.
     fn toggle_group_key(&mut self, key: &str) {
-        let group = self.agent_groups.entry(key.to_string()).or_default();
+        let group = self.group_mut(key);
         group.folded = !group.folded;
         self.session_dirty = true;
         self.for_each_window(|app| app.refresh_tabs());

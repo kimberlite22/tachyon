@@ -196,6 +196,14 @@ pub(super) fn line(id: i32, label: &str, shortcut: &str, icon: &str) -> MenuEntr
     }
 }
 
+fn command_line(id: i32, label: &str, shortcut: Option<Shortcut>, icon: &str) -> MenuEntry {
+    let mut entry = line(id, label, "", icon);
+    if let Some(chord) = shortcut.and_then(Shortcut::menu_chord) {
+        entry.shortcut = slint::format!("{chord}");
+    }
+    entry
+}
+
 /// Current page first, then nearest to farthest in the selected direction.
 /// Chromium's IDs distinguish separate visits even when their URLs match.
 pub(super) fn navigation_entries(history: &serde_json::Value, forward: bool) -> Vec<MenuEntry> {
@@ -256,61 +264,82 @@ pub(super) fn main_menu_entries(
     web: bool,
 ) -> Vec<MenuEntry> {
     use MainAction as A;
-    let item = |action: A, label: &str, shortcut: &str, icon: &str| {
-        line(action.id(), label, shortcut, icon)
+    use Shortcut as K;
+    let item = |action: A, label: &str, keys: Option<Shortcut>, icon: &str| {
+        command_line(action.id(), label, keys, icon)
     };
     let mut bookmarks_bar = item(
         A::BookmarksBar,
         "Bookmarks bar",
-        "Ctrl+Shift+B",
+        Some(K::ToggleBookmarksBar),
         "bookmarks-bar",
     );
     bookmarks_bar.toggle = true;
     bookmarks_bar.checked = bar;
     // Reopens on the newest build of main, as the settings page's Restart does.
     let restart = if restarting {
-        enabled(item(A::Restart, "Restarting", "", "reload"), false)
+        enabled(item(A::Restart, "Restarting", None, "reload"), false)
     } else {
-        item(A::Restart, "Restart", "", "reload")
+        item(A::Restart, "Restart", None, "reload")
     };
     vec![
-        item(A::NewTab, "New tab", "Ctrl+T", "tab"),
-        item(A::NewWindow, "New window", "Ctrl+N", "window"),
+        item(A::NewTab, "New tab", Some(K::NewTab), "tab"),
+        item(A::NewWindow, "New window", Some(K::NewWindow), "window"),
         item(
             A::NewPrivateTab,
             "New private tab",
-            "Ctrl+Shift+N",
+            Some(K::NewPrivateTab),
             "private",
         ),
         gap(),
-        item(A::History, "History", "Ctrl+H", "history"),
-        item(A::Downloads, "Downloads", "Ctrl+J", "download"),
-        item(A::Bookmarks, "Bookmarks", "Ctrl+Shift+O", "bookmarks"),
+        item(A::History, "History", Some(K::ShowHistory), "history"),
+        item(
+            A::Downloads,
+            "Downloads",
+            Some(K::ShowDownloads),
+            "download",
+        ),
+        item(
+            A::Bookmarks,
+            "Bookmarks",
+            Some(K::ShowBookmarks),
+            "bookmarks",
+        ),
         bookmarks_bar,
         enabled(
             item(
                 A::ReopenClosedTab,
                 "Reopen closed tab",
-                "Ctrl+Shift+T",
+                Some(K::ReopenClosedTab),
                 "reopen",
             ),
             can_reopen,
         ),
         gap(),
-        enabled(item(A::Find, "Find", "Ctrl+F", "search"), web),
-        enabled(item(A::Print, "Print", "Ctrl+P", "print"), web),
+        enabled(item(A::Find, "Find", Some(K::Find), "search"), web),
+        enabled(item(A::Print, "Print", Some(K::Print), "print"), web),
         gap(),
-        item(A::FullScreen, "Full screen", "F11", "fullscreen"),
-        item(A::DevTools, "DevTools", "F12", "code"),
-        item(A::ReloadTheme, "Reload theme", "Ctrl+Alt+R", "palette"),
+        item(
+            A::FullScreen,
+            "Full screen",
+            Some(K::ToggleFullScreen),
+            "fullscreen",
+        ),
+        item(A::DevTools, "DevTools", Some(K::ToggleDevtools), "code"),
+        item(
+            A::ReloadTheme,
+            "Reload theme",
+            Some(K::ReloadTheme),
+            "palette",
+        ),
         gap(),
-        item(A::Passwords, "Passwords", "", "key"),
-        item(A::Extensions, "Extensions", "", "puzzle"),
-        item(A::Import, "Import from another browser", "", "import"),
-        item(A::Settings, "Settings", "", "tune"),
+        item(A::Passwords, "Passwords", None, "key"),
+        item(A::Extensions, "Extensions", None, "puzzle"),
+        item(A::Import, "Import from another browser", None, "import"),
+        item(A::Settings, "Settings", None, "tune"),
         gap(),
         restart,
-        item(A::Exit, "Exit", "", "power"),
+        item(A::Exit, "Exit", None, "power"),
     ]
 }
 
@@ -363,38 +392,50 @@ pub(super) struct TabMenu {
 }
 
 pub(super) fn tab_menu_entries(t: &TabMenu) -> Vec<MenuEntry> {
+    use Shortcut as K;
     use TabAction as A;
-    let item = |action: A, label: &str, shortcut: &str| line(action.id(), label, shortcut, "");
+    let item = |action: A, label: &str, shortcut| command_line(action.id(), label, shortcut, "");
     let mut entries = vec![
-        item(A::Pin, if t.pinned { "Unpin tab" } else { "Pin tab" }, ""),
-        item(A::Duplicate, "Duplicate tab", ""),
-        item(A::NewPrivateTab, "New private tab", "Ctrl+Shift+N"),
-        item(A::Reload, "Reload", "Ctrl+R"),
-        item(A::Mute, if t.muted { "Unmute tab" } else { "Mute tab" }, ""),
-        enabled(item(A::Discard, &t.discard, ""), t.can_discard),
+        item(A::Pin, if t.pinned { "Unpin tab" } else { "Pin tab" }, None),
+        item(A::Duplicate, "Duplicate tab", None),
+        item(A::NewPrivateTab, "New private tab", Some(K::NewPrivateTab)),
+        item(A::Reload, "Reload", Some(K::Reload)),
+        item(
+            A::Mute,
+            if t.muted { "Unmute tab" } else { "Mute tab" },
+            None,
+        ),
+        enabled(item(A::Discard, &t.discard, None), t.can_discard),
         gap(),
-        enabled(item(A::MoveLeft, "Move left", ""), t.can_move_left),
-        enabled(item(A::MoveRight, "Move right", ""), t.can_move_right),
-        enabled(item(A::MoveToNewWindow, "Move to new window", ""), t.others),
-        gap(),
-        item(A::Close, "Close tab", "Ctrl+W"),
-        enabled(item(A::CloseOthers, "Close other tabs", ""), t.others),
+        enabled(item(A::MoveLeft, "Move left", None), t.can_move_left),
+        enabled(item(A::MoveRight, "Move right", None), t.can_move_right),
         enabled(
-            item(A::CloseToRight, "Close tabs to the right", ""),
+            item(A::MoveToNewWindow, "Move to new window", None),
+            t.others,
+        ),
+        gap(),
+        item(A::Close, "Close tab", Some(K::CloseTab)),
+        enabled(item(A::CloseOthers, "Close other tabs", None), t.others),
+        enabled(
+            item(A::CloseToRight, "Close tabs to the right", None),
             t.tabs_to_right,
         ),
         enabled(
-            item(A::ReopenClosed, "Reopen closed tab", "Ctrl+Shift+T"),
+            item(
+                A::ReopenClosed,
+                "Reopen closed tab",
+                Some(K::ReopenClosedTab),
+            ),
             t.can_reopen,
         ),
     ];
     if t.can_keep || t.agent_busy {
         entries.push(gap());
         if t.can_keep {
-            entries.push(item(A::KeepTab, "Keep this tab", ""));
+            entries.push(item(A::KeepTab, "Keep this tab", None));
         }
         if t.agent_busy {
-            entries.push(item(A::StopAgent, "Stop current agent task", ""));
+            entries.push(item(A::StopAgent, "Stop current agent task", None));
         }
     }
     if t.agent_tabs > 0 {
@@ -402,7 +443,7 @@ pub(super) fn tab_menu_entries(t: &TabMenu) -> Vec<MenuEntry> {
         entries.push(item(
             A::CloseAgentTabs,
             &format!("Close all agent tabs ({})", t.agent_tabs),
-            "",
+            None,
         ));
     }
     entries
@@ -471,33 +512,33 @@ pub(super) fn address_menu_entries() -> Vec<MenuEntry> {
 /// next or previous line that can be picked, round from the end to the start; "first" and
 /// "last" to either end; a typed letter or digit to the next line whose name starts with it.
 /// Anything else leaves the highlight where it is.
-pub(super) fn step(entries: &[MenuEntry], from: i32, key: &str) -> i32 {
-    let pickable: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.enabled && !e.separator)
-        .map(|(i, _)| i)
-        .collect();
-    let (Some(&first), Some(&last)) = (pickable.first(), pickable.last()) else {
+pub(super) fn step<'a, I>(entries: I, from: i32, key: &str) -> i32
+where
+    I: IntoIterator<Item = &'a MenuEntry>,
+    I::IntoIter: DoubleEndedIterator + ExactSizeIterator + Clone,
+{
+    let entries = entries.into_iter();
+    let pickable = || {
+        entries
+            .clone()
+            .enumerate()
+            .filter(|(_, e)| e.enabled && !e.separator)
+    };
+    let Some((first, _)) = pickable().next() else {
         return -1;
     };
     let from_line = usize::try_from(from).ok();
     let after = |i: usize| from_line.is_none_or(|f| i > f);
-    let before = |i: usize| from_line.is_none_or(|f| i < f);
+    let last = || pickable().next_back().unwrap().0;
     let to = match key {
-        "down" => pickable
-            .iter()
-            .copied()
-            .find(|&i| after(i))
-            .unwrap_or(first),
-        "up" => pickable
-            .iter()
-            .rev()
-            .copied()
-            .find(|&i| before(i))
-            .unwrap_or(last),
+        "down" => pickable()
+            .find(|&(i, _)| after(i))
+            .map_or(first, |(i, _)| i),
+        "up" => pickable()
+            .rfind(|&(i, _)| from_line.is_none_or(|f| i < f))
+            .map_or_else(last, |(i, _)| i),
         "first" => first,
-        "last" => last,
+        "last" => last(),
         typed => {
             let mut chars = typed.chars();
             let (Some(c), None) = (chars.next(), chars.next()) else {
@@ -506,11 +547,14 @@ pub(super) fn step(entries: &[MenuEntry], from: i32, key: &str) -> i32 {
             if !c.is_alphanumeric() {
                 return from;
             }
-            let c: String = c.to_lowercase().collect();
-            let starts = |i: usize| entries[i].label.to_lowercase().starts_with(&c);
-            let next = pickable.iter().copied().find(|&i| after(i) && starts(i));
-            match next.or_else(|| pickable.iter().copied().find(|&i| starts(i))) {
-                Some(i) => i,
+            let wrapped = pickable().take_while(|&(i, _)| !after(i));
+            let remaining = pickable().skip_while(|&(i, _)| !after(i));
+            let starts = |(_, e): &(usize, &MenuEntry)| {
+                let mut label = e.label.chars().flat_map(char::to_lowercase);
+                c.to_lowercase().all(|ch| label.next() == Some(ch))
+            };
+            match remaining.chain(wrapped).find(starts) {
+                Some((i, _)) => i,
                 None => return from,
             }
         }
@@ -519,12 +563,9 @@ pub(super) fn step(entries: &[MenuEntry], from: i32, key: &str) -> i32 {
 }
 
 /// Where line `row` starts from the top of its menu's list, in logical pixels.
-pub(super) fn row_top(entries: &[MenuEntry], row: usize) -> f32 {
+pub(super) fn row_top<'a>(entries: impl IntoIterator<Item = &'a MenuEntry>, row: usize) -> f32 {
     let height = |e: &MenuEntry| if e.separator { SEPARATOR } else { LINE };
-    PAD + entries[..row.min(entries.len())]
-        .iter()
-        .map(height)
-        .sum::<f32>()
+    PAD + entries.into_iter().take(row).map(height).sum::<f32>()
 }
 
 /// Where a menu `size` big goes for `anchor`, kept inside `area` (the monitor less the taskbar).
@@ -658,8 +699,6 @@ pub(super) struct Menu {
     /// The window the menu is open over: its picks act there.
     pub(super) over: WinId,
     pub(super) kind: MenuKind,
-    /// The button the menu hangs from, in screen pixels (empty for a right-click menu).
-    button: Bounds,
     open: bool,
     /// When a press outside closed the menu, what that menu was, and where the press was.
     closed_by_press: Option<(Instant, WinId, MenuKind, (i32, i32))>,
@@ -711,10 +750,6 @@ impl Menu {
         self.key_level = 0;
         self.kind = kind;
         self.over = over;
-        self.button = match anchor {
-            Anchor::Below { button, .. } => button,
-            Anchor::Pointer(_) => Bounds::default(),
-        };
         let at = match anchor {
             Anchor::Below { button, .. } => (button.left, button.bottom),
             Anchor::Pointer(at) => at,
@@ -734,7 +769,6 @@ impl Menu {
         true
     }
 
-    /// Acts on what a menu window heard.
     pub(super) fn input(&mut self, input: MenuInput) -> Outcome {
         if !self.open {
             return Outcome::Nothing;
@@ -772,7 +806,6 @@ impl Menu {
         }
     }
 
-    /// Flips the switch on line `id` of the first level to `on`, keeping the menu open.
     /// The name on the open menu's switch line `id`, as it shows.
     pub(super) fn switch_label(&self, id: i32) -> Option<String> {
         self.lines
@@ -781,6 +814,7 @@ impl Menu {
             .map(|l| l.entry.label.to_string())
     }
 
+    /// Flips the switch on line `id` of the first level to `on`, keeping the menu open.
     pub(super) fn set_checked(&mut self, id: i32, on: bool) {
         let Some(row) = self
             .lines
@@ -812,8 +846,7 @@ impl Menu {
         if !std::mem::take(&mut self.open) {
             return false;
         }
-        let shown = (self.path.len() + 1).min(self.levels.len());
-        for level in &self.levels[..shown] {
+        for level in &self.levels[..=self.path.len()] {
             let _ = level.window.hide();
         }
         self.path.clear();
@@ -828,11 +861,11 @@ impl Menu {
         lines
     }
 
-    fn entries_at(&self, level: usize) -> Vec<MenuEntry> {
-        self.lines_at(level)
-            .iter()
-            .map(|l| l.entry.clone())
-            .collect()
+    fn entries_at(
+        &self,
+        level: usize,
+    ) -> impl DoubleEndedIterator<Item = &MenuEntry> + ExactSizeIterator + Clone {
+        self.lines_at(level).iter().map(|l| &l.entry)
     }
 
     /// Makes level `level`'s window if it is not made yet.
@@ -921,7 +954,7 @@ impl Menu {
         if !self.make_level(level) {
             return false;
         }
-        let entries = self.entries_at(level);
+        let entries: Vec<MenuEntry> = self.entries_at(level).cloned().collect();
         let icons = entries
             .iter()
             .any(|e| !e.icon.is_empty() || e.image.size().width > 0);
@@ -967,7 +1000,7 @@ impl Menu {
             let l = &self.levels[level];
             (l.rect.get(), l.window.get_scroll())
         };
-        let top = row_top(&self.entries_at(level), row) + scroll;
+        let top = row_top(self.entries_at(level), row) + scroll;
         let line_top = parent.top + (top * self.scale).round() as i32;
         let area = win::work_area_at((parent.right, line_top));
         self.path.push(row);
@@ -1001,7 +1034,7 @@ impl Menu {
 
     /// A click or Enter on line `row` of `level`: a folder opens beside, anything else is picked.
     fn activate(&mut self, level: usize, row: usize, new_tab: bool) -> Outcome {
-        let Some(entry) = self.lines_at(level).get(row).map(|l| l.entry.clone()) else {
+        let Some(entry) = self.lines_at(level).get(row).map(|l| &l.entry) else {
             return Outcome::Nothing;
         };
         if !entry.enabled || entry.separator {
@@ -1021,19 +1054,14 @@ impl Menu {
 
     /// The pointer rested on line `row` of `level`: its folder opens, or the one open closes.
     fn hover(&mut self, level: usize, row: usize) {
-        let folder = self
-            .lines_at(level)
-            .get(row)
-            .is_some_and(|l| l.entry.submenu && l.entry.enabled);
-        if !folder {
-            self.close_from(level + 1);
-        } else if self.path.get(level) != Some(&row) {
+        // Opening closes what was open beside this level, and only an enabled folder opens.
+        if self.path.get(level) != Some(&row) {
             self.open_beside(level, row);
         }
     }
 
     fn key(&mut self, key: &str) -> Outcome {
-        let level = self.key_level.min(self.path.len());
+        let level = self.key_level;
         let current = self.levels[level].window.get_highlighted();
         let row = usize::try_from(current).ok();
         match key {
@@ -1060,7 +1088,7 @@ impl Menu {
                 if folder {
                     if self.path.get(level) == Some(&row) || self.open_beside(level, row) {
                         self.key_level = level + 1;
-                        let first = step(&self.entries_at(level + 1), -1, "first");
+                        let first = step(self.entries_at(level + 1), -1, "first");
                         self.levels[level + 1].window.set_highlighted(first);
                     }
                     Outcome::Nothing
@@ -1071,7 +1099,7 @@ impl Menu {
                 }
             }
             _ => {
-                let to = step(&self.entries_at(level), current, key);
+                let to = step(self.entries_at(level), current, key);
                 if to != current {
                     self.close_from(level + 1);
                     self.levels[level].window.set_highlighted(to);
@@ -1088,7 +1116,7 @@ impl Menu {
             return;
         };
         let window = &self.levels[level].window;
-        let top = row_top(&self.entries_at(level), row);
+        let top = row_top(self.entries_at(level), row);
         let view = window.get_natural_height().min(window.get_height_limit());
         let shown = -window.get_scroll();
         if top - PAD < shown {
@@ -1111,9 +1139,7 @@ impl Menu {
                 if self.levels.iter().any(|l| l.hwnd.get() == Some(now)) {
                     return Outcome::Nothing;
                 }
-                if !self.hide_all() {
-                    return Outcome::Nothing;
-                }
+                self.hide_all();
                 self.closed_by_press =
                     press.map(|at| (Instant::now(), self.over, self.kind.clone(), at));
                 Outcome::Closed
@@ -1165,6 +1191,13 @@ mod tests {
         assert_eq!(step(&e, 1, "\u{1b}"), 1);
         assert_eq!(step(&e, 1, "ab"), 1);
         assert_eq!(step(&e, 1, "x"), 1);
+    }
+
+    #[test]
+    fn a_typed_letter_can_expand_when_lowercased() {
+        let entries = [line(0, "Item", "", ""), line(1, "i\u{307}stanbul", "", "")];
+        assert_eq!(step(&entries, -1, "\u{130}"), 1);
+        assert_eq!(step(&entries, 1, "i"), 0);
     }
 
     #[test]

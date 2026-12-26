@@ -47,10 +47,17 @@ impl App {
     /// Fills the section in every window.
     pub(super) fn refresh_chromium(&self) {
         let rows = rows(&self.cfg, self.engine_chromium.as_ref());
+        // One model per list, which every window shows.
+        let model = |list: Vec<ChromiumFeature>| ModelRc::new(VecModel::from(list));
+        let (switches, missing, always_off) = (
+            model(rows.switches),
+            model(rows.missing),
+            model(rows.always_off),
+        );
         self.each_ui(|ui| {
-            ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches.clone())));
-            ui.set_chromium_missing(ModelRc::new(VecModel::from(rows.missing.clone())));
-            ui.set_chromium_always_off(ModelRc::new(VecModel::from(rows.always_off.clone())));
+            ui.set_chromium_switches(switches.clone());
+            ui.set_chromium_missing(missing.clone());
+            ui.set_chromium_always_off(always_off.clone());
             ui.set_chromium_restart(rows.restart);
         });
     }

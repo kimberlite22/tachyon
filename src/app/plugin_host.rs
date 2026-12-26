@@ -102,7 +102,6 @@ impl App {
         self.after_plugins();
     }
 
-    // -----------------------------------------------------------------------------------------
     // Events
 
     /// A new tab. Who owns it and what it loads are settled after it is made, so the event goes
@@ -181,7 +180,6 @@ impl App {
         });
     }
 
-    // -----------------------------------------------------------------------------------------
     // Commands
 
     /// Sends a plugin command, with `tab` or else the tab in front of the window in hand.
@@ -248,7 +246,6 @@ impl App {
         }
     }
 
-    // -----------------------------------------------------------------------------------------
     // Settings
 
     pub(super) fn toggle_plugin(&mut self, id: String, on: bool) {
@@ -283,7 +280,6 @@ impl App {
         });
     }
 
-    // -----------------------------------------------------------------------------------------
     // Agents
 
     /// The `plugins` tool. Whatever went wrong also shows to the user.
