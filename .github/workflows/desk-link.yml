@@ -33,6 +33,7 @@ jobs:
           shared-key: desk-link
           cache-on-failure: true
       - name: Check and build desktop transport
+        id: transport
         working-directory: tools/desk-link
         run: |
           cargo fmt --check
@@ -40,11 +41,6 @@ jobs:
           cargo test --locked --release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked --release
-      - uses: actions/upload-artifact@v7
-        with:
-          name: desk-link
-          path: tools/desk-link/target/release/tachyon-desk-link.exe
-          retention-days: 7
       # Use the same checkout as the transport, independent of browser builds.
       - uses: actions/setup-dotnet@v5
         with:
@@ -76,4 +72,11 @@ jobs:
             dist/desk/tachyon-desk-link.exe
             dist/desk/SHA256SUMS.txt
           if-no-files-found: error
+          retention-days: 7
+      # Keep the transport available if the pair could not be published.
+      - uses: actions/upload-artifact@v7
+        if: failure() && steps.transport.outcome == 'success'
+        with:
+          name: desk-link
+          path: tools/desk-link/target/release/tachyon-desk-link.exe
           retention-days: 7

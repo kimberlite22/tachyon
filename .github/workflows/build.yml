@@ -12,6 +12,23 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/build.yml
+      - .github/actions/setup-cef/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - LICENSE
+      - assets/**
+      - tools/brand-bootstrap.py
+      - tools/verify-bundle.ps1
+      - tools/package-desktop.py
+      - tools/rust_licenses.py
+      - tools/capture-shell.ps1
+      - tools/tachyon-mcp-bridge.mjs
+      - tools/catalog-names.json
+      - tools/canvas-*.html
+      - tools/speaker_meter.py
+      - tools/virtual_speaker.py
+      - tools/plugin-example/**
       - tools/cef-codecs.json
       - tools/fetch_cef.py
       - tools/fetch_crlset.py
@@ -83,22 +100,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Ensure Ninja is installed
-        run: |
-          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-            choco install ninja -y --no-progress
-          }
-
-      - name: Cache CEF binaries
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}\cef-cache
-          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-win-x64
-
-      - name: Prepare CEF with proprietary codecs
-        env:
-          CEF_PATH: ${{ runner.temp }}\cef-cache
-        run: python tools/fetch_cef.py
+      - uses: ./.github/actions/setup-cef
 
       - name: Verify and bundle current Chromium certificate revocations
         run: python tools/fetch_crlset.py
@@ -109,18 +111,32 @@ jobs:
           # Pull requests read main's cache without filling the repository's quota with their own.
           save-if: ${{ github.event_name != 'pull_request' }}
 
-      # The run number makes each build's version newer than the last ("0.1.0.57"), so
-      # Tachyon's updater (and its Restart button) can find the newest build of main.
-      - name: Version
+      - &version
+        name: Version
         id: version
+        shell: bash
         run: |
-          $base = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          "version=$base.${{ github.run_number }}" >> $env:GITHUB_OUTPUT
+          python - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+
+          metadata = subprocess.check_output(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"])
+          manifest = Path("Cargo.toml").resolve()
+          base = next(p["version"] for p in json.loads(metadata)["packages"] if Path(p["manifest_path"]) == manifest)
+          build = os.environ["GITHUB_RUN_NUMBER"]
+          version = f"{base}.{build}"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"version={version}", file=out)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"TACHYON_BUILD={build}", file=env)
+              print(f"TACHYON_VERSION={version}", file=env)
+          if sys.platform == "win32":
+              rc = Path("assets/tachyon.rc")
+              rc.write_text(f'#define VERSION_NUM {version.replace(".", ",")}\n'
+                            f'#define VERSION_STR "{version}"\n' + rc.read_text())
+          PY
 
       - name: Build release binary
-        env:
-          TACHYON_BUILD: ${{ github.run_number }}
-          CEF_PATH: ${{ runner.temp }}\cef-cache
         run: cargo build --locked --release --lib
 
       - name: Package stripped CEF release
@@ -290,14 +306,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/cef-cache
-          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-${{ runner.os }}-${{ runner.arch }}
-      - name: Prepare CEF with proprietary codecs
-        env:
-          CEF_PATH: ${{ runner.temp }}/cef-cache
-        run: python tools/fetch_cef.py
+      - uses: ./.github/actions/setup-cef
 
       - name: Verify and bundle current Chromium certificate revocations
         run: python tools/fetch_crlset.py
@@ -315,10 +324,8 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libx11-dev libgtk-3-dev libgtk-3-0t64 libnss3 libasound2t64 xvfb xauth openbox dbus-x11 x11-utils xdotool desktop-file-utils pulseaudio pulseaudio-utils libasound2-plugins
           fi
+      - *version
       - name: Build and package
-        env:
-          TACHYON_BUILD: ${{ github.run_number }}
-          CEF_PATH: ${{ runner.temp }}/cef-cache
         run: |
           if [ "$(uname)" = Darwin ]; then
             cargo build --locked --release --bins --features mac-helper
@@ -327,8 +334,15 @@ jobs:
           fi
           python tools/package-desktop.py
           if [ "$(uname)" = Darwin ]; then
+            # The packager signs with the local Cargo version. Re-sign after stamping CI bundles.
+            for app in dist/Tachyon.app dist/Tachyon.app/Contents/Frameworks/Tachyon*.app; do
+              plutil -replace CFBundleVersion -string "$TACHYON_VERSION" "$app/Contents/Info.plist"
+              plutil -replace CFBundleShortVersionString -string "$TACHYON_VERSION" "$app/Contents/Info.plist"
+            done
+            codesign --force --deep --sign - dist/Tachyon.app
             tar -czf ${{ matrix.package }} -C dist .
           else
+            sed -i "s/^Version:.*/Version: $TACHYON_VERSION/" dist/DEBIAN/control
             desktop-file-validate dist/usr/share/applications/tachyon.desktop
             dpkg-deb --root-owner-group -Zxz -z6 --threads-max=2 --build dist ${{ matrix.package }}
           fi
