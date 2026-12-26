@@ -215,15 +215,15 @@ fn direct3d_draws_horizon_at_display_resolution() {
     advance();
     let second = draw(1., "drift");
     // The few stars in each corner keep drifting after the opening has landed.
-    for y in [PAGE_TOP, 700] {
-        for x in [0, WIDTH - 100] {
-            let changed = (y..y + 100)
+    for y in [PAGE_TOP, 600] {
+        for x in [0, WIDTH - 200] {
+            let changed = (y..y + 200)
                 .filter(|row| {
                     let i = row * WIDTH + x;
-                    first.as_slice()[i..i + 100] != second.as_slice()[i..i + 100]
+                    first.as_slice()[i..i + 200] != second.as_slice()[i..i + 200]
                 })
                 .count();
-            assert!(changed > 5, "static sky at {x},{y}");
+            assert!(changed > 20, "static sky at {x},{y}");
         }
     }
     // The disk keeps visibly turning too, on a page that otherwise stays calm.
