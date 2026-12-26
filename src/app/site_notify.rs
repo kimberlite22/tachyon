@@ -40,7 +40,7 @@ fn now_unix_ms() -> u64 {
 }
 
 impl App {
-    fn decisions(&self, private: bool) -> &Decisions {
+    pub(super) fn decisions(&self, private: bool) -> &Decisions {
         if private {
             &self.notify_private
         } else {
@@ -104,7 +104,9 @@ impl App {
         let tab = &self.tabs[idx];
         let decided = self.decisions(tab.private).get(&origin);
         if decided.is_none() && !tab.agent {
-            debug!("tab {}: {origin} asks to show notifications", tab.id);
+            if !tab.private {
+                debug!("tab {}: {origin} asks to show notifications", tab.id);
+            }
             self.tabs[idx].notify_ask = Some(origin);
             if idx == self.active {
                 self.refresh_site_prompt();
@@ -193,17 +195,26 @@ impl App {
 
     /// Shows the active tab's question, if it has one, in this window.
     pub(super) fn refresh_site_prompt(&self) {
+        if self.show_permission() {
+            return;
+        }
         let site = self
             .tabs
             .get(self.active)
             .filter(|_| self.page() == Page::Web)
             .and_then(|t| t.notify_ask.as_deref())
             .map_or("", notifications::site_label);
-        self.ui.set_site_prompt(site.into());
+        self.ui.set_site_prompt_id(0);
+        self.ui.set_site_once(false);
+        self.ui.set_site_prompt(if site.is_empty() {
+            SharedString::new()
+        } else {
+            format!("Allow notifications from {site}?").into()
+        });
     }
 
     /// The user answered the active tab's question: 1 Allow, 2 Block, 0 neither (the close button).
-    pub(super) fn answer_site_prompt(&mut self, answer: i32) {
+    pub(super) fn answer_notification(&mut self, answer: i32) {
         let idx = self.active;
         let Some(origin) = self.tabs.get_mut(idx).and_then(|t| t.notify_ask.take()) else {
             return;
@@ -237,14 +248,16 @@ impl App {
             log!("cannot save notifications.json: {e}");
             self.set_status("Could not save notification settings");
         }
-        log!(
-            "notifications from {origin}: {}",
-            match decision {
-                Some(Decision::Allow) => "allowed",
-                Some(Decision::Block) => "blocked",
-                None => "ask again",
-            }
-        );
+        if !private {
+            log!(
+                "notifications from {origin}: {}",
+                match decision {
+                    Some(Decision::Allow) => "allowed",
+                    Some(Decision::Block) => "blocked",
+                    None => "ask again",
+                }
+            );
+        }
         self.publish_notify_answers();
         let script = notifications::state_script(decision);
         self.for_each_window(|app| {

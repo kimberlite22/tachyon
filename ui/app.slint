@@ -194,6 +194,13 @@ export struct ProtocolSiteData {
     scheme: string,
 }
 
+export struct PermissionData {
+    origin: string,
+    kind: int,
+    label: string,
+    allowed: bool,
+}
+
 export struct ExtensionData {
     id: string,
     name: string,
@@ -407,7 +414,6 @@ global Icons {
     out property <string> print: "M 7 9 L 7 4 L 17 4 L 17 9 M 7 17 L 4.5 17 L 4.5 9 L 19.5 9 L 19.5 17 L 17 17 M 7 14 L 17 14 L 17 20 L 7 20 Z";
     // A plug, for a plugin's line in the ⋮ menu.
     out property <string> plugin: "M 9 3.5 L 9 8 M 15 3.5 L 15 8 M 6.5 8 L 17.5 8 L 17.5 11.5 A 5.5 5.5 0 0 1 6.5 11.5 Z M 12 17 L 12 20.5";
-    out property <string> microphone: "M9 5 A3 3 0 0 1 15 5 V11 A3 3 0 0 1 9 11 Z M5 10 V11 A7 7 0 0 0 19 11 V10 M12 18 V22 M9 22 H15";
     out property <string> bell: "M 6 16.5 L 6 11 A 6 6 0 0 1 18 11 L 18 16.5 L 19.5 18 L 4.5 18 Z M 10 20.5 L 14 20.5";
     // A shield with a bar across it, for a site the ad blocker turned away.
     out property <string> blocked: "M 12 3 L 19.5 6 L 19.5 11.5 Q 19.5 17.8 12 21 Q 4.5 17.8 4.5 11.5 L 4.5 6 Z M 8.5 12 L 15.5 12";
@@ -2384,19 +2390,11 @@ export component AppWindow inherits Window {
     in property <[NoticeData]> notices;
     // Active tab's page is unresponsive (shown under the toolbar), or "" when responsive.
     in property <string> unresponsive-prompt;
-    // The site over the active tab that asks to show notifications, or "" when none asks.
+    // Zero identifies the notification question. CEF requests carry their own ID.
+    in property <int> site-prompt-id;
+    in property <bool> site-once;
+    in property <[PermissionData]> permissions;
     in property <string> site-prompt;
-    in property <string> microphone-prompt;
-    in property <[SiteData]> microphone-sites;
-    callback answer-microphone(string, int);
-    callback set-microphone(string, int);
-    function answer-permission(answer: int) {
-        if root.microphone-prompt != "" {
-            root.answer-microphone(root.microphone-prompt, answer);
-        } else {
-            root.answer-site-prompt(answer);
-        }
-    }
     // Active tab's external protocol confirmation prompt, or "" when none is pending.
     in property <string> protocol-prompt-text;
     in property <string> protocol-prompt-id;
@@ -2641,7 +2639,8 @@ export component AppWindow inherits Window {
     // The user's answer to unresponsive-prompt: true exits the page, false waits.
     callback answer-unresponsive(bool);
     // The user's answer to site-prompt: 1 Allow, 2 Block, 0 its close button (the site may ask again).
-    callback answer-site-prompt(int);
+    callback answer-site-prompt(int, int);
+    callback set-permission(PermissionData, int);
     // User's answer to the protocol prompt with this ID: 1 Open, 2 Always allow, 0 Cancel.
     callback answer-protocol-prompt(string, int);
     // User's answer to autofill-prompt: 1 Save/Update, 2 Never for this site, 0 dismiss.
@@ -3674,7 +3673,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if !root.fullscreen && ((root.show-page-prompts && (root.unresponsive-prompt != "" || root.microphone-prompt != "" || root.site-prompt != "" || root.protocol-prompt-text != "" || root.autofill-prompt-text != "")) || root.notices.length > 0): Rectangle {
+                if !root.fullscreen && ((root.show-page-prompts && (root.unresponsive-prompt != "" || root.site-prompt != "" || root.protocol-prompt-text != "" || root.autofill-prompt-text != "")) || root.notices.length > 0): Rectangle {
                     height: 1px;
                     background: Theme.outline;
                 }
@@ -3691,7 +3690,7 @@ export component AppWindow inherits Window {
                     icon-color: Theme.warn;
                     message: root.unresponsive-prompt;
                     dismissible: false;
-                    divider-after: root.microphone-prompt != "" || root.site-prompt != "" || root.protocol-prompt-text != ""
+                    divider-after: root.site-prompt != "" || root.protocol-prompt-text != ""
                         || root.autofill-prompt-text != "" || root.notices.length > 0;
 
                     VerticalLayout {
@@ -3712,20 +3711,19 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Keep permission prompts with their tab. Show a pending notification request after the microphone.
-                if root.show-page-prompts && (root.microphone-prompt != "" || root.site-prompt != ""): NoticeBanner {
-                    icon: root.microphone-prompt != "" ? Icons.microphone : Icons.bell;
-                    message: root.microphone-prompt != "" ? "Allow " + root.microphone-prompt + " to use your microphone?"
-                        : "Allow notifications from " + root.site-prompt + "?";
+                // A site asks for permission. It stays with its tab.
+                if root.show-page-prompts && root.site-prompt != "": NoticeBanner {
+                    icon: root.site-prompt-id == 0 ? Icons.bell : Icons.tune;
+                    message: root.site-prompt;
                     divider-after: root.protocol-prompt-text != "" || root.autofill-prompt-text != "" || root.notices.length > 0;
-                    close => { root.answer-permission(0); }
+                    close => { root.answer-site-prompt(root.site-prompt-id, 0); }
 
                     VerticalLayout {
                         alignment: center;
                         Button {
                             text: "Block";
                             clicked => {
-                                root.answer-permission(2);
+                                root.answer-site-prompt(root.site-prompt-id, 2);
                             }
                         }
                     }
@@ -3733,10 +3731,10 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         Button {
-                            text: "Allow";
+                            text: root.site-once ? "Allow once" : "Allow";
                             primary: true;
                             clicked => {
-                                root.answer-permission(1);
+                                root.answer-site-prompt(root.site-prompt-id, 1);
                             }
                         }
                     }
@@ -5240,32 +5238,6 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
                                             }
-
-                                            VerticalLayout {
-                                                padding-top: 24px;
-                                                Heading { text: "Notifications"; }
-                                                SettingRow {
-                                                    label: "Notify from background tabs";
-                                                    Toggle {
-                                                        checked: settings-page.draft.notify-in-background;
-                                                        toggled => {
-                                                            settings-page.draft.notify-in-background = self.checked;
-                                                            settings-page.save();
-                                                        }
-                                                    }
-                                                }
-
-                                                for site in root.notify-sites: SettingRow {
-                                                    label: site.site;
-                                                    ActionToggle {
-                                                        action-text: "Remove";
-                                                        danger: true;
-                                                        checked: site.allowed;
-                                                        action => { root.forget-site-notifications(site.origin); }
-                                                        toggled(value) => { root.set-site-notifications(site.origin, value); }
-                                                    }
-                                                }
-                                            }
                                         }
 
                                         // ---- Appearance ----
@@ -5749,23 +5721,43 @@ export component AppWindow inherits Window {
                                             }
                                             VerticalLayout {
                                                 padding-top: 24px;
-                                                spacing: 6px;
-                                                Heading { text: "Microphone"; }
-                                                Text {
-                                                    text: "Sites ask before using your microphone. Choose Ask to forget a saved answer.";
-                                                    font-size: 13px;
-                                                    color: Theme.text;
-                                                    wrap: word-wrap;
+                                                Heading { text: "Site permissions"; }
+                                                if root.permissions.length == 0: SettingRow {
+                                                    label: "No saved permissions";
+                                                }
+                                                for permission in root.permissions: SettingRow {
+                                                    label: permission.origin + "  " + permission.label;
+                                                    ActionToggle {
+                                                        action-text: "Reset";
+                                                        checked: permission.allowed;
+                                                        action => { root.set-permission(permission, 0); }
+                                                        toggled(value) => { root.set-permission(permission, value ? 1 : 2); }
+                                                    }
                                                 }
                                             }
-                                            for site in root.microphone-sites: SettingRow {
-                                                label: site.origin;
-                                                HorizontalLayout {
-                                                    spacing: 20px;
-                                                    for name[i] in ["Ask", "Allow", "Block"]: Choice {
-                                                        text: name;
-                                                        selected: i == (site.allowed ? 1 : 2);
-                                                        clicked => { root.set-microphone(site.origin, i); }
+
+                                            VerticalLayout {
+                                                padding-top: 24px;
+                                                Heading { text: "Notifications"; }
+                                                SettingRow {
+                                                    label: "Notify from background tabs";
+                                                    Toggle {
+                                                        checked: settings-page.draft.notify-in-background;
+                                                        toggled => {
+                                                            settings-page.draft.notify-in-background = self.checked;
+                                                            settings-page.save();
+                                                        }
+                                                    }
+                                                }
+
+                                                for site in root.notify-sites: SettingRow {
+                                                    label: site.site;
+                                                    ActionToggle {
+                                                        action-text: "Remove";
+                                                        danger: true;
+                                                        checked: site.allowed;
+                                                        action => { root.forget-site-notifications(site.origin); }
+                                                        toggled(value) => { root.set-site-notifications(site.origin, value); }
                                                     }
                                                 }
                                             }

@@ -100,8 +100,8 @@ pub(super) enum MenuKind {
     /// A folder's right-click menu: its path.
     BookmarkFolder(String),
     Address,
-    /// The address bar's page info button: what the ad blocker stopped on this tab's page.
-    PageInfo(TabId),
+    /// The address bar's page info button: keep a permission switch bound to the origin that opened the menu.
+    PageInfo(TabId, Option<String>),
     /// The address bar's key button: the logins (their entry ids) it opened with for this tab.
     Passwords {
         tab: TabId,

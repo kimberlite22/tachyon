@@ -2568,10 +2568,8 @@ fn cert_error_warning_renders_and_actions_fire() {
     shot.save(dump.as_deref(), "cert-error-warning");
     assert!(plain.pixels != shot.pixels);
     ui.set_blocked_host("".into());
-    ui.set_site_prompt("page.test".into());
+    ui.set_site_prompt("Allow page.test to use your microphone?".into());
     ui.set_autofill_prompt_text("Save password?".into());
-    assert!(draw(&window, 1.0, (WIDTH, HEIGHT)).pixels == shot.pixels);
-    ui.set_microphone_prompt("https://page.test".into());
     assert!(draw(&window, 1.0, (WIDTH, HEIGHT)).pixels == shot.pixels);
 
     let (go_back_x, go_back_y, right_of_back) = back_button(&shot);
@@ -2616,13 +2614,12 @@ fn cert_error_warning_renders_and_actions_fire() {
     let restored = draw(&window, 1.0, (WIDTH, HEIGHT));
     assert!(restored.pixels != covered.pixels);
     ui.set_site_prompt("".into());
-    ui.set_microphone_prompt("".into());
     ui.set_autofill_prompt_text("".into());
     assert!(draw(&window, 1.0, (WIDTH, HEIGHT)).pixels != restored.pixels);
 }
 
 fn back_button(shot: &Shot) -> (f32, f32, usize) {
-    // Find the primary white Go back pill by looking for a contiguous horizontal white run.
+    // Find the primary white Go back button by looking for a contiguous horizontal white run.
     let mut min_x = usize::MAX;
     let mut max_x = 0;
     let mut button_ys = Vec::new();
@@ -2656,55 +2653,98 @@ fn back_button(shot: &Shot) -> (f32, f32, usize) {
 }
 
 #[test]
-fn microphone_prompt_and_privacy_settings() {
+fn permission_bar_answers_the_displayed_request_and_settings_show_saved_choices() {
+    use webview::permissions::{Permission, Question};
     let (screen, dump) = setup();
     let (ui, window) = screen.app_window();
-    let origin = "https://meet.example.org";
-    let size = (WIDTH, HEIGHT);
-    show_tab(&ui, "Meeting", origin, Page::Web);
-    ui.show().unwrap();
-    let plain = draw(&window, 1., size);
-    ui.set_microphone_prompt(origin.into());
-    let prompt = draw(&window, 1., size);
-    assert!(prompt.pixels != plain.pixels);
-    prompt.save(dump.as_deref(), "microphone-prompt");
-    let answers = Rc::new(RefCell::new(Vec::new()));
-    ui.on_answer_microphone({
-        let answers = answers.clone();
-        move |site, answer| answers.borrow_mut().push((site.to_string(), answer))
+    let origin = "https://meet.example";
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Meeting".into(),
+        url: origin.into(),
+        page: Page::Web,
+        ..Default::default()
+    }])));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_address(origin.into());
+    ui.set_page_url(origin.into());
+    ui.set_display_address("meet.example".into());
+    let clicked = Rc::new(Cell::new(None));
+    ui.on_answer_site_prompt({
+        let clicked = clicked.clone();
+        move |id, answer| clicked.set(Some((id, answer)))
     });
-    for (x, expected) in [(1198., 1), (1119., 2), (1258., 0)] {
-        press(&window, x, 99.);
-        assert_eq!(
-            answers.borrow_mut().pop(),
-            Some((origin.to_owned(), expected))
-        );
+    ui.show().unwrap();
+    let size = (WIDTH, HEIGHT);
+    let plain = draw(&window, 1., size);
+    let mut q = Question {
+        id: 17,
+        origin: origin.into(),
+        page: origin.into(),
+        kinds: vec![Permission::Camera, Permission::Microphone],
+    };
+    ui.set_site_prompt_id(q.id);
+    ui.set_site_prompt(q.prompt().into());
+    let prompt = draw(&window, 1., size);
+    prompt.save(dump.as_deref(), "permission-prompt");
+    let x = WIDTH as usize - 3;
+    let top = (0..HEIGHT as usize)
+        .find(|&y| prompt.at(x, y) != plain.at(x, y))
+        .unwrap();
+    for (offset, answer) in [(22., 0), (80., 1), (160., 2)] {
+        press(&window, WIDTH - offset, top as f32 + 21.);
+        assert_eq!(clicked.take(), Some((q.id, answer)));
     }
-    ui.set_microphone_prompt("".into());
-    show_tab(
-        &ui,
-        "Settings",
-        "tachyon://settings/privacy",
-        Page::Settings,
+    q.kinds = vec![Permission::Screen, Permission::SystemAudio];
+    ui.set_site_once(q.once());
+    ui.set_site_prompt(q.prompt().into());
+    let once = draw(&window, 1., size);
+    assert!(once.pixels != prompt.pixels);
+    once.save(dump.as_deref(), "permission-screen");
+
+    let rows = [Permission::Camera, Permission::Microphone]
+        .into_iter()
+        .map(|kind| PermissionData {
+            origin: origin.into(),
+            kind: kind as i32,
+            label: kind.label().into(),
+            allowed: kind == Permission::Camera,
+        })
+        .collect::<Vec<_>>();
+    let mut entries = blocked::permission_entries(&rows, None);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.toggle)
+            .map(|e| e.checked)
+            .collect::<Vec<_>>(),
+        [true, false]
     );
+    entries.extend(blocked::page_info_entries(&Default::default(), |_| false));
+    let menu = open(&screen.windows, entries);
+    menu.draw(1.).save(dump.as_deref(), "permission-menu");
+    menu.menu.hide().unwrap();
+
+    ui.set_site_prompt("".into());
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Settings".into(),
+        url: "tachyon://settings/privacy".into(),
+        page: Page::Settings,
+        ..Default::default()
+    }])));
+    ui.set_address("tachyon://settings/privacy".into());
+    ui.set_display_address("tachyon://settings/privacy".into());
+    ui.set_page_url("tachyon://settings/privacy".into());
+    ui.set_page(Page::Settings);
     ui.set_settings_section(settings_section("tachyon://settings/privacy").unwrap() as i32);
     let mut cfg = Config::default();
-    let rows = chromium::rows(&cfg, None);
-    ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches)));
-    ui.set_microphone_sites(ModelRc::new(VecModel::from(vec![
-        SiteData {
-            origin: origin.into(),
-            allowed: true,
-            ..Default::default()
-        },
-        SiteData {
-            origin: "https://video.example.org".into(),
-            allowed: false,
-            ..Default::default()
-        },
-    ])));
+    let switches = chromium::rows(&cfg, None).switches;
+    ui.set_chromium_switches(ModelRc::new(VecModel::from(switches)));
+    let before = draw(&window, 1., size);
+    ui.set_permissions(ModelRc::new(VecModel::from(rows)));
     let settings = draw(&window, 1., size);
-    settings.save(dump.as_deref(), "privacy-settings");
+    assert!(before.pixels != settings.pixels);
+    settings.save(dump.as_deref(), "permission-settings");
     let started = cfg.chromium.clone();
     cfg.chromium.insert("widevine".into(), true);
     let on = chromium::rows(&cfg, None);
@@ -2807,10 +2847,11 @@ fn external_protocol_prompt_and_settings_rows() {
     ui.set_settings_section(settings_section(settings).unwrap() as i32);
     let rows = chromium::rows(&Config::default(), None);
     ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches)));
-    ui.set_microphone_sites(ModelRc::new(VecModel::from(vec![SiteData {
+    ui.set_permissions(ModelRc::new(VecModel::from(vec![PermissionData {
         origin: "https://meet.example.org".into(),
+        kind: webview::permissions::Permission::Microphone as i32,
+        label: webview::permissions::Permission::Microphone.label().into(),
         allowed: true,
-        ..Default::default()
     }])));
     let screen_size = (WIDTH, HEIGHT);
     // Lay the page out, then rest the pointer clear of it, so only the prompt differs.
@@ -2839,10 +2880,30 @@ fn external_protocol_prompt_and_settings_rows() {
     settings_rows.save(dump.as_deref(), "external-protocol-settings");
     assert!(settings_empty.pixels != settings_rows.pixels);
 
-    // Clear all, with a Remove under it for each site.
-    let button_x = 1083.0;
-    press(&window, button_x, 460.0);
-    press(&window, button_x, 412.0);
+    // Clear all, with a Remove under it for each site. Locate the newly rendered right-column
+    // buttons from the diff so adding sections above External apps does not shift click targets.
+    let mut bands: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for y in 0..HEIGHT as usize {
+        let mut xs = (900..1180).filter(|&x| settings_rows.at(x, y) != settings_empty.at(x, y));
+        let Some(first_x) = xs.next() else {
+            continue;
+        };
+        let last_x = xs.next_back().unwrap_or(first_x);
+        if let Some(last) = bands.last_mut().filter(|b| y <= b.1 + 4) {
+            last.1 = y;
+            last.2 = last.2.min(first_x);
+            last.3 = last.3.max(last_x);
+        } else {
+            bands.push((y, y, first_x, last_x));
+        }
+    }
+    assert_eq!(bands.len(), 3, "expected Clear all plus two Remove buttons");
+    let center = |(y0, y1, x0, x1)| ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+    let (clear_x, clear_y) = center(bands[0]);
+    let (first_x, first_y) = center(bands[1]);
+    let (second_x, second_y) = center(bands[2]);
+    press(&window, second_x, second_y);
+    press(&window, first_x, first_y);
     let site = |origin: &str, scheme: &str| (origin.to_string(), scheme.to_string());
     assert_eq!(
         *removed.borrow(),
@@ -2852,7 +2913,7 @@ fn external_protocol_prompt_and_settings_rows() {
         ]
     );
     assert!(!cleared.get());
-    press(&window, button_x, 376.0);
+    press(&window, clear_x, clear_y);
     assert!(cleared.get());
     assert_eq!(removed.borrow().len(), 2);
 }
@@ -3244,26 +3305,26 @@ fn unresponsive_prompt_bar_renders_and_answers_wait_or_exit() {
         rows.len()
     );
 
-    // Stacking with a microphone prompt renders a divider and keeps both rows visible.
+    // Stacking with a site permission prompt renders a divider and keeps both rows visible.
     ui.set_notices(ModelRc::new(VecModel::default()));
-    ui.set_microphone_prompt("https://meet.example.org".into());
-    let stacked_mic = draw(&window, 1., size);
-    let stacked_mic_rows: Vec<usize> = (0..height)
-        .filter(|&y| stacked_mic.at(right, y) != plain.at(right, y))
+    ui.set_site_prompt("Allow meet.example.org to use your microphone?".into());
+    let stacked_perm = draw(&window, 1., size);
+    let stacked_perm_rows: Vec<usize> = (0..height)
+        .filter(|&y| stacked_perm.at(right, y) != plain.at(right, y))
         .collect();
     assert!(
-        stacked_mic_rows.len() >= rows.len() + 40,
-        "stacked mic rows: {} px for {} px single bar",
-        stacked_mic_rows.len(),
+        stacked_perm_rows.len() >= rows.len() + 40,
+        "stacked permission rows: {} px for {} px single bar",
+        stacked_perm_rows.len(),
         rows.len()
     );
     let divider_y = rows[rows.len() - 1] + 1;
     assert_ne!(
-        stacked_mic.at(right, divider_y),
-        stacked_mic.at(right, divider_y - 1),
-        "expected divider between unresponsive and microphone prompts"
+        stacked_perm.at(right, divider_y),
+        stacked_perm.at(right, divider_y - 1),
+        "expected divider between unresponsive and site permission prompts"
     );
-    ui.set_microphone_prompt(SharedString::new());
+    ui.set_site_prompt(SharedString::new());
 
     // Internal pages hide the web-tab warning bar.
     ui.set_page(Page::Settings);
@@ -3276,4 +3337,66 @@ fn unresponsive_prompt_bar_renders_and_answers_wait_or_exit() {
     ui.set_page(Page::Web);
     ui.set_unresponsive_prompt("Page unresponsive: example.com is not responding.".into());
     draw(&window, 1., (720., 360.)).save(dump.as_deref(), "unresponsive-prompt-narrow");
+}
+
+#[cfg(windows)]
+#[test]
+fn permission_edits_survive_restart_and_private_edits_never_reach_config() {
+    use crate::notifications::Decision;
+    use webview::permissions::Permission;
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let origin = "https://meet.example";
+    let paths = Paths {
+        root: dir.path().into(),
+    };
+    std::fs::write(
+        paths.config(),
+        format!(r#"microphone_origins = ["{origin}"]"#),
+    )
+    .unwrap();
+    let cfg = Config::load(&paths.config());
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        paths,
+        None,
+        cfg,
+        Horizon::default(),
+        false,
+    );
+    let rows = app.permission_rows(origin, false);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].allowed);
+    assert!(app.permission_rows(origin, true).is_empty());
+    app.edit_permission(rows[0].clone(), false, 2);
+    let path = app.paths.config();
+    let (config, errors) = Config::load(&path);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(config.microphone_origins.is_empty());
+    assert_eq!(
+        config.site_permissions[origin][&Permission::Microphone],
+        Decision::Block
+    );
+    let saved = std::fs::read(&path).unwrap();
+    app.private_permissions
+        .entry(origin.into())
+        .or_default()
+        .insert(Permission::Camera, Decision::Block);
+    app.edit_permission(app.permission_rows(origin, true)[0].clone(), true, 1);
+    assert!(app.permission_rows(origin, true)[0].allowed);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(app.models.permissions.row_count(), 1);
+    // A directory at the temporary file path forces an atomic-write failure.
+    let temp = path.with_extension("tmp");
+    std::fs::create_dir(&temp).unwrap();
+    app.edit_permission(rows[0].clone(), false, 1);
+    assert!(app.notices.has(notices::Topic::Unsaved));
+    assert!(app.permission_rows(origin, false)[0].allowed);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    std::fs::remove_dir(temp).unwrap();
+    app.edit_permission(rows[0].clone(), false, 0);
+    assert!(!app.notices.has(notices::Topic::Unsaved));
+    assert!(Config::load(&path).0.site_permissions.is_empty());
+    assert!(app.permission_rows(origin, false).is_empty());
+    assert_eq!(app.permission_rows(origin, true).len(), 1);
 }
