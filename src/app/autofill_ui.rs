@@ -1,5 +1,6 @@
 //! Autofill UI, non-focus-stealing page dropdown, save/update prompt bar, and agent MCP handler.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Value};
@@ -187,7 +188,6 @@ pub(super) struct AutofillState {
     popup_frame: String,
     popup_password_origin: Option<url::Origin>,
     popup_anchor: Bounds,
-    popup_suggestions: Vec<Suggestion>,
     /// The longest password the new password field takes; 0 for any.
     popup_max_length: usize,
     iframe_seq: u64,
@@ -221,6 +221,56 @@ fn parse_kind(s: &str) -> Option<EntryKind> {
     }
 }
 
+/// A field a page or an agent sent as text, empty when it is missing.
+fn text(from: &Value, name: &str) -> String {
+    from.get(name)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn card_from(from: &Value, label: String, tier: Tier) -> CardInput {
+    let number = |name| from.get(name).and_then(Value::as_u64).unwrap_or(0);
+    CardInput {
+        label,
+        holder: text(from, "holder"),
+        number: text(from, "number"),
+        exp_month: number("exp_month") as u8,
+        exp_year: number("exp_year") as u16,
+        cvc: text(from, "cvc"),
+        billing_zip: text(from, "billing_zip"),
+        tier,
+    }
+}
+
+fn address_from(from: &Value, label: String, tier: Tier) -> AddressInput {
+    AddressInput {
+        label,
+        full_name: text(from, "full_name"),
+        email: text(from, "email"),
+        phone: text(from, "phone"),
+        organization: text(from, "organization"),
+        street: text(from, "street"),
+        street2: text(from, "street2"),
+        city: text(from, "city"),
+        state: text(from, "state"),
+        postal_code: text(from, "postal_code"),
+        country: text(from, "country"),
+        tier,
+    }
+}
+
+fn approval_timeout(args: &Value) -> Result<u64, String> {
+    let max_secs = MAX_WAIT_MS / 1000;
+    match args.get("timeout_seconds") {
+        None | Some(Value::Null) => Ok(APPROVAL_SECONDS),
+        Some(v) => v
+            .as_u64()
+            .filter(|&s| (1..=max_secs).contains(&s))
+            .ok_or_else(|| format!("timeout_seconds must be an integer from 1 to {max_secs}")),
+    }
+}
+
 fn place_popup(popup: &AutofillPopup, anchor: Bounds, scale: f32) {
     let w = (popup.get_natural_width() * scale).round() as i32;
     let h = (popup.get_natural_height() * scale).round() as i32;
@@ -249,55 +299,55 @@ impl App {
         }
         match AutofillStore::open(&self.paths) {
             Ok(mut store) => {
+                // What the user should hear, and the errors behind it.
+                let mut trouble = Vec::new();
+                let mut details = Vec::new();
                 if !store.migrated_cef() {
                     let report = store.migrate_cef(&self.paths);
                     if report.total() > 0 {
                         log!(
-                            "migrated autofill from CEF: {} passwords, {} cards, {} addresses",
+                            "migrated autofill from CEF: {} passwords, {} cards",
                             report.passwords,
-                            report.cards,
-                            report.addresses
+                            report.cards
                         );
                     }
                     if report.failed() > 0 {
-                        log!(
-                            "could not decrypt {} CEF autofill entries ({} passwords, {} cards)",
+                        trouble.push(format!(
+                            "Migrated {} saved entries, but {} could not be read ({} passwords, {} cards).",
+                            report.total(),
                             report.failed(),
                             report.passwords_failed,
                             report.cards_failed
+                        ));
+                    }
+                    if report.cvcs_failed > 0 {
+                        trouble.push(format!(
+                            "{} card security codes could not be migrated.",
+                            report.cvcs_failed
+                        ));
+                    }
+                    if !report.errors.is_empty() {
+                        trouble.push(
+                            "Some passwords or cards from an earlier version could not be migrated. Tachyon tries again at the next start."
+                                .into(),
                         );
-                        self.show_notice(
-                            notices::Topic::Passwords,
-                            format!(
-                                "Migrated {} saved entries, but {} could not be decrypted ({} passwords, {} cards).",
-                                report.total(),
-                                report.failed(),
-                                report.passwords_failed,
-                                report.cards_failed
-                            ),
-                            None,
-                        );
+                        details.extend(report.errors);
                     }
                     if let Err(e) = store.save_if_dirty(&self.paths) {
-                        log!("could not save migrated autofill store: {e}");
+                        trouble.push("Migrated entries could not be saved.".into());
+                        details.push(e);
                     }
                 }
-                // Apply any legacy pending CSV imports immediately.
-                let pending_path = self.paths.root.join("pending-import.json");
-                let pending = import::PendingImport::load(&pending_path);
-                if !pending.password_csvs.is_empty() {
-                    let mut all = Vec::new();
-                    for csv in &pending.password_csvs {
-                        if let Ok(mut found) = import::csv::read_logins_file(csv) {
-                            all.append(&mut found);
-                        }
-                    }
-                    let (added, skipped) = store.import_csv_logins(&all);
-                    if added > 0 || skipped > 0 {
-                        log!("imported {added} queued CSV passwords ({skipped} already present)");
-                    }
-                    let _ = store.save_if_dirty(&self.paths);
-                    let _ = import::PendingImport::default().save(&pending_path);
+                self.import_queued_csvs(&mut store, &mut trouble, &mut details);
+                if !trouble.is_empty() {
+                    let text = trouble.join(" ");
+                    let details = details.join("\n");
+                    log!("{text} {details}");
+                    self.show_notice(
+                        notices::Topic::Passwords,
+                        text,
+                        (!details.is_empty()).then_some(details),
+                    );
                 }
                 self.autofill.store = Some(store);
                 self.autofill.saved_here.take();
@@ -310,21 +360,81 @@ impl App {
         }
     }
 
-    fn save_autofill_store(&mut self) {
-        self.autofill.saved_here.take();
-        if let Some(store) = self.autofill.store.as_mut() {
-            if let Err(e) = store.save_if_dirty(&self.paths) {
-                log!("could not save autofill store: {e}");
-                self.show_notice(
-                    notices::Topic::Passwords,
-                    format!("Could not save autofill changes: {e}"),
-                    None,
-                );
+    /// Applies password CSVs that an earlier version queued. A file leaves the queue once its
+    /// logins are saved, or when it no longer exists.
+    fn import_queued_csvs(
+        &self,
+        store: &mut AutofillStore,
+        trouble: &mut Vec<String>,
+        details: &mut Vec<String>,
+    ) {
+        let queue = self.paths.root.join("pending-import.json");
+        let queued = import::PendingImport::load(&queue).password_csvs;
+        if queued.is_empty() {
+            return;
+        }
+        let known = details.len();
+        let mut left = Vec::new();
+        for csv in queued {
+            match import::csv::read_logins_file(&csv) {
+                Ok(logins) => {
+                    let done = store.import_csv_logins(&logins);
+                    let line = format!("{}: {}", csv.display(), done.summary());
+                    log!("{line}");
+                    if done.unusable + done.failed > 0 {
+                        details.push(line);
+                    }
+                    if done.failed > 0 {
+                        left.push(csv);
+                    }
+                }
+                Err(e) => {
+                    details.push(e);
+                    if !matches!(csv.try_exists(), Ok(false)) {
+                        left.push(csv);
+                    }
+                }
             }
+        }
+        let kept = store.save_if_dirty(&self.paths).and_then(|()| {
+            if left.is_empty() {
+                std::fs::remove_file(&queue)
+            } else {
+                import::PendingImport {
+                    password_csvs: left,
+                }
+                .save(&queue)
+            }
+            .map_err(|e| format!("Could not update {}: {e}", queue.display()))
+        });
+        details.extend(kept.err());
+        if details.len() > known {
+            trouble.push(
+                "Some passwords queued for import from CSV files were not imported. Files it could not read or finish are tried again at the next start."
+                    .into(),
+            );
         }
     }
 
-    // -----------------------------------------------------------------------------------------
+    /// Writes the store. When that fails it tells the user and returns why; the changes stay in
+    /// memory for the next save.
+    fn save_autofill_store(&mut self) -> Option<String> {
+        self.autofill.saved_here.take();
+        let e = self
+            .autofill
+            .store
+            .as_mut()?
+            .save_if_dirty(&self.paths)
+            .err()?;
+        log!("could not save autofill store: {e}");
+        self.show_notice(
+            notices::Topic::Passwords,
+            format!("Could not save autofill changes: {e}"),
+            None,
+        );
+        Some(e)
+    }
+
     // Live CSV import
 
     pub(super) fn import_passwords_csv(&mut self) {
@@ -344,14 +454,12 @@ impl App {
                     self.set_import_message(msg.into());
                     return;
                 };
-                let (added, skipped) = store.import_csv_logins(&logins);
-                self.save_autofill_store();
-                self.refresh_autofill_page();
-                let msg = if skipped > 0 {
-                    format!("Imported {added} passwords ({skipped} already saved).")
-                } else {
-                    format!("Imported {added} passwords.")
+                let done = store.import_csv_logins(&logins).summary();
+                let msg = match self.save_autofill_store() {
+                    None => format!("{done}."),
+                    Some(e) => format!("{done}, but could not save them: {e}"),
                 };
+                self.refresh_autofill_page();
                 self.set_import_message(msg.clone().into());
                 self.set_status(&msg);
             }
@@ -359,7 +467,6 @@ impl App {
         }
     }
 
-    // -----------------------------------------------------------------------------------------
     // Autofill management page (tachyon://passwords, tachyon://autofill)
 
     pub(super) fn load_autofill_page(&mut self) {
@@ -375,6 +482,10 @@ impl App {
     pub(super) fn forget_autofill_page(&mut self) {
         self.autofill.revealed.clear();
         self.cancel_autofill_edit();
+        self.clear_autofill_rows();
+    }
+
+    fn clear_autofill_rows(&self) {
         self.models.passwords.set_vec(Vec::new());
         self.models.cards.set_vec(Vec::new());
         self.models.addresses.set_vec(Vec::new());
@@ -399,10 +510,7 @@ impl App {
 
     pub(super) fn refresh_autofill_page(&mut self) {
         let Some(store) = self.autofill.store.as_ref() else {
-            self.models.passwords.set_vec(Vec::new());
-            self.models.cards.set_vec(Vec::new());
-            self.models.addresses.set_vec(Vec::new());
-            self.models.never_save_sites.set_vec(Vec::new());
+            self.clear_autofill_rows();
             return;
         };
         let q = self.autofill.query.trim().to_ascii_lowercase();
@@ -410,12 +518,7 @@ impl App {
         let pw_rows: Vec<PasswordData> = store
             .passwords()
             .iter()
-            .filter(|p| {
-                q.is_empty()
-                    || p.display_site().to_ascii_lowercase().contains(&q)
-                    || p.username.to_ascii_lowercase().contains(&q)
-                    || p.note.to_ascii_lowercase().contains(&q)
-            })
+            .filter(|p| p.matches(&q))
             .map(|p| {
                 let revealed = self.autofill.revealed.contains(&p.id);
                 let password = if revealed {
@@ -443,13 +546,7 @@ impl App {
         let card_rows: Vec<CardData> = store
             .cards()
             .iter()
-            .filter(|c| {
-                q.is_empty()
-                    || c.label.to_ascii_lowercase().contains(&q)
-                    || c.holder.to_ascii_lowercase().contains(&q)
-                    || c.brand.to_ascii_lowercase().contains(&q)
-                    || c.last4.contains(&q)
-            })
+            .filter(|c| c.matches(&q))
             .map(|c| {
                 let revealed = self.autofill.revealed.contains(&c.id);
                 let (number, cvc) = if revealed {
@@ -483,13 +580,7 @@ impl App {
         let addr_rows: Vec<AddressData> = store
             .addresses()
             .iter()
-            .filter(|a| {
-                q.is_empty()
-                    || a.label.to_ascii_lowercase().contains(&q)
-                    || a.full_name.to_ascii_lowercase().contains(&q)
-                    || a.city.to_ascii_lowercase().contains(&q)
-                    || a.country.to_ascii_lowercase().contains(&q)
-            })
+            .filter(|a| a.matches(&q))
             .map(|a| {
                 let details = store
                     .decrypt_address(&a.id)
@@ -511,11 +602,7 @@ impl App {
             })
             .collect();
         self.models.addresses.set_vec(addr_rows);
-        let never: Vec<SharedString> = store
-            .never_save_sites()
-            .into_iter()
-            .map(Into::into)
-            .collect();
+        let never: Vec<SharedString> = store.never_save_sites().map(Into::into).collect();
         self.models.never_save_sites.set_vec(never);
     }
 
@@ -644,25 +731,34 @@ impl App {
             return;
         };
         self.clear_autofill_editor_fields();
-        match store.decrypt(&id) {
-            Ok(autofill::DecryptedEntry::Password { entry, secret }) => {
-                self.autofill.active_tab = 0;
-                self.each_ui(|ui| ui.set_autofill_tab(0));
-                self.ui.set_autofill_edit_id(entry.id.as_str().into());
-                self.ui
-                    .set_autofill_edit_protected(entry.tier == Tier::Protected);
+        let entry = match store.decrypt(&id) {
+            Ok(entry) => entry,
+            Err(e) => {
+                self.show_notice(
+                    notices::Topic::Password,
+                    format!("Could not open entry for editing: {e}"),
+                    None,
+                );
+                return;
+            }
+        };
+        let (tab, tier) = match &entry {
+            autofill::DecryptedEntry::Password { entry, .. } => (0, entry.tier),
+            autofill::DecryptedEntry::Card { entry, .. } => (1, entry.tier),
+            autofill::DecryptedEntry::Address { entry, .. } => (2, entry.tier),
+        };
+        self.autofill.active_tab = tab;
+        self.each_ui(|ui| ui.set_autofill_tab(tab));
+        self.ui.set_autofill_edit_id(id.into());
+        self.ui.set_autofill_edit_protected(tier == Tier::Protected);
+        match entry {
+            autofill::DecryptedEntry::Password { entry, secret } => {
                 self.ui.set_autofill_f1(entry.display_site().into());
                 self.ui.set_autofill_f2(entry.username.into());
                 self.ui.set_autofill_f3(secret.password.into());
                 self.ui.set_autofill_f4(entry.note.into());
-                self.ui.set_autofill_editing(true);
             }
-            Ok(autofill::DecryptedEntry::Card { entry, secret }) => {
-                self.autofill.active_tab = 1;
-                self.each_ui(|ui| ui.set_autofill_tab(1));
-                self.ui.set_autofill_edit_id(entry.id.into());
-                self.ui
-                    .set_autofill_edit_protected(entry.tier == Tier::Protected);
+            autofill::DecryptedEntry::Card { entry, secret } => {
                 self.ui.set_autofill_f1(entry.label.into());
                 self.ui.set_autofill_f2(entry.holder.into());
                 self.ui.set_autofill_f3(secret.number.into());
@@ -678,14 +774,8 @@ impl App {
                 });
                 self.ui.set_autofill_f6(secret.cvc.into());
                 self.ui.set_autofill_f7(entry.billing_zip.into());
-                self.ui.set_autofill_editing(true);
             }
-            Ok(autofill::DecryptedEntry::Address { entry, secret }) => {
-                self.autofill.active_tab = 2;
-                self.each_ui(|ui| ui.set_autofill_tab(2));
-                self.ui.set_autofill_edit_id(entry.id.into());
-                self.ui
-                    .set_autofill_edit_protected(entry.tier == Tier::Protected);
+            autofill::DecryptedEntry::Address { entry, secret } => {
                 self.ui.set_autofill_f1(entry.label.into());
                 self.ui.set_autofill_f2(entry.full_name.into());
                 self.ui.set_autofill_f3(secret.email.into());
@@ -697,16 +787,9 @@ impl App {
                 self.ui.set_autofill_f9(secret.state.into());
                 self.ui.set_autofill_f10(secret.postal_code.into());
                 self.ui.set_autofill_f11(entry.country.into());
-                self.ui.set_autofill_editing(true);
-            }
-            Err(e) => {
-                self.show_notice(
-                    notices::Topic::Password,
-                    format!("Could not open entry for editing: {e}"),
-                    None,
-                );
             }
         }
+        self.ui.set_autofill_editing(true);
     }
 
     pub(super) fn cancel_autofill_edit(&mut self) {
@@ -721,7 +804,7 @@ impl App {
                 .set_autofill_edit_error("Autofill store unavailable".into());
             return;
         };
-        let edit_id = self.ui.get_autofill_edit_id().to_string();
+        let edit_id = self.ui.get_autofill_edit_id();
         let tier = if self.ui.get_autofill_edit_protected() {
             Tier::Protected
         } else {
@@ -737,9 +820,11 @@ impl App {
                     tier,
                 };
                 if edit_id.is_empty() {
-                    store.add_password(input).map(|_| ())
+                    store.add_password(input)
                 } else {
-                    store.update_password(&edit_id, input)
+                    store
+                        .update_password(&edit_id, input)
+                        .map(|()| edit_id.to_string())
                 }
             }
             1 => {
@@ -756,9 +841,11 @@ impl App {
                     tier,
                 };
                 if edit_id.is_empty() {
-                    store.add_card(input).map(|_| ())
+                    store.add_card(input)
                 } else {
-                    store.update_card(&edit_id, input)
+                    store
+                        .update_card(&edit_id, input)
+                        .map(|()| edit_id.to_string())
                 }
             }
             _ => {
@@ -777,23 +864,31 @@ impl App {
                     tier,
                 };
                 if edit_id.is_empty() {
-                    store.add_address(input).map(|_| ())
+                    store.add_address(input)
                 } else {
-                    store.update_address(&edit_id, input)
+                    store
+                        .update_address(&edit_id, input)
+                        .map(|()| edit_id.to_string())
                 }
             }
         };
         match result {
-            Ok(()) => {
-                self.save_autofill_store();
-                self.cancel_autofill_edit();
+            Ok(id) => {
+                match self.save_autofill_store() {
+                    None => self.cancel_autofill_edit(),
+                    // The editor stays open on the entry, so Save tries again without adding
+                    // it twice.
+                    Some(e) => {
+                        self.ui.set_autofill_edit_id(id.into());
+                        self.ui.set_autofill_edit_error(e.into());
+                    }
+                }
                 self.refresh_autofill_page();
             }
             Err(e) => self.ui.set_autofill_edit_error(e.into()),
         }
     }
 
-    // -----------------------------------------------------------------------------------------
     // Page save/update prompt bar
 
     pub(super) fn refresh_autofill_prompt(&self) {
@@ -927,7 +1022,6 @@ impl App {
         self.layout_views();
     }
 
-    // -----------------------------------------------------------------------------------------
     // The address bar's key button
 
     pub(super) fn passwords_menu(&mut self, at: [f32; 4]) {
@@ -1020,7 +1114,6 @@ impl App {
         }
     }
 
-    // -----------------------------------------------------------------------------------------
     // Non-focus-stealing page autofill dropdown
 
     pub(super) fn close_autofill_popup(&mut self) {
@@ -1034,7 +1127,6 @@ impl App {
                 }
             }
         }
-        self.autofill.popup_suggestions.clear();
         self.autofill.popup_model.set_vec(Vec::new());
         if let Some(popup) = self.autofill.popup.as_ref() {
             let _ = popup.hide();
@@ -1070,9 +1162,9 @@ impl App {
                 // A login belongs to the frame that asks, which may be another site's.
                 let url = match (cat, &self.tabs[idx].view) {
                     (EntryKind::Password, Some(view)) => {
-                        view.frame_url(&frame_id).unwrap_or_default()
+                        Cow::Owned(view.frame_url(&frame_id).unwrap_or_default())
                     }
-                    _ => self.tabs[idx].url.clone(),
+                    _ => Cow::Borrowed(self.tabs[idx].url.as_str()),
                 };
                 let mut suggestions = self
                     .autofill
@@ -1158,10 +1250,9 @@ impl App {
                 let key = msg.get("key").and_then(Value::as_str).unwrap_or_default();
                 self.handle_autofill_popup_key(key);
             }
+            "capture_password" | "capture_card" | "capture_address"
+                if self.tabs[idx].private || self.tabs[idx].agent => {}
             "capture_password" => {
-                if self.tabs[idx].private || self.tabs[idx].agent {
-                    return;
-                }
                 self.init_autofill();
                 let origin = msg
                     .get("origin")
@@ -1202,103 +1293,16 @@ impl App {
                     None => {}
                 }
             }
-            "capture_card" => {
-                if self.tabs[idx].private || self.tabs[idx].agent {
-                    return;
-                }
+            "capture_card" | "capture_address" => {
                 self.init_autofill();
-                let card = CardInput {
-                    label: String::new(),
-                    holder: msg
-                        .get("holder")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    number: msg
-                        .get("number")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    exp_month: msg.get("exp_month").and_then(Value::as_u64).unwrap_or(0) as u8,
-                    exp_year: msg.get("exp_year").and_then(Value::as_u64).unwrap_or(0) as u16,
-                    cvc: msg.get("cvc").and_then(Value::as_str).unwrap_or("").into(),
-                    billing_zip: msg
-                        .get("billing_zip")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    tier: Tier::Protected,
-                };
-                if let Some(prompt) = self
-                    .autofill
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.check_captured_card(card))
-                {
-                    self.offer_autofill(idx, prompt);
-                }
-            }
-            "capture_address" => {
-                if self.tabs[idx].private || self.tabs[idx].agent {
-                    return;
-                }
-                self.init_autofill();
-                let addr = AddressInput {
-                    label: String::new(),
-                    full_name: msg
-                        .get("full_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    email: msg
-                        .get("email")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    phone: msg
-                        .get("phone")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    organization: msg
-                        .get("organization")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    street: msg
-                        .get("street")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    street2: msg
-                        .get("street2")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    city: msg.get("city").and_then(Value::as_str).unwrap_or("").into(),
-                    state: msg
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    postal_code: msg
-                        .get("postal_code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    country: msg
-                        .get("country")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .into(),
-                    tier: Tier::Agent,
-                };
-                if let Some(prompt) = self
-                    .autofill
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.check_captured_address(addr))
-                {
+                let prompt = self.autofill.store.as_ref().and_then(|s| {
+                    if kind == "capture_card" {
+                        s.check_captured_card(card_from(&msg, String::new(), Tier::Protected))
+                    } else {
+                        s.check_captured_address(address_from(&msg, String::new(), Tier::Agent))
+                    }
+                });
+                if let Some(prompt) = prompt {
                     self.offer_autofill(idx, prompt);
                 }
             }
@@ -1366,7 +1370,6 @@ impl App {
             })
             .collect();
         self.autofill.popup_model.set_vec(rows);
-        self.autofill.popup_suggestions = suggestions;
         self.autofill.popup_tab = Some(tab_id);
         self.autofill.popup_frame = frame_id.clone();
         self.autofill.popup_password_origin = password_origin;
@@ -1381,7 +1384,7 @@ impl App {
             let popup = match win::make_menu(border, false, AutofillPopup::new) {
                 Ok(p) => p,
                 Err(e) => {
-                    log!("could not create autofill popup: {e}");
+                    self.autofill_popup_failed(&e.to_string());
                     return;
                 }
             };
@@ -1420,9 +1423,23 @@ impl App {
             popup.set_highlighted(-1);
             let scale = self.ui.window().scale_factor();
             place_popup(popup, anchor, scale);
-            let _ = popup.show();
+            if let Err(e) = popup.show() {
+                self.autofill_popup_failed(&e.to_string());
+                return;
+            }
         }
+        // From here the page hands the arrow keys, Enter and Escape to the dropdown.
         view.send_autofill_popup(&frame_id, true);
+    }
+
+    fn autofill_popup_failed(&mut self, error: &str) {
+        log!("could not show the autofill dropdown: {error}");
+        self.close_autofill_popup();
+        self.show_notice(
+            notices::Topic::Password,
+            format!("Tachyon could not show the saved entries for this field: {error}"),
+            None,
+        );
     }
 
     pub(super) fn place_autofill_popup(&self) {
@@ -1439,7 +1456,7 @@ impl App {
     }
 
     fn handle_autofill_popup_key(&mut self, key: &str) {
-        let len = self.autofill.popup_suggestions.len() as i32;
+        let len = self.autofill.popup_model.row_count() as i32;
         if len == 0 {
             self.close_autofill_popup();
             return;
@@ -1474,7 +1491,7 @@ impl App {
     }
 
     pub(super) fn pick_autofill_suggestion(&mut self, row: usize) {
-        let Some(suggestion) = self.autofill.popup_suggestions.get(row).cloned() else {
+        let Some(suggestion) = self.autofill.popup_model.row_data(row) else {
             self.close_autofill_popup();
             return;
         };
@@ -1485,35 +1502,40 @@ impl App {
         let frame_id = self.autofill.popup_frame.clone();
         let password_origin = self.autofill.popup_password_origin.take();
         self.close_autofill_popup();
-        let payload = if suggestion.id == GENERATE {
+        let filled = if suggestion.id == GENERATE {
             // The page script reports it back with the form's username, which opens the save bar.
-            autofill::generate_password(self.autofill.popup_max_length)
-                .map(|password| json!({ "kind": "new-password", "password": password }))
+            autofill::generate_password(self.autofill.popup_max_length).map(|password| {
+                (
+                    json!({ "kind": "new-password", "password": password }),
+                    true,
+                )
+            })
         } else {
             let Some(store) = self.autofill.store.as_ref() else {
                 return;
             };
-            store.decrypt(&suggestion.id).map(|d| d.fill_payload())
+            store
+                .decrypt(&suggestion.id)
+                .map(|d| (d.fill_payload(), d.password_site().is_some()))
         };
-        let payload = match payload {
-            Ok(payload) => payload.to_string(),
+        let (payload, is_login) = match filled {
+            Ok((payload, is_login)) => (payload.to_string(), is_login),
             Err(e) => {
                 self.show_notice(notices::Topic::Password, e, None);
                 return;
             }
         };
         // A login goes only to the frame that asked for it.
-        let to = match suggestion.kind {
-            EntryKind::Password => {
-                let Some(origin) = password_origin.as_ref() else {
-                    return;
-                };
-                FillFrames::One {
-                    id: &frame_id,
-                    origin,
-                }
+        let to = if is_login {
+            let Some(origin) = password_origin.as_ref() else {
+                return;
+            };
+            FillFrames::One {
+                id: &frame_id,
+                origin,
             }
-            EntryKind::Card | EntryKind::Address => FillFrames::All,
+        } else {
+            FillFrames::All
         };
         if let Some(view) = self
             .index_of(tab_id)
@@ -1523,8 +1545,29 @@ impl App {
         }
     }
 
-    // -----------------------------------------------------------------------------------------
     // Agent MCP `autofill` handler
+
+    /// Asks the user before `approved` runs with the agent's answer; any other outcome answers the
+    /// agent here.
+    fn ask_then(
+        &mut self,
+        who: &Identity,
+        args: &Value,
+        answer: &McpAnswer,
+        reason: String,
+        approved: impl FnOnce(&mut App, McpAnswer) + 'static,
+    ) -> Result<Option<Value>, String> {
+        let seconds = approval_timeout(args)?;
+        let tx = answer.clone();
+        self.request_approval_then(who, reason, seconds, move |app, ans| {
+            if ans == approval::Answer::Allowed {
+                approved(app, tx);
+            } else {
+                let _ = tx.send(Ok(ans.reply(seconds)));
+            }
+        })?;
+        Ok(None)
+    }
 
     pub(super) fn mcp_autofill(
         &mut self,
@@ -1541,18 +1584,6 @@ impl App {
                 .unwrap_or_else(|| "Autofill store unavailable".into()));
         }
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
-        let approval_timeout = |args: &Value| -> Result<u64, String> {
-            let max_secs = MAX_WAIT_MS / 1000;
-            match args.get("timeout_seconds") {
-                None | Some(Value::Null) => Ok(APPROVAL_SECONDS),
-                Some(v) => v
-                    .as_u64()
-                    .filter(|&s| (1..=max_secs).contains(&s))
-                    .ok_or_else(|| {
-                        format!("timeout_seconds must be an integer from 1 to {max_secs}")
-                    }),
-            }
-        };
         let fill_wait_ms = |args: &Value| -> Result<u64, String> {
             match args.get("wait_ms") {
                 None | Some(Value::Null) => Ok(350),
@@ -1575,20 +1606,23 @@ impl App {
                         })
                     })
                     .transpose()?;
-                let mut site = args.get("site").and_then(Value::as_str).map(str::to_string);
-                if site.is_none() {
-                    if let Some(tab_id) = args.get("tab").and_then(Value::as_u64) {
+                let site = args.get("site").and_then(Value::as_str);
+                let tab = match (site, args.get("tab").and_then(Value::as_u64)) {
+                    (None, Some(tab_id)) => {
                         let idx = self.mcp_tab_index(Some(tab_id))?;
                         self.tabs[idx].check_session(Some(who))?;
-                        site = Some(self.tabs[idx].url.clone());
+                        Some(idx)
                     }
-                }
+                    _ => None,
+                };
+                let site = site.or_else(|| tab.map(|idx| self.tabs[idx].url.as_str()));
                 let query = args.get("query").and_then(Value::as_str);
-                let out = self.autofill.store.as_ref().unwrap().list_for_agent(
-                    kind,
-                    site.as_deref(),
-                    query,
-                );
+                let out = self
+                    .autofill
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .list_for_agent(kind, site, query);
                 Ok(Some(out))
             }
             "get" => {
@@ -1606,14 +1640,8 @@ impl App {
                     .describe(&id)
                     .ok_or_else(|| format!("No autofill entry with id {id}"))?;
                 if tier == Tier::Protected && protected_guardrail_on {
-                    let seconds = approval_timeout(args)?;
                     let reason = format!("{} wants to read protected {desc}", who.name);
-                    let tx = answer.clone();
-                    self.request_approval_then(who, reason, seconds, move |app, ans| {
-                        if ans != approval::Answer::Allowed {
-                            let _ = tx.send(Ok(ans.reply(seconds)));
-                            return;
-                        }
+                    return self.ask_then(who, args, answer, reason, move |app, tx| {
                         let res = app
                             .autofill
                             .store
@@ -1622,8 +1650,7 @@ impl App {
                             .and_then(|s| s.decrypt(&id))
                             .map(|d| d.agent_json());
                         let _ = tx.send(res);
-                    })?;
-                    return Ok(None);
+                    });
                 }
                 let dec = self.autofill.store.as_ref().unwrap().decrypt(&id)?;
                 Ok(Some(dec.agent_json()))
@@ -1636,7 +1663,7 @@ impl App {
                 let wait_ms = fill_wait_ms(args)?;
                 let idx = self.mcp_tab_index(Some(tab_id))?;
                 self.tabs[idx].check_session(Some(who))?;
-                let url = self.tabs[idx].url.clone();
+                let url = self.tabs[idx].url.as_str();
                 let id = match args
                     .get("id")
                     .and_then(Value::as_str)
@@ -1653,12 +1680,12 @@ impl App {
                             .store
                             .as_ref()
                             .unwrap()
-                            .best_match(&url, kind)
+                            .best_match(url, kind)
                             .ok_or_else(|| {
                                 format!(
                                     "No saved {} matches {}",
                                     kind.as_str(),
-                                    import::login_db::site_of(&url)
+                                    import::login_db::site_of(url)
                                 )
                             })?
                     }
@@ -1671,20 +1698,14 @@ impl App {
                     .describe(&id)
                     .ok_or_else(|| format!("No autofill entry with id {id}"))?;
                 if tier == Tier::Protected && protected_guardrail_on {
-                    let seconds = approval_timeout(args)?;
-                    let site = import::login_db::site_of(&url);
+                    let site = import::login_db::site_of(url);
                     let reason = if site.is_empty() {
                         format!("{} wants to fill protected {desc}", who.name)
                     } else {
                         format!("{} wants to fill protected {desc} on {site}", who.name)
                     };
-                    let tx = answer.clone();
                     let who_owned = who.clone();
-                    self.request_approval_then(who, reason, seconds, move |app, ans| {
-                        if ans != approval::Answer::Allowed {
-                            let _ = tx.send(Ok(ans.reply(seconds)));
-                            return;
-                        }
+                    return self.ask_then(who, args, answer, reason, move |app, tx| {
                         if let Err(e) = app.start_agent_fill(
                             &who_owned,
                             tab_id,
@@ -1696,8 +1717,7 @@ impl App {
                         ) {
                             let _ = tx.send(Err(e));
                         }
-                    })?;
-                    return Ok(None);
+                    });
                 }
                 self.start_agent_fill(who, tab_id, &id, kind, tier, wait_ms, answer.clone())?;
                 Ok(None)
@@ -1723,25 +1743,17 @@ impl App {
                         self.autofill.store.as_ref().unwrap().describe(id)
                     {
                         if protected_guardrail_on {
-                            let seconds = approval_timeout(args)?;
                             let reason = format!("{} wants to update protected {desc}", who.name);
-                            let tx = answer.clone();
                             let args_owned = args.clone();
-                            let edit_id_owned = edit_id.clone();
-                            self.request_approval_then(who, reason, seconds, move |app, ans| {
-                                if ans != approval::Answer::Allowed {
-                                    let _ = tx.send(Ok(ans.reply(seconds)));
-                                    return;
-                                }
+                            return self.ask_then(who, args, answer, reason, move |app, tx| {
                                 let res = app.apply_agent_save(
                                     kind,
                                     requested_tier,
-                                    edit_id_owned.as_deref(),
+                                    edit_id.as_deref(),
                                     &args_owned,
                                 );
                                 let _ = tx.send(res);
-                            })?;
-                            return Ok(None);
+                            });
                         }
                     }
                 }
@@ -1767,19 +1779,11 @@ impl App {
                         .describe(&id)
                         .ok_or_else(|| format!("No autofill entry with id {id}"))?;
                     if tier == Tier::Protected && protected_guardrail_on {
-                        let seconds = approval_timeout(args)?;
                         let reason = format!("{} wants to delete protected {desc}", who.name);
-                        let tx = answer.clone();
                         let who_name = who.name.clone();
-                        self.request_approval_then(who, reason, seconds, move |app, ans| {
-                            if ans != approval::Answer::Allowed {
-                                let _ = tx.send(Ok(ans.reply(seconds)));
-                                return;
-                            }
-                            let res = app.apply_agent_delete(&who_name, &id, kind, &desc);
-                            let _ = tx.send(res);
-                        })?;
-                        return Ok(None);
+                        return self.ask_then(who, args, answer, reason, move |app, tx| {
+                            let _ = tx.send(app.apply_agent_delete(&who_name, &id, kind, &desc));
+                        });
                     }
                     return Ok(Some(self.apply_agent_delete(&who.name, &id, kind, &desc)?));
                 }
@@ -1794,16 +1798,15 @@ impl App {
                         .as_mut()
                         .unwrap()
                         .remove_never_save_site(site);
-                    if removed {
-                        self.save_autofill_store();
-                        if self.page() == Page::Passwords {
-                            self.refresh_autofill_page();
-                        }
-                    }
-                    return Ok(Some(json!({
+                    let out = json!({
                         "removed_never_save_site": removed,
                         "site": autofill::normalize_host(site),
-                    })));
+                    });
+                    return Ok(Some(if removed {
+                        self.finish_agent_change("removed_never_save_site", out)
+                    } else {
+                        out
+                    }));
                 }
                 Err("delete requires an entry id or a never-save site".into())
             }
@@ -1825,19 +1828,13 @@ impl App {
             .store
             .as_mut()
             .ok_or("Autofill store unavailable")?;
-        let str_arg = |k: &str| {
-            args.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
         let id = match kind {
             EntryKind::Password => {
                 let input = PasswordInput {
-                    site: str_arg("site"),
-                    username: str_arg("username"),
-                    password: str_arg("password"),
-                    note: str_arg("note"),
+                    site: text(args, "site"),
+                    username: text(args, "username"),
+                    password: text(args, "password"),
+                    note: text(args, "note"),
                     tier: requested_tier.unwrap_or(Tier::Agent),
                 };
                 match edit_id {
@@ -1849,17 +1846,9 @@ impl App {
                 }
             }
             EntryKind::Card => {
-                let input = CardInput {
-                    label: str_arg("label"),
-                    holder: str_arg("holder"),
-                    number: str_arg("number"),
-                    exp_month: args.get("exp_month").and_then(Value::as_u64).unwrap_or(0) as u8,
-                    exp_year: args.get("exp_year").and_then(Value::as_u64).unwrap_or(0) as u16,
-                    cvc: str_arg("cvc"),
-                    billing_zip: str_arg("billing_zip"),
-                    // Payment methods default to Protected unless the user changes them.
-                    tier: requested_tier.unwrap_or(Tier::Protected),
-                };
+                // Payment methods default to Protected unless the user changes them.
+                let tier = requested_tier.unwrap_or(Tier::Protected);
+                let input = card_from(args, text(args, "label"), tier);
                 match edit_id {
                     Some(id) => {
                         store.update_card(id, input)?;
@@ -1869,20 +1858,8 @@ impl App {
                 }
             }
             EntryKind::Address => {
-                let input = AddressInput {
-                    label: str_arg("label"),
-                    full_name: str_arg("full_name"),
-                    email: str_arg("email"),
-                    phone: str_arg("phone"),
-                    organization: str_arg("organization"),
-                    street: str_arg("street"),
-                    street2: str_arg("street2"),
-                    city: str_arg("city"),
-                    state: str_arg("state"),
-                    postal_code: str_arg("postal_code"),
-                    country: str_arg("country"),
-                    tier: requested_tier.unwrap_or(Tier::Agent),
-                };
+                let tier = requested_tier.unwrap_or(Tier::Agent);
+                let input = address_from(args, text(args, "label"), tier);
                 match edit_id {
                     Some(id) => {
                         store.update_address(id, input)?;
@@ -1892,11 +1869,22 @@ impl App {
                 }
             }
         };
-        self.save_autofill_store();
+        Ok(self.finish_agent_change("saved", json!({ "id": id, "kind": kind.as_str() })))
+    }
+
+    /// Saves what an agent changed and completes its answer: `done` says whether the change is on
+    /// disk.
+    fn finish_agent_change(&mut self, done: &str, mut out: Value) -> Value {
+        let error = self.save_autofill_store();
         if self.page() == Page::Passwords {
             self.refresh_autofill_page();
         }
-        Ok(json!({ "saved": true, "id": id, "kind": kind.as_str() }))
+        out[done] = json!(error.is_none());
+        if let Some(e) = error {
+            out["error"] = json!(e);
+            out["note"] = json!("The change is in memory only. The next autofill change that saves writes it too; it is lost if Tachyon closes first.");
+        }
+        out
     }
 
     fn apply_agent_delete(
@@ -1917,11 +1905,7 @@ impl App {
         }
         log!("{who_name} deleted autofill {desc} ({id})");
         self.autofill.revealed.remove(id);
-        self.save_autofill_store();
-        if self.page() == Page::Passwords {
-            self.refresh_autofill_page();
-        }
-        Ok(json!({ "deleted": true, "id": id, "kind": kind.as_str() }))
+        Ok(self.finish_agent_change("deleted", json!({ "id": id, "kind": kind.as_str() })))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2029,12 +2013,11 @@ impl App {
         let Some(pending) = self.autofill.pending_fills.remove(&req_id) else {
             return;
         };
-        let filled: Vec<String> = pending.filled.into_iter().collect();
         let mut out = json!({
             "entry_id": pending.entry_id,
             "kind": pending.kind,
             "tier": pending.tier,
-            "filled": filled,
+            "filled": pending.filled,
             "frames_total": pending.expected,
             "frames_responded": pending.received,
         });
