@@ -11,13 +11,17 @@ void tachyon_drag_display(Display *display) {
     drag_display = display;
 }
 
-bool tachyon_pointer(int *x, int *y) {
+static bool query_pointer(int *x, int *y, unsigned int *mask) {
     if (!drag_display) return false;
     Window root, child;
     int local_x, local_y;
-    unsigned int mask;
     return XQueryPointer(drag_display, DefaultRootWindow(drag_display), &root, &child,
-                         x, y, &local_x, &local_y, &mask) && (mask & Button1Mask);
+                         x, y, &local_x, &local_y, mask);
+}
+
+bool tachyon_pointer(int *x, int *y) {
+    unsigned int mask;
+    return query_pointer(x, y, &mask) && (mask & Button1Mask);
 }
 
 void tachyon_menu_owner(Window menu, Window owner) {
@@ -129,12 +133,9 @@ bool tachyon_reduced_motion(void) {
 }
 
 bool tachyon_ctrl_down(void) {
-    if (!drag_display) return false;
-    Window root, child;
-    int x, y, local_x, local_y;
+    int x, y;
     unsigned int mask;
-    return XQueryPointer(drag_display, DefaultRootWindow(drag_display), &root, &child,
-                         &x, &y, &local_x, &local_y, &mask) && (mask & ControlMask);
+    return query_pointer(&x, &y, &mask) && (mask & ControlMask);
 }
 
 // A window manager may temporarily grab the keyboard while mapping a menu.

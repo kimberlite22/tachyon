@@ -12,7 +12,7 @@ pub struct SystemMemory {
 }
 
 #[cfg(windows)]
-pub use imp::{os_build, pc_allowed, set_pc_allowed};
+pub use imp::{is_windows_11, os_build, pc_allowed, set_pc_allowed};
 
 pub use imp::{
     acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_protect, dpapi_unprotect,
@@ -25,6 +25,12 @@ pub use imp::{
 pub use imp::{create_singleton_window, destroy_singleton_window};
 
 pub use imp::open_file_dialog;
+
+#[cfg(windows)]
+pub(crate) use imp::set_reg_string;
+pub(crate) use imp::shell_launch;
+#[cfg(target_os = "macos")]
+pub(crate) use imp::spawn_reaped;
 
 pub use imp::game_running;
 
@@ -99,6 +105,22 @@ mod imp {
 
     const WM_COPYDATA_OPEN_URL: usize = 0x4C42; // 'LB'
 
+    /// Copies a DPAPI result out and frees it.
+    ///
+    /// # Safety
+    /// `output` must come from a successful DPAPI call and must not be used again.
+    unsafe fn take_dpapi_output(output: CRYPT_INTEGER_BLOB) -> Option<Vec<u8>> {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        if output.pbData.is_null() {
+            return None;
+        }
+        unsafe {
+            let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+            Some(data)
+        }
+    }
+
     pub fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
         unsafe {
             let input = CRYPT_INTEGER_BLOB {
@@ -116,14 +138,7 @@ mod imp {
                 &mut output,
             )
             .ok()?;
-            if output.pbData.is_null() {
-                return None;
-            }
-            let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = windows::Win32::Foundation::LocalFree(Some(
-                windows::Win32::Foundation::HLOCAL(output.pbData as *mut _),
-            ));
-            Some(data)
+            take_dpapi_output(output)
         }
     }
 
@@ -135,14 +150,7 @@ mod imp {
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
             CryptUnprotectData(&input, None, None, None, None, 0, &mut output).ok()?;
-            if output.pbData.is_null() {
-                return None;
-            }
-            let data = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = windows::Win32::Foundation::LocalFree(Some(
-                windows::Win32::Foundation::HLOCAL(output.pbData as *mut _),
-            ));
-            Some(data)
+            take_dpapi_output(output)
         }
     }
 
@@ -202,7 +210,8 @@ mod imp {
     ];
     const CLIENT_KEY: &str = r"Software\Clients\StartMenuInternet\Tachyon";
 
-    fn set_reg_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
+    /// Writes a string under HKCU; an empty `name` is the key's default value.
+    pub(crate) fn set_reg_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
         use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
         let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
         let name = (!name.is_empty()).then(|| HSTRING::from(name));
@@ -224,15 +233,18 @@ mod imp {
     // profiles and ordinary settings saves, which must never grant PC access.
     const PC_PERMISSIONS: &str = r"Software\Tachyon\PcPermissions";
 
+    fn is_pc_mode(mode: &str) -> bool {
+        matches!(mode, "observe" | "guide" | "steer")
+    }
+
     pub fn pc_allowed(mode: &str) -> bool {
         use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-        matches!(mode, "observe" | "guide" | "steer")
-            && reg_value(HKEY_CURRENT_USER, PC_PERMISSIONS, mode) == "Always"
+        is_pc_mode(mode) && reg_value(HKEY_CURRENT_USER, PC_PERMISSIONS, mode) == "Always"
     }
 
     pub fn set_pc_allowed(mode: &str, enabled: bool) -> Result<(), String> {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
-        if !matches!(mode, "observe" | "guide" | "steer") {
+        if !is_pc_mode(mode) {
             return Err("Unknown PC permission".into());
         }
         if !enabled {
@@ -354,47 +366,29 @@ mod imp {
 
     /// Friendly OS handler app name for a custom URL protocol, if Windows reports one.
     pub fn external_app_name(scheme: &str) -> Option<String> {
-        use windows::Win32::UI::Shell::{
-            AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME,
-        };
+        use windows::Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME};
         if crate::external_protocol::validate_external_scheme(scheme).is_err() {
             return None;
         }
-        let mut buf = [0u16; 256];
-        let mut len = buf.len() as u32;
-        let hr = unsafe {
-            AssocQueryStringW(
-                ASSOCF_IS_PROTOCOL,
-                ASSOCSTR_FRIENDLYAPPNAME,
-                &HSTRING::from(scheme),
-                PCWSTR::null(),
-                Some(windows::core::PWSTR(buf.as_mut_ptr())),
-                &mut len,
-            )
-        };
-        if hr.is_err() {
-            return None;
-        }
-        let raw = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1).min(buf.len())]);
+        let raw = assoc_string(scheme, ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME)?;
         crate::external_protocol::clean_app_name(&raw, scheme)
     }
 
-    /// Launches a validated external protocol URL via the registered OS handler.
-    pub fn open_external(url: &str) -> Result<(), String> {
+    /// Opens a file, folder or URL with the app Windows has for it.
+    pub(crate) fn shell_launch(target: &std::ffi::OsStr) -> Result<(), String> {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let validated =
-            crate::external_protocol::validate_external_url(url).map_err(|e| e.to_string())?;
         let result = unsafe {
             ShellExecuteW(
                 None,
                 &HSTRING::from("open"),
-                &HSTRING::from(validated.url.as_str()),
+                &HSTRING::from(target),
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             )
         };
+        // ShellExecuteW reports success as any value above 32.
         let code = result.0 as isize;
         if code > 32 {
             Ok(())
@@ -403,21 +397,17 @@ mod imp {
         }
     }
 
+    /// Launches a validated external protocol URL via the registered OS handler.
+    pub fn open_external(url: &str) -> Result<(), String> {
+        let validated =
+            crate::external_protocol::validate_external_url(url).map_err(|e| e.to_string())?;
+        shell_launch(validated.url.as_str().as_ref())
+    }
+
     pub fn make_default_browser(exe: &std::path::Path) -> Result<(), String> {
         write_registration(exe)?;
-        unsafe {
-            use windows::Win32::UI::Shell::ShellExecuteW;
-            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-            ShellExecuteW(
-                None,
-                &HSTRING::from("open"),
-                &HSTRING::from("ms-settings:defaultapps?registeredAppUser=Tachyon"),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-        Ok(())
+        shell_launch("ms-settings:defaultapps?registeredAppUser=Tachyon".as_ref())
+            .map_err(|e| format!("could not open Windows' Default apps: {e}"))
     }
 
     fn reg_value(root: windows::Win32::System::Registry::HKEY, subkey: &str, name: &str) -> String {
@@ -462,20 +452,24 @@ mod imp {
     /// Windows 11 builds keep the choice in `UserChoiceLatest`, so the older `UserChoice` key can
     /// still name the previous browser.
     pub fn is_default_browser() -> bool {
-        use windows::Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCF_NONE};
-        assoc_progid("https", ASSOCF_IS_PROTOCOL).as_deref() == Some(URL_PROGID)
-            && assoc_progid(".html", ASSOCF_NONE).as_deref() == Some(FILE_PROGID)
+        use windows::Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCF_NONE, ASSOCSTR_PROGID};
+        assoc_string("https", ASSOCF_IS_PROTOCOL, ASSOCSTR_PROGID).as_deref() == Some(URL_PROGID)
+            && assoc_string(".html", ASSOCF_NONE, ASSOCSTR_PROGID).as_deref() == Some(FILE_PROGID)
     }
 
-    /// The ProgID Windows uses for a link scheme or file extension.
-    fn assoc_progid(assoc: &str, flags: windows::Win32::UI::Shell::ASSOCF) -> Option<String> {
-        use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCSTR_PROGID};
+    /// What Windows has registered for a link scheme or file extension.
+    fn assoc_string(
+        assoc: &str,
+        flags: windows::Win32::UI::Shell::ASSOCF,
+        wanted: windows::Win32::UI::Shell::ASSOCSTR,
+    ) -> Option<String> {
+        use windows::Win32::UI::Shell::AssocQueryStringW;
         let mut buf = [0u16; 256];
         let mut len = buf.len() as u32;
         let hr = unsafe {
             AssocQueryStringW(
                 flags,
-                ASSOCSTR_PROGID,
+                wanted,
                 &HSTRING::from(assoc),
                 PCWSTR::null(),
                 Some(windows::core::PWSTR(buf.as_mut_ptr())),
@@ -488,22 +482,26 @@ mod imp {
         })
     }
 
-    /// Windows' build number: 22000 and up is Windows 11.
+    const WINDOWS_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+    pub fn is_windows_11(build: u32) -> bool {
+        build >= 22000
+    }
+
+    /// Windows' build number; see [`is_windows_11`].
     pub fn os_build() -> Option<u32> {
         use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-        let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-        reg_value(HKEY_LOCAL_MACHINE, key, "CurrentBuild")
+        reg_value(HKEY_LOCAL_MACHINE, WINDOWS_VERSION, "CurrentBuild")
             .parse()
             .ok()
     }
 
     pub fn os_version() -> String {
         use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-        let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-        let get = |name| reg_value(HKEY_LOCAL_MACHINE, key, name);
+        let get = |name| reg_value(HKEY_LOCAL_MACHINE, WINDOWS_VERSION, name);
         let build = get("CurrentBuild");
         let mut product = get("ProductName");
-        if build.parse::<u32>().is_ok_and(|b| b >= 22000) {
+        if build.parse::<u32>().is_ok_and(is_windows_11) {
             product = product.replacen("Windows 10", "Windows 11", 1);
         }
         format!(
@@ -545,10 +543,7 @@ mod imp {
                     return Ok(Some(SingleInstance { _handle: handle }));
                 }
                 let _ = CloseHandle(handle);
-                if let Some(hwnd) = FindWindowW(&singleton_class(), PCWSTR::null())
-                    .ok()
-                    .filter(|h| !h.0.is_null())
-                {
+                if let Ok(hwnd) = FindWindowW(&singleton_class(), PCWSTR::null()) {
                     return send_to_existing(hwnd, url_to_open).map(|()| None);
                 }
             }
@@ -744,7 +739,7 @@ mod imp {
                 ..Default::default()
             };
             RegisterClassW(&class);
-            if let Ok(hwnd) = CreateWindowExW(
+            match CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 &name,
                 PCWSTR::null(),
@@ -758,7 +753,10 @@ mod imp {
                 Some(hinstance),
                 None,
             ) {
-                SINGLETON_HWND.with(|c| *c.borrow_mut() = Some(hwnd));
+                Ok(hwnd) => SINGLETON_HWND.with(|c| *c.borrow_mut() = Some(hwnd)),
+                Err(e) => crate::logging::log!(
+                    "cannot make the window that takes links from later launches: {e}"
+                ),
             }
         }
     }
@@ -880,25 +878,39 @@ mod imp {
         None
     }
 
-    /// Launches a validated external protocol URL via the OS handler.
-    pub fn open_external(url: &str) -> Result<(), String> {
-        let validated =
-            crate::external_protocol::validate_external_url(url).map_err(|e| e.to_string())?;
+    /// Starts `command` and waits for it off this thread, so it leaves no zombie behind and its
+    /// failure is logged.
+    pub(crate) fn spawn_reaped(command: &mut std::process::Command) -> io::Result<()> {
+        use std::process::Stdio;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let program = command.get_program().to_string_lossy().into_owned();
+        std::thread::spawn(move || match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => crate::logging::log!("{program} failed: {status}"),
+            Err(e) => crate::logging::log!("cannot wait for {program}: {e}"),
+        });
+        Ok(())
+    }
+
+    /// Opens a file, folder or URL with the app the desktop has for it.
+    pub(crate) fn shell_launch(target: &std::ffi::OsStr) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let opener = "open";
         #[cfg(not(target_os = "macos"))]
         let opener = "xdg-open";
-        let mut child = std::process::Command::new(opener)
-            .arg(&validated.url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("could not launch {opener}: {e}"))?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+        spawn_reaped(std::process::Command::new(opener).arg(target))
+            .map_err(|e| format!("could not launch {opener}: {e}"))
+    }
+
+    /// Launches a validated external protocol URL via the OS handler.
+    pub fn open_external(url: &str) -> Result<(), String> {
+        let validated =
+            crate::external_protocol::validate_external_url(url).map_err(|e| e.to_string())?;
+        shell_launch(validated.url.as_str().as_ref())
     }
 
     pub fn make_default_browser(_exe: &std::path::Path) -> Result<(), String> {
@@ -923,6 +935,9 @@ mod imp {
     };
     use std::{fs, io, path::Path};
 
+    /// The longest URL a later launch can hand to the running one, in bytes.
+    const MAX_FORWARDED_URL: usize = 8192;
+
     pub struct SingleInstance {
         _lock: fs::File,
         socket: UnixDatagram,
@@ -932,7 +947,8 @@ mod imp {
     impl SingleInstance {
         // Use the existing maintenance tick instead of adding a polling thread.
         pub fn forward_pending(&self, mut open: impl FnMut(String)) {
-            let mut buf = [0; 8193];
+            // One spare byte: a datagram that fills the buffer was cut short.
+            let mut buf = [0; MAX_FORWARDED_URL + 1];
             while let Ok(size) = self.socket.recv(&mut buf) {
                 if size < buf.len() {
                     if let Ok(url) = std::str::from_utf8(&buf[..size]) {
@@ -969,7 +985,7 @@ mod imp {
                 Ok(()) => {}
                 Err(fs::TryLockError::WouldBlock) => {
                     let bytes = url.unwrap_or("").as_bytes();
-                    if bytes.len() > 8192 {
+                    if bytes.len() > MAX_FORWARDED_URL {
                         return Err(io::Error::other("URL too long to forward"));
                     }
                     UnixDatagram::unbound()?.send_to(bytes, &path)?;

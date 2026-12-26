@@ -74,6 +74,11 @@ static void screen_position(NSPoint p, CGFloat scale, int *x, int *y) {
     *y = (int)round((NSMaxY(NSScreen.screens.firstObject.frame) - p.y) * scale);
 }
 
+// The inverse of screen_position.
+static NSPoint cocoa_point(int x, int y, CGFloat scale) {
+    return NSMakePoint(x / scale, NSMaxY(NSScreen.screens.firstObject.frame) - y / scale);
+}
+
 bool tachyon_pointer(int *x, int *y) {
     NSPoint p = NSEvent.mouseLocation;
     NSScreen *screen = NSScreen.mainScreen;
@@ -88,8 +93,7 @@ void tachyon_work_area(int x, int y, int *rect) {
     NSScreen *screen = NSScreen.mainScreen;
     for (NSScreen *s in NSScreen.screens) {
         CGFloat scale = s.backingScaleFactor ?: 1;
-        NSPoint point = NSMakePoint(x / scale, NSMaxY(NSScreen.screens.firstObject.frame) - y / scale);
-        if (NSPointInRect(point, s.frame)) { screen = s; break; }
+        if (NSPointInRect(cocoa_point(x, y, scale), s.frame)) { screen = s; break; }
     }
     NSRect area = screen.visibleFrame;
     CGFloat scale = screen.backingScaleFactor ?: 1;
@@ -110,8 +114,7 @@ int tachyon_drop_target(int x, int y, void *above, void *const *ours, size_t cou
     for (NSWindow *window in NSApp.orderedWindows) {
         if (window == dragged || !window.isVisible || window.isMiniaturized) continue;
         CGFloat scale = window.backingScaleFactor ?: 1;
-        NSPoint p = NSMakePoint(x / scale, NSMaxY(NSScreen.screens.firstObject.frame) - y / scale);
-        if (!NSPointInRect(p, window.frame)) continue;
+        if (!NSPointInRect(cocoa_point(x, y, scale), window.frame)) continue;
         for (size_t i = 0; i < count; ++i) {
             if (((__bridge NSView *)ours[i]).window == window) return (int)i;
         }

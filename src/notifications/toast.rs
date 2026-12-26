@@ -105,6 +105,7 @@ pub use imp::{clear, forget_tab, hide, show};
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::platform::set_reg_string;
     use std::cell::RefCell;
     use windows::core::{IInspectable, HSTRING};
     use windows::Data::Xml::Dom::XmlDocument;
@@ -143,25 +144,8 @@ mod imp {
             crate::paths::write_atomic(&icon, bytes).map_err(|e| e.to_string())?;
         }
         let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
-        set_string(&key, "DisplayName", "Tachyon")?;
-        set_string(&key, "IconUri", &icon.to_string_lossy())
-    }
-
-    fn set_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
-        use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
-        let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
-        let err = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                &HSTRING::from(subkey),
-                &HSTRING::from(name),
-                REG_SZ.0,
-                Some(data.as_ptr().cast()),
-                (data.len() * 2) as u32,
-            )
-        };
-        err.ok()
-            .map_err(|e| format!(r"HKCU\{subkey}: {}", e.message()))
+        set_reg_string(&key, "DisplayName", "Tachyon")?;
+        set_reg_string(&key, "IconUri", &icon.to_string_lossy())
     }
 
     fn start(data_dir: &Path) -> Result<State, String> {
