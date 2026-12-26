@@ -13,6 +13,7 @@ use crate::autofill::{
 };
 use crate::mcp::agent::{Identity, APPROVAL_SECONDS, MAX_WAIT_MS};
 use crate::mcp::guardrails::{self, AUTOFILL_PROTECTED};
+use crate::webview::FillFrames;
 
 #[derive(Clone, Debug)]
 struct FocusRect {
@@ -31,6 +32,132 @@ struct PendingIframeFocus {
     frame_id: String,
     rect: FocusRect,
     suggestions: Vec<Suggestion>,
+}
+
+/// What one tab's forms gave the user to act on.
+#[derive(Default)]
+pub(super) struct TabAutofill {
+    prompt: Option<autofill::SavePrompt>,
+    /// Tells one offer from the next, so the bar keeps what the user typed until a new one comes.
+    prompt_id: i32,
+    /// The page the offer came from: it ends when the tab leaves that site.
+    prompt_page: String,
+    /// The user closed the bar without an answer; the key button still has the offer.
+    dismissed: bool,
+    /// The page that showed login fields.
+    pub login_page: Option<String>,
+}
+
+impl TabAutofill {
+    fn offer(&mut self, prompt: autofill::SavePrompt, page: &str) {
+        // 0 is no offer.
+        self.prompt_id = self.prompt_id.wrapping_add(1).max(1);
+        self.prompt = Some(prompt);
+        self.prompt_page = page.to_string();
+        self.dismissed = false;
+    }
+
+    /// The offer in the bar.
+    pub fn shown(&self) -> Option<&autofill::SavePrompt> {
+        self.prompt.as_ref().filter(|_| !self.dismissed)
+    }
+
+    /// A captured login not saved yet, in the bar or closed there.
+    fn unsaved_login(&self) -> Option<&autofill::SavePrompt> {
+        self.prompt.as_ref().filter(|p| p.login().is_some())
+    }
+
+    /// The tab went to `url`. An offer stays through its own site's redirects after a login.
+    pub fn moved_to(&mut self, url: &str) {
+        if self.prompt.is_some() && autofill::site_match_score(url, &self.prompt_page) == 0 {
+            self.prompt = None;
+        }
+        let page = |url: &str| url.split(['?', '#']).next().map(str::to_string);
+        if self
+            .login_page
+            .as_deref()
+            .is_some_and(|p| page(p) != page(url))
+        {
+            self.login_page = None;
+        }
+    }
+}
+
+/// The dropdown row that makes up a password instead of filling a saved one.
+const GENERATE: &str = "generate";
+
+/// The key menu's lines besides the logins: fill is a login's index, copy is `COPY` more.
+const COPY: i32 = 1_000_000;
+const REOPEN_PROMPT: i32 = -2;
+const MANAGE: i32 = -3;
+
+/// The key menu: a captured login waiting to be saved, the logins saved for this site to fill or
+/// copy, and the passwords page.
+pub(super) fn passwords_menu_lines(
+    site: &str,
+    logins: &[Suggestion],
+    unsaved: Option<&autofill::SavePrompt>,
+) -> Vec<menu::Line> {
+    let mut entries = Vec::new();
+    if let Some(prompt) = unsaved {
+        let name = prompt.login().map_or("", |(name, _)| name);
+        let label = match name {
+            "" => format!("{} password", prompt.primary_label()),
+            name => format!("{} password for {name}", prompt.primary_label()),
+        };
+        entries.push(menu::line(REOPEN_PROMPT, &label, "", ""));
+        entries.push(menu::gap());
+    }
+    if logins.is_empty() {
+        let mut none = menu::line(-1, &format!("No passwords saved for {site}"), "", "");
+        none.enabled = false;
+        entries.push(none);
+    }
+    // The same name on two of the site's hosts needs its host to be told apart.
+    let name = |login: &Suggestion| {
+        let twice = logins.iter().filter(|l| l.title == login.title).count() > 1;
+        if twice {
+            format!("{} on {}", login.title, login.subtitle)
+        } else {
+            login.title.clone()
+        }
+    };
+    for (i, login) in logins.iter().enumerate() {
+        entries.push(menu::line(
+            i as i32,
+            &format!("Fill {}", name(login)),
+            "",
+            "",
+        ));
+    }
+    let mut lines = menu::Line::flat(entries);
+    match logins {
+        [] => {}
+        [_] => lines.extend(menu::Line::flat(vec![menu::line(
+            COPY,
+            "Copy password",
+            "",
+            "",
+        )])),
+        _ => {
+            let mut copy = menu::line(-1, "Copy password", "", "");
+            copy.submenu = true;
+            let names = logins
+                .iter()
+                .enumerate()
+                .map(|(i, login)| menu::line(COPY + i as i32, &name(login), "", ""))
+                .collect();
+            lines.push(menu::Line {
+                entry: copy,
+                sub: menu::Line::flat(names),
+            });
+        }
+    }
+    lines.extend(menu::Line::flat(vec![
+        menu::gap(),
+        menu::line(MANAGE, "Manage passwords", "", ""),
+    ]));
+    lines
 }
 
 struct PendingAgentFill {
@@ -59,10 +186,17 @@ pub(super) struct AutofillState {
     popup_frame: String,
     popup_anchor: Bounds,
     popup_suggestions: Vec<Suggestion>,
+    /// The longest password the new password field takes; 0 for any.
+    popup_max_length: usize,
     iframe_seq: u64,
     pending_iframe: Option<PendingIframeFocus>,
     fill_seq: u64,
     pending_fills: HashMap<u64, PendingAgentFill>,
+    /// A fill from the key menu: its request and the frames that have not answered yet.
+    menu_fill: Option<(u64, usize)>,
+    /// Whether the last page asked about has a saved login, until the store changes: the toolbar
+    /// asks on every refresh.
+    saved_here: RefCell<Option<(String, bool)>>,
 }
 
 fn parse_rect(v: &Value) -> Option<FocusRect> {
@@ -164,6 +298,7 @@ impl App {
                     let _ = import::PendingImport::default().save(&pending_path);
                 }
                 self.autofill.store = Some(store);
+                self.autofill.saved_here.take();
                 self.autofill.load_error = None;
             }
             Err(e) => {
@@ -174,6 +309,7 @@ impl App {
     }
 
     fn save_autofill_store(&mut self) {
+        self.autofill.saved_here.take();
         if let Some(store) = self.autofill.store.as_mut() {
             if let Err(e) = store.save_if_dirty(&self.paths) {
                 log!("could not save autofill store: {e}");
@@ -659,37 +795,105 @@ impl App {
     // Page save/update prompt bar
 
     pub(super) fn refresh_autofill_prompt(&self) {
-        let prompt = self
-            .tabs
-            .get(self.active)
-            .and_then(|t| t.autofill_prompt.as_ref());
-        match prompt {
-            Some(p) => {
-                self.ui.set_autofill_prompt_text(p.headline().into());
-                self.ui.set_autofill_prompt_action(p.primary_label().into());
-                self.ui
-                    .set_autofill_prompt_has_never(p.never_site().is_some());
+        let tab = self.tabs.get(self.active).filter(|t| !t.agent);
+        let prompt = tab.and_then(|t| Some((t, t.autofill.shown()?)));
+        // A new offer, or another tab's: only then does the bar take its username from here,
+        // so refreshing the toolbar never undoes typing.
+        let id = prompt.map_or((0, 0), |(t, _)| (t.id as i32, t.autofill.prompt_id));
+        let changed = (
+            self.ui.get_autofill_prompt_tab(),
+            self.ui.get_autofill_prompt_id(),
+        ) != id;
+        if changed {
+            let (username, password) = prompt.and_then(|(_, p)| p.login()).unwrap_or_default();
+            self.ui.set_autofill_prompt_username(username.into());
+            self.ui.set_autofill_prompt_password(password.into());
+            self.ui.set_autofill_prompt_revealed(false);
+            self.ui.set_autofill_prompt_tab(id.0);
+            self.ui.set_autofill_prompt_id(id.1);
+        }
+        let prompt = prompt.map(|(_, p)| p);
+        self.ui
+            .set_autofill_prompt_login(prompt.is_some_and(|p| p.login().is_some()));
+        self.ui
+            .set_autofill_prompt_has_never(prompt.is_some_and(|p| p.never_site().is_some()));
+        self.ui
+            .set_autofill_prompt_text(prompt.map(|p| p.headline()).unwrap_or_default().into());
+        if let Some(p) = prompt {
+            self.ui.set_autofill_prompt_action(p.primary_label().into());
+        }
+        self.ui.set_show_passwords_key(
+            self.page() == Page::Web
+                && tab.is_some_and(|t| {
+                    t.blocked.is_none()
+                        && (t.autofill.unsaved_login().is_some()
+                            || t.autofill.login_page.is_some()
+                            || self.has_login_for(&t.url))
+                }),
+        );
+    }
+
+    fn has_login_for(&self, url: &str) -> bool {
+        let mut last = self.autofill.saved_here.borrow_mut();
+        if let Some((known, has)) = last.as_ref() {
+            if known == url {
+                return *has;
             }
-            None => {
-                self.ui.set_autofill_prompt_text(SharedString::new());
-                self.ui.set_autofill_prompt_has_never(false);
-            }
+        }
+        let has = self
+            .autofill
+            .store
+            .as_ref()
+            .is_some_and(|s| s.has_password_for(url));
+        *last = Some((url.to_string(), has));
+        has
+    }
+
+    /// The bar's username field changed: that decides which saved login this updates, if any.
+    pub(super) fn edit_autofill_prompt_username(&mut self, username: &str) {
+        let Some(store) = self.autofill.store.as_ref() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let edited = tab
+            .autofill
+            .shown()
+            .and_then(|p| store.with_username(p, username));
+        if let Some(prompt) = edited {
+            tab.autofill.prompt = Some(prompt);
+            self.refresh_autofill_prompt();
+        }
+    }
+
+    fn offer_autofill(&mut self, idx: usize, prompt: autofill::SavePrompt) {
+        let tab = &mut self.tabs[idx];
+        tab.autofill.offer(prompt, &tab.url);
+        if idx == self.active {
+            self.refresh_autofill_prompt();
+            self.layout_views();
         }
     }
 
     pub(super) fn answer_autofill_prompt(&mut self, answer: i32) {
-        let Some(prompt) = self
+        let Some(tab) = self
             .tabs
             .get_mut(self.active)
-            .and_then(|t| t.autofill_prompt.take())
+            .filter(|t| t.autofill.shown().is_some())
         else {
             return;
         };
-        self.refresh_autofill_prompt();
-        self.layout_views();
+        // A login closed without an answer stays behind the key button.
+        let prompt = if answer == 0 && tab.autofill.unsaved_login().is_some() {
+            tab.autofill.dismissed = true;
+            None
+        } else {
+            tab.autofill.prompt.take()
+        };
         self.init_autofill();
-        match answer {
-            1 => {
+        match (answer, prompt) {
+            (1, Some(prompt)) => {
                 if let Some(store) = self.autofill.store.as_mut() {
                     if let Err(e) = store.apply_prompt(prompt) {
                         log!("could not apply autofill prompt: {e}");
@@ -706,7 +910,7 @@ impl App {
                     }
                 }
             }
-            2 => {
+            (2, Some(prompt)) => {
                 if let Some(site) = prompt.never_site() {
                     if let Some(store) = self.autofill.store.as_mut() {
                         store.never_save_site(site);
@@ -716,6 +920,93 @@ impl App {
             }
             _ => {}
         }
+        self.refresh_autofill_prompt();
+        self.layout_views();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The address bar's key button
+
+    pub(super) fn passwords_menu(&mut self, at: [f32; 4]) {
+        let Some(button) = self.screen_rect(at) else {
+            return;
+        };
+        self.close_autofill_popup();
+        self.init_autofill();
+        let Some(tab) = self.tabs.get(self.active).filter(|t| !t.agent) else {
+            return;
+        };
+        let logins = self
+            .autofill
+            .store
+            .as_ref()
+            .map(|s| s.suggestions(&tab.url, EntryKind::Password, ""))
+            .unwrap_or_default();
+        let kind = MenuKind::Passwords {
+            tab: tab.id,
+            logins: logins.iter().map(|l| l.id.clone()).collect(),
+        };
+        if self.menu.press_closed_it(self.win, &kind, button) {
+            return;
+        }
+        let lines = passwords_menu_lines(
+            &autofill::normalize_host(&tab.url),
+            &logins,
+            tab.autofill.unsaved_login(),
+        );
+        let anchor = menu::Anchor::Below {
+            button,
+            right_aligned: true,
+        };
+        self.open_menu(kind, anchor, lines);
+    }
+
+    pub(super) fn passwords_menu_picked(&mut self, tab: TabId, logins: &[String], id: i32) {
+        // Agents may have moved on in the meantime: the menu was for this tab only.
+        let Some(idx) = self.index_of(tab).filter(|&idx| idx == self.active) else {
+            return;
+        };
+        match id {
+            MANAGE => self.show_page(Page::Passwords),
+            REOPEN_PROMPT => {
+                self.tabs[idx].autofill.dismissed = false;
+                self.refresh_autofill_prompt();
+                self.layout_views();
+            }
+            id if id >= COPY => {
+                if let Some(entry) = logins.get((id - COPY) as usize) {
+                    self.copy_autofill_secret(EntryKind::Password, entry.clone());
+                }
+            }
+            id => {
+                if let Some(entry) = usize::try_from(id).ok().and_then(|i| logins.get(i)) {
+                    self.fill_from_menu(idx, entry);
+                }
+            }
+        }
+    }
+
+    fn fill_from_menu(&mut self, idx: usize, entry: &str) {
+        let decrypted = match self.autofill.store.as_ref().map(|s| s.decrypt(entry)) {
+            Some(Ok(decrypted)) => decrypted,
+            Some(Err(e)) => {
+                self.show_notice(notices::Topic::Password, e, None);
+                return;
+            }
+            None => return,
+        };
+        let Some(view) = &self.tabs[idx].view else {
+            return;
+        };
+        self.autofill.fill_seq += 1;
+        let request = self.autofill.fill_seq;
+        let site = decrypted.password_site().unwrap_or_default();
+        let sent = view.send_autofill_fill(
+            &decrypted.fill_payload().to_string(),
+            FillFrames::Site(site),
+            Some(request),
+        );
+        self.autofill.menu_fill = Some((request, sent));
     }
 
     // -----------------------------------------------------------------------------------------
@@ -745,7 +1036,10 @@ impl App {
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
         match kind {
             "focus" => {
-                if idx != self.active || self.tabs[idx].work.injecting() || self.page() != Page::Web
+                if idx != self.active
+                    || self.tabs[idx].agent
+                    || self.tabs[idx].work.injecting()
+                    || self.page() != Page::Web
                 {
                     return;
                 }
@@ -761,13 +1055,42 @@ impl App {
                 };
                 let query = msg.get("query").and_then(Value::as_str).unwrap_or_default();
                 self.init_autofill();
-                let url = self.tabs[idx].url.clone();
-                let suggestions = self
+                // A login belongs to the frame that asks, which may be another site's.
+                let url = match (cat, &self.tabs[idx].view) {
+                    (EntryKind::Password, Some(view)) => {
+                        view.frame_url(&frame_id).unwrap_or_default()
+                    }
+                    _ => self.tabs[idx].url.clone(),
+                };
+                let mut suggestions = self
                     .autofill
                     .store
                     .as_ref()
                     .map(|s| s.suggestions(&url, cat, query))
                     .unwrap_or_default();
+                let max = msg.get("max_length").and_then(Value::as_u64).unwrap_or(0) as usize;
+                // Only where it can be saved: not in a private tab, nor on a never-save site.
+                let can_save = !self.tabs[idx].private
+                    && self
+                        .autofill
+                        .store
+                        .as_ref()
+                        .is_some_and(|s| !s.is_never_save(&url));
+                if msg.get("field").and_then(Value::as_str) == Some("new-password")
+                    && can_save
+                    && (max == 0 || max >= autofill::MIN_GENERATED)
+                {
+                    self.autofill.popup_max_length = max;
+                    suggestions.insert(
+                        0,
+                        Suggestion {
+                            id: GENERATE.into(),
+                            kind: EntryKind::Password,
+                            title: "Suggest strong password".into(),
+                            subtitle: String::new(),
+                        },
+                    );
+                }
                 if suggestions.is_empty() {
                     self.close_autofill_popup();
                     return;
@@ -789,6 +1112,12 @@ impl App {
                     if let Some(view) = &self.tabs[idx].view {
                         view.request_main_frame_active_rect(seq);
                     }
+                }
+            }
+            "login_fields" => {
+                self.tabs[idx].autofill.login_page = Some(self.tabs[idx].url.clone());
+                if idx == self.active {
+                    self.refresh_autofill_prompt();
                 }
             }
             "blur" => {
@@ -815,17 +1144,36 @@ impl App {
                     .unwrap_or(&self.tabs[idx].url);
                 let username = msg.get("username").and_then(Value::as_str).unwrap_or("");
                 let password = msg.get("password").and_then(Value::as_str).unwrap_or("");
-                if let Some(prompt) = self
+                let offered = self.tabs[idx]
                     .autofill
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.check_captured_password(origin, username, password))
-                {
-                    self.tabs[idx].autofill_prompt = Some(prompt);
+                    .unsaved_login()
+                    .and_then(|p| p.login());
+                if username.is_empty() && offered.is_some_and(|(_, p)| p == password) {
+                    // The same password, still without a name: keep the one typed into the bar.
+                    self.tabs[idx].autofill.dismissed = false;
                     if idx == self.active {
                         self.refresh_autofill_prompt();
                         self.layout_views();
                     }
+                    return;
+                }
+                let had_offer = offered.is_some();
+                let prompt = self
+                    .autofill
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.check_captured_password(origin, username, password));
+                match prompt {
+                    Some(prompt) => self.offer_autofill(idx, prompt),
+                    // What the page took in the end is saved already: an earlier try is stale.
+                    None if had_offer => {
+                        self.tabs[idx].autofill.prompt = None;
+                        if idx == self.active {
+                            self.refresh_autofill_prompt();
+                            self.layout_views();
+                        }
+                    }
+                    None => {}
                 }
             }
             "capture_card" => {
@@ -861,11 +1209,7 @@ impl App {
                     .as_ref()
                     .and_then(|s| s.check_captured_card(card))
                 {
-                    self.tabs[idx].autofill_prompt = Some(prompt);
-                    if idx == self.active {
-                        self.refresh_autofill_prompt();
-                        self.layout_views();
-                    }
+                    self.offer_autofill(idx, prompt);
                 }
             }
             "capture_address" => {
@@ -929,11 +1273,7 @@ impl App {
                     .as_ref()
                     .and_then(|s| s.check_captured_address(addr))
                 {
-                    self.tabs[idx].autofill_prompt = Some(prompt);
-                    if idx == self.active {
-                        self.refresh_autofill_prompt();
-                        self.layout_views();
-                    }
+                    self.offer_autofill(idx, prompt);
                 }
             }
             _ => {}
@@ -1094,10 +1434,11 @@ impl App {
                     .autofill
                     .popup
                     .as_ref()
-                    .map(|p| p.get_highlighted())
-                    .unwrap_or(0)
-                    .max(0) as usize;
-                self.pick_autofill_suggestion(row);
+                    .map_or(-1, |p| p.get_highlighted());
+                match usize::try_from(row) {
+                    Ok(row) => self.pick_autofill_suggestion(row),
+                    Err(_) => self.close_autofill_popup(),
+                }
             }
             _ => {}
         }
@@ -1112,18 +1453,35 @@ impl App {
             self.close_autofill_popup();
             return;
         };
+        let frame_id = self.autofill.popup_frame.clone();
         self.close_autofill_popup();
-        let Some(store) = self.autofill.store.as_ref() else {
-            return;
+        let payload = if suggestion.id == GENERATE {
+            // The page script reports it back with the form's username, which opens the save bar.
+            autofill::generate_password(self.autofill.popup_max_length)
+                .map(|password| json!({ "kind": "new-password", "password": password }))
+        } else {
+            let Some(store) = self.autofill.store.as_ref() else {
+                return;
+            };
+            store.decrypt(&suggestion.id).map(|d| d.fill_payload())
         };
-        let Ok(decrypted) = store.decrypt(&suggestion.id) else {
-            return;
-        };
-        let payload = decrypted.fill_payload().to_string();
-        if let Some(idx) = self.index_of(tab_id) {
-            if let Some(view) = &self.tabs[idx].view {
-                view.send_autofill_fill(&payload, None);
+        let payload = match payload {
+            Ok(payload) => payload.to_string(),
+            Err(e) => {
+                self.show_notice(notices::Topic::Password, e, None);
+                return;
             }
+        };
+        // A login goes only to the frame that asked for it.
+        let to = match suggestion.kind {
+            EntryKind::Password => FillFrames::One(&frame_id),
+            EntryKind::Card | EntryKind::Address => FillFrames::All,
+        };
+        if let Some(view) = self
+            .index_of(tab_id)
+            .and_then(|idx| self.tabs[idx].view.as_ref())
+        {
+            view.send_autofill_fill(&payload, to, None);
         }
     }
 
@@ -1541,19 +1899,21 @@ impl App {
     ) -> Result<(), String> {
         let idx = self.mcp_tab_index(Some(tab_id))?;
         self.tabs[idx].check_session(Some(who))?;
-        let payload = self
+        let entry = self
             .autofill
             .store
             .as_ref()
             .ok_or("Autofill store unavailable")?
-            .decrypt(entry_id)?
-            .fill_payload()
-            .to_string();
+            .decrypt(entry_id)?;
+        let payload = entry.fill_payload().to_string();
+        let to = entry
+            .password_site()
+            .map_or(FillFrames::All, FillFrames::Site);
         self.autofill.fill_seq += 1;
         let req_id = self.autofill.fill_seq;
         let sent = {
             let view = self.mcp_live_view(idx)?;
-            view.send_autofill_fill(&payload, Some(req_id))
+            view.send_autofill_fill(&payload, to, Some(req_id))
         };
         if sent == 0 {
             let _ = answer.send(Ok(json!({
@@ -1593,6 +1953,21 @@ impl App {
     }
 
     pub(super) fn on_autofill_fill_done(&mut self, req_id: u64, payload: &str) {
+        if let Some((_, left)) = self.autofill.menu_fill.filter(|(id, _)| *id == req_id) {
+            let filled = serde_json::from_str::<Value>(payload)
+                .ok()
+                .and_then(|v| v["filled"].as_array().map(|f| !f.is_empty()))
+                .unwrap_or(false);
+            self.autofill.menu_fill = (!filled && left > 1).then_some((req_id, left - 1));
+            if !filled && left <= 1 {
+                self.show_notice(
+                    notices::Topic::Password,
+                    "This page has no login fields to fill.",
+                    None,
+                );
+            }
+            return;
+        }
         let done = {
             let Some(pending) = self.autofill.pending_fills.get_mut(&req_id) else {
                 return;

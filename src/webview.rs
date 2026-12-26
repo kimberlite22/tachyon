@@ -17,6 +17,7 @@ use cef::*;
 
 use crate::adblock::{Blocklist, Rule, TabBlocks};
 use crate::app::{post, Event};
+use crate::autofill;
 use crate::crx;
 use crate::devtools;
 use crate::logging::{debug, log};
@@ -113,6 +114,17 @@ impl CefEnvironment {
         }
         false
     }
+}
+
+/// Which of a tab's frames a fill goes to.
+#[derive(Clone, Copy)]
+pub enum FillFrames<'a> {
+    /// Every frame: card fields sit in payment providers' iframes.
+    All,
+    /// The frame with this identifier.
+    One(&'a str),
+    /// Frames of the page's own site or the one the password is saved for, never another's.
+    Site(&'a str),
 }
 
 pub enum EngineEvent {
@@ -2560,9 +2572,24 @@ impl WebView {
         self.bounds.get()
     }
 
-    /// Sends an autofill fill payload to every live frame in this tab (main frame plus
-    /// cross-origin payment iframes such as Stripe Elements). Returns how many frames were messaged.
-    pub fn send_autofill_fill(&self, payload: &str, req_id: Option<u64>) -> usize {
+    /// Sends an autofill fill payload to the live frames in this tab that `to` names. Returns how
+    /// many frames were messaged.
+    pub fn send_autofill_fill(
+        &self,
+        payload: &str,
+        to: FillFrames<'_>,
+        req_id: Option<u64>,
+    ) -> usize {
+        let top = self.url().unwrap_or_default();
+        let wanted = |frame: &Frame, id: &str| match to {
+            FillFrames::All => true,
+            FillFrames::One(frame_id) => frame_id == id,
+            FillFrames::Site(saved) => {
+                let url = CefString::from(&frame.url()).to_string();
+                autofill::site_match_score(&url, saved) > 0
+                    || autofill::site_match_score(&url, &top) > 0
+            }
+        };
         let mut list = CefStringList::new();
         self.browser.frame_identifiers(Some(&mut list));
         let raw: *mut sys::_cef_string_list_t = (&mut list).into();
@@ -2588,7 +2615,7 @@ impl WebView {
             else {
                 continue;
             };
-            if frame.is_valid() == 0 {
+            if frame.is_valid() == 0 || !wanted(&frame, &id) {
                 continue;
             }
             if let Some(mut msg) =
@@ -2602,7 +2629,7 @@ impl WebView {
                 sent += 1;
             }
         }
-        if sent == 0 {
+        if sent == 0 && !matches!(to, FillFrames::One(_)) {
             if let Some(frame) = self.browser.main_frame() {
                 if let Some(mut msg) =
                     process_message_create(Some(&CefString::from(page_process::AUTOFILL_FILL_MSG)))
@@ -2620,6 +2647,15 @@ impl WebView {
             arm_pump(Instant::now());
         }
         sent
+    }
+
+    /// The address of one live frame, from the browser rather than from the page's own word.
+    pub fn frame_url(&self, frame_id: &str) -> Option<String> {
+        let frame = self
+            .browser
+            .frame_by_identifier(Some(&CefString::from(frame_id)))?;
+        let url = CefString::from(&frame.url()).to_string();
+        (!url.is_empty()).then_some(url)
     }
 
     /// Tells a frame (or the main frame when `frame_id` is empty) whether Tachyon's autofill

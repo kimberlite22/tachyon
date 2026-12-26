@@ -398,6 +398,10 @@ pub enum UiEvent {
     RemoveNeverSaveSite(String),
     AutofillPrompt(i32),
     Downloads(downloads::Action),
+    /// The username field of the save bar was edited.
+    AutofillPromptUsername(String),
+    /// The address bar's key button, at (x, y, width, height).
+    PasswordsMenu([f32; 4]),
     AutofillPopupPick(usize),
     AutofillPopupPlace,
     AutofillFillTimeout(u64),
@@ -1002,6 +1006,10 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     });
     ui.on_clear_protocol_allows(move || ui_post(UiEvent::ClearProtocolAllows));
     ui.on_answer_autofill_prompt(move |answer| ui_post(UiEvent::AutofillPrompt(answer)));
+    ui.on_autofill_prompt_username_edited(move |name| {
+        ui_post(UiEvent::AutofillPromptUsername(name.into()))
+    });
+    ui.on_passwords_menu(move |x, y, w, h| ui_post(UiEvent::PasswordsMenu([x, y, w, h])));
     ui.on_set_site_notifications(move |origin, allowed| {
         ui_post(UiEvent::SiteNotifications(origin.into(), Some(allowed)))
     });
@@ -1187,8 +1195,8 @@ struct Tab {
     notify_ask: Option<String>,
     /// Pending confirmation to open an external app / custom protocol link on this tab.
     protocol_prompt: Option<crate::external_protocol::PendingPrompt>,
-    /// Pending save/update prompt for a password, payment card, or address captured on this tab.
-    autofill_prompt: Option<crate::autofill::SavePrompt>,
+    /// What the page's forms showed: a captured entry to save, and whether they take a login.
+    autofill: autofill_ui::TabAutofill,
     /// What the site in an agent's tab notified or asked for, for the agent's tool results.
     notify_notes: VecDeque<serde_json::Value>,
     _toasts: site_notify::TabToasts,
@@ -1240,7 +1248,7 @@ impl Tab {
             find_active: 0,
             notify_ask: None,
             protocol_prompt: None,
-            autofill_prompt: None,
+            autofill: autofill_ui::TabAutofill::default(),
             notify_notes: VecDeque::new(),
             _toasts: site_notify::TabToasts(id),
             blocks: Arc::default(),
@@ -3150,6 +3158,8 @@ impl App {
             UiEvent::CancelAutofillEdit => self.cancel_autofill_edit(),
             UiEvent::RemoveNeverSaveSite(site) => self.remove_never_save_site(site),
             UiEvent::AutofillPrompt(answer) => self.answer_autofill_prompt(answer),
+            UiEvent::AutofillPromptUsername(name) => self.edit_autofill_prompt_username(&name),
+            UiEvent::PasswordsMenu(at) => self.passwords_menu(at),
             UiEvent::AutofillPopupPick(row) => self.pick_autofill_suggestion(row),
             UiEvent::AutofillPopupPlace => self.place_autofill_popup(),
             UiEvent::AutofillFillTimeout(req_id) => self.finish_agent_fill(req_id),
@@ -4619,6 +4629,9 @@ impl App {
                 // URL before the page loads.
                 self.apply_zoom(idx);
                 let tab = &mut self.tabs[idx];
+                let had_prompt = tab.autofill.shown().is_some();
+                tab.autofill.moved_to(&tab.url);
+                let lost_prompt = had_prompt && tab.autofill.shown().is_none();
                 if tab.recorded_url != tab.url && !tab.private {
                     tab.recorded_url = tab.url.clone();
                     self.history
@@ -4628,6 +4641,9 @@ impl App {
                 if is_active {
                     self.sync_address();
                     self.refresh_toolbar();
+                    if lost_prompt {
+                        self.layout_views();
+                    }
                 }
             }
             EngineEvent::CanvasStore(message) => self.keep_canvas(idx, message),
@@ -4710,6 +4726,7 @@ impl App {
                 self.tabs[idx].unsaved = false;
                 self.tabs[idx].notify_ask = None;
                 let cleared_protocol = self.tabs[idx].protocol_prompt.take().is_some();
+                self.tabs[idx].autofill.login_page = None;
                 self.tabs[idx].audible = false;
                 self.tabs[idx].sound_stopped_ms = None;
                 self.refresh_tabs();
@@ -7172,6 +7189,7 @@ impl App {
                 self.ui.invoke_address_action(action.into());
             }
             MenuKind::PageInfo(_) => {}
+            MenuKind::Passwords { tab, logins } => self.passwords_menu_picked(tab, &logins, id),
             MenuKind::Bookmarks(_) => {
                 let Some(url) = usize::try_from(id)
                     .ok()

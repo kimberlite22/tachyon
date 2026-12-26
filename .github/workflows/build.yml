@@ -21,6 +21,7 @@ on:
       - tools/tachyon-stdio.mjs
       - src/mcp.rs
       - src/mcp/**
+      - src/autofill/**
       - src/app/agent.rs
       - src/app/restart.rs
   workflow_dispatch:

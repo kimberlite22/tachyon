@@ -278,6 +278,14 @@ pub enum DecryptedEntry {
 }
 
 impl DecryptedEntry {
+    /// The site a password is saved for; `None` for a card or an address.
+    pub fn password_site(&self) -> Option<&str> {
+        match self {
+            DecryptedEntry::Password { entry, .. } => Some(&entry.site),
+            _ => None,
+        }
+    }
+
     pub fn fill_payload(&self) -> Value {
         match self {
             DecryptedEntry::Password { entry, secret } => json!({
@@ -390,21 +398,12 @@ pub enum SavePrompt {
 impl SavePrompt {
     pub fn headline(&self) -> String {
         match self {
-            SavePrompt::NewPassword { site, username, .. } => {
-                let host = import::login_db::site_of(site);
-                if username.is_empty() {
-                    format!("Save password for {host}?")
-                } else {
-                    format!("Save password for {username} on {host}?")
-                }
+            // The bar shows the username beside this, in a field.
+            SavePrompt::NewPassword { site, .. } => {
+                format!("Save password for {}?", import::login_db::site_of(site))
             }
-            SavePrompt::UpdatePassword { site, username, .. } => {
-                let host = import::login_db::site_of(site);
-                if username.is_empty() {
-                    format!("Update password for {host}?")
-                } else {
-                    format!("Update password for {username} on {host}?")
-                }
+            SavePrompt::UpdatePassword { site, .. } => {
+                format!("Update password for {}?", import::login_db::site_of(site))
             }
             SavePrompt::NewCard(card) => {
                 let digits = digits_only(&card.number);
@@ -433,6 +432,19 @@ impl SavePrompt {
         match self {
             SavePrompt::UpdatePassword { .. } | SavePrompt::UpdateCard { .. } => "Update",
             _ => "Save",
+        }
+    }
+
+    /// The username and password this would save; `None` for a card or an address.
+    pub fn login(&self) -> Option<(&str, &str)> {
+        match self {
+            SavePrompt::NewPassword {
+                username, password, ..
+            }
+            | SavePrompt::UpdatePassword {
+                username, password, ..
+            } => Some((username, password)),
+            _ => None,
         }
     }
 
@@ -994,6 +1006,14 @@ impl AutofillStore {
         }
     }
 
+    /// Whether a login is saved for the site of `page_url`.
+    pub fn has_password_for(&self, page_url: &str) -> bool {
+        self.file
+            .passwords
+            .iter()
+            .any(|p| site_match_score(page_url, &p.site) > 0)
+    }
+
     /// Best matching entry ID for an agent `autofill` fill call when `id` is omitted.
     pub fn best_match(&self, page_url: &str, kind: EntryKind) -> Option<String> {
         self.suggestions(page_url, kind, "")
@@ -1116,33 +1136,90 @@ impl AutofillStore {
         password: &str,
     ) -> Option<SavePrompt> {
         let site = normalize_site(origin);
-        let password = password.trim();
         let username = username.trim();
-        if site.is_empty() || password.is_empty() || self.is_never_save(&site) {
+        if site.is_empty() || password.trim().is_empty() || self.is_never_save(&site) {
             return None;
         }
-        let host = normalize_host(&site);
-        for existing in &self.file.passwords {
-            if normalize_host(&existing.site) == host
-                && existing.username.eq_ignore_ascii_case(username)
-            {
-                let cur = self.decrypt_password(&existing.id).map(|s| s.password);
-                if cur.as_deref() == Some(password) {
-                    return None;
-                }
-                return Some(SavePrompt::UpdatePassword {
-                    id: existing.id.clone(),
-                    site,
-                    username: username.to_string(),
-                    password: password.to_string(),
-                });
+        let is_saved = |p: &PasswordEntry| {
+            self.decrypt_password(&p.id)
+                .is_some_and(|s| s.password == password)
+        };
+        // A form without a username, such as a password change, is about the login saved here
+        // when there is only one.
+        let mut username = username;
+        if username.is_empty() {
+            let here: Vec<_> = self.logins_of(&site).collect();
+            if here.iter().any(|p| is_saved(p)) {
+                return None;
+            }
+            if let [only] = here[..] {
+                username = &only.username;
             }
         }
-        Some(SavePrompt::NewPassword {
-            site,
-            username: username.to_string(),
-            password: password.to_string(),
-        })
+        if self
+            .logins_of(&site)
+            .any(|p| p.username.eq_ignore_ascii_case(username) && is_saved(p))
+        {
+            return None;
+        }
+        Some(self.password_prompt(site, username, password))
+    }
+
+    /// Logins saved for exactly this host, give or take a leading `www.`.
+    fn logins_of<'a, 'b>(
+        &'a self,
+        site: &'b str,
+    ) -> impl Iterator<Item = &'a PasswordEntry> + use<'a, 'b> {
+        self.file
+            .passwords
+            .iter()
+            .filter(move |p| site_match_score(site, &p.site) >= 2)
+    }
+
+    /// Updates the login this username already has on `site`, or the one saved with the same
+    /// password before its username was known; anything else is a new login.
+    fn password_prompt(&self, site: String, username: &str, password: &str) -> SavePrompt {
+        let username = username.trim();
+        let existing = self
+            .logins_of(&site)
+            .find(|p| p.username.eq_ignore_ascii_case(username))
+            .or_else(|| {
+                self.logins_of(&site).find(|p| {
+                    p.username.is_empty()
+                        && self
+                            .decrypt_password(&p.id)
+                            .is_some_and(|s| s.password == password)
+                })
+            });
+        let (username, password) = (username.to_string(), password.to_string());
+        match existing.map(|p| (p.id.clone(), p.site.clone())) {
+            Some((id, saved_site)) => SavePrompt::UpdatePassword {
+                id,
+                site: if normalize_host(&saved_site) == normalize_host(&site) {
+                    site
+                } else {
+                    saved_site
+                },
+                username,
+                password,
+            },
+            None => SavePrompt::NewPassword {
+                site,
+                username,
+                password,
+            },
+        }
+    }
+
+    /// The same offer after the user corrected its username.
+    pub fn with_username(&self, prompt: &SavePrompt, username: &str) -> Option<SavePrompt> {
+        match prompt {
+            SavePrompt::NewPassword { site, password, .. }
+            | SavePrompt::UpdatePassword { site, password, .. } => {
+                Some(self.password_prompt(site.clone(), username, password))
+            }
+            _ => None,
+        }
     }
 
     /// Evaluates a payment card captured from a checkout form.
@@ -1605,6 +1682,45 @@ fn new_id(prefix: &str) -> String {
     hex
 }
 
+/// The shortest password a page may limit its field to and still get one suggested.
+pub const MIN_GENERATED: usize = 8;
+
+/// A strong random password for a field that takes at most `max_length` characters (0: any).
+/// It has each kind of character sites ask for, and none that are easily mistaken when read.
+pub fn generate_password(max_length: usize) -> Result<String, String> {
+    const KINDS: [&[u8]; 4] = [
+        b"abcdefghijkmnpqrstuvwxyz",
+        b"ABCDEFGHJKLMNPQRSTUVWXYZ",
+        b"23456789",
+        b"-_.!",
+    ];
+    // Evenly spread over 0..n: a byte past the last whole multiple of n is drawn again.
+    fn below(n: usize) -> Result<usize, String> {
+        loop {
+            let mut byte = [0u8; 1];
+            getrandom::getrandom(&mut byte).map_err(|e| format!("No random numbers: {e}"))?;
+            let byte = usize::from(byte[0]);
+            if byte < 256 - 256 % n {
+                return Ok(byte % n);
+            }
+        }
+    }
+    let length = match max_length {
+        0 => 20,
+        max => max.clamp(MIN_GENERATED, 20),
+    };
+    let all = KINDS.concat();
+    let mut out = Vec::with_capacity(length);
+    for i in 0..length {
+        let from = KINDS.get(i).copied().unwrap_or(&all);
+        out.push(char::from(from[below(from.len())?]));
+    }
+    for i in (1..length).rev() {
+        out.swap(i, below(i + 1)?);
+    }
+    Ok(out.into_iter().collect())
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1927,6 +2043,61 @@ mod tests {
         assert!(store
             .check_captured_password("https://never.example", "bob", "pw")
             .is_none());
+    }
+
+    #[test]
+    fn captures_without_a_username_find_the_saved_login() {
+        let (_dir, mut store) = test_store("nameless");
+        let site = "https://shop.example";
+        let save = |store: &mut AutofillStore, user: &str, password: &str| {
+            let prompt = store.check_captured_password(site, user, password).unwrap();
+            let new = matches!(prompt, SavePrompt::NewPassword { .. });
+            store.apply_prompt(prompt).unwrap();
+            new
+        };
+        // A generated password saved before the form had a username, then sent with one.
+        assert!(save(&mut store, "", "generated"));
+        assert!(!save(&mut store, "ann", "generated"));
+        assert_eq!(store.passwords().len(), 1);
+        assert_eq!(store.passwords()[0].username, "ann");
+        // A password change names nobody: it is the one login's, also from the www. host.
+        let change = store
+            .check_captured_password("https://www.shop.example", "", " next ")
+            .unwrap();
+        assert!(matches!(change, SavePrompt::UpdatePassword { .. }));
+        assert_eq!(change.login(), Some(("ann", " next ")));
+        store.apply_prompt(change).unwrap();
+        assert_eq!(store.passwords()[0].site, "https://shop.example/");
+        assert!(store.check_captured_password(site, "", " next ").is_none());
+        // With two logins it could be either, so the bar asks.
+        assert!(save(&mut store, "bob", "other"));
+        let unknown = store.check_captured_password(site, "", "third").unwrap();
+        assert_eq!(unknown.login(), Some(("", "third")));
+        // The username typed into the bar decides which login changes.
+        let bob = store.with_username(&unknown, "Bob ").unwrap();
+        assert!(matches!(bob, SavePrompt::UpdatePassword { .. }));
+        let carl = store.with_username(&bob, "carl").unwrap();
+        assert!(matches!(carl, SavePrompt::NewPassword { .. }));
+        assert_eq!(carl.login(), Some(("carl", "third")));
+        assert!(store.has_password_for("https://login.shop.example/a"));
+        assert!(!store.has_password_for("https://other.example/"));
+    }
+
+    #[test]
+    fn generated_passwords_fit_the_field_and_mix_characters() {
+        for (max, length) in [(0, 20), (12, 12), (64, 20), (4, MIN_GENERATED)] {
+            let password = generate_password(max).unwrap();
+            assert_eq!(password.len(), length);
+            for kind in [
+                |c: char| c.is_ascii_lowercase(),
+                |c: char| c.is_ascii_uppercase(),
+                |c: char| c.is_ascii_digit(),
+                |c: char| c.is_ascii_punctuation(),
+            ] {
+                assert!(password.contains(kind), "{password}");
+            }
+        }
+        assert_ne!(generate_password(0), generate_password(0));
     }
 
     #[test]

@@ -8,9 +8,21 @@
 
   let activeEl = null;
   let popupOpen = false;
+  // An arrow key moved onto a row of the open popup, so Enter picks it instead of submitting.
+  let popupMoved = false;
+  // Tachyon is writing into the page: the focus and input events that causes are not the user's.
+  let filling = false;
   let lastUsername = '';
   let lastUsernameAt = 0;
-  let lastCapturedKey = '';
+  // The last login, card and address reported, so one submission is not reported twice.
+  const reported = { login: '', card: '', address: '' };
+  // The page address whose login fields were reported.
+  let loginSeenAt = '';
+  // Inputs seen as password fields. A "show password" button turns them into text fields.
+  const passwordInputs = new WeakSet();
+  // A login that is only reported once its form goes away (see watchLogin).
+  let watch = null;
+  const WATCH_MS = 30000;
 
   const USERNAME_CACHE_KEY = '__tachyon_af_u';
 
@@ -36,16 +48,36 @@
     return out;
   }
 
+  function isPasswordInput(el) {
+    if (!el || el.tagName !== 'INPUT') return false;
+    if ((el.type || '').toLowerCase() === 'password') passwordInputs.add(el);
+    return passwordInputs.has(el);
+  }
+
+  // The form or dialog `el` belongs to, looking out through shadow roots, or the document.
+  function scopeOf(el) {
+    for (let node = el; node && node.nodeType === 1; node = node.getRootNode().host) {
+      const scope = node.form instanceof HTMLFormElement ? node.form : node.closest('form, dialog, [role="dialog"]');
+      if (scope) return scope;
+    }
+    return document;
+  }
+
+  function isShown(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+  }
+
   function isVisible(el) {
     if (!el || !el.isConnected || el.disabled || el.readOnly) return false;
     if (el.tagName === 'INPUT') {
       const t = (el.type || 'text').toLowerCase();
       if (/^(hidden|submit|button|reset|image|checkbox|radio|file|range|color)$/.test(t)) return false;
     }
-    const r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4) return false;
-    const cs = getComputedStyle(el);
-    return cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+    return isShown(el);
   }
 
   function labelText(el) {
@@ -86,11 +118,30 @@
 
   function hasPasswordSibling(el) {
     const scope = el.form || (el.closest && el.closest('main, section, dialog, [role="dialog"], form')) || document;
-    const pws = scope.querySelectorAll('input[type="password"]');
-    for (let i = 0; i < pws.length; i++) {
-      if (isVisible(pws[i])) return true;
-    }
-    return false;
+    return passwordPeers(scope).length > 0;
+  }
+
+  function passwordPeers(scope) {
+    return Array.from(scope.querySelectorAll('input')).filter(function (el) {
+      return isPasswordInput(el) && isVisible(el);
+    });
+  }
+
+  const NEW_HINT = /(new|neues|create|choose)/;
+  const CURRENT_HINT = /(current|existing|old.?pass|[^a-z]old|aktuell|bisherig)/;
+  const CONFIRM_HINT = /(confirm|repeat|re-?type|re-?enter|verify|again|bestätig|wiederhol)/;
+
+  // Whether a password field without an autocomplete hint takes a new password or a saved one.
+  function passwordField(el, hint) {
+    if (NEW_HINT.test(hint)) return 'new-password';
+    if (CURRENT_HINT.test(hint)) return 'password';
+    const peers = passwordPeers(el.form || el.getRootNode());
+    // "Confirm your password" on its own asks for the one the user has.
+    if (CONFIRM_HINT.test(hint)) return peers.length > 1 ? 'new-password' : 'password';
+    const next = peers[peers.indexOf(el) + 1];
+    if (next && CONFIRM_HINT.test(labelText(next))) return 'new-password';
+    if (peers.length === 1 && /(sign-?_?up|register|registrier)/.test(location.pathname.toLowerCase())) return 'new-password';
+    return 'password';
   }
 
   function looksLikeLoginContext(el) {
@@ -134,11 +185,8 @@
 
     // 2. Password inputs
     const inputType = el.tagName === 'INPUT' ? (el.type || 'text').toLowerCase() : 'select';
-    if (inputType === 'password') {
-      if (/(new|confirm|repeat|create|bestätig|wiederhol)/.test(hint)) {
-        return { category: 'password', field: 'new-password' };
-      }
-      return { category: 'password', field: 'password' };
+    if (isPasswordInput(el) && !/(cvc|cvv|csc|security.?code|card.?code|prüfziffer|sicherheitscode)/.test(hint)) {
+      return { category: 'password', field: passwordField(el, hint) };
     }
 
     // 3. Payment card heuristics (also covers Stripe/Adyen/Braintree iframes)
@@ -242,6 +290,21 @@
     };
   }
 
+  function reportLoginFields() {
+    const here = location.origin + location.pathname;
+    if (here === loginSeenAt) return;
+    loginSeenAt = here;
+    emit({ type: 'login_fields' });
+  }
+
+  function findLoginFields() {
+    const pws = document.querySelectorAll('input[type="password"]');
+    for (let i = 0; i < pws.length; i++) {
+      const info = isVisible(pws[i]) && classify(pws[i]);
+      if (info && info.category === 'password') return reportLoginFields();
+    }
+  }
+
   function notifyFocus(el, force) {
     if (!isVisible(el)) return;
     const info = classify(el);
@@ -250,6 +313,7 @@
       return;
     }
     activeEl = el;
+    if (info.category === 'password') reportLoginFields();
     const query = (el.tagName === 'INPUT' && info.field !== 'password' && info.field !== 'new-password')
       ? String(el.value || '')
       : '';
@@ -258,6 +322,7 @@
       category: info.category,
       field: info.field,
       query: query,
+      max_length: el.maxLength > 0 ? el.maxLength : 0,
       force: !!force,
       rect: rectOf(el)
     });
@@ -300,6 +365,7 @@
     }
 
     const str = String(value == null ? '' : value);
+    activeEl = el;
     try { el.focus({ preventScroll: true }); } catch (_) {}
     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
@@ -336,6 +402,33 @@
 
   function fill(payload) {
     if (!payload || !payload.kind) return { filled: [] };
+    filling = true;
+    try {
+      return payload.kind === 'new-password' ? fillNewPassword(payload.password) : fillEntry(payload);
+    } finally {
+      filling = false;
+    }
+  }
+
+  // Puts a generated password into the new password field and its confirmation, and reports it
+  // at once: it exists nowhere else until it is saved.
+  function fillNewPassword(password) {
+    const target = activeEl && activeEl.isConnected ? activeEl : null;
+    const root = target ? scopeOf(target) : document;
+    const fields = [];
+    collectElements(root, fields);
+    let targets = fields.filter(function (el) {
+      const info = isVisible(el) && isPasswordInput(el) && classify(el);
+      return info && info.field === 'new-password';
+    });
+    if (!targets.length && isPasswordInput(target) && isVisible(target)) targets = [target];
+    targets.forEach(function (el) { setNativeValue(el, password); });
+    if (!targets.length) return { filled: [] };
+    emit({ type: 'capture_password', origin: location.origin, username: readLogin(root).username, password: password });
+    return { filled: ['password'] };
+  }
+
+  function fillEntry(payload) {
     const fields = allFields().filter(isVisible);
     const filled = [];
     const scope = (activeEl && activeEl.isConnected && activeEl.form) ? activeEl.form : null;
@@ -345,13 +438,18 @@
     const list = candidates.length ? candidates : fields;
 
     if (payload.kind === 'password') {
+      // A form that asks for the old and a new password takes the saved one only as the old.
+      const asksCurrent = list.some(function (el) {
+        const info = classify(el);
+        return info && info.field === 'password';
+      });
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
         const info = classify(el);
         if (!info) continue;
         if (info.category === 'password' && info.field === 'username' && payload.username != null && payload.username !== '') {
           if (setNativeValue(el, payload.username)) filled.push('username');
-        } else if (info.category === 'password' && (info.field === 'password' || info.field === 'new-password') && payload.password != null) {
+        } else if (info.category === 'password' && (info.field === 'password' || (info.field === 'new-password' && !asksCurrent)) && payload.password != null) {
           if (setNativeValue(el, payload.password)) filled.push('password');
         } else if (info.category === 'address' && info.field === 'email' && payload.username && payload.username.includes('@') && el === activeEl) {
           if (setNativeValue(el, payload.username)) filled.push('username');
@@ -360,7 +458,7 @@
       // Fallback: if focused element itself wasn't filled and it's a visible text/email/password input
       if (filled.length === 0 && activeEl && isVisible(activeEl)) {
         const t = (activeEl.type || '').toLowerCase();
-        if (t === 'password' && payload.password != null) {
+        if (isPasswordInput(activeEl) && payload.password != null) {
           if (setNativeValue(activeEl, payload.password)) filled.push('password');
         } else if ((t === 'text' || t === 'email') && payload.username) {
           if (setNativeValue(activeEl, payload.username)) filled.push('username');
@@ -436,11 +534,107 @@
     return '';
   }
 
-  function captureScope(root) {
+  // The login typed into `root`: the new password where one is being set, or none while the new
+  // password and its confirmation differ or are still missing.
+  function readLogin(root) {
     const fields = [];
-    collectElements(root || document, fields);
+    collectElements(root, fields);
+    const current = [];
+    const fresh = [];
+    let missingNew = false;
     let username = '';
+    let email = '';
+    let shownAs = '';
+    let field = null;
+    for (let i = 0; i < fields.length; i++) {
+      const el = fields[i];
+      const val = String(el.value || '');
+      if (!isVisible(el)) {
+        // The account a later step or a password change is for, which the user cannot edit there.
+        if (val.trim() && el.tagName === 'INPUT' && !isPasswordInput(el)
+            && (autocompleteTokens(el).includes('username') || (el.readOnly && el.type === 'email'))) {
+          shownAs = shownAs || val.trim();
+        }
+        continue;
+      }
+      const info = classify(el);
+      if (!info) continue;
+      if (info.category === 'password' && info.field !== 'username') {
+        if (info.field === 'new-password') {
+          if (val.trim()) fresh.push(val); else missingNew = true;
+        } else if (val.trim()) {
+          current.push(val);
+        }
+        if (val.trim()) field = el;
+      } else if (info.field === 'username') {
+        username = username || val.trim();
+      } else if (info.field === 'email') {
+        email = email || val.trim();
+      }
+    }
     let password = '';
+    if (fresh.length) {
+      if (fresh.length < 2 || fresh[0] === fresh[1]) password = fresh[0];
+    } else if (!missingNew || root === document) {
+      // Without labels, a password change lists the old password first and the new one last.
+      password = current[current.length - 1] || '';
+    }
+    return { username: username || shownAs || email, typed: username, password: password, field: field };
+  }
+
+  function reportLogin(login) {
+    if (!login.password) return;
+    unwatchLogin();
+    const username = login.username || recallUsername();
+    const key = username + '\n' + login.password;
+    if (key === reported.login) return;
+    reported.login = key;
+    emit({ type: 'capture_password', origin: location.origin, username: username, password: login.password });
+  }
+
+  function unwatchLogin() {
+    if (!watch) return;
+    watch.observer.disconnect();
+    clearTimeout(watch.timer);
+    clearTimeout(watch.check);
+    watch = null;
+  }
+
+  // A press on something that may or may not submit, such as an icon: the login is reported only
+  // when its form goes away or the page is left. Nothing is observed at any other time.
+  function watchLogin(root) {
+    const login = readLogin(root);
+    if (!login.password) return;
+    unwatchLogin();
+    const state = { login: login, check: 0, timer: 0, observer: null };
+    function check() {
+      state.check = 0;
+      // A password field still on the page means the login failed, or never happened.
+      if (watch === state && !isShown(login.field) && !passwordPeers(document).length) reportLogin(login);
+    }
+    state.observer = new MutationObserver(function () {
+      if (!state.check) state.check = setTimeout(check, 100);
+    });
+    const what = { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open'] };
+    for (let node = login.field; node; node = node.getRootNode().host) state.observer.observe(node.getRootNode(), what);
+    state.timer = setTimeout(unwatchLogin, WATCH_MS);
+    watch = state;
+  }
+
+  // The browser refuses to submit a form with invalid fields.
+  function refusesSubmit(scope) {
+    return scope instanceof HTMLFormElement && !scope.noValidate && !scope.matches(':valid');
+  }
+
+  function captureLogin(root) {
+    const login = readLogin(root);
+    if (login.password) reportLogin(login);
+    else if (login.typed) rememberUsername(login.typed);
+  }
+
+  function capturePayment(root) {
+    const fields = [];
+    collectElements(root, fields);
     let cardNumber = '';
     let cardHolder = '';
     let cardExp = '';
@@ -456,10 +650,7 @@
       if (!val) continue;
       const info = classify(el);
       if (!info) continue;
-      if (info.category === 'password') {
-        if (info.field === 'username' && !username) username = val;
-        if ((info.field === 'password' || info.field === 'new-password') && !password) password = val;
-      } else if (info.category === 'card') {
+      if (info.category === 'card') {
         if (info.field === 'cc-number' && !cardNumber) cardNumber = val;
         if (info.field === 'cc-name' && !cardHolder) cardHolder = val;
         if (info.field === 'cc-exp' && !cardExp) cardExp = val;
@@ -471,17 +662,6 @@
       }
     }
 
-    if (username && !password) {
-      rememberUsername(username);
-    }
-    if (password) {
-      const u = username || addr.email || recallUsername();
-      const key = 'pw:' + location.origin + '|' + u + '|' + password.length;
-      if (key !== lastCapturedKey) {
-        lastCapturedKey = key;
-        emit({ type: 'capture_password', origin: location.origin, username: u, password: password });
-      }
-    }
     if (cardNumber) {
       const digits = cardNumber.replace(/\D/g, '');
       if (digits.length >= 13 && digits.length <= 19) {
@@ -495,9 +675,9 @@
           }
         }
         if (year > 0 && year < 100) year += 2000;
-        const key = 'card:' + digits.slice(-4) + '|' + month + '|' + year;
-        if (key !== lastCapturedKey) {
-          lastCapturedKey = key;
+        const key = digits + '|' + month + '|' + year;
+        if (key !== reported.card) {
+          reported.card = key;
           emit({
             type: 'capture_card',
             origin: location.origin,
@@ -513,9 +693,9 @@
     }
     if (addr.street && (addr.city || addr['postal-code'])) {
       const fullName = addr.name || [addr['given-name'], addr['family-name']].filter(Boolean).join(' ');
-      const key = 'addr:' + addr.street + '|' + (addr.city || '') + '|' + (addr['postal-code'] || '');
-      if (key !== lastCapturedKey) {
-        lastCapturedKey = key;
+      const key = addr.street + '|' + (addr.city || '') + '|' + (addr['postal-code'] || '');
+      if (key !== reported.address) {
+        reported.address = key;
         emit({
           type: 'capture_address',
           origin: location.origin,
@@ -534,7 +714,13 @@
     }
   }
 
+  function captureScope(root) {
+    captureLogin(root);
+    capturePayment(root);
+  }
+
   document.addEventListener('focusin', function (e) {
+    if (filling) return;
     const el = e.composedPath ? e.composedPath()[0] : e.target;
     if (el && (el.tagName === 'INPUT' || el.tagName === 'SELECT')) {
       notifyFocus(el, false);
@@ -549,22 +735,37 @@
   }, true);
 
   document.addEventListener('input', function (e) {
+    if (filling) return;
     const el = e.composedPath ? e.composedPath()[0] : e.target;
     if (!el || el !== activeEl) return;
     const info = classify(el);
     if (info && info.category === 'password' && info.field === 'username') {
       rememberUsername(el.value);
     }
-    if (info) notifyFocus(el, false);
+    // Someone typing a password wants neither a saved nor a suggested one.
+    if (isPasswordInput(el) && el.value) {
+      if (popupOpen) emit({ type: 'blur' });
+    } else if (info) {
+      notifyFocus(el, false);
+    }
   }, true);
 
   document.addEventListener('keydown', function (e) {
-    if (!popupOpen) return;
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === 'Escape') {
+    if (popupOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Escape' || (e.key === 'Enter' && popupMoved))) {
+      if (e.key !== 'Enter' && e.key !== 'Escape') popupMoved = true;
       e.preventDefault();
       e.stopPropagation();
       emit({ type: 'key', key: e.key });
+      return;
     }
+    if (e.key !== 'Enter' || e.isComposing || e.repeat) return;
+    if (popupOpen) emit({ type: 'blur' });
+    // Pages that log in from script often see only this key: no submit event, no navigation.
+    const el = e.composedPath ? e.composedPath()[0] : e.target;
+    const info = el && el.tagName === 'INPUT' && classify(el);
+    if (!info || info.category !== 'password') return;
+    const scope = scopeOf(el);
+    if (!refusesSubmit(scope)) captureLogin(scope);
   }, true);
 
   document.addEventListener('focusout', function () {
@@ -585,19 +786,53 @@
     captureScope(e.target || document);
   }, true);
 
-  document.addEventListener('click', function (e) {
-    const el = e.composedPath ? e.composedPath()[0] : e.target;
-    const btn = el && el.closest && el.closest('button, input[type="submit"], [role="button"]');
-    if (!btn) return;
-    const t = ((btn.textContent || btn.value || '') + ' ' + (btn.type || '')).toLowerCase();
-    if (/(submit|sign.?in|log.?in|continue|next|pay|checkout|place.?order|complete|confirm|save|anmelden|weiter|bezahlen|bestellen)/.test(t)) {
-      captureScope(btn.form || document);
+  const SUBMIT_TEXT = /(submit|sign.?in|log.?in|continue|next|pay|checkout|place.?order|complete|confirm|save|anmelden|weiter|bezahlen|bestellen)/;
+  const OTHER_TEXT = /(show|hide|reveal|toggle|forgot|cancel|close|dismiss|\bback\b|generate|suggest|copy|passkey|(with|mit) (google|apple|facebook|github|microsoft)|anzeigen|verbergen|vergessen|abbrechen|schließen|zurück)/;
+  const OTHER_NAME = /(close|cancel|dismiss|toggle|reveal|visib|show|eye)/;
+
+  // The button, or whatever the page made to act as one, that a click landed on.
+  function pressedControl(path) {
+    let custom = null;
+    for (let i = 0; i < path.length; i++) {
+      const node = path[i];
+      if (!node || node.nodeType !== 1) continue;
+      if (node === document.body) break;
+      if (node.matches('button, input[type="submit"], input[type="button"], input[type="image"], [role="button"], a')) return node;
+      if (node.matches('input, select, textarea, label')) return null;
+      if (getComputedStyle(node).cursor === 'pointer') custom = node;
     }
+    return custom;
+  }
+
+  document.addEventListener('click', function (e) {
+    const control = pressedControl(e.composedPath ? e.composedPath() : [e.target]);
+    if (!control) return;
+    const words = (control.tagName === 'INPUT' ? control.value : control.textContent) || '';
+    const text = [words, control.getAttribute('aria-label'), control.title].join(' ').toLowerCase();
+    // A link that leads away does not submit what was typed, and neither does a whole panel.
+    if (control.tagName === 'A' && !/^(#|javascript:|$)/i.test(control.getAttribute('href') || '')) return;
+    if (text.length > 200 || OTHER_TEXT.test(text)) return;
+    const scope = scopeOf(control);
+    const submits = control.type === 'submit' && control.form;
+    if (submits || SUBMIT_TEXT.test(text)) {
+      if (!submits || !refusesSubmit(control.form)) captureScope(scope);
+      return;
+    }
+    const names = [control.id, control.getAttribute('class'), control.getAttribute('data-testid')].join(' ').toLowerCase();
+    if (!OTHER_NAME.test(names)) watchLogin(scope);
   }, true);
 
   window.addEventListener('pagehide', function () {
-    captureScope(document);
+    if (watch) reportLogin(watch.login);
+    capturePayment(document);
   });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', findLoginFields, { once: true });
+  } else {
+    findLoginFields();
+  }
+  window.addEventListener('load', findLoginFields, { once: true });
 
   function activeRect() {
     const el = document.activeElement;
@@ -609,6 +844,9 @@
   return {
     fill: fill,
     activeRect: activeRect,
-    setPopup: function (open) { popupOpen = !!open; }
+    setPopup: function (open) {
+      popupOpen = !!open;
+      popupMoved = false;
+    }
   };
 })
