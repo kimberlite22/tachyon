@@ -54,7 +54,11 @@ function Invoke-Native($Exe, $Arguments) {
         default { throw "Unexpected request $Arguments" }
     }
 }
-$result = (Show-FailedJobs -Repo org/repo -RunId 10 6>&1 3>&1) -join "`n"
+$result = (& {
+    $jobs = @(Get-CloudJobs org/repo 10)
+    $diagnostics = Get-JobDiagnostics org/repo $jobs
+    Show-FailedJobs $diagnostics
+} 6>&1 3>&1) -join "`n"
 foreach ($text in 'desktop (macos-latest) cancelled', 'Job not acquired', 'Capacity constraints', 'summary failure', 'permission denied') {
     if (-not $result.Contains($text)) { throw "Missing $text in $result" }
 }
@@ -125,6 +129,36 @@ try {
     }
 }
 
+# Exercise the real query and waiter. A permanent failure after progress must end the wait.
+$script:calls = 0
+function Invoke-Native($Exe, $Arguments) {
+    $script:calls++
+    $global:LASTEXITCODE = 0
+    $script:NativeStderr = ''
+    switch ($script:calls) {
+        1 { return '{"status":"in_progress","jobs":[{"name":"windows","status":"in_progress","steps":[{"name":"compile","status":"in_progress"}]}]}' }
+        2 { return '' }
+        3 { $global:LASTEXITCODE = 1; $script:NativeStderr = 'HTTP 404: Not Found'; return }
+        default { throw 'Polled again after a permanent failure' }
+    }
+}
+$progress = @()
+$failure = ''
+try {
+    Wait-CloudRun -Repo org/repo -RunId 42 -PollSeconds 0 -ShowQueueAge 6>&1 | ForEach-Object { $progress += "$_" }
+} catch { $failure = "$_" }
+if ($script:calls -ne 3 -or $failure -notmatch 'HTTP 404' -or ($progress -join ' ') -notmatch 'compile') {
+    throw "Wrong polling sequence: $progress / $failure"
+}
+
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 1
+    $script:NativeStderr = 'HTTP 429'
+}
+if (@(Get-CloudJobs org/repo 42).Count -or !$script:LastCloudRateLimit) {
+    throw 'A rate-limited queue lookup appeared to return jobs'
+}
+
 # A job GitHub never handed to a runner is told apart from a failed or a cancelled one.
 $script:notes = @{ '1' = 'The job was not acquired by Runner of type hosted even after multiple attempts'; '2' = 'The operation was canceled.' }
 function Invoke-Native($Exe, $Arguments) {
@@ -133,7 +167,7 @@ function Invoke-Native($Exe, $Arguments) {
     return (ConvertTo-Json @(@{message=$script:notes[$Matches[1]]}))
 }
 function New-Job($Name, $Conclusion, $Runner, $Check, $Status = 'completed') {
-    [pscustomobject]@{ name=$Name; status=$Status; conclusion=$Conclusion; runner_name=$Runner; completed_at="$Name-done"
+    [pscustomobject]@{ name=$Name; status=$Status; conclusion=$Conclusion; runner_name=$Runner; completedAt="$Name-done"
         steps=@(if ($Runner) { 'step' }); check_run_url="https://example/check-runs/$Check" }
 }
 $jobs = @(
@@ -142,10 +176,12 @@ $jobs = @(
     (New-Job 'desktop (ubuntu-latest)' 'cancelled' '' 2),
     (New-Job 'summary' 'failure' 'r2' 4)
 )
-$missed = @(Get-NoRunnerJobs -Repo org/repo -Jobs $jobs)
-if (($missed.name -join ',') -cne 'desktop (macos-latest)') { throw "Wrong no-runner jobs: $($missed.name -join ',')" }
-$broken = @(Get-BrokenJobs -Jobs $jobs -NoRunner $missed)
-if (($broken.name -join ',') -cne 'desktop (ubuntu-latest)') { throw "Wrong failed jobs: $($broken.name -join ',')" }
+$diagnostics = Get-JobDiagnostics org/repo $jobs
+if (($diagnostics.Missed.Name -join ',') -cne 'desktop (macos-latest)' -or $diagnostics.Incomplete) {
+    throw 'Manual cancellation counted as a runner failure'
+}
+$said = (Show-FailedJobs $diagnostics 6>&1) -join ' '
+if (!$said.Contains($script:notes['2'])) { throw 'Lost manual cancellation annotation' }
 
 # Only a no-runner outcome is rerun, and only once.
 $script:attempt = 1
@@ -154,14 +190,14 @@ $script:failedTest = $false
 function Get-CloudRunState($Repo, $RunId) {
     $runJobs = @(New-Job 'desktop (macos-latest)' 'cancelled' '' 1)
     if ($script:failedTest) { $runJobs += (New-Job 'test' 'failure' 'r1' 2) }
-    [pscustomobject]@{ status='completed'; run_attempt=$script:attempt; conclusion='cancelled'; html_url='https://example/run'; jobs=$runJobs }
+    [pscustomobject]@{ status='completed'; attempt=$script:attempt; conclusion='cancelled'; url='https://example/run'; jobs=$runJobs }
 }
 function Start-CloudRerun($Repo, $RunId) { $script:reruns++; $script:attempt++; return $true }
 function Invoke-CompleteTest([int]$Attempt, [switch]$FailedTest, [switch]$NoRetry) {
     $script:attempt = $Attempt
     $script:reruns = 0
     $script:failedTest = [bool]$FailedTest
-    Complete-CloudRun -Repo org/repo -RunId 1 -NoRetry:$NoRetry -PollSeconds 0 6>$null
+    $null = Complete-CloudRun -Repo org/repo -RunId 1 -NoRetry:$NoRetry -PollSeconds 0 6>$null
     return $script:reruns
 }
 if ((Invoke-CompleteTest 1) -ne 1) { throw 'A job without a runner was not rerun once' }
@@ -191,10 +227,16 @@ Invoke-Interruptible -Work { } -OnInterrupt { $script:cleaned = $true }
 try { Invoke-Interruptible -Work { throw 'query failed' } -OnInterrupt { $script:cleaned = $true } } catch {}
 if ($script:cleaned) { throw 'A finished or failed wait ran the interrupt cleanup' }
 
+function GitStep($Dir) {
+    Invoke-Native git (@('-C', $Dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false') + $args) | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "git $args failed: $script:NativeStderr" }
+}
+
 # The merge check, on a throwaway repository with a main that moved.
 . (Join-Path $PSScriptRoot 'native.ps1')
 # Earlier mocks must not shadow the global LASTEXITCODE that git updates.
-if (Get-Variable -Name LASTEXITCODE -Scope Script -ErrorAction SilentlyContinue) {
+# With -File the script scope itself can be global.
+if (![object]::ReferenceEquals((Get-Variable LASTEXITCODE), (Get-Variable LASTEXITCODE -Scope Global))) {
     throw 'A mock leaked script:LASTEXITCODE into later tests'
 }
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-merge-' + [guid]::NewGuid().ToString('N'))
@@ -202,43 +244,51 @@ try {
     $origin = Join-Path $fixture 'origin'
     $clone = Join-Path $fixture 'clone'
     $null = New-Item -ItemType Directory -Path $origin
-    function Step($Dir) {
-        Invoke-Native git (@('-C', $Dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false') + $args) | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "git $args failed: $script:NativeStderr" }
-    }
-    Step $origin init --quiet --initial-branch=main
+    GitStep $origin init --quiet --initial-branch=main
     Set-Content (Join-Path $origin 'a.txt') @('one', 'two', 'three', 'four', 'five', 'six', 'seven')
-    Step $origin add a.txt
-    Step $origin commit --quiet -m base
-    Step $fixture clone --quiet $origin $clone
+    GitStep $origin add a.txt
+    GitStep $origin commit --quiet -m base
+    GitStep $fixture clone --quiet $origin $clone
     Set-Content (Join-Path $clone 'a.txt') @('ONE', 'two', 'three', 'four', 'five', 'six', 'seven')
-    Step $clone commit --quiet -am ours
+    GitStep $clone commit --quiet -am ours
     Set-Content (Join-Path $origin 'a.txt') @('one', 'two', 'three', 'four', 'five', 'six', 'SEVEN')
-    Step $origin commit --quiet -am theirs
+    GitStep $origin commit --quiet -am theirs
     $merge = Get-MainMerge -RepoRoot $clone -Commit HEAD 6>$null
     if (!$merge -or $merge.Tree -notmatch '^[0-9a-f]{40}$' -or ($merge.Both -join ',') -cne 'a.txt') { throw 'Clean merge with a shared file missed' }
+    $mergedLines = Invoke-Native git @('-C', $clone, 'show', "$($merge.Tree):a.txt")
+    if ($LASTEXITCODE -ne 0 -or ($mergedLines -join ',') -cne 'ONE,two,three,four,five,six,SEVEN') {
+        throw "Merge lost changes: $mergedLines $script:NativeStderr"
+    }
     Set-Content (Join-Path $origin 'a.txt') @('uno', 'two', 'three', 'four', 'five', 'six', 'SEVEN')
-    Step $origin commit --quiet -am conflict
+    GitStep $origin commit --quiet -am conflict
     $said = (Get-MainMerge -RepoRoot $clone -Commit HEAD 6>&1) -join ' '
     if ($said -notmatch 'conflicts with this branch in a\.txt') { throw "Missed the conflict: $said" }
+
+    $agent = Join-Path $clone 'src/mcp/agent'
+    $null = New-Item -ItemType Directory -Force -Path $agent
+    $catalog = Join-Path $agent 'catalog.rs'
+    Set-Content $catalog '    "Open a tab and read it",'
+    GitStep $clone add src
+    GitStep $clone commit --quiet -m catalog
+    Set-Content $catalog @('    "Open a tab",', '    // says "why it is so"', '    let tab = id("x");')
+    Set-Content (Join-Path $agent 'tests.rs') '"Ignored test text"'
+    Set-Content (Join-Path $clone 'unrelated.rs') '"Unrelated file text"'
+    GitStep $clone add .
+    GitStep $clone commit --quiet -m edits
+    $listed = @(Get-AgentTextChanges -RepoRoot $clone -Base 'HEAD~1' -Commit HEAD) -join "`n"
+    $wanted = @('src/mcp/agent/catalog.rs', '  - "Open a tab and read it",', '  + "Open a tab",') -join "`n"
+    if ($listed -cne $wanted) { throw "Listed: $listed" }
+
+    # Git refuses an explicitly ignored source root. Never trust a partial snapshot.
+    Set-Content (Join-Path $clone '.gitignore') 'assets/'
+    $null = New-Item -ItemType Directory -Path (Join-Path $clone 'assets')
+    Set-Content (Join-Path $clone 'assets/file') 'ignored'
+    $failure = ''
+    try { $null = Get-CodeTreeHash -RepoRoot $clone } catch { $failure = "$_" }
+    if ($failure -notmatch 'assets') { throw "Missed a failed snapshot add: $failure" }
 } finally {
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }
-# Changed strings in agent-facing files are listed; code, comments and other files are not.
-function Invoke-Native($Exe, $Arguments) {
-    $global:LASTEXITCODE = 0
-    'diff --git a/src/mcp/agent/catalog.rs b/src/mcp/agent/catalog.rs'
-    '--- a/src/mcp/agent/catalog.rs'
-    '+++ b/src/mcp/agent/catalog.rs'
-    '@@ -1 +1 @@'
-    '-    "Open a tab and read it",'
-    '+    "Open a tab",'
-    '+    // says "why it is so"'
-    '+    let tab = id("x");'
-}
-$listed = @(Get-AgentTextChanges -RepoRoot . -Base a -Commit b) -join "`n"
-$wanted = @('src/mcp/agent/catalog.rs', '  - "Open a tab and read it",', '  + "Open a tab",') -join "`n"
-if ($listed -cne $wanted) { throw "Listed: $listed" }
 
 # Rate-limit and transient network detection.
 foreach ($msg in @(
@@ -352,15 +402,18 @@ function Get-CloudRunState($Repo, $RunId) {
     }
     $script:LastCloudRateLimit = $false
     $script:LastCloudError = ''
-    [pscustomobject]@{ status = 'completed'; run_attempt = 1; conclusion = 'success'; html_url = 'https://example/1'; jobs = @() }
+    [pscustomobject]@{ status = 'completed'; attempt = 1; conclusion = 'success'; url = 'https://example/1'; jobs = @() }
 }
 function Invoke-Native($Exe, $Arguments) {
     $global:LASTEXITCODE = 0
-    $futureReset = [datetimeoffset]::UtcNow.AddMinutes(12).ToUnixTimeSeconds()
-    return (@{ resources = @{ core = @{ remaining = 0; limit = 5000; reset = $futureReset } } } | ConvertTo-Json -Depth 4)
+    return (@{ resources = @{ core = @{ remaining = 0; limit = 5000; reset = $futureReset.ToUnixTimeSeconds() } } } | ConvertTo-Json -Depth 4)
 }
-$waitOut = (Wait-CloudRun -Repo org/repo -RunId 1 -PollSeconds 0 6>&1) -join "`n"
-if (-not $waitOut) { throw 'Wait-CloudRun produced no rate-limit output' }
+$futureReset = [datetimeoffset]::UtcNow.AddMinutes(12)
+$script:resetSeenAt = 0
+Wait-CloudRun -Repo org/repo -RunId 1 -PollSeconds 0 6>&1 | ForEach-Object {
+    if ("$_".Contains($futureReset.UtcDateTime.ToString('yyyy-MM-dd HH:mm:ss'))) { $script:resetSeenAt = $script:calls }
+}
+if ($script:resetSeenAt -ne 1) { throw 'Reset timestamp missing before retry' }
 if ($script:calls -ne 2) { throw "Expected 2 single-call polls, got $($script:calls)" }
 
 # Active PR/push/workflow_dispatch run reuse.
@@ -382,21 +435,21 @@ if ($wrongSuite) { throw "Reused workflow_dispatch run for different suites: $($
 $script:LastCloudRateLimit = $false
 function Get-CloudRunState($Repo, $RunId) {
     if ($RunId -eq '101') {
-        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/101'; run_attempt = 1; jobs = @() }
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; url = 'https://example/101'; attempt = 1; jobs = @() }
     }
-    return [pscustomobject]@{ status = 'queued'; conclusion = ''; html_url = 'https://example/102'; run_attempt = 1; jobs = @() }
+    return [pscustomobject]@{ status = 'queued'; conclusion = ''; url = 'https://example/102'; attempt = 1; jobs = @() }
 }
 $watchCode = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -NoWait -PollSeconds 0 6>$null
 if ($watchCode -ne 2) { throw "Expected exit 2 while 102 is queued, got $watchCode" }
 function Get-CloudRunState($Repo, $RunId) {
     if ($RunId -eq '101') {
-        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/101'; run_attempt = 1; jobs = @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' }) }
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; url = 'https://example/101'; attempt = 1; jobs = @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' }) }
     }
-    return [pscustomobject]@{ status = 'completed'; conclusion = 'cancelled'; html_url = 'https://example/102'; run_attempt = 1; jobs = @([pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'completed'; conclusion = 'cancelled'; databaseId = 77; steps = @() }) }
+    return [pscustomobject]@{ status = 'completed'; conclusion = 'cancelled'; url = 'https://example/102'; attempt = 1; jobs = @([pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'completed'; conclusion = 'cancelled'; databaseId = 77; steps = @() }) }
 }
 function Invoke-Native($Exe, $Arguments) {
     $global:LASTEXITCODE = 0
-    return '["not acquired by Runner"]' -replace '^\["', '[{"message":"' -replace '"]$', '"}]'
+    return '[{"message":"not acquired by Runner"}]'
 }
 $watchNoRunner = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -PollSeconds 0 6>$null
 if ($watchNoRunner -ne 3) { throw "Expected exit 3 on multi-run no-runner outcome, got $watchNoRunner" }
@@ -408,10 +461,10 @@ function Get-CloudRunState($Repo, $RunId) {
     $script:LastCloudRateLimit = $false
     $script:LastCloudError = ''
     if ($RunId -eq '201') {
-        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/201'; run_attempt = 1; jobs = @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' }) }
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; url = 'https://example/201'; attempt = 1; jobs = @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' }) }
     }
     return [pscustomobject]@{
-        status = 'completed'; conclusion = 'cancelled'; html_url = "https://example/$RunId"; run_attempt = 1
+        status = 'completed'; conclusion = 'cancelled'; url = "https://example/$RunId"; attempt = 1
         jobs = @(
             [pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'completed'; conclusion = 'cancelled'; databaseId = 77; steps = @() },
             [pscustomobject]@{ name = 'test'; status = 'completed'; conclusion = 'failure'; databaseId = 78; steps = @() }
@@ -450,7 +503,7 @@ if ($script:stateCalls -ne 1) { throw "Expected Watch-CloudRuns to stop on first
 if ($script:rateLimitCalls -ne 0) { throw "Expected 0 rate_limit lookups on rate-limited -NoWait, got $($script:rateLimitCalls)" }
 if ($rateLimitOut -notmatch 'rate limit' -or $rateLimitOut -notmatch '2m') { throw "Expected rate limit message with retry-after duration: $rateLimitOut" }
 
-# Get-NoRunnerJobs stops after the first rate-limited annotation query instead of querying the rest.
+# Get-JobDiagnostics stops after the first rate-limited annotation query instead of querying the rest.
 $script:annotationCalls = 0
 function Invoke-Native($Exe, $Arguments) {
     $script:annotationCalls++
@@ -462,10 +515,10 @@ $rlJobs = @(
     [pscustomobject]@{ name = 'job1'; conclusion = 'cancelled'; databaseId = 1; steps = @() },
     [pscustomobject]@{ name = 'job2'; conclusion = 'cancelled'; databaseId = 2; steps = @() }
 )
-$null = @(Get-NoRunnerJobs -Repo org/repo -Jobs $rlJobs 6>$null)
-if ($script:annotationCalls -ne 1) { throw "Expected Get-NoRunnerJobs to stop on rate limit, got $($script:annotationCalls) calls" }
+$null = @(Get-JobDiagnostics -Repo org/repo -Jobs $rlJobs 3>$null)
+if ($script:annotationCalls -ne 1) { throw "Expected Get-JobDiagnostics to stop on rate limit, got $($script:annotationCalls) calls" }
 
-# A successful draft workflow may have skipped every suite. Missing runs must not hang.
+# Missing runs must not hang.
 function Get-CloudRunState($Repo, $RunId) {
     $script:LastCloudRateLimit = $false
     $script:LastCloudError = 'HTTP 404: Not Found'
@@ -483,15 +536,31 @@ if ($found.RunId -ne '2') { throw 'Did not find exact dispatch key' }
 $absent = Find-RunIdByKey -Repo org/repo -Workflow tests.yml -RunKey missing -Branch fixture -MaxAttempts 1 -NoSleep
 if ($absent.RunId) { throw 'Adopted a different dispatch' }
 
+# A lost dispatch response must recover the same run without sending a second request.
+& {
+    $script:dispatches = 0
+    function Start-Sleep($Seconds) {}
+    function Invoke-Native($Exe, $Arguments) {
+        if ($Arguments[0] -eq 'workflow') {
+            if ($Arguments -notcontains 'run_key=expected' -or $Arguments -notcontains 'suites=test') { throw "Missing input: $Arguments" }
+            $script:dispatches++
+            $global:LASTEXITCODE = 1
+            $script:NativeStderr = 'unexpected EOF'
+            return
+        }
+        if ($Arguments[1] -ne 'list' -or $Arguments[-1] -ne 'fixture') { throw "Wrong lookup: $Arguments" }
+        $global:LASTEXITCODE = 0
+        return '[{"databaseId":2,"displayTitle":"expected"}]'
+    }
+    $found = Start-CloudWorkflow org/repo tests.yml fixture expected @('suites=test') -Branch fixture -Limit 5
+    if ($found.RunId -ne '2' -or $script:dispatches -ne 1) { throw 'Did not recover the existing dispatch' }
+}
+
 # Local check-rust.ps1 pass recording and missing-check warning.
 . (Join-Path $PSScriptRoot 'native.ps1')
 $rustFixture = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-rustcheck-' + [guid]::NewGuid().ToString('N'))
 try {
     $null = New-Item -ItemType Directory -Path $rustFixture
-    function GitStep($Dir) {
-        Invoke-Native git (@('-C', $Dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false') + $args) | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "git $args failed: $script:NativeStderr" }
-    }
     GitStep $rustFixture init --quiet --initial-branch=main
     New-Item -ItemType Directory -Path (Join-Path $rustFixture 'src') | Out-Null
     Set-Content (Join-Path $rustFixture 'src/lib.rs') 'pub fn a() {}'

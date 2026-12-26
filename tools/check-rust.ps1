@@ -4,8 +4,8 @@ Guarded local Rust compile and lint check (cargo fmt --check + cargo check or ca
 
 .DESCRIPTION
 Runs fast local Rust checks without freezing Windows or filling C:\:
-- Serialized via a local named mutex (at most one agent checks Rust at a time), printing the
-  holding PID and elapsed age while waiting.
+- A local mutex serializes check and clippy across worktrees. Formatting runs before the
+  lock. While waiting, the script prints the holding PID and elapsed age.
 - Defaults to -Jobs 6 (capped at logical cores) and BelowNormal CPU priority for check/clippy
   (Normal priority for rustfmt). Uses sccache automatically when installed (set
   TACHYON_NO_SCCACHE=1 to bypass).
@@ -16,8 +16,8 @@ Runs fast local Rust checks without freezing Windows or filling C:\:
   tools\build-cloud.ps1 can tell when a Rust change has not been checked locally yet.
 - Never runs cargo test or cargo build --release (use tools\test.ps1 and tools\build-cloud.ps1).
 - -CloudIfBusy: when another check or another cargo holds a lock this one would wait on, runs
-  GitHub's lint (tools\test.ps1 -Only lint, which includes the format check and the Linux and
-  macOS compile checks) instead of waiting, and formats nothing.
+  tools\test.ps1 -Only lint without formatting locally. The workflow checks formatting
+  and Linux compilation. Its path filter determines whether macOS runs.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1
@@ -137,7 +137,10 @@ function Invoke-CargoStep {
         }
     }
     $proc = [Diagnostics.Process]::Start($psi)
-    try { $proc.PriorityClass = $priority } catch {}
+    try { $proc.PriorityClass = $priority } catch {
+        # Short commands can finish before the priority assignment.
+        if (-not $proc.HasExited) { Write-Warning "Could not set $Name priority to $priority. $_" }
+    }
     $proc.WaitForExit()
     $sw.Stop()
     $code = $proc.ExitCode
@@ -148,7 +151,7 @@ function Invoke-CargoStep {
     return $code
 }
 
-$fmtOnly = ($Fmt -or $FmtCheck) -and (-not $Clippy) -and (-not $AutoFmt)
+$fmtOnly = ($Fmt -or $FmtCheck) -and (-not $Clippy)
 
 if ($Fmt -or $AutoFmt) {
     $code = Invoke-CargoStep -Name 'rust fmt' -Args @('fmt', '--all') -NormalPriority
@@ -159,34 +162,6 @@ if ($Fmt -or $AutoFmt) {
 }
 
 if ($fmtOnly) { exit 0 }
-
-function Find-CefSdkLibPaths {
-    param([string]$Arch, [string[]]$Roots, [string]$LibraryPath)
-    $kernel32 = ''
-    $ucrt = ''
-    foreach ($dir in ($LibraryPath -split ';')) {
-        if (-not $dir) { continue }
-        $k = Join-Path $dir 'kernel32.lib'
-        $u = Join-Path $dir 'ucrt.lib'
-        if (-not $kernel32 -and (Test-Path -LiteralPath $k -PathType Leaf)) { $kernel32 = $k }
-        if (-not $ucrt -and (Test-Path -LiteralPath $u -PathType Leaf)) { $ucrt = $u }
-    }
-    if ($kernel32 -and $ucrt) {
-        return [pscustomobject]@{ Kernel32 = $kernel32; Ucrt = $ucrt }
-    }
-    foreach ($root in ($Roots | Where-Object { $_ } | Select-Object -Unique)) {
-        $lib = Join-Path $root 'Lib'
-        if (-not (Test-Path -LiteralPath $lib -PathType Container)) { continue }
-        foreach ($version in (Get-ChildItem -LiteralPath $lib -Directory)) {
-            $k = Join-Path $version.FullName "um\$Arch\kernel32.lib"
-            $u = Join-Path $version.FullName "ucrt\$Arch\ucrt.lib"
-            if ((Test-Path -LiteralPath $k -PathType Leaf) -and (Test-Path -LiteralPath $u -PathType Leaf)) {
-                return [pscustomobject]@{ Kernel32 = $k; Ucrt = $u }
-            }
-        }
-    }
-    return $null
-}
 
 $envCachePath = Join-Path $targetDir '.env-cache.json'
 $holderPath = Join-Path $targetDir '.check-rust-holder.json'
@@ -241,7 +216,7 @@ if ($env:OS -eq 'Windows_NT') {
                 $roots += (Get-ItemProperty -LiteralPath $key -Name KitsRoot10 -ErrorAction SilentlyContinue).KitsRoot10
             }
             $sdkLibs = Find-CefSdkLibPaths $arch $roots $libEnv
-            if (-not $sdkLibs -or -not (Test-CefSdk $arch $roots $libEnv)) {
+            if (-not $sdkLibs) {
                 throw "Incomplete Windows SDK for $arch. Missing kernel32.lib or ucrt.lib."
             }
             $sccacheCmd = Get-Command sccache -ErrorAction SilentlyContinue
@@ -279,14 +254,10 @@ if ($env:OS -eq 'Windows_NT') {
     if ($sccacheCmd) { $sccachePath = $sccacheCmd.Source }
 }
 
-if ($DryRun) {
-    if ($Clippy) {
-        $code = Invoke-CargoStep -Name 'rust clippy' -Args @('clippy', '--all-targets', '-j', "$Jobs", '--', '-D', 'warnings') -SetTarget
-    } else {
-        $code = Invoke-CargoStep -Name 'rust check' -Args @('check', '--all-targets', '-j', "$Jobs") -SetTarget
-    }
-    exit $code
-}
+$command = if ($Clippy) { 'clippy' } else { 'check' }
+$checkStep = @{ Name = "rust $command"; Args = @($command, '--all-targets', '-j', "$Jobs"); SetTarget = $true }
+if ($Clippy) { $checkStep.Args += @('--', '-D', 'warnings') }
+if ($DryRun) { exit (Invoke-CargoStep @checkStep) }
 
 function Format-MutexWaitMessage {
     param([string]$Path)
@@ -335,7 +306,7 @@ try {
         $holderInfo = [pscustomobject]@{
             pid = $PID
             startedUtc = [datetimeoffset]::UtcNow.ToString('o')
-            mode = $(if ($Clippy) { 'rust clippy' } else { 'rust check' })
+            mode = $checkStep.Name
             repo = $repoRoot
         } | ConvertTo-Json -Compress
         [IO.File]::WriteAllText($holderPath, $holderInfo, [Text.UTF8Encoding]::new($false))
@@ -343,11 +314,7 @@ try {
     $before = $null
     try { $before = Get-CodeTreeHash -RepoRoot $repoRoot }
     catch { Write-Host "Could not identify source before checking: $_" -ForegroundColor Yellow }
-    if ($Clippy) {
-        $code = Invoke-CargoStep -Name 'rust clippy' -Args @('clippy', '--all-targets', '-j', "$Jobs", '--', '-D', 'warnings') -SetTarget
-    } else {
-        $code = Invoke-CargoStep -Name 'rust check' -Args @('check', '--all-targets', '-j', "$Jobs") -SetTarget
-    }
+    $code = Invoke-CargoStep @checkStep
     if ($code -eq 0 -and $before) {
         try {
             $tree = Get-CodeTreeHash -RepoRoot $repoRoot

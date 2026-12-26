@@ -22,11 +22,13 @@ try {
     $crt = Join-Path $dir 'Lib\10.0.1\ucrt\x64'
     New-Item -ItemType Directory -Force -Path $um,$crt | Out-Null
     New-Item -ItemType File -Path (Join-Path $um 'kernel32.lib') | Out-Null
-    if (Test-CefSdk x64 @($dir) '') { throw 'Missing UCRT went unnoticed' }
+    if (Find-CefSdkLibPaths x64 @($dir) '') { throw 'Missing UCRT went unnoticed' }
     New-Item -ItemType File -Path (Join-Path $crt 'ucrt.lib') | Out-Null
-    if (-not (Test-CefSdk x64 @($dir) '')) { throw 'Complete SDK was missed' }
-    if (Test-CefSdk arm64 @($dir) '') { throw 'Wrong architecture matched' }
-    if (-not (Test-CefSdk x64 @() "$um;$crt")) { throw 'Developer shell SDK was missed' }
+    $libs = Find-CefSdkLibPaths x64 @($dir) ''
+    if ($libs.Kernel32 -ne (Join-Path $um 'kernel32.lib') -or $libs.Ucrt -ne (Join-Path $crt 'ucrt.lib')) { throw 'Complete SDK was missed' }
+    if (Find-CefSdkLibPaths arm64 @($dir) '') { throw 'Wrong architecture matched' }
+    $libs = Find-CefSdkLibPaths x64 @() "$um;$crt"
+    if ($libs.Kernel32 -ne (Join-Path $um 'kernel32.lib') -or $libs.Ucrt -ne (Join-Path $crt 'ucrt.lib')) { throw 'Developer shell SDK was missed' }
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }
