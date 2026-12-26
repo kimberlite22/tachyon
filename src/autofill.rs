@@ -519,6 +519,23 @@ impl MigrationReport {
     pub fn failed(&self) -> usize {
         self.passwords_failed + self.cards_failed
     }
+
+    fn merge(&mut self, other: Self) {
+        let Self {
+            passwords,
+            passwords_failed,
+            cards,
+            cards_failed,
+            cvcs_failed,
+            errors,
+        } = other;
+        self.passwords += passwords;
+        self.passwords_failed += passwords_failed;
+        self.cards += cards;
+        self.cards_failed += cards_failed;
+        self.cvcs_failed += cvcs_failed;
+        self.errors.extend(errors);
+    }
 }
 
 /// What became of the rows of a CSV import.
@@ -1380,14 +1397,23 @@ impl AutofillStore {
                     continue;
                 }
             }
+            let mut staged = Self {
+                key: self.key,
+                file: self.file.clone(),
+                dirty: self.dirty,
+            };
+            let mut db_report = MigrationReport::default();
             let result = import::copy_db(&db, scratch, name)
                 .and_then(|copy| import::open_db(&copy))
-                .and_then(|conn| read(self, &conn, key.as_ref(), &mut report));
+                .and_then(|conn| read(&mut staged, &conn, key.as_ref(), &mut db_report));
             match result {
                 Ok(()) => {
-                    if self.file.migrated_cef_dbs.insert(name.to_string()) {
-                        self.dirty = true;
+                    if staged.file.migrated_cef_dbs.insert(name.to_string()) {
+                        staged.dirty = true;
                     }
+                    self.file = staged.file;
+                    self.dirty = staged.dirty;
+                    report.merge(db_report);
                 }
                 Err(e) => report.errors.push(format!("{name}: {e}")),
             }
@@ -1533,7 +1559,7 @@ impl AutofillStore {
                 ))
             })
             .map_err(|e| e.to_string())?;
-        // Cards an earlier try that stopped halfway already brought over.
+        // Skip cards already in the store.
         let mut saved: BTreeSet<(String, u8, u16)> = self
             .file
             .cards
@@ -2341,6 +2367,152 @@ mod tests {
         assert_eq!(store.passwords().len(), 1);
         assert!(store.cards().is_empty());
         assert!(store.migrated_cef());
+    }
+
+    #[test]
+    fn failed_database_discards_partial_rows_after_first_success() {
+        let id_fn = |b: &[u8]| Some(b.to_vec());
+        let cef_key = [9u8; 32];
+        let write_local_state = |profile: &Path| {
+            let mut blob = b"DPAPI".to_vec();
+            blob.extend_from_slice(&cef_key);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+            std::fs::create_dir_all(profile.join("Default")).unwrap();
+            std::fs::write(
+                profile.join("Local State"),
+                format!(r#"{{"os_crypt":{{"encrypted_key":"{encoded}"}}}}"#),
+            )
+            .unwrap();
+        };
+
+        // Login Data: row 0 adds a never-save site, row 1 succeeds with a valid password, and
+        // row 2 raises SQLITE_TOOBIG during iteration.
+        let (dir, mut store) = test_store("migrate-mid-db-fail-pw");
+        let data = dir.join("autofill.json");
+        let key_path = dir.join("autofill.key");
+        let profile = dir.join("cef");
+        let scratch = dir.join("tmp");
+        write_local_state(&profile);
+        let logins_db = profile.join("Default/Login Data");
+        {
+            let conn = rusqlite::Connection::open(&logins_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE logins (
+                    id INTEGER PRIMARY KEY,
+                    signon_realm TEXT,
+                    username_value TEXT,
+                    raw_pw BLOB,
+                    blacklisted_by_user INTEGER
+                );",
+            )
+            .unwrap();
+            let pw = import::crypto::encrypt_v10(&cef_key, b"pw1").unwrap();
+            conn.execute(
+                "INSERT INTO logins VALUES (0, 'https://never.example/', '', NULL, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logins VALUES (1, 'https://github.com/', 'alice', ?1, 0)",
+                [&pw],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO logins VALUES (2, 'https://gitlab.com/', 'bob', ?1, 0)",
+                [&pw],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "ALTER TABLE logins ADD COLUMN password_value BLOB GENERATED ALWAYS AS (
+                    CASE WHEN id < 2 THEN raw_pw ELSE zeroblob(id * 1000000000) END
+                ) VIRTUAL;",
+            )
+            .unwrap();
+            // Verify the fixture actually imports row 1 before failing on row 2.
+            let (_tmp_dir, mut probe) = test_store("migrate-mid-db-probe-pw");
+            let mut probe_report = MigrationReport::default();
+            assert!(probe
+                .import_cef_logins(&conn, Some(&cef_key), &mut probe_report)
+                .is_err());
+            assert_eq!(probe.passwords().len(), 1);
+            assert!(probe.is_never_save("https://never.example"));
+        }
+
+        let report = store.migrate_cef_from(&profile, &scratch, &id_fn);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.passwords, 0);
+        assert!(store.passwords().is_empty());
+        assert!(!store.is_never_save("https://never.example"));
+        assert!(!store.migrated_cef());
+        assert!(!store.dirty);
+        store.save_to(&data).unwrap();
+
+        let reopened = AutofillStore::open_with(&data, &key_path, &id_fn, &id_fn).unwrap();
+        assert!(reopened.passwords().is_empty());
+        assert!(!reopened.is_never_save("https://never.example"));
+        assert!(!reopened.migrated_cef());
+        assert!(!reopened.file.migrated_cef_dbs.contains("Login Data"));
+
+        // Web Data: row 1 succeeds with a valid card, and row 2 raises SQLITE_TOOBIG.
+        let (dir, mut store) = test_store("migrate-mid-db-fail-card");
+        let data = dir.join("autofill.json");
+        let key_path = dir.join("autofill.key");
+        let profile = dir.join("cef");
+        let scratch = dir.join("tmp");
+        write_local_state(&profile);
+        let cards_db = profile.join("Default/Web Data");
+        {
+            let conn = rusqlite::Connection::open(&cards_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE credit_cards (
+                    id INTEGER PRIMARY KEY,
+                    guid TEXT,
+                    name_on_card TEXT,
+                    expiration_month INTEGER,
+                    expiration_year INTEGER,
+                    raw_num BLOB,
+                    nickname TEXT
+                );",
+            )
+            .unwrap();
+            let num = import::crypto::encrypt_v10(&cef_key, b"4111111111111111").unwrap();
+            conn.execute(
+                "INSERT INTO credit_cards VALUES (1, 'g1', 'Alice', 8, 2028, ?1, NULL)",
+                [&num],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO credit_cards VALUES (2, 'g2', 'Bob', 9, 2029, ?1, NULL)",
+                [&num],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "ALTER TABLE credit_cards ADD COLUMN card_number_encrypted BLOB GENERATED ALWAYS AS (
+                    CASE WHEN id = 1 THEN raw_num ELSE zeroblob(id * 1000000000) END
+                ) VIRTUAL;",
+            )
+            .unwrap();
+            // Verify the fixture actually imports row 1 before failing on row 2.
+            let (_tmp_dir, mut probe) = test_store("migrate-mid-db-probe-card");
+            let mut probe_report = MigrationReport::default();
+            assert!(probe
+                .import_cef_cards(&conn, Some(&cef_key), &mut probe_report)
+                .is_err());
+            assert_eq!(probe.cards().len(), 1);
+        }
+
+        let report = store.migrate_cef_from(&profile, &scratch, &id_fn);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.cards, 0);
+        assert!(store.cards().is_empty());
+        assert!(!store.migrated_cef());
+        assert!(!store.dirty);
+        store.save_to(&data).unwrap();
+
+        let reopened = AutofillStore::open_with(&data, &key_path, &id_fn, &id_fn).unwrap();
+        assert!(reopened.cards().is_empty());
+        assert!(!reopened.migrated_cef());
+        assert!(!reopened.file.migrated_cef_dbs.contains("Web Data"));
     }
 
     #[test]
