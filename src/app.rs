@@ -338,6 +338,8 @@ pub enum UiEvent {
     DismissNotice(i32),
     /// A notice's Copy details, by notice ID.
     CopyNoticeDetails(i32),
+    /// The user answered the active tab's unresponsive prompt: true exits, false waits.
+    AnswerUnresponsive(bool),
     /// The user answered the active tab's notification question: 1 Allow, 2 Block, 0 neither.
     SitePrompt(i32),
     MicrophonePrompt(String, i32),
@@ -990,6 +992,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_check_update(move || ui_post(UiEvent::CheckUpdate));
     ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
     ui.on_dismiss_notice(move |id| ui_post(UiEvent::DismissNotice(id)));
+    ui.on_answer_unresponsive(move |terminate| ui_post(UiEvent::AnswerUnresponsive(terminate)));
     ui.on_answer_site_prompt(move |answer| ui_post(UiEvent::SitePrompt(answer)));
     ui.on_answer_microphone(move |origin, answer| {
         ui_post(UiEvent::MicrophonePrompt(origin.into(), answer))
@@ -1186,6 +1189,11 @@ struct Tab {
     /// Its page process stopped while the tab was in the background; the strip marks it until
     /// the page loads again.
     crashed: bool,
+    /// The page's renderer is currently unresponsive (hang monitor fired).
+    unresponsive: bool,
+    /// The user chose Exit page on an unresponsive prompt; cleared by explicit Reload/Navigate/
+    /// Back/Forward so `RendererGone` leaves the tab stopped instead of auto-reloading in a loop.
+    exited_unresponsive: bool,
     /// Find in page: what the bar looks for, while it is open over this tab.
     find: Option<String>,
     /// Matches found so far (-1 before anything was looked for) and the selected one, from 1.
@@ -1243,6 +1251,8 @@ impl Tab {
             sound_stopped_ms: None,
             muted: false,
             crashed: false,
+            unresponsive: false,
+            exited_unresponsive: false,
             find: None,
             find_count: -1,
             find_active: 0,
@@ -1280,6 +1290,33 @@ impl Tab {
         self.audible = false;
         self.sound_stopped_ms = None;
         self.find_count = -1;
+        self.unresponsive = false;
+    }
+
+    /// Whether `ensure_view` may create a WebView for this tab right now.
+    fn can_ensure_view(&self) -> bool {
+        self.view.is_none()
+            && !self.creating
+            && !self.exited_unresponsive
+            && page_of(&self.url) == Page::Web
+    }
+
+    /// Handles renderer loss, distinguishing a user-initiated Exit page from an unexpected crash.
+    fn on_renderer_gone(&mut self, is_active: bool) -> RendererGoneOutcome {
+        self.drop_view();
+        if self.exited_unresponsive {
+            return RendererGoneOutcome::UserExited;
+        }
+        if is_active {
+            RendererGoneOutcome::ReloadCrashed
+        } else {
+            self.crashed = true;
+            RendererGoneOutcome::MarkBackgroundCrashed
+        }
+    }
+
+    fn clear_exited_unresponsive(&mut self) {
+        self.exited_unresponsive = false;
     }
 
     /// Whether the page played sound, for the log lines that say why a tab was frozen or unloaded.
@@ -3105,6 +3142,7 @@ impl App {
                 self.refresh_notices();
             }
             UiEvent::CopyNoticeDetails(id) => self.copy_notice_details(id),
+            UiEvent::AnswerUnresponsive(terminate) => self.answer_unresponsive(terminate),
             UiEvent::SitePrompt(answer) => self.answer_site_prompt(answer),
             UiEvent::MicrophonePrompt(origin, answer) => {
                 self.answer_microphone_prompt(&origin, answer)
@@ -3534,6 +3572,7 @@ impl App {
     }
 
     fn reload_tab(&mut self, idx: usize, bypass_cache: bool) {
+        self.tabs[idx].clear_exited_unresponsive();
         // The blocked site is what the tab shows, so that is what loads again.
         if let Some(url) = self.tabs[idx].blocked.as_ref().map(|s| s.url.clone()) {
             self.load(idx, url);
@@ -3978,6 +4017,7 @@ impl App {
 
     /// Points a tab at `url`. A web page loads in the tab's WebView; an internal page lets go of it.
     fn load(&mut self, idx: usize, url: String) {
+        self.tabs[idx].clear_exited_unresponsive();
         self.wake_agent_page(idx, ResumeCause::Navigation);
         let page = page_of(&url);
         let tab = &mut self.tabs[idx];
@@ -4026,7 +4066,7 @@ impl App {
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
-        if tab.view.is_some() || tab.creating || page_of(&tab.url) != Page::Web {
+        if !tab.can_ensure_view() {
             return;
         }
         let tab = &self.tabs[idx];
@@ -4120,6 +4160,7 @@ impl App {
                 log!("tab {id}: page view created ({})", self.tabs[idx].site());
                 // An agent reloading a crashed background tab clears its mark.
                 self.tabs[idx].crashed = false;
+                self.tabs[idx].clear_exited_unresponsive();
                 // The tab may have moved to another window while its page was being made.
                 if let Some(hwnd) = self.hwnd {
                     if let Err(e) = view.set_parent(hwnd) {
@@ -4134,6 +4175,9 @@ impl App {
                 }
                 if self.tabs[idx].agent || self.tabs[idx].work.busy() {
                     view.observe_dialogs();
+                }
+                if self.tabs[idx].agent {
+                    view.set_agent(true);
                 }
                 view.set_dark(self.cfg.dark_mode);
                 let tab = &mut self.tabs[idx];
@@ -4736,6 +4780,7 @@ impl App {
                 self.tabs[idx].notify_ask = None;
                 let cleared_protocol = self.tabs[idx].protocol_prompt.take().is_some();
                 self.tabs[idx].autofill.login_page = None;
+                self.tabs[idx].unresponsive = false;
                 self.tabs[idx].audible = false;
                 self.tabs[idx].sound_stopped_ms = None;
                 self.refresh_tabs();
@@ -4835,6 +4880,13 @@ impl App {
                 mut frame_hosts,
             } => {
                 let tab = &self.tabs[idx];
+                if tab.exited_unresponsive {
+                    log!(
+                        "tab {id} ({}): renderer exited after user closed unresponsive page ({detail})",
+                        tab.site()
+                    );
+                    return;
+                }
                 let frames = if tab.private || frame_hosts.is_empty() {
                     String::new()
                 } else {
@@ -4855,20 +4907,62 @@ impl App {
                 log!("tab {id} ({}): CEF {detail}{frames}", tab.site());
             }
             EngineEvent::RendererGone => {
-                log!(
-                    "tab {id}: page renderer gone; {}",
-                    if is_active { "reloading" } else { "discarded" }
-                );
-                self.tabs[idx].drop_view();
+                let outcome = self.tabs[idx].on_renderer_gone(is_active);
                 self.memory_sampler.invalidate();
-                if is_active {
-                    self.say_crashed(idx, false);
-                    self.ensure_view(idx);
-                } else {
-                    // Marked, not brought forward: the user hears when they open it.
-                    self.tabs[idx].crashed = true;
+                match outcome {
+                    RendererGoneOutcome::UserExited => {
+                        log!("tab {id}: unresponsive page exited by user; stopped");
+                        if is_active {
+                            let msg = if self.tabs[idx].private {
+                                "Unresponsive page exited. Reload to open it again.".to_string()
+                            } else {
+                                format!(
+                                    "Exited unresponsive page ({}). Reload to open it again.",
+                                    self.tabs[idx].site()
+                                )
+                            };
+                            self.set_status(&msg);
+                        }
+                    }
+                    RendererGoneOutcome::ReloadCrashed => {
+                        log!("tab {id}: page renderer gone; reloading");
+                        self.say_crashed(idx, false);
+                        self.ensure_view(idx);
+                    }
+                    RendererGoneOutcome::MarkBackgroundCrashed => {
+                        log!("tab {id}: page renderer gone; discarded");
+                    }
                 }
                 self.refresh_all();
+            }
+            EngineEvent::PageUnresponsive(unresponsive) => {
+                if unresponsive && self.tabs[idx].exited_unresponsive {
+                    debug!("tab {id}: ignoring unresponsive event after user exit");
+                    return;
+                }
+                if unresponsive && self.tabs[idx].agent {
+                    debug!("tab {id}: suppressing unresponsive prompt for agent tab");
+                    if let Some(view) = &self.tabs[idx].view {
+                        let _ = view.answer_unresponsive(false);
+                    }
+                    return;
+                }
+                if self.tabs[idx].unresponsive == unresponsive {
+                    return;
+                }
+                self.tabs[idx].unresponsive = unresponsive;
+                if unresponsive {
+                    debug!("tab {id}: page unresponsive ({})", self.tabs[idx].site());
+                } else {
+                    debug!(
+                        "tab {id}: page responsive again ({})",
+                        self.tabs[idx].site()
+                    );
+                }
+                if is_active {
+                    self.refresh_unresponsive_prompt();
+                    self.layout_views();
+                }
             }
             EngineEvent::Shortcut(s) => {
                 debug!("tab {id}: shortcut {s:?}");
@@ -5785,11 +5879,52 @@ impl App {
         self.ui.set_find_open(web && tab.find.is_some());
         self.ui.set_find_count(tab.find_count);
         self.ui.set_find_active(tab.find_active);
+        self.refresh_unresponsive_prompt();
         self.refresh_site_prompt();
         self.refresh_microphone_prompt();
         self.refresh_protocol_prompt();
         self.refresh_autofill_prompt();
         self.refresh_blocked();
+    }
+
+    fn refresh_unresponsive_prompt(&self) {
+        let text = self
+            .tabs
+            .get(self.active)
+            .filter(|t| self.page() == Page::Web && t.unresponsive && !t.agent)
+            .map(|t| unresponsive_label(&t.url, &t.title))
+            .unwrap_or_default();
+        self.ui.set_unresponsive_prompt(text.into());
+    }
+
+    fn answer_unresponsive(&mut self, terminate: bool) {
+        let idx = self.active;
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        if !std::mem::replace(&mut tab.unresponsive, false) {
+            return;
+        }
+        let id = tab.id;
+        let site = tab.site();
+        self.refresh_unresponsive_prompt();
+        self.layout_views();
+        if terminate {
+            log!("tab {id}: exiting unresponsive page ({site})");
+            self.tabs[idx].exited_unresponsive = true;
+            let terminated = self.tabs[idx]
+                .view
+                .as_ref()
+                .is_some_and(|view| view.answer_unresponsive(true));
+            if !terminated {
+                self.tabs[idx].exited_unresponsive = false;
+            }
+        } else {
+            debug!("tab {id}: waiting on unresponsive page ({site})");
+            if let Some(view) = &self.tabs[idx].view {
+                let _ = view.answer_unresponsive(false);
+            }
+        }
     }
 
     fn refresh_title(&self) {
@@ -7306,5 +7441,78 @@ impl App {
         self.pending_devtools_url = None;
         self.ui.set_devtools_open(false);
         self.layout_views();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RendererGoneOutcome {
+    UserExited,
+    ReloadCrashed,
+    MarkBackgroundCrashed,
+}
+
+fn unresponsive_label(url: &str, title: &str) -> String {
+    let who = url_input::host_of(url)
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            let trimmed = title.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .unwrap_or_else(|| "This page".to_string());
+    format!("Page unresponsive: {who} is not responding.")
+}
+
+#[cfg(test)]
+mod unresponsive_tests {
+    use super::*;
+
+    #[test]
+    fn exit_page_then_renderer_gone_stays_stopped_without_crash_mark() {
+        for is_active in [true, false] {
+            let mut tab = Tab::new(1, "https://example.com".into(), "Hung".into());
+            tab.loading = true;
+            tab.unresponsive = true;
+            tab.exited_unresponsive = true;
+
+            assert_eq!(
+                tab.on_renderer_gone(is_active),
+                RendererGoneOutcome::UserExited
+            );
+            assert!(tab.exited_unresponsive);
+            assert!(!tab.crashed);
+            assert!(!tab.loading);
+            assert!(!tab.unresponsive);
+            assert!(!tab.can_ensure_view());
+        }
+    }
+
+    #[test]
+    fn unexpected_renderer_gone_keeps_crash_behavior() {
+        let mut active = Tab::new(1, "https://example.com".into(), "Page".into());
+        assert_eq!(
+            active.on_renderer_gone(true),
+            RendererGoneOutcome::ReloadCrashed
+        );
+        assert!(!active.crashed);
+        assert!(active.can_ensure_view());
+
+        let mut background = Tab::new(2, "https://example.com".into(), "Bg".into());
+        assert_eq!(
+            background.on_renderer_gone(false),
+            RendererGoneOutcome::MarkBackgroundCrashed
+        );
+        assert!(background.crashed);
+        assert!(background.can_ensure_view());
+    }
+
+    #[test]
+    fn clear_exited_unresponsive_reenables_view_creation() {
+        let mut tab = Tab::new(1, "https://example.com".into(), "Hung".into());
+        tab.exited_unresponsive = true;
+        assert!(!tab.can_ensure_view());
+
+        tab.clear_exited_unresponsive();
+        assert!(!tab.exited_unresponsive);
+        assert!(tab.can_ensure_view());
     }
 }

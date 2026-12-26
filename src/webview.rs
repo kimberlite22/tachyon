@@ -185,6 +185,8 @@ pub enum EngineEvent {
     CanvasSaved(u64, String, bool),
     CloseRequested,
     RendererGone,
+    /// The tab's renderer stopped responding (true) or recovered (false).
+    PageUnresponsive(bool),
     Shortcut(Shortcut),
     SuspendFinished(bool),
     Resumed(Resume),
@@ -974,6 +976,51 @@ fn is_safe_retry_request(
     }
 }
 
+struct UnresponsiveState<T> {
+    callback: Option<T>,
+    agent: bool,
+}
+
+impl<T> UnresponsiveState<T> {
+    const fn new() -> Self {
+        Self {
+            callback: None,
+            agent: false,
+        }
+    }
+
+    fn set_agent(&mut self, agent: bool) -> bool {
+        self.agent = agent;
+        if agent {
+            self.clear()
+        } else {
+            false
+        }
+    }
+
+    fn on_unresponsive(&mut self, callback: T) -> (i32, Option<EngineEvent>) {
+        if self.agent {
+            return (0, None);
+        }
+        // Replacing a stale callback drops it without calling wait(), so it cannot
+        // reset the wait timer for the newer hang callback.
+        self.callback = Some(callback);
+        (1, Some(EngineEvent::PageUnresponsive(true)))
+    }
+
+    fn clear(&mut self) -> bool {
+        self.callback.take().is_some()
+    }
+
+    fn on_responsive(&mut self) -> Option<EngineEvent> {
+        self.clear().then_some(EngineEvent::PageUnresponsive(false))
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.callback.take()
+    }
+}
+
 struct CdpState {
     tab: TabId,
     parent: NativeWindow,
@@ -992,6 +1039,7 @@ struct CdpState {
     pending_nav: Option<PendingNav>,
     // None while the child is hidden. Keep only the current hover target.
     status: Option<String>,
+    unresponsive: UnresponsiveState<UnresponsiveProcessCallback>,
 }
 
 impl CdpState {
@@ -1011,6 +1059,7 @@ impl CdpState {
             retrying: false,
             pending_nav: None,
             status: None,
+            unresponsive: UnresponsiveState::new(),
         }
     }
 
@@ -1465,6 +1514,7 @@ wrap_life_span_handler! {
             microphone::cancel(&self.cdp);
             BROWSERS.with_borrow_mut(|views| views.retain(|v| !Rc::ptr_eq(v, &self.cdp)));
             let mut state = self.cdp.borrow_mut();
+            state.unresponsive.clear();
             if !state.closing {
                 state.closing = true;
                 post_engine(self.tab, EngineEvent::CloseRequested);
@@ -1773,6 +1823,9 @@ wrap_request_handler! {
                     return 1;
                 }
             }
+            if let Some(event) = self.cdp.borrow_mut().unresponsive.on_responsive() {
+                post_engine(self.tab, event);
+            }
             if is_redirect == 0 {
                 self.blocks.page_started(host.as_deref());
             }
@@ -1846,6 +1899,44 @@ wrap_request_handler! {
             1
         }
 
+        fn on_render_process_unresponsive(
+            &self,
+            _browser: Option<&mut Browser>,
+            callback: Option<&mut UnresponsiveProcessCallback>,
+        ) -> ::std::os::raw::c_int {
+            if self.tab == 0 {
+                return 0;
+            }
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let (handled, event) = self
+                .cdp
+                .borrow_mut()
+                .unresponsive
+                .on_unresponsive(callback.clone());
+            if let Some(event) = event {
+                debug!("tab {}: render process unresponsive", self.tab);
+                post_engine(self.tab, event);
+            } else {
+                debug!(
+                    "tab {}: render process unresponsive (agent tab; waiting silently)",
+                    self.tab
+                );
+            }
+            handled
+        }
+
+        fn on_render_process_responsive(&self, _browser: Option<&mut Browser>) {
+            if self.tab == 0 {
+                return;
+            }
+            if let Some(event) = self.cdp.borrow_mut().unresponsive.on_responsive() {
+                debug!("tab {}: render process responsive again", self.tab);
+                post_engine(self.tab, event);
+            }
+        }
+
         fn on_render_process_terminated(
             &self,
             _browser: Option<&mut Browser>,
@@ -1854,6 +1945,7 @@ wrap_request_handler! {
             error_string: Option<&CefString>,
         ) {
             microphone::cancel(&self.cdp);
+            self.cdp.borrow_mut().unresponsive.clear();
             let reason = match status {
                 TerminationStatus::PROCESS_CRASHED => "crashed",
                 TerminationStatus::PROCESS_OOM => "out of memory",
@@ -2406,6 +2498,7 @@ impl Drop for WebView {
         self.close_pdf_decoder(None);
         self._cdp_reg = None;
         let mut state = self.cdp.borrow_mut();
+        state.unresponsive.clear();
         if state.closing {
             return;
         }
@@ -2723,7 +2816,14 @@ impl WebView {
     }
 
     pub fn navigate(&self, url: &str) -> bool {
-        self.cdp.borrow_mut().invalidate_pending_nav();
+        let (tab, event) = {
+            let mut state = self.cdp.borrow_mut();
+            state.invalidate_pending_nav();
+            (state.tab, state.unresponsive.on_responsive())
+        };
+        if let Some(event) = event {
+            post_engine(tab, event);
+        }
         if let Some(frame) = self.browser.main_frame() {
             frame.load_url(Some(&CefString::from(url)));
             arm_pump(Instant::now());
@@ -3207,6 +3307,30 @@ impl WebView {
                 None,
             );
         }
+    }
+
+    pub fn set_agent(&self, agent: bool) {
+        let (tab, cleared) = {
+            let mut state = self.cdp.borrow_mut();
+            (state.tab, state.unresponsive.set_agent(agent))
+        };
+        if cleared {
+            post_engine(tab, EngineEvent::PageUnresponsive(false));
+        }
+    }
+
+    pub fn answer_unresponsive(&self, terminate: bool) -> bool {
+        let callback = self.cdp.borrow_mut().unresponsive.take();
+        let Some(callback) = callback else {
+            return false;
+        };
+        if terminate {
+            callback.terminate();
+        } else {
+            callback.wait();
+        }
+        arm_pump(Instant::now());
+        true
     }
 
     pub fn set_page_log(&self, on: bool) {
@@ -3739,5 +3863,91 @@ mod tests {
             EngineEvent::NavigationCompleted(None)
         ));
         assert!(state.pending_nav.is_none());
+    }
+
+    #[test]
+    fn unresponsive_state_stores_replaces_and_answers_callback() {
+        let dropped = Rc::new(RefCell::new(Vec::<u32>::new()));
+        struct FakeCb {
+            id: u32,
+            dropped: Rc<RefCell<Vec<u32>>>,
+        }
+        impl Drop for FakeCb {
+            fn drop(&mut self) {
+                self.dropped.borrow_mut().push(self.id);
+            }
+        }
+
+        let mut state = UnresponsiveState::new();
+        let (handled, event) = state.on_unresponsive(FakeCb {
+            id: 1,
+            dropped: dropped.clone(),
+        });
+        assert_eq!(handled, 1);
+        assert!(matches!(event, Some(EngineEvent::PageUnresponsive(true))));
+        assert!(dropped.borrow().is_empty());
+
+        // Replacing a stale callback drops it instead of keeping both alive.
+        let (handled, event) = state.on_unresponsive(FakeCb {
+            id: 2,
+            dropped: dropped.clone(),
+        });
+        assert_eq!(handled, 1);
+        assert!(matches!(event, Some(EngineEvent::PageUnresponsive(true))));
+        assert_eq!(*dropped.borrow(), vec![1]);
+
+        let cb = state.take().expect("latest callback retained");
+        assert_eq!(cb.id, 2);
+        assert!(state.on_responsive().is_none());
+        drop(cb);
+        assert_eq!(*dropped.borrow(), vec![1, 2]);
+    }
+
+    #[test]
+    fn unresponsive_state_auto_dismisses_on_responsive_and_clears_on_close_or_nav() {
+        let mut state = UnresponsiveState::new();
+        assert!(state.on_responsive().is_none());
+
+        assert!(matches!(
+            state.on_unresponsive("hang-1"),
+            (1, Some(EngineEvent::PageUnresponsive(true)))
+        ));
+        assert!(matches!(
+            state.on_responsive(),
+            Some(EngineEvent::PageUnresponsive(false))
+        ));
+        assert!(state.on_responsive().is_none());
+        assert!(state.take().is_none());
+
+        // Clearing on close, renderer termination, or navigation removes the stored callback.
+        assert!(matches!(
+            state.on_unresponsive("hang-2"),
+            (1, Some(EngineEvent::PageUnresponsive(true)))
+        ));
+        assert!(state.clear());
+        assert!(!state.clear());
+        assert!(state.on_responsive().is_none());
+        assert!(state.take().is_none());
+    }
+
+    #[test]
+    fn unresponsive_state_suppresses_agent_tabs() {
+        let mut state = UnresponsiveState::new();
+        assert!(!state.set_agent(true));
+        let (handled, event) = state.on_unresponsive("agent-hang");
+        assert_eq!(handled, 0);
+        assert!(event.is_none());
+        assert!(state.take().is_none());
+        assert!(state.on_responsive().is_none());
+
+        // Turning a hung user tab into an agent tab clears the pending callback.
+        assert!(!state.set_agent(false));
+        assert!(matches!(
+            state.on_unresponsive("user-hang"),
+            (1, Some(EngineEvent::PageUnresponsive(true)))
+        ));
+        assert!(state.set_agent(true));
+        assert!(state.take().is_none());
+        assert!(state.on_responsive().is_none());
     }
 }

@@ -2535,6 +2535,8 @@ export component AppWindow inherits Window {
     in property <bool> memory-over;
     // The notices under the toolbar, oldest first. A new one stacks under the others.
     in property <[NoticeData]> notices;
+    // Active tab's page is unresponsive (shown under the toolbar), or "" when responsive.
+    in property <string> unresponsive-prompt;
     // The site over the active tab that asks to show notifications, or "" when none asks.
     in property <string> site-prompt;
     in property <string> microphone-prompt;
@@ -2786,6 +2788,8 @@ export component AppWindow inherits Window {
     callback save-settings(SettingsData);
     // A notice's close button and Copy details, by NoticeData.id.
     callback dismiss-notice(int);
+    // The user's answer to unresponsive-prompt: true exits the page, false waits.
+    callback answer-unresponsive(bool);
     // The user's answer to site-prompt: 1 Allow, 2 Block, 0 its close button (the site may ask again).
     callback answer-site-prompt(int);
     // User's answer to the protocol prompt with this ID: 1 Open, 2 Always allow, 0 Cancel.
@@ -3723,6 +3727,73 @@ export component AppWindow inherits Window {
             // Each row keeps its natural height; the page below takes the rest.
             if !root.fullscreen: VerticalLayout {
                 vertical-stretch: 0;
+                // Active tab's renderer is unresponsive. It stays with its tab and auto-dismisses
+                // when the page recovers, navigates, or exits.
+                if root.unresponsive-prompt != "" && root.page == Page.web: VerticalLayout {
+                    vertical-stretch: 0;
+                    Rectangle {
+                        vertical-stretch: 0;
+                        background: Theme.popup;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 12px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Path {
+                                    width: 16px;
+                                    height: 16px;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    commands: Icons.warning;
+                                    stroke: Theme.warn;
+                                    stroke-width: 1.7px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                }
+                            }
+
+                            Text {
+                                text: root.unresponsive-prompt;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                color: Theme.text;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Wait";
+                                    clicked => {
+                                        root.answer-unresponsive(false);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Exit page";
+                                    primary: true;
+                                    clicked => {
+                                        root.answer-unresponsive(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.microphone-prompt != "" || root.site-prompt != "" || root.protocol-prompt-text != "" || root.autofill-prompt-text != "" || root.notices.length > 0: Rectangle {
+                        height: 1px;
+                        background: Theme.outline;
+                    }
+                }
+
                 // Keep permission prompts with their tab. Show a pending notification request after the microphone.
                 if (root.microphone-prompt != "" || root.site-prompt != "") && root.page == Page.web: VerticalLayout {
                     vertical-stretch: 0;

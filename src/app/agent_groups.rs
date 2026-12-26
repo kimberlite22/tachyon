@@ -240,9 +240,16 @@ impl App {
             self.session_dirty = true;
         }
         let id = self.tabs[idx].id;
+        let had_unresponsive = std::mem::replace(&mut self.tabs[idx].unresponsive, false);
         self.tabs[idx].agent = true;
+        if let Some(view) = &self.tabs[idx].view {
+            view.set_agent(true);
+        }
         self.tabs[idx].group = key.to_string();
         self.settle_tabs();
+        if had_unresponsive {
+            self.refresh_unresponsive_prompt();
+        }
         self.index_of(id).unwrap_or(idx)
     }
 
