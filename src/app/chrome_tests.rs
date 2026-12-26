@@ -1883,7 +1883,7 @@ fn web_huds_do_not_resize_the_page_and_zoom_buttons_work() {
         assert!(shot.pixels.iter().any(|pixel| pixel.r > 150));
         on_screen(&shot, &[[0., 0., w, h]], 0.).save(dump.as_deref(), name);
         if kind == HudKind::Zoom {
-            for x in [23., w / 2., w - 36.] {
+            for x in [23., w * 0.57, w - 36.] {
                 press(&window, x, h / 2.);
             }
             assert_eq!(actions.borrow().as_slice(), &[-1, 1, 0]);

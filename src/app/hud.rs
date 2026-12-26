@@ -85,6 +85,9 @@ impl App {
                     #[cfg(target_os = "linux")]
                     win::set_menu_owner(_native, owner);
                     if kind != HudKind::Zoom {
+                        #[cfg(windows)]
+                        win::pass_through(_native);
+                        #[cfg(not(windows))]
                         window.with_winit_window(|w| {
                             if let Err(e) = w.set_cursor_hittest(false) {
                                 log!("Cannot make browser popup transparent to clicks: {e}");
