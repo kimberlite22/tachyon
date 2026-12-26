@@ -7,11 +7,23 @@ namespace TachyonDesk;
 
 sealed partial class Desktop
 {
-    internal static void ValidateApp(string app)
+    static int Duration(JsonObject args, string tool) =>
+        args["ms"]?.GetValue<int>() ?? tool switch { "wait" => 3000, "open" => 8000, _ => 0 };
+
+    static string Button(JsonObject args) => args["button"]?.GetValue<string>() ?? "left";
+
+    static void ValidateOpen(string app, int ms)
     {
+        if (ms is < 1 or > 15000) throw new ArgumentException("Wait 1 to 15000 ms for the app's window.");
         if (!IsSystemCalculator(app) && (!app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
             app.StartsWith(@"\\") || (!Path.IsPathFullyQualified(app) && Path.GetFileName(app) != app)))
             throw new ArgumentException("Use an executable name or local absolute path.");
+    }
+
+    static void ValidateWait(string target, int ms)
+    {
+        if (target.Length == 0 || ms is < 1 or > 10000)
+            throw new ArgumentException("Supply text and a timeout of 1 to 10000 ms.");
     }
 
     internal static void ValidateAction(JsonObject step, string? action = null)
@@ -25,7 +37,7 @@ sealed partial class Desktop
         {
             string key = field.TrimEnd('?');
             if (field.EndsWith('?') && !step.ContainsKey(key)) continue;
-            if (key is "ms" or "x" or "y" or "endX" or "endY" or "delta") _ = Number(key);
+            if (Mcp.IsInteger(key)) _ = Number(key);
             else _ = Text(key);
         }
         if (step.ContainsKey("ms")) _ = Number("ms");
@@ -33,27 +45,15 @@ sealed partial class Desktop
             throw new ArgumentException("Invalid element action.");
         if (tool is "scroll" or "drag" || (tool == "click" && step["element"] == null))
             Input.Validate(Number("x"), Number("y"));
-        int ms = step["ms"]?.GetValue<int>() ?? 1;
         switch (tool)
         {
-            case "open":
-                ValidateApp(Text("app"));
-                if (ms is < 1 or > 15000) throw new ArgumentException("Wait 1 to 15000 ms for the app's window.");
-                break;
-            case "wait":
-                if (Text("text").Length == 0 || ms is < 1 or > 10000)
-                    throw new ArgumentException("Supply text and a timeout of 1 to 10000 ms.");
-                break;
-            case "click":
-                if (step["button"] != null && Text("button") is not ("left" or "right" or "middle"))
-                    throw new ArgumentException("Unknown button.");
-                break;
+            case "open": ValidateOpen(Text("app"), Duration(step, tool)); break;
+            case "wait": ValidateWait(Text("text"), Duration(step, tool)); break;
+            case "click": Input.ButtonFlag(Button(step)); break;
             case "drag": Input.Validate(Number("endX"), Number("endY")); break;
-            case "scroll" when Number("delta") is < -100 or > 100:
-                throw new ArgumentException("Wheel delta out of range.");
-            case "type" when Text("text").Length > 4096:
-                throw new ArgumentException("Type up to 4096 characters at a time.");
-            case "press": Input.ChordCodes(Text("key"), ms); break;
+            case "scroll": Input.ValidateDelta(Number("delta")); break;
+            case "type": Input.ValidateText(Text("text")); break;
+            case "press": Input.ChordCodes(Text("key"), Duration(step, tool)); break;
         }
     }
 

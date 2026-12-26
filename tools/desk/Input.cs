@@ -16,6 +16,8 @@ namespace TachyonDesk;
 
 static class Input
 {
+    internal const int Width = 1280, Height = 720;
+
     // Native INPUT layout for win-x64. The paired desktop uses fixed coordinates.
     [StructLayout(LayoutKind.Explicit, Size = 40)]
     struct Event
@@ -39,13 +41,21 @@ static class Input
     }
 
     // Foreground input is in physical pixels, including displays left of the primary.
-    // Send button pairs together and never keep a key or button held between calls.
     internal static int Absolute(int offset, int size)
     {
         if (offset < 0 || offset >= size) throw new ArgumentOutOfRangeException(nameof(offset));
         return (int)((2L * offset + 1) * 32768 / size);
     }
 
+    internal static uint ButtonFlag(string button) => button switch
+    {
+        "left" => 2u, "right" => 8u, "middle" => 32u, _ => throw new ArgumentException("Unknown button.")
+    };
+
+    static Event Wheel(int delta) => new() { wheel = 120 * delta, mouse = 0x0800 };
+
+    // Foreground clicks send both events together. Viewer drags hold the button
+    // between down and up, with a five-second safety release.
     internal static void Pointer(Rectangle screen, Point point, string button, int? wheel)
     {
         var move = new Event { mouse = 0xc001,
@@ -53,16 +63,16 @@ static class Input
         if (wheel is int delta)
         {
             if (delta is < -20 or > 20 or 0) throw new ArgumentException("Scroll by 1 to 20 notches.");
-            Send(move, new Event { wheel = 120 * delta, mouse = 0x0800 });
+            Send(move, Wheel(delta));
             return;
         }
-        uint down = button switch { "left" => 2u, "right" => 8u, "middle" => 32u, _ => throw new ArgumentException("Unknown button.") };
+        uint down = ButtonFlag(button);
         Send(move, new Event { mouse = down }, new Event { mouse = down * 2 });
     }
 
     static Bitmap Screen()
     {
-        var bitmap = new Bitmap(1280, 720, PixelFormat.Format32bppRgb);
+        var bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppRgb);
         try
         {
             using var g = Graphics.FromImage(bitmap);
@@ -85,9 +95,9 @@ static class Input
     // Hash the locked bitmap in a small pooled buffer. Only convert and send changed frames.
     internal static byte[]? ChangedFrame(Bitmap bitmap, string? previous, out string stamp)
     {
-        const int stride = 1280 * 4;
-        const int length = stride * 720;
-        var data = bitmap.LockBits(new Rectangle(0, 0, 1280, 720), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+        const int stride = Width * 4;
+        const int length = stride * Height;
+        var data = bitmap.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
         try
         {
             if (data.Stride != stride) throw new InvalidDataException("Unexpected screen stride.");
@@ -140,7 +150,7 @@ static class Input
     static void Down(string button)
     {
         Release();
-        uint flag = button switch { "left" => 2u, "right" => 8u, "middle" => 32u, _ => throw new ArgumentException("Unknown button.") };
+        uint flag = ButtonFlag(button);
         lock (pointerLock)
         {
             held = flag * 2;
@@ -151,23 +161,27 @@ static class Input
 
     internal static void Validate(int x, int y)
     {
-        if (x is < 0 or >= 1280 || y is < 0 or >= 720) throw new ArgumentOutOfRangeException("Desktop point");
+        if (x is < 0 or >= Width || y is < 0 or >= Height) throw new ArgumentOutOfRangeException("Desktop point");
     }
     static void Move(int x, int y)
     {
         Validate(x, y);
-        Send(new Event { x = (2 * x + 1) * 65536 / 2560, y = (2 * y + 1) * 65536 / 1440, mouse = 0x8001 });
+        Send(new Event { x = Absolute(x, Width), y = Absolute(y, Height), mouse = 0x8001 });
     }
     internal static void Click(int x, int y, string button)
     {
         Move(x, y);
         try { Down(button); } finally { Release(); }
     }
-    internal static void Scroll(int x, int y, int delta)
+    internal static void ValidateDelta(int delta)
     {
         if (delta is < -100 or > 100) throw new ArgumentException("Wheel delta out of range.");
+    }
+    internal static void Scroll(int x, int y, int delta)
+    {
+        ValidateDelta(delta);
         Move(x, y);
-        Send(new Event { wheel = 120 * delta, mouse = 0x0800 });
+        Send(Wheel(delta));
     }
     internal static void Drag(int x, int y, int endX, int endY)
     {
@@ -227,9 +241,13 @@ static class Input
         }
         finally { Send(codes.Reverse().Select(k => Key(k, true)).ToArray()); }
     }
-    internal static void Text(string text)
+    internal static void ValidateText(string text)
     {
         if (text.Length > 4096) throw new ArgumentException("Type up to 4096 characters at a time.");
+    }
+    internal static void Text(string text)
+    {
+        ValidateText(text);
         var keys = new List<Event>();
         foreach (char c in text)
         {
@@ -267,8 +285,8 @@ static class Input
 
     internal static void Viewer(string verb, JsonObject op)
     {
-        int x = (int)Math.Round(op["x"]!.GetValue<double>() * 1279);
-        int y = (int)Math.Round(op["y"]!.GetValue<double>() * 719);
+        int x = (int)Math.Round(op["x"]!.GetValue<double>() * (Width - 1));
+        int y = (int)Math.Round(op["y"]!.GetValue<double>() * (Height - 1));
         string key = op["key"]!.ToString();
         switch (verb)
         {

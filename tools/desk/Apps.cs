@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Windows.Automation;
+using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
@@ -16,17 +17,9 @@ sealed partial class Desktop
 {
     delegate bool WindowVisitor(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visit, IntPtr data);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Bounds bounds);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
     [DllImport("user32.dll", EntryPoint = "GetWindowTextW", CharSet = CharSet.Unicode)]
     static extern int GetWindowText(IntPtr window, char[] text, int max);
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct Bounds
-    {
-        public int Left, Top, Right, Bottom;
-    }
 
     sealed record Seen(IntPtr Window, int Pid, string Process, string Title);
 
@@ -110,18 +103,21 @@ sealed partial class Desktop
         return result;
     }
 
-    // Wake on window and focus events. The half-second recheck covers windows that appear
-    // without either event, and only runs while an open call waits.
+    // Calculator hands off to a packaged app. Only a new foreground Calculator
+    // window proves readiness. Other apps can open without taking focus.
     object OpenApp(string client, int revision, string app, int patience, Action mark)
     {
+        bool calculator = IsSystemCalculator(app);
+        if (calculator) app = CalculatorPath;
         using var changed = new AutoResetEvent(false);
         AutomationFocusChangedEventHandler focus = (_, _) => Wake(changed);
         AutomationEventHandler opened = (_, _) => Wake(changed);
         Automation.AddAutomationFocusChangedEventHandler(focus);
-        Automation.AddAutomationEventHandler(WindowPattern.WindowOpenedEvent, AutomationElement.RootElement, TreeScope.Children, opened);
         Process? launcher = null;
         try
         {
+            if (calculator) PrepareCalculator(client, revision, changed);
+            else Automation.AddAutomationEventHandler(WindowPattern.WindowOpenedEvent, AutomationElement.RootElement, TreeScope.Children, opened);
             HashSet<IntPtr> before;
             IntPtr previous;
             lock (gate)
@@ -142,22 +138,28 @@ sealed partial class Desktop
                 {
                     turn.Check(client, revision);
                     var foreground = GetForegroundWindow();
-                    var found = ShownWindows().Select(Inspect).OfType<Seen>()
-                        .Where(w => OpensApp(app, started, w.Pid, w.Process,
-                            !before.Contains(w.Window) || (w.Window == foreground && foreground != previous)))
-                        .OrderByDescending(w => w.Window == foreground).FirstOrDefault();
+                    Seen? found;
+                    if (calculator)
+                        found = foreground != IntPtr.Zero && foreground != previous && CalculatorWindow(foreground)
+                            ? Inspect(foreground) : null;
+                    else
+                        found = ShownWindows().Select(Inspect).OfType<Seen>()
+                            .Where(w => OpensApp(app, started, w.Pid, w.Process,
+                                !before.Contains(w.Window) || (w.Window == foreground && foreground != previous)))
+                            .OrderByDescending(w => w.Window == foreground).FirstOrDefault();
                     if (found != null) return Ready(started, found, foreground);
                     remaining = deadline - Environment.TickCount64;
                     if (remaining <= 0) return NoWindow(app, launcher, patience, before);
                 }
-                changed.WaitOne((int)Math.Min(remaining, 500));
+                // Background windows can appear without either automation event.
+                changed.WaitOne((int)(calculator ? remaining : Math.Min(remaining, 500)));
             }
         }
         finally
         {
-            Automation.RemoveAutomationEventHandler(WindowPattern.WindowOpenedEvent, AutomationElement.RootElement, opened);
-            Automation.RemoveAutomationFocusChangedEventHandler(focus);
             launcher?.Dispose();
+            Automation.RemoveAutomationFocusChangedEventHandler(focus);
+            if (!calculator) Automation.RemoveAutomationEventHandler(WindowPattern.WindowOpenedEvent, AutomationElement.RootElement, opened);
         }
     }
 }

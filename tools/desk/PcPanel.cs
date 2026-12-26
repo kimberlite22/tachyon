@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Timer = System.Windows.Forms.Timer;
+using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
@@ -256,10 +257,7 @@ sealed class PcPanel : Form
             throw new InvalidOperationException("The PC notification is no longer visible. Sharing stopped.");
     }
 
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
-    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
 
     internal void Stop()
     {

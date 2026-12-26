@@ -56,6 +56,9 @@ static class Mcp
         }
     };
 
+    internal static bool IsInteger(string key) =>
+        key is "x" or "y" or "endX" or "endY" or "delta" or "ms" or "window" or "width" or "height" or "desktop";
+
     internal static object Schema(string name) => Schema("desk_", name, Tools[name]);
 
     static object Schema(string prefix, string name, (string help, string fields) spec)
@@ -83,8 +86,7 @@ static class Mcp
                 "mode" => JsonNode.Parse("""{"type":"string","enum":["observe","guide","steer"],"description":"Observe inspects the window. Guide adds highlighting. Steer also allows mouse and keyboard input."}"""),
                 "view" => new JsonObject { ["type"] = "string", ["description"] = "Use the latest view ID from pc_snapshot, pc_capture or after for one action within 30 seconds." },
                 "after" => JsonNode.Parse("""{"type":"string","enum":["snapshot","capture"],"description":"Return a fresh snapshot or screenshot after the action."}"""),
-                "x" or "y" or "endX" or "endY" or "delta" or "ms" or "window" or "width" or "height" => new JsonObject { ["type"] = "integer" },
-                _ => new JsonObject { ["type"] = "string" }
+                _ => new JsonObject { ["type"] = IsInteger(key) ? "integer" : "string" }
             };
         }
         return new
@@ -256,13 +258,18 @@ static class Mcp
                 try { response["tab"] = OpenViewer(client, args["label"]!.ToString(), agent, slot); }
                 catch (Exception e) { response["viewerError"] = e.Message; }
             }
-            if (response.ContainsKey("editError") || response.ContainsKey("inputError"))
-                return new { isError = true, content = new[] { new { type = "text", text = response.ToJsonString() } } };
             return Content(response);
         }
         catch (Exception e)
         {
-            return new { isError = true, content = new[] { new { type = "text", text = e.Message } } };
+            return Reply(e.Message, true);
+        }
+
+        static object Reply(string text, bool isError, List<object>? content = null)
+        {
+            content ??= new();
+            content.Add(new { type = "text", text });
+            return new { content, isError };
         }
 
         static object Content(JsonObject response)
@@ -272,8 +279,9 @@ static class Mcp
                 content.Add(new { type = "audio", mimeType = "audio/wav", data = wav.ToString() });
             if (response.Remove("png", out var image) && image != null)
                 content.Add(new { type = "image", mimeType = "image/png", data = image.ToString() });
-            content.Add(new { type = "text", text = response.ToJsonString() });
-            return new { content, isError = response.ContainsKey("failedStep") || response.ContainsKey("error") };
+            bool failed = response.ContainsKey("failedStep") || response.ContainsKey("error") ||
+                response.ContainsKey("editError") || response.ContainsKey("inputError");
+            return Reply(response.ToJsonString(), failed, content);
         }
     }
 

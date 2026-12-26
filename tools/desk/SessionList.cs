@@ -46,6 +46,24 @@ static class SessionList
         finally { WTSFreeMemory(data); }
     }
 
+    internal static string ClientName(int session) => Text(session, 10);
+
+    internal static bool ActiveRdp(int session)
+    {
+        // WTSConnectState must be WTSActive and WTSClientProtocolType must be RDP.
+        foreach (var info in new[] { 8, 16 })
+        {
+            if (!WTSQuerySessionInformation(IntPtr.Zero, session, info, out var data, out int size)) return false;
+            try
+            {
+                if (info == 8 ? size < 4 || Marshal.ReadInt32(data) != 0 : size < 2 || Marshal.ReadInt16(data) != 2)
+                    return false;
+            }
+            finally { WTSFreeMemory(data); }
+        }
+        return true;
+    }
+
     static string? Account(int session)
     {
         string user = Text(session, 5);
@@ -68,7 +86,7 @@ static class SessionList
                 var info = Marshal.PtrToStructure<SessionInfo>(buffer + i * stride);
                 if (info.SessionId == 0 || info.State == 6) continue;
                 string state = info.State >= 0 && info.State < States.Length ? States[info.State] : "unknown";
-                list.Add(new Entry(info.SessionId, state, Text(info.SessionId, 10), Account(info.SessionId)));
+                list.Add(new Entry(info.SessionId, state, ClientName(info.SessionId), Account(info.SessionId)));
             }
             return list;
         }

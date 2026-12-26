@@ -55,13 +55,62 @@ static class Checks
         Require(echo.Wait(4000));
     }
 
+    static void CheckAudio()
+    {
+        string sid = WindowsIdentity.GetCurrent().User!.Value;
+        var pair = new Pair(sid, sid, Guid.NewGuid().ToString("N"), client: "Desk1");
+        Refuses(() => LocalLink.Listen(pair, LocalLink.MinClipMs - 1));
+        Refuses(() => LocalLink.Listen(pair, LocalLink.MaxClipMs + 1));
+
+        // A maximum-length stereo PCM clip, including the last sample, across the real pipe.
+        const int sampleBytes = 48_000 * LocalLink.MaxClipMs / 1000 * 2 * sizeof(short);
+        using var wav = new MemoryStream();
+        using var writer = new BinaryWriter(wav);
+        writer.Write("RIFF"u8);
+        writer.Write(36 + sampleBytes);
+        writer.Write("WAVEfmt "u8);
+        writer.Write(16);
+        writer.Write((short)1);
+        writer.Write((short)2);
+        writer.Write(48_000);
+        writer.Write(192_000);
+        writer.Write((short)4);
+        writer.Write((short)16);
+        writer.Write("data"u8);
+        writer.Write(sampleBytes);
+        wav.SetLength(wav.Length + sampleBytes);
+        wav.GetBuffer()[(int)wav.Length - 1] = 1;
+        string data = Convert.ToBase64String(wav.GetBuffer(), 0, (int)wav.Length);
+        using var replies = new StringReader("!\n" + data);
+        using var requests = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+        using var server = NamedPipeServerStreamAcl.Create(pair.Name + "-audio", PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 65536, pair.Permissions());
+        async Task Serve()
+        {
+            await server.WaitForConnectionAsync();
+            await LocalLink.ServeClip(server, requests, replies, default);
+            server.WaitForPipeDrain();
+            server.Disconnect();
+        }
+        var invalid = Serve();
+        try { LocalLink.Listen(pair, LocalLink.MinClipMs); throw new Exception("Invalid audio accepted."); }
+        catch (InvalidDataException) { }
+        invalid.GetAwaiter().GetResult();
+        var valid = Serve();
+        var result = JsonSerializer.SerializeToNode(LocalLink.Listen(pair, LocalLink.MaxClipMs))!;
+        valid.GetAwaiter().GetResult();
+        using var sent = new StringReader(requests.ToString());
+        Require(int.Parse(sent.ReadLine()!) == LocalLink.MinClipMs && int.Parse(sent.ReadLine()!) == LocalLink.MaxClipMs);
+        Require(result["wav"]!.ToString() == data && result["sampleBytes"]!.GetValue<int>() == sampleBytes);
+    }
+
     static void CheckFrames()
     {
-        using var sample = new System.Drawing.Bitmap(1280, 720, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+        using var sample = new System.Drawing.Bitmap(Input.Width, Input.Height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
         var first = Input.ChangedFrame(sample, null, out var stamp);
-        Require(first?.Length == 1280 * 720 * 4);
+        Require(first?.Length == Input.Width * Input.Height * 4);
         Require(Input.ChangedFrame(sample, stamp, out var same) == null && same == stamp);
-        sample.SetPixel(1279, 719, System.Drawing.Color.FromArgb(12, 34, 56));
+        sample.SetPixel(Input.Width - 1, Input.Height - 1, System.Drawing.Color.FromArgb(12, 34, 56));
         var changed = Input.ChangedFrame(sample, stamp, out var next);
         Require(next != stamp && changed != null && changed.AsSpan()[^4..].SequenceEqual(new byte[] { 12, 34, 56, 255 }));
     }
@@ -95,6 +144,11 @@ static class Checks
         Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "press", ["key"] = "Ctrl+?" }));
         Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "wait", ["text"] = "x", ["ms"] = 10001 }));
         Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "snapshot" }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "open", ["app"] = "tool.exe", ["ms"] = 15001 }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "click", ["x"] = 0, ["y"] = 0, ["button"] = "bad" }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "scroll", ["x"] = 0, ["y"] = 0, ["delta"] = 101 }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "type", ["text"] = new string('a', 4097) }));
+        Refuses(() => Desktop.ValidateAction(new() { ["tool"] = "type", ["text"] = "A", ["ms"] = null }));
         Desktop.ValidateAction(new() { ["tool"] = "fill", ["element"] = "e1", ["text"] = "" });
         foreach (var tool in new[] { "click", "type", "press", "scroll", "drag", "open" })
         {
@@ -367,7 +421,18 @@ static class Checks
         Require(claim["label"]!["maxLength"]!.GetValue<int>() == 48);
         var actions = Fields("desk_perform")["actions"]!;
         var names = actions["items"]!["properties"]!["tool"]!["enum"]!.AsArray().Select(t => t!.ToString()).ToArray();
-        Require(names.SequenceEqual(new[] { "open", "click", "fill", "type", "press", "scroll", "drag", "wait" }));
+        Require(names.Length > 0);
+        foreach (var name in names)
+        {
+            var step = new JsonObject { ["tool"] = name };
+            foreach (var (key, field) in Fields("desk_" + name).AsObject())
+            {
+                if (key == "element" && name == "click") continue; // Exercise coordinate clicks.
+                if (field!["type"]!.ToString() == "integer") step[key] = 1;
+                else step[key] = key switch { "app" => "tool.exe", "button" => "left", _ => "A" };
+            }
+            Desktop.ValidateAction(step);
+        }
         Require(Fields("pc_request")["label"]!["maxLength"]!.GetValue<int>() == 72);
         foreach (var name in Pc.Tools.Keys)
         {
@@ -389,6 +454,7 @@ static class Checks
         CheckPc();
         CheckFrames();
         CheckPipe();
+        CheckAudio();
         CheckSessions();
         Require(Desktop.OpensApp("tool.exe", 40, 40, "anything", false));
         Require(Desktop.OpensApp(@"C:\Windows\System32\notepad.exe", 40, 41, "Notepad", true));
@@ -481,7 +547,7 @@ static class Checks
         Require(Input.ViewerKey("\n") == "Enter");
         Require(Input.ViewerKey("Shift+A") == "A");
         Refuses(() => Input.Code("0x10"));
-        Refuses(() => Input.Validate(1280, 0));
+        Refuses(() => Input.Validate(Input.Width, 0));
         Refuses(() => Input.Validate(0, -1));
         foreach (int total in new[] { 239, 240, 241 })
         {

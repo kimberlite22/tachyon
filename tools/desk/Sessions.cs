@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Windows.Automation;
 using Microsoft.Win32.SafeHandles;
+using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
@@ -20,12 +21,7 @@ sealed partial class Desktop
     [DllImport("kernel32.dll")] static extern bool FreeConsole();
     [DllImport("user32.dll", SetLastError = true)] static extern bool ExitWindowsEx(uint flags, uint reason);
 
-    internal static string CurrentClient(int id = -1)
-    {
-        if (!WTSQuerySessionInformation(IntPtr.Zero, id < 0 ? Session : id, 10, out var data, out int size)) return "";
-        try { return size < 2 ? "" : Marshal.PtrToStringUni(data) ?? ""; }
-        finally { WTSFreeMemory(data); }
-    }
+    internal static string CurrentClient() => SessionList.ClientName(Session);
 
     internal static bool ValidSession(Pair pair, int session, uint console, bool rdp, string name) =>
         session > 0 && console != session && rdp &&
@@ -34,7 +30,7 @@ sealed partial class Desktop
     internal static void RequireOperator(Pair p)
     {
         using var owner = WindowsIdentity.GetCurrent();
-        if (owner.User?.Value != p.operatorSid || Session == 0 || Session != WTSGetActiveConsoleSessionId())
+        if (owner.User?.Value != p.operatorSid || Session == 0 || Session != SessionList.ConsoleId())
             throw new UnauthorizedAccessException("Run the desktop client from your Windows console login.");
     }
 
@@ -42,7 +38,7 @@ sealed partial class Desktop
     {
         RequireOperator(p);
         if (!GetNamedPipeServerSessionId(connection.SafePipeHandle, out uint id) ||
-            !ValidSession(p, (int)id, WTSGetActiveConsoleSessionId(), ActiveRdp((int)id), CurrentClient((int)id)))
+            !ValidSession(p, (int)id, SessionList.ConsoleId(), SessionList.ActiveRdp((int)id), SessionList.ClientName((int)id)))
             throw new UnauthorizedAccessException("This pipe is not connected to the expected remote session.");
     }
 
@@ -51,12 +47,12 @@ sealed partial class Desktop
 
     internal static bool FromDesk(NamedPipeServerStream connection, Pair p) =>
         GetNamedPipeClientSessionId(connection.SafePipeHandle, out uint id) &&
-        ValidSession(p, (int)id, WTSGetActiveConsoleSessionId(), ActiveRdp((int)id), CurrentClient((int)id));
+        ValidSession(p, (int)id, SessionList.ConsoleId(), SessionList.ActiveRdp((int)id), SessionList.ClientName((int)id));
 
     internal static int OperatorProcess(NamedPipeServerStream connection)
     {
         if (!GetNamedPipeClientSessionId(connection.SafePipeHandle, out uint id) ||
-            id != WTSGetActiveConsoleSessionId() || id == Session ||
+            id != SessionList.ConsoleId() || id == Session ||
             !GetNamedPipeClientProcessId(connection.SafePipeHandle, out int pid) || pid <= 0)
             throw new UnauthorizedAccessException("Expected a local operator.");
         return pid;

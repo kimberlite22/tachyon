@@ -28,6 +28,15 @@ sealed class Pool
             state["workerBuildUnknown"] = true;
     }
 
+    static void DescribeDesktop(JsonObject state, Pair pair)
+    {
+        state["desktop"] = pair.slot;
+        state["url"] = Url(pair.slot);
+        state["mainAccount"] = pair.SameLogin;
+        state["accountSharing"] = Sharing(pair.SameLogin);
+        DescribeBuild(state);
+    }
+
     internal bool Owns => held != null;
     internal static string Url(int slot) => slot == 1 ? "tachyon://desk" : $"tachyon://desk/{slot}";
 
@@ -171,11 +180,7 @@ sealed class Pool
             foreach (var p in Candidates(all, number))
             {
                 var state = Describe(p, message["client"]?.ToString(), () => sessions ??= SessionList.Read());
-                state["desktop"] = p.slot;
-                state["url"] = Url(p.slot);
-                state["mainAccount"] = p.SameLogin;
-                state["accountSharing"] = Sharing(p.SameLogin);
-                DescribeBuild(state);
+                DescribeDesktop(state, p);
                 list.Add(state);
             }
             if (list.Count == 0) throw new InvalidOperationException("No matching desktop has been set up.");
@@ -214,11 +219,7 @@ sealed class Pool
         if (op == "status")
         {
             var state = Describe(current, message["client"]?.ToString(), SessionList.Read);
-            state["desktop"] = current.slot;
-            state["url"] = Url(current.slot);
-            state["mainAccount"] = current.SameLogin;
-            state["accountSharing"] = Sharing(current.SameLogin);
-            DescribeBuild(state);
+            DescribeDesktop(state, current);
             // A worker that is gone took the claim with it. One that only failed to answer keeps it.
             if (state["mine"]?.GetValue<bool>() == false && state["mode"]?.ToString() != "unavailable") held = null;
             state["claimed"] = held != null;
@@ -228,7 +229,6 @@ sealed class Pool
         {
             var result = Program.Call(current, request);
             result["desktop"] = current.slot;
-            if (op == "status" && result["mine"]?.GetValue<bool>() == false) held = null;
             return result;
         }
         finally { if (op == "release") held = null; }
@@ -248,11 +248,7 @@ sealed class Pool
         {
             var reply = Program.Call(p, request);
             held = p;
-            reply["desktop"] = p.slot;
-            reply["mainAccount"] = p.SameLogin;
-            reply["accountSharing"] = Sharing(p.SameLogin);
-            DescribeBuild(reply);
-            reply["url"] = Url(p.slot);
+            DescribeDesktop(reply, p);
             return reply;
         }
         foreach (var p in entries)
