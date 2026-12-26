@@ -236,8 +236,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn standalone_window_matches_the_default_theme() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, PlatformError, WindowAdapter};
+        use slint::ComponentHandle;
+
+        struct Headless;
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+            }
+        }
+
+        slint::platform::set_platform(Box::new(Headless)).unwrap();
+        let window = crate::app::AppWindow::new().unwrap();
+        let ui = window.global::<crate::app::Theme>();
+        let config = ThemeConfig::default();
+        assert_eq!(ui.get_tab_height(), config.tab_height as f32);
+        assert_eq!(ui.get_toolbar_height(), config.toolbar_height as f32);
+        // Check the standalone palette and the initial values used for custom themes.
+        for custom in [false, true] {
+            ui.set_use_custom(custom);
+            for (hex, actual) in [
+                (&config.frame, ui.get_frame()),
+                (&config.surface, ui.get_surface()),
+                (&config.page, ui.get_page()),
+                (&config.field, ui.get_field()),
+                (&config.field_hover, ui.get_field_hover()),
+                (&config.text, ui.get_text()),
+                (&config.icon, ui.get_icon()),
+                (&config.dim, ui.get_dim()),
+                (&config.border, ui.get_border()),
+                (&config.tab_hover, ui.get_tab_hover()),
+                (&config.accent, ui.get_accent()),
+                (&config.danger, ui.get_danger()),
+                (&config.agent_bg, ui.get_agent_bg()),
+                (&config.agent_accent, ui.get_agent_accent()),
+                (&config.agent_badge_bg, ui.get_agent_badge_bg()),
+                (&config.agent_badge_fg, ui.get_agent_badge_fg()),
+            ] {
+                let (a, r, g, b) = parse_hex_color(hex).unwrap();
+                assert_eq!(actual, slint::Color::from_argb_u8(a, r, g, b));
+            }
+        }
+    }
+
+    #[test]
     fn an_unreadable_theme_is_left_as_it_is() {
-        let dir = crate::import::test_dir("theme-unreadable");
+        let dir = crate::storage::TestDir::new();
         let path = dir.join("theme.toml");
         std::fs::write(&path, b"frame = \"#000\"\n\xff").unwrap();
         assert!(ThemeConfig::load(&path).is_err());

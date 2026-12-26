@@ -5,7 +5,6 @@
 //! and unpack it into our extensions folder. A `.crx` is a short header followed by an ordinary
 //! zip, so the only real work is stripping that header and extracting safely.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// An extension id, Chrome's or Edge's alike: 32 letters a–p.
@@ -92,10 +91,6 @@ pub fn zip_payload(bytes: &[u8]) -> Result<&[u8], String> {
     if bytes.len() < 16 {
         return Err("Downloaded file is too small to be an extension".into());
     }
-    if &bytes[..4] == b"PK\x03\x04" {
-        // Already a plain zip (some mirrors serve one).
-        return Ok(bytes);
-    }
     if &bytes[..4] != b"Cr24" {
         return Err("Downloaded file is not a Chrome extension (.crx)".into());
     }
@@ -163,12 +158,9 @@ pub fn unpack(zip_bytes: &[u8], dest: &Path) -> Result<usize, String> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
         }
-        let mut body = Vec::new();
-        entry
-            .read_to_end(&mut body)
-            .map_err(|e| format!("Could not read {}: {e}", relative.display()))?;
-        std::fs::write(&target, &body)
-            .map_err(|e| format!("Could not write {}: {e}", relative.display()))?;
+        std::fs::File::create(&target)
+            .and_then(|mut file| std::io::copy(&mut entry, &mut file))
+            .map_err(|e| format!("Could not extract {}: {e}", relative.display()))?;
         written += 1;
     }
     if !dest.join("manifest.json").is_file() {
@@ -192,7 +184,7 @@ pub fn manifest_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// The display name from an unpacked extension's manifest, resolving `__MSG_name__` against the
-/// bundled locale files. Falls back to the folder name.
+/// bundled locale files. Returns `None` if the name cannot be read or resolved.
 pub fn manifest_name(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -238,10 +230,10 @@ pub fn install(id: &str, stores: &[Store], extensions_dir: &Path) -> Result<Stri
                 return Ok(id.to_string());
             }
             Err(e) if stores.len() == 1 => return Err(e),
-            Err(e) => errors.push(format!("{}：{e}", store.name())),
+            Err(e) => errors.push(format!("{}: {e}", store.name())),
         }
     }
-    Err(errors.join("；"))
+    Err(errors.join("; "))
 }
 
 fn download(store: Store, id: &str) -> Result<Vec<u8>, String> {
@@ -369,8 +361,7 @@ mod tests {
         crx2.extend_from_slice(payload);
         assert_eq!(zip_payload(&crx2).unwrap(), payload);
 
-        // A bare zip is passed through; anything else is refused.
-        assert_eq!(zip_payload(payload).unwrap(), payload);
+        assert!(zip_payload(payload).is_err());
         assert!(zip_payload(b"<!doctype html><html>not an extension</html>").is_err());
         assert!(zip_payload(b"short").is_err());
         assert!(
@@ -416,15 +407,10 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lb-crx-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
     #[test]
     fn unpacks_an_extension() {
-        let dir = scratch("unpack");
+        let scratch = crate::storage::TestDir::new();
+        let dir = scratch.join("extension");
         let archive = zip_of(&[
             ("manifest.json", r#"{"name":"Read Frog","version":"1.0"}"#),
             ("js/content.js", "console.log(1)"),
@@ -449,13 +435,12 @@ mod tests {
         let second = zip_of(&[("manifest.json", r#"{"name":"Read Frog","version":"2.0"}"#)]);
         assert_eq!(unpack(&second, &dir).unwrap(), 1);
         assert!(!dir.join("js").exists(), "the old files are gone");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn finds_an_extension_extracted_one_level_down() {
-        let dir = scratch("nested");
+        let scratch = crate::storage::TestDir::new();
+        let dir = scratch.join("extension");
         let inner = dir.join("uBOLite.chromium");
         std::fs::create_dir_all(&inner).unwrap();
         assert_eq!(manifest_dir(&dir), None, "no manifest anywhere yet");
@@ -467,20 +452,20 @@ mod tests {
             Some(dir.clone()),
             "the folder's own manifest wins"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_archive_without_a_manifest_is_refused() {
-        let dir = scratch("nomanifest");
+        let scratch = crate::storage::TestDir::new();
+        let dir = scratch.join("extension");
         let archive = zip_of(&[("readme.txt", "hello")]);
         assert!(unpack(&archive, &dir).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn resolves_localised_names() {
-        let dir = scratch("locale");
+        let scratch = crate::storage::TestDir::new();
+        let dir = scratch.join("extension");
         let archive = zip_of(&[
             (
                 "manifest.json",
@@ -493,6 +478,5 @@ mod tests {
         ]);
         unpack(&archive, &dir).unwrap();
         assert_eq!(manifest_name(&dir).as_deref(), Some("SampleExt"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

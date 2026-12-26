@@ -83,28 +83,23 @@ fn file_url(text: &str) -> Option<String> {
         return None;
     }
     // Only what would end or change the URL is escaped; the engine encodes the rest itself.
-    let path: String = text
-        .trim_start_matches('\\')
-        .chars()
-        .map(|c| match c {
-            '\\' => "/".to_string(),
-            '%' => "%25".to_string(),
-            ' ' => "%20".to_string(),
-            '#' => "%23".to_string(),
-            '?' => "%3F".to_string(),
-            c => c.to_string(),
-        })
-        .collect();
-    Some(if unc {
-        format!("file://{path}")
-    } else {
-        format!("file:///{path}")
-    })
+    let mut path = String::with_capacity(text.len() + 8);
+    path.push_str(if unc { "file://" } else { "file:///" });
+    for c in text.trim_start_matches('\\').chars() {
+        match c {
+            '\\' => path.push('/'),
+            '%' => path.push_str("%25"),
+            ' ' => path.push_str("%20"),
+            '#' => path.push_str("%23"),
+            '?' => path.push_str("%3F"),
+            c => path.push(c),
+        }
+    }
+    Some(path)
 }
 
 fn has_scheme(text: &str) -> bool {
-    if text.contains("://") {
-        let scheme = &text[..text.find("://").unwrap_or(0)];
+    if let Some((scheme, _)) = text.split_once("://") {
         return !scheme.is_empty()
             && scheme
                 .chars()
@@ -224,6 +219,11 @@ impl<'a> HostPrefix<'a> {
     }
 }
 
+pub(crate) fn push_escape(out: &mut String, byte: u8) {
+    use std::fmt::Write;
+    let _ = write!(out, "%{byte:02X}");
+}
+
 /// Percent-encodes a search query (`application/x-www-form-urlencoded` style).
 pub fn encode_query(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 3);
@@ -233,7 +233,7 @@ pub fn encode_query(text: &str) -> String {
                 out.push(b as char)
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => push_escape(&mut out, b),
         }
     }
     out
@@ -275,13 +275,16 @@ pub fn search_hint(search_url: &str) -> String {
     }
 }
 
+pub(crate) fn strip_http_scheme(url: &str) -> &str {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+}
+
 /// How the omnibox shows a URL while it is not being edited: no http(s) scheme (the site icon
 /// already tells them apart) and no lone trailing slash, as Chrome and Firefox show it.
 pub fn display(url: &str) -> String {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
+    let rest = strip_http_scheme(url);
     match rest.strip_suffix('/') {
         Some(host) if !host.contains('/') => host.to_string(),
         _ => rest.to_string(),
@@ -321,6 +324,7 @@ mod tests {
     fn local_hosts_use_http() {
         assert_eq!(url("localhost:3000"), "http://localhost:3000");
         assert_eq!(url("192.168.1.10/admin"), "http://192.168.1.10/admin");
+        assert_eq!(url("192.168.001.010"), "http://192.168.001.010");
     }
 
     #[test]
@@ -340,8 +344,8 @@ mod tests {
     #[test]
     fn windows_paths_open_as_files() {
         assert_eq!(
-            url(r"C:\Users\ricky\Downloads\a.pdf"),
-            "file:///C:/Users/ricky/Downloads/a.pdf"
+            url(r"C:\Users\user\Downloads\a.pdf"),
+            "file:///C:/Users/user/Downloads/a.pdf"
         );
         assert_eq!(
             url(r#""D:\report 2026\q#3.pdf""#),

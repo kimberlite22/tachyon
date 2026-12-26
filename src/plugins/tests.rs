@@ -1,4 +1,6 @@
 use super::*;
+use crate::logging::MAX_LOG_BYTES;
+use crate::storage::TestDir;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -130,31 +132,8 @@ fn events_show_a_plugin_what_an_agent_may_see() {
     );
 }
 
-/// A folder of its own for a test, removed after it. (`tempfile` is a Windows-only dependency.)
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tachyon-plugins-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn plugin<'a>(host: &'a Host, id: &str) -> &'a Plugin {
+    host.plugins.iter().find(|p| p.id == id).unwrap()
 }
 
 fn write(dir: &Path, id: &str, manifest: &str) {
@@ -174,8 +153,8 @@ fn host(dir: &Path) -> (Host, mpsc::Receiver<(String, u64, Exit)>) {
 
 #[test]
 fn the_host_lists_folders_keeps_switches_and_reports_bad_ones() {
-    let dir = Scratch::new();
-    let plugins = dir.path().join("plugins");
+    let dir = TestDir::new();
+    let plugins = dir.join("plugins");
     let (mut host, _) = host(&plugins);
     // No folder: no plugins, nothing to report and nothing created.
     host.load();
@@ -252,8 +231,8 @@ fn the_host_lists_folders_keeps_switches_and_reports_bad_ones() {
 
 #[test]
 fn a_full_plugin_log_moves_aside_as_does_the_last_run() {
-    let dir = Scratch::new();
-    let folder = dir.path();
+    let dir = TestDir::new();
+    let folder = &dir;
     std::fs::write(folder.join(LOG), "last run").unwrap();
     let mut log = Output::start(folder).unwrap();
     let read = |name| std::fs::read_to_string(folder.join(name)).unwrap();
@@ -283,8 +262,8 @@ fn a_full_plugin_log_moves_aside_as_does_the_last_run() {
 #[test]
 fn a_locked_old_plugin_log_keeps_the_log_growing_instead_of_losing_it() {
     use std::os::windows::fs::OpenOptionsExt;
-    let dir = Scratch::new();
-    let folder = dir.path();
+    let dir = TestDir::new();
+    let folder = &dir;
     std::fs::write(folder.join(OLD_LOG), "older").unwrap();
     std::fs::write(folder.join(LOG), "last run\n").unwrap();
     // Open with no sharing, as an editor might hold it.
@@ -321,11 +300,11 @@ fn wait_for_log(folder: &Path, text: &str) -> String {
 
 #[test]
 fn the_example_plugin_hears_its_events_and_commands_and_ends_with_its_host() {
-    let dir = Scratch::new();
-    write(dir.path(), "event-log", EXAMPLE_TOML);
-    let folder = dir.path().join("event-log");
+    let dir = TestDir::new();
+    write(&dir, "event-log", EXAMPLE_TOML);
+    let folder = dir.join("event-log");
     std::fs::write(folder.join("plugin.mjs"), EXAMPLE_SCRIPT).unwrap();
-    let (mut host, exits) = host(dir.path());
+    let (mut host, exits) = host(&dir);
     host.load();
     assert!(host.take_problems().is_empty());
     assert!(!host.plugins[0].running(), "it starts on demand");
@@ -368,9 +347,9 @@ fn the_example_plugin_hears_its_events_and_commands_and_ends_with_its_host() {
 
 #[test]
 fn a_plugin_that_fails_is_reported_and_left_alone_until_asked() {
-    let dir = Scratch::new();
+    let dir = TestDir::new();
     write(
-        dir.path(),
+        &dir,
         "broken",
         r#"name = "Broken"
 run = "node -e \"console.log('bye'); process.exit(3)\""
@@ -380,18 +359,18 @@ id = "again"
 title = "Again""#,
     );
     write(
-        dir.path(),
+        &dir,
         "missing",
         "name = \"Missing\"\nrun = \"no-such-program-for-tachyon\"\nstart = \"startup\"",
     );
-    let (mut host, exits) = host(dir.path());
+    let (mut host, exits) = host(&dir);
     host.load();
     // The missing program is reported at once.
     let problems = host.take_problems();
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(problems[0].id, "missing");
     assert!(problems[0].details.contains("no-such-program-for-tachyon"));
-    let missing = host.plugins.iter().find(|p| p.id == "missing").unwrap();
+    let missing = plugin(&host, "missing");
     assert!(missing.failed && missing.error.is_some());
 
     let closed = Event::TabClosed(TabInfo::default());
@@ -407,8 +386,8 @@ title = "Again""#,
         "{}",
         problems[0].details
     );
-    let broken = || host.plugins.iter().find(|p| p.id == "broken").unwrap();
-    assert!(broken().failed && !broken().running());
+    let broken = plugin(&host, "broken");
+    assert!(broken.failed && !broken.running());
     assert_eq!(
         host.status()["plugins"][0]["starts_on_events"],
         json!(false)
@@ -416,19 +395,9 @@ title = "Again""#,
 
     // Events leave it alone; a command starts it again.
     host.deliver(&closed);
-    assert!(!host
-        .plugins
-        .iter()
-        .find(|p| p.id == "broken")
-        .unwrap()
-        .running());
+    assert!(!plugin(&host, "broken").running());
     host.run("broken", "again", None).unwrap();
-    assert!(host
-        .plugins
-        .iter()
-        .find(|p| p.id == "broken")
-        .unwrap()
-        .running());
+    assert!(plugin(&host, "broken").running());
     let (_, _, exit) = exits.recv_timeout(Duration::from_secs(20)).unwrap();
     assert!(!exit.success);
 }

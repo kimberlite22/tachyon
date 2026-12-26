@@ -8,11 +8,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn now_secs() -> u64 {
+pub(crate) fn unix_time() -> std::time::Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or_default()
+}
+
+pub fn now_secs() -> u64 {
+    unix_time().as_secs()
+}
+
+/// Stable names for stored data. The offset is part of the on-disk format.
+pub(crate) fn fnv1a(text: &str, offset: u64) -> u64 {
+    text.bytes().fold(offset, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// A data file that is there but could not be read. Tachyon starts without what it held and
@@ -88,11 +98,36 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     {
         return Ok(());
     }
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    crate::paths::write_atomic(path, &bytes).map_err(|e| e.to_string())
+    write_json(path, value).map_err(|e| e.to_string())
 }
 
-/// Pages that are not worth remembering.
+fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    crate::paths::write_atomic(path, &bytes)
+}
+
+fn save_dirty(path: &Path, value: &impl Serialize, dirty: &mut bool) -> Result<(), String> {
+    if *dirty {
+        save_json(path, value)?;
+        *dirty = false;
+    }
+    Ok(())
+}
+
+/// Private permission stores have no path and never write to disk.
+pub(crate) fn save_sites(
+    path: Option<&Path>,
+    sites: &impl Serialize,
+    dirty: &mut bool,
+) -> std::io::Result<()> {
+    if let Some(path) = path.filter(|_| *dirty) {
+        write_json(path, sites)?;
+        *dirty = false;
+    }
+    Ok(())
+}
+
+/// Whether a visit belongs in browsing history.
 pub fn is_recordable(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file:")
 }
@@ -276,9 +311,12 @@ impl Bookmarks {
         if taken != slots {
             return;
         }
-        let old = self.items.clone();
-        for (slot, from) in slots.into_iter().zip(sequence) {
-            self.items[slot] = old[from].clone();
+        let reordered: Vec<_> = sequence
+            .into_iter()
+            .map(|i| self.items[i].clone())
+            .collect();
+        for (slot, bookmark) in slots.into_iter().zip(reordered) {
+            self.items[slot] = bookmark;
         }
         self.dirty = true;
     }
@@ -302,11 +340,7 @@ impl Bookmarks {
 
     /// Saves when something changed. A failed save stays due, so the next one tries again.
     pub fn save_if_dirty(&mut self) -> Result<(), String> {
-        if self.dirty {
-            save_json(&self.path, &self.items)?;
-            self.dirty = false;
-        }
-        Ok(())
+        save_dirty(&self.path, &self.items, &mut self.dirty)
     }
 }
 
@@ -321,12 +355,13 @@ pub struct HistoryEntry {
     pub visits: u32,
 }
 
+const MAX_HISTORY: usize = 5000;
+
 pub struct History {
     /// Most recent first.
     items: Vec<HistoryEntry>,
     path: PathBuf,
     dirty: bool,
-    cap: usize,
 }
 
 impl History {
@@ -337,7 +372,6 @@ impl History {
             items,
             path: path.to_path_buf(),
             dirty: false,
-            cap: 5000,
         }
     }
 
@@ -364,7 +398,7 @@ impl History {
             entry.title = title.to_string();
         }
         self.items.insert(0, entry);
-        self.items.truncate(self.cap);
+        self.items.truncate(MAX_HISTORY);
         self.dirty = true;
     }
 
@@ -412,11 +446,7 @@ impl History {
 
     /// Saves when something changed. A failed save stays due, so the next one tries again.
     pub fn save_if_dirty(&mut self) -> Result<(), String> {
-        if self.dirty {
-            save_json(&self.path, &self.items)?;
-            self.dirty = false;
-        }
-        Ok(())
+        save_dirty(&self.path, &self.items, &mut self.dirty)
     }
 }
 
@@ -623,11 +653,7 @@ impl ZoomLevels {
 
     /// Saves when something changed. A failed save stays due, so the next one tries again.
     pub fn save_if_dirty(&mut self) -> Result<(), String> {
-        if self.dirty {
-            save_json(&self.path, &self.levels)?;
-            self.dirty = false;
-        }
-        Ok(())
+        save_dirty(&self.path, &self.levels, &mut self.dirty)
     }
 }
 
@@ -802,19 +828,49 @@ pub fn relative_time(then: u64, now: u64) -> String {
 }
 
 #[cfg(test)]
+pub(crate) struct TestDir(PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("tachyon-test-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("Could not create {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tachyon-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn bookmarks_toggle_and_persist() {
-        let dir = temp_dir("bm");
+        let dir = TestDir::new();
         let path = dir.join("b.json");
         let mut b = Bookmarks::load(&path, &mut Vec::new());
         assert!(b.toggle("https://github.com", "GitHub"));
@@ -828,7 +884,7 @@ mod tests {
 
     #[test]
     fn a_damaged_file_is_set_aside_and_never_saved_over() {
-        let dir = temp_dir("damaged");
+        let dir = TestDir::new();
         let path = dir.join("bookmarks.json");
         std::fs::write(&path, b"[{\"title\": \"cut off").unwrap();
         let mut unreadable = Vec::new();
@@ -861,7 +917,7 @@ mod tests {
 
     #[test]
     fn a_damaged_file_that_cannot_move_stays_as_it_is() {
-        let dir = temp_dir("damaged-kept");
+        let dir = TestDir::new();
         let path = dir.join("zoom.json");
         std::fs::write(&path, b"not json").unwrap();
         // Every name it could move to is taken.
@@ -880,7 +936,7 @@ mod tests {
 
     #[test]
     fn bookmarks_can_be_edited() {
-        let dir = temp_dir("bm-edit");
+        let dir = TestDir::new();
         let path = dir.join("b.json");
         let mut b = Bookmarks::load(&path, &mut Vec::new());
         b.toggle("https://a.com", "A");
@@ -904,7 +960,7 @@ mod tests {
 
     #[test]
     fn folders_show_where_their_first_bookmark_is() {
-        let dir = temp_dir("bm-folders");
+        let dir = TestDir::new();
         let mut b = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         b.add("https://a.com", "A", "");
         b.add("https://w1.com", "W1", "Work");
@@ -944,7 +1000,7 @@ mod tests {
 
     #[test]
     fn a_folder_moves_with_everything_in_it() {
-        let dir = temp_dir("bm-reorder");
+        let dir = TestDir::new();
         let mut b = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         b.add("https://a.com", "A", "");
         b.add("https://w1.com", "W1", "Work");
@@ -986,7 +1042,7 @@ mod tests {
 
     #[test]
     fn sorting_by_name_puts_folders_first() {
-        let dir = temp_dir("bm-sort");
+        let dir = TestDir::new();
         let mut b = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         b.add("https://z.com", "zeta", "");
         b.add("https://o.com", "Other", "Other Bookmarks");
@@ -1001,7 +1057,7 @@ mod tests {
 
     #[test]
     fn history_dedupes_and_orders() {
-        let dir = temp_dir("hist");
+        let dir = TestDir::new();
         let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         h.record("https://a.com", "A", 1);
         h.record("https://b.com", "B", 2);
@@ -1018,7 +1074,7 @@ mod tests {
 
     #[test]
     fn history_search_matches_all_words() {
-        let dir = temp_dir("search");
+        let dir = TestDir::new();
         let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         h.record("https://github.com/slint-ui/slint", "Slint GitHub", 1);
         h.record("https://gitlab.com/x", "GitLab", 2);
@@ -1028,7 +1084,7 @@ mod tests {
 
     #[test]
     fn inline_completion_ranks_hosts_across_pages_before_recency() {
-        let dir = temp_dir("completion");
+        let dir = TestDir::new();
         let bm = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         assert_eq!(inline_suffix("x", &[], &bm, &h), None);
@@ -1048,7 +1104,7 @@ mod tests {
 
     #[test]
     fn inline_completion_uses_only_matching_web_hosts() {
-        let dir = temp_dir("completion-sources");
+        let dir = TestDir::new();
         let mut bm = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
         let tabs = [(7, "Chat", "https://web.example.org:8443/chat#recent")];
@@ -1081,7 +1137,7 @@ mod tests {
 
     #[test]
     fn suggestions_put_action_first() {
-        let dir = temp_dir("sugg");
+        let dir = TestDir::new();
         let mut bm = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         bm.toggle("https://app.clickup.com", "ClickUp");
         let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
@@ -1098,7 +1154,7 @@ mod tests {
 
     #[test]
     fn open_tabs_are_offered_instead_of_loading_the_page_again() {
-        let dir = temp_dir("sugg-tabs");
+        let dir = TestDir::new();
         let mut bm = Bookmarks::load(&dir.join("b.json"), &mut Vec::new());
         bm.toggle("https://app.clickup.com", "ClickUp");
         let mut h = History::load(&dir.join("h.json"), &mut Vec::new());
@@ -1136,7 +1192,7 @@ mod tests {
 
     #[test]
     fn zoom_is_remembered_per_host() {
-        let dir = temp_dir("zoom");
+        let dir = TestDir::new();
         let path = dir.join("z.json");
         let mut z = ZoomLevels::load(&path, &mut Vec::new());
         assert_eq!(z.get("github.com"), 1.0);
@@ -1157,7 +1213,7 @@ mod tests {
 
     #[test]
     fn session_roundtrip() {
-        let dir = temp_dir("session");
+        let dir = TestDir::new();
         let agent = AgentTab {
             id: 41,
             owner: Identity::new("thread", "Agent", "Research"),
@@ -1220,7 +1276,7 @@ mod tests {
 
     #[test]
     fn a_damaged_agent_record_keeps_the_rest_of_the_session() {
-        let dir = temp_dir("session-agent");
+        let dir = TestDir::new();
         let path = dir.join("s.json");
         std::fs::write(
             &path,
@@ -1279,7 +1335,7 @@ mod tests {
 
     #[test]
     fn single_window_sessions_still_load() {
-        let dir = temp_dir("session-v1");
+        let dir = TestDir::new();
         let path = dir.join("s.json");
         std::fs::write(
             &path,

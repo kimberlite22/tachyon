@@ -3,45 +3,33 @@
 //! Used for the update check and for fetching an extension from the Chrome or Edge store without
 //! pulling a heavy TLS/HTTP crate into Tachyon.
 
-#[cfg_attr(not(windows), allow(dead_code))]
-struct Url<'a> {
-    host: &'a str,
-    port: u16,
-    path: String,
-    secure: bool,
+#[cfg(any(windows, test))]
+fn parse_url(input: &str) -> Result<(url::Url, std::borrow::Cow<'_, str>), String> {
+    // Parse the authority only. Normalizing the path or query can invalidate a CDN signature.
+    let (scheme, rest) = input.split_once("://").ok_or("Missing URL scheme")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, target) = rest.split_at(end);
+    if authority.is_empty() || authority.contains('\\') {
+        return Err("Invalid URL authority".into());
+    }
+    let base = url::Url::parse(&input[..scheme.len() + 3 + end]).map_err(|e| e.to_string())?;
+    if !matches!(base.scheme(), "http" | "https") {
+        return Err(format!("Unsupported protocol: {}", base.scheme()));
+    }
+    let target = target.split_once('#').map_or(target, |(path, _)| path);
+    let path = match target {
+        "" => "/".into(),
+        query if query.starts_with('?') => format!("/{query}").into(),
+        path => path.into(),
+    };
+    Ok((base, path))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_url(url: &str) -> Result<Url<'_>, String> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| format!("Invalid URL format: {url}"))?;
-    let secure = match scheme.to_ascii_lowercase().as_str() {
-        "https" => true,
-        "http" => false,
-        other => return Err(format!("Unsupported protocol: {other}")),
-    };
-    let split = rest.find('/').unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(split);
-    let path = if path.is_empty() {
-        "/".to_string()
-    } else {
-        path.to_string()
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
-            (h, p.parse().unwrap_or(if secure { 443 } else { 80 }))
-        }
-        _ => (authority, if secure { 443 } else { 80 }),
-    };
-    if host.is_empty() {
-        return Err(format!("URL has no hostname: {url}"));
-    }
-    Ok(Url {
-        host,
-        port,
-        path,
-        secure,
+#[cfg(any(not(windows), test))]
+fn location(headers: &str) -> Option<&str> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("location").then(|| value.trim())
     })
 }
 
@@ -88,7 +76,9 @@ mod imp {
     }
 
     fn send(url: &str, accept: &str, follow_redirects: bool) -> Result<Response, String> {
-        let parsed = parse_url(url)?;
+        let (base, path) = parse_url(url)?;
+        let host = base.host_str().ok_or("URL has no hostname")?;
+        let port = base.port_or_known_default().ok_or("URL has no port")?;
         unsafe {
             let session = Handle(WinHttpOpen(
                 &HSTRING::from("Tachyon"),
@@ -100,16 +90,11 @@ mod imp {
             if session.0.is_null() {
                 return Err("Could not create WinHTTP session".into());
             }
-            let connect = Handle(WinHttpConnect(
-                session.0,
-                &HSTRING::from(parsed.host),
-                parsed.port,
-                0,
-            ));
+            let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(host), port, 0));
             if connect.0.is_null() {
-                return Err(format!("Could not connect to {}", parsed.host));
+                return Err(format!("Could not connect to {host}"));
             }
-            let flags = if parsed.secure {
+            let flags = if base.scheme() == "https" {
                 WINHTTP_FLAG_SECURE
             } else {
                 Default::default()
@@ -117,7 +102,7 @@ mod imp {
             let request = Handle(WinHttpOpenRequest(
                 connect.0,
                 &HSTRING::from("GET"),
-                &HSTRING::from(parsed.path.as_str()),
+                &HSTRING::from(path.as_ref()),
                 PCWSTR::null(),
                 PCWSTR::null(),
                 std::ptr::null(),
@@ -280,15 +265,9 @@ mod imp {
             .output()
             .map_err(|e| format!("curl failed: {e}"))?;
         let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some(loc) = line
-                .strip_prefix("location:")
-                .or_else(|| line.strip_prefix("Location:"))
-            {
-                return Ok(loc.trim().to_string());
-            }
-        }
-        Err("No redirect location header returned".into())
+        super::location(&text)
+            .map(str::to_owned)
+            .ok_or_else(|| "No redirect location header returned".into())
     }
 }
 
@@ -298,19 +277,32 @@ mod tests {
 
     #[test]
     fn parses_urls() {
-        let u = parse_url("https://api.github.com/repos/a/b/releases/latest").unwrap();
-        assert_eq!(u.host, "api.github.com");
-        assert_eq!(u.port, 443);
-        assert_eq!(u.path, "/repos/a/b/releases/latest");
-        assert!(u.secure);
+        let (u, path) = parse_url("https://api.github.com/repos/a/b/releases/latest").unwrap();
+        assert_eq!(u.host_str(), Some("api.github.com"));
+        assert_eq!(u.port_or_known_default(), Some(443));
+        assert_eq!(path, "/repos/a/b/releases/latest");
+        assert_eq!(u.scheme(), "https");
 
-        let u = parse_url("http://example.com:8080").unwrap();
-        assert_eq!(u.port, 8080);
-        assert_eq!(u.path, "/");
-        assert!(!u.secure);
+        let (u, path) = parse_url("http://example.com:8080").unwrap();
+        assert_eq!(u.port(), Some(8080));
+        assert_eq!(path, "/");
+        assert_eq!(u.scheme(), "http");
+
+        let (u, path) = parse_url("https://[::1]:8443?download#fragment").unwrap();
+        assert_eq!(u.host_str(), Some("[::1]"));
+        assert_eq!(u.port(), Some(8443));
+        assert_eq!(path, "/?download");
+        assert!(parse_url("https://example.com:65536").is_err());
 
         assert!(parse_url("ftp://example.com").is_err());
         assert!(parse_url("not a url").is_err());
         assert!(parse_url("https:///path").is_err());
+    }
+
+    #[test]
+    fn redirect_keeps_the_signed_download_target() {
+        let headers = "HTTP/1.1 302 Found\r\nContent-Location: other\r\nlOcAtIoN: https://cdn.example/a/%2e/b%2Fc?sig=a+b%3D&x='z'\r\n";
+        let (_, path) = parse_url(location(headers).unwrap()).unwrap();
+        assert_eq!(path, "/a/%2e/b%2Fc?sig=a+b%3D&x='z'");
     }
 }

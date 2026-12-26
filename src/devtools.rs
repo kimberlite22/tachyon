@@ -46,7 +46,7 @@ fn http_get(port: u16, path: &str) -> Result<String, String> {
             Err(e) => return Err(format!("read response failed: {e}")),
         }
     }
-    let response = String::from_utf8_lossy(&raw).into_owned();
+    let response = String::from_utf8_lossy(&raw);
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, b)| b)
@@ -61,13 +61,20 @@ fn response_complete(raw: &[u8]) -> bool {
     let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return false;
     };
-    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+    let head = String::from_utf8_lossy(&raw[..end]);
     let body = &raw[end + 4..];
     for line in head.lines() {
-        if let Some(len) = line.strip_prefix("content-length:") {
-            return len.trim().parse().is_ok_and(|n: usize| body.len() >= n);
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().is_ok_and(|n: usize| body.len() >= n);
         }
-        if line.starts_with("transfer-encoding:") && line.contains("chunked") {
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
+        {
             return body.ends_with(b"0\r\n\r\n");
         }
     }

@@ -149,7 +149,7 @@ fn escape_for_handler(url: &str) -> String {
         if keep {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            crate::url_input::push_escape(&mut out, b);
         }
     }
     out
@@ -352,16 +352,7 @@ impl Allowlist {
     }
 
     pub fn save_if_dirty(&mut self) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if !self.dirty {
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec_pretty(&self.sites).map_err(std::io::Error::other)?;
-        crate::paths::write_atomic(path, &bytes)?;
-        self.dirty = false;
-        Ok(())
+        crate::storage::save_sites(self.path.as_deref(), &self.sites, &mut self.dirty)
     }
 }
 
@@ -526,10 +517,8 @@ mod tests {
 
     #[test]
     fn allowlist_matches_exact_origin_and_scheme_and_persists_valid_entries() {
-        let dir = std::env::temp_dir().join(format!("tachyon-protocol-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::storage::TestDir::new();
         let path = dir.join("external-protocols.json");
-        let _ = std::fs::remove_file(&path);
 
         let mut list = Allowlist::load(&path);
         assert!(list.allow("https://example.com", "DISCORD"));
@@ -581,18 +570,23 @@ mod tests {
                 ("https://ok.example", "steam"),
             ]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn private_allowlist_stays_in_memory_only() {
-        let mut ordinary = Allowlist::in_memory();
+        let dir = crate::storage::TestDir::new();
+        let path = dir.join("external-protocols.json");
+        let mut ordinary = Allowlist::load(&path);
         let mut private = Allowlist::in_memory();
+        assert!(private.path.is_none());
         assert!(private.allow("https://example.com", "discord"));
         private.save_if_dirty().unwrap();
+        assert!(!path.exists());
         assert!(private.allows("https://example.com", "discord"));
         assert!(!ordinary.allows("https://example.com", "discord"));
         assert!(ordinary.allow("https://example.com", "steam"));
+        ordinary.save_if_dirty().unwrap();
+        assert!(!Allowlist::load(&path).allows("https://example.com", "discord"));
         assert!(!private.allows("https://example.com", "steam"));
     }
 
