@@ -2212,6 +2212,18 @@ fn microphone_prompt_and_privacy_settings() {
     let prompt = draw(&window, 1., size);
     assert!(prompt.pixels != plain.pixels);
     prompt.save(dump.as_deref(), "microphone-prompt");
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    ui.on_answer_microphone({
+        let answers = answers.clone();
+        move |site, answer| answers.borrow_mut().push((site.to_string(), answer))
+    });
+    for (x, expected) in [(1198., 1), (1119., 2), (1258., 0)] {
+        press(&window, x, 99.);
+        assert_eq!(
+            answers.borrow_mut().pop(),
+            Some((origin.to_owned(), expected))
+        );
+    }
     ui.set_microphone_prompt("".into());
     show("Settings", "tachyon://settings/privacy", Page::Settings);
     ui.set_settings_section(settings_section("tachyon://settings/privacy").unwrap() as i32);

@@ -3674,7 +3674,7 @@ export component AppWindow inherits Window {
             // Each row keeps its natural height; the page below takes the rest.
             if !root.fullscreen: VerticalLayout {
                 vertical-stretch: 0;
-                // A site over the active tab asks to show notifications. It stays with its tab.
+                // Keep permission prompts with their tab. Show a pending notification request after the microphone.
                 if (root.microphone-prompt != "" || root.site-prompt != "") && root.page == Page.web: VerticalLayout {
                     vertical-stretch: 0;
                     Rectangle {
@@ -5804,7 +5804,7 @@ export component AppWindow inherits Window {
                                                 spacing: 6px;
                                                 Heading { text: "Microphone"; }
                                                 Text {
-                                                    text: "Other sites must ask first. Choose Ask to forget a saved answer.";
+                                                    text: "Sites ask before using your microphone. Choose Ask to forget a saved answer.";
                                                     font-size: 13px;
                                                     color: Theme.text;
                                                     wrap: word-wrap;

@@ -65,17 +65,17 @@ impl App {
     }
 
     pub(super) fn refresh_microphone_sites(&self) {
-        let mut sites: Vec<_> = self
-            .cfg
-            .microphone_origins
-            .iter()
-            .chain(&self.cfg.blocked_microphone_origins)
-            .map(|origin| SiteData {
+        let mut sites = Vec::new();
+        for (origins, allowed) in [
+            (&self.cfg.microphone_origins, true),
+            (&self.cfg.blocked_microphone_origins, false),
+        ] {
+            sites.extend(origins.iter().map(|origin| SiteData {
                 origin: origin.as_str().into(),
-                allowed: self.cfg.microphone(origin) == Some(true),
+                allowed,
                 ..Default::default()
-            })
-            .collect();
+            }));
+        }
         sites.sort_by(|a, b| a.origin.as_str().cmp(b.origin.as_str()));
         let rows = ModelRc::new(VecModel::from(sites));
         self.each_ui(|ui| ui.set_microphone_sites(rows.clone()));

@@ -100,7 +100,7 @@ pub const FEATURES: &[Feature] = &[
     switch(
         "widevine",
         "Widevine for protected media",
-        "Lets Chromium contact Google to download and update Widevine and other components. Restart Tachyon to apply.",
+        "After restart, Chromium contacts Google to download Widevine and update other components.",
         &[],
         &["--disable-component-update"],
     ),
@@ -207,7 +207,7 @@ pub const FEATURES: &[Feature] = &[
     ),
     listed(
         Off::Always,
-        "Chromium's own background requests",
+        "Other Chromium background requests",
         "",
         &[],
         &["--disable-background-networking"],
@@ -488,19 +488,19 @@ impl Config {
             ),
         ] {
             sites.retain(|site| {
-            let valid = crate::notifications::origin_of(site).as_ref() == Some(site);
-            if !valid {
-                changed.push(format!(
-                    "Ignored {site:?} in {name}. Use an exact origin such as https://example.com without a path."
-                ));
-            }
-            valid
-        });
+                let valid = crate::notifications::origin_of(site).as_ref() == Some(site);
+                if !valid {
+                    changed.push(format!(
+                        "Ignored {site:?} in {name}. Use an exact origin without a path."
+                    ));
+                }
+                valid
+            });
             sites.sort();
             sites.dedup();
         }
         self.microphone_origins.retain(|site| {
-            if self.blocked_microphone_origins.contains(site) {
+            if self.blocked_microphone_origins.binary_search(site).is_ok() {
                 changed.push(format!(
                     "Microphone access for {site} was both allowed and blocked. Kept Block."
                 ));
