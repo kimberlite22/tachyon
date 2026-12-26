@@ -27,26 +27,31 @@ function Get-CefRustToolchain {
     return $target
 }
 
-function Test-CefSdk {
+function Find-CefSdkLibPaths {
     param([string]$Arch, [string[]]$Roots, [string]$LibraryPath)
     # A developer shell can point at a custom SDK outside the registered KitsRoot.
-    $user = $false
-    $runtime = $false
+    $kernel32 = ''
+    $ucrt = ''
     foreach ($dir in ($LibraryPath -split ';')) {
         if (-not $dir) { continue }
-        if (Test-Path -LiteralPath (Join-Path $dir 'kernel32.lib') -PathType Leaf) { $user = $true }
-        if (Test-Path -LiteralPath (Join-Path $dir 'ucrt.lib') -PathType Leaf) { $runtime = $true }
+        $k = Join-Path $dir 'kernel32.lib'
+        $u = Join-Path $dir 'ucrt.lib'
+        if (-not $kernel32 -and (Test-Path -LiteralPath $k -PathType Leaf)) { $kernel32 = $k }
+        if (-not $ucrt -and (Test-Path -LiteralPath $u -PathType Leaf)) { $ucrt = $u }
     }
-    if ($user -and $runtime) { return $true }
+    if ($kernel32 -and $ucrt) {
+        return [pscustomobject]@{ Kernel32 = $kernel32; Ucrt = $ucrt }
+    }
     foreach ($root in ($Roots | Where-Object { $_ } | Select-Object -Unique)) {
         $lib = Join-Path $root 'Lib'
         if (-not (Test-Path -LiteralPath $lib -PathType Container)) { continue }
         foreach ($version in (Get-ChildItem -LiteralPath $lib -Directory)) {
-            if ((Test-Path -LiteralPath (Join-Path $version.FullName "um\$Arch\kernel32.lib") -PathType Leaf) -and
-                (Test-Path -LiteralPath (Join-Path $version.FullName "ucrt\$Arch\ucrt.lib") -PathType Leaf)) {
-                return $true
+            $k = Join-Path $version.FullName "um\$Arch\kernel32.lib"
+            $u = Join-Path $version.FullName "ucrt\$Arch\ucrt.lib"
+            if ((Test-Path -LiteralPath $k -PathType Leaf) -and (Test-Path -LiteralPath $u -PathType Leaf)) {
+                return [pscustomobject]@{ Kernel32 = $k; Ucrt = $u }
             }
         }
     }
-    return $false
+    return $null
 }

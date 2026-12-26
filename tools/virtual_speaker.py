@@ -27,10 +27,16 @@ class VirtualSpeaker:
             time.sleep(.05)
         self.start_at = self.output.tell()
 
+    def _stop(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait(timeout=5)
+
     def close(self):
-        self.process.terminate()
-        self.process.wait(timeout=5)
-        self.output.close()
+        try:
+            self._stop()
+        finally:
+            self.output.close()
 
     def finish(self):
         try:
@@ -48,8 +54,7 @@ class VirtualSpeaker:
                 await ended; await ctx.close(); return true;
             })()""")
             time.sleep(.25)
-            self.process.terminate()
-            self.process.wait(timeout=5)
+            self._stop()
             self.output.seek(0)
             pcm = array("h", self.output.read())
             quiet = pcm[self.start_at//2:boundary//2]

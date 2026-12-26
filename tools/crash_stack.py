@@ -77,13 +77,11 @@ def log(message):
     print(message, file=sys.stderr, flush=True)
 
 
-# ---------------------------------------------------------------------------------------------
 # Reading files: minidumps and PE headers
 
 
 class Module:
     def __init__(self, name, base, size, stamp, version, pdb):
-        self.path = name
         self.name = name.replace("/", "\\").rsplit("\\", 1)[-1].lower()
         self.base = base
         self.size = size
@@ -162,7 +160,6 @@ def file_identity(path):
         return None
 
 
-# ---------------------------------------------------------------------------------------------
 # Reading files out of ZIPs on the web, a range at a time
 
 
@@ -297,7 +294,6 @@ def member_identity(archive, name):
         return pe_identity(src.read(4096))
 
 
-# ---------------------------------------------------------------------------------------------
 # What crashed: Tachyon's version and release
 
 
@@ -412,7 +408,6 @@ def find_release(dump, dump_path, cache, data_dir):
     return version, None
 
 
-# ---------------------------------------------------------------------------------------------
 # Fetching the debugger and CEF's symbols
 
 
@@ -529,7 +524,6 @@ def cef_symbols(cache, version):
     return dest
 
 
-# ---------------------------------------------------------------------------------------------
 # Running the debugger
 
 BEGIN, END = "TACHYON-STACK-BEGIN", "TACHYON-STACK-END"
@@ -624,12 +618,17 @@ def main(argv=None):
     images = []
     symbols = []
     installed = data_dir / "bin"
-    for name in ("tachyon.dll", "tachyon.exe"):
-        module = dump.module(name)
-        if module and file_identity(installed / name) == module.identity():
+
+    def add_image(module):
+        if not module:
+            return
+        if file_identity(installed / module.name) == module.identity():
             images.append(str(installed))
-        elif module and release:
+        elif release:
             images.append(str(release.image(module).parent))
+
+    for name in ("tachyon.dll", "tachyon.exe"):
+        add_image(dump.module(name))
     pdb = release.pdb() if release else None
     if pdb:
         symbols.append(str(pdb.parent))
@@ -654,10 +653,7 @@ def main(argv=None):
         for module in (dump.module(n) for n in CEF_MODULES):
             if not module or module.name.split(".")[0] not in cef:
                 continue
-            if file_identity(installed / module.name) == module.identity():
-                images.append(str(installed))
-            elif release:
-                images.append(str(release.image(module).parent))
+            add_image(module)
         if libcef and str(cef_folder(cache, libcef.version)) not in symbols:
             symbols.append(str(cef_symbols(cache, libcef.version)))
         if paths() != before:

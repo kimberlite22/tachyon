@@ -21,8 +21,6 @@ def _fmt_number(value, unit):
 
 
 def _fmt_delta(delta, unit):
-    if delta is None:
-        return "n/a"
     if unit == "MiB":
         return f"{delta:+.1f} MiB"
     if unit == "ms":

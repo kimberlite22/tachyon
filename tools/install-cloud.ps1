@@ -24,7 +24,6 @@ $binDir = Join-Path $env:LOCALAPPDATA 'Tachyon\bin'
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $destExe = Join-Path $binDir 'tachyon.exe'
 
-# Stop running Tachyon cleanly only if replacing an active binary.
 $running = Get-Process -Name 'tachyon' -ErrorAction SilentlyContinue
 if ($running) {
     Write-Host 'Tachyon is currently running; close it before replacing tachyon.exe.' -ForegroundColor Yellow

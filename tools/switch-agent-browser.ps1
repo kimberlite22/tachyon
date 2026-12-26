@@ -20,17 +20,13 @@ if (-not (Test-Path -LiteralPath $cfgPath)) {
 }
 
 $cfg = [IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json
-if ($cfg.PSObject.Properties['mode']) {
-    $cfg.mode = $Browser
-} else {
-    $cfg | Add-Member -NotePropertyName 'mode' -NotePropertyValue $Browser
+$updates = [ordered]@{
+    mode = $Browser
+    tachyonBridge = Join-Path $PSScriptRoot 'tachyon-mcp-bridge.mjs'
 }
-
-$tachyonBridge = Join-Path $PSScriptRoot 'tachyon-mcp-bridge.mjs'
-if ($cfg.PSObject.Properties['tachyonBridge']) {
-    $cfg.tachyonBridge = $tachyonBridge
-} else {
-    $cfg | Add-Member -NotePropertyName 'tachyonBridge' -NotePropertyValue $tachyonBridge
+foreach ($key in $updates.Keys) {
+    if ($cfg.PSObject.Properties[$key]) { $cfg.$key = $updates[$key] }
+    else { $cfg | Add-Member -NotePropertyName $key -NotePropertyValue $updates[$key] }
 }
 
 $json = ($cfg | ConvertTo-Json -Depth 6) + "`n"
