@@ -237,7 +237,7 @@ export struct SettingsData {
     mcp-host: string,
     mcp-port: int,
     cdp-port: int,
-    // Ask websites for their dark color scheme. The browser's own chrome is always black.
+    // Ask websites for their dark color scheme. Theme controls the browser chrome.
     dark-mode: bool,
     // 0 info, 1 debug, 2 trace.
     log-level: int,
@@ -260,20 +260,31 @@ export struct ChromiumFeature {
 }
 
 export global Theme {
+    private property <color> default-frame: #1a1a1a;
+    private property <color> default-black: #000000;
+    private property <color> default-field: #141414;
+    private property <color> default-edge: #1c1c1c;
+    private property <color> default-text: #ededed;
+    private property <color> default-icon: #8a8a8a;
+    private property <color> default-dim: #666666;
+    private property <color> default-tab-hover: #262626;
+    private property <color> default-white: #ffffff;
+    private property <color> default-danger: #e34234;
+
     // When true, custom colors from theme.toml override the built-in palette.
     in-out property <bool> use-custom: false;
-    in-out property <color> custom-frame: #1a1a1a;
-    in-out property <color> custom-surface: #000000;
-    in-out property <color> custom-page: #000000;
-    in-out property <color> custom-field: #141414;
-    in-out property <color> custom-field-hover: #1c1c1c;
-    in-out property <color> custom-text: #ededed;
-    in-out property <color> custom-icon: #8a8a8a;
-    in-out property <color> custom-dim: #666666;
-    in-out property <color> custom-border: #1c1c1c;
-    in-out property <color> custom-tab-hover: #262626;
-    in-out property <color> custom-accent: #ffffff;
-    in-out property <color> custom-danger: #e34234;
+    in-out property <color> custom-frame: default-frame;
+    in-out property <color> custom-surface: default-black;
+    in-out property <color> custom-page: default-black;
+    in-out property <color> custom-field: default-field;
+    in-out property <color> custom-field-hover: default-edge;
+    in-out property <color> custom-text: default-text;
+    in-out property <color> custom-icon: default-icon;
+    in-out property <color> custom-dim: default-dim;
+    in-out property <color> custom-border: default-edge;
+    in-out property <color> custom-tab-hover: default-tab-hover;
+    in-out property <color> custom-accent: default-white;
+    in-out property <color> custom-danger: default-danger;
     in-out property <color> agent-bg: #140d1f;
     in-out property <color> agent-accent: #a855f7;
     in-out property <color> agent-badge-bg: #7c3aed;
@@ -284,27 +295,26 @@ export global Theme {
     // The bundled Inter, imported at the top of this file. Every window sets it as its default.
     out property <string> font-family: "Tachyon Inter";
 
-    // Tab strip: a dark grey, so the black active tab shows its Chrome shape flowing into the
-    // black toolbar.
-    out property <color> frame: use-custom ? custom-frame : #1a1a1a;
+    // Tab strip behind the active tab and its curved corners.
+    out property <color> frame: use-custom ? custom-frame : default-frame;
     // Toolbar, bookmarks bar, status bar.
-    out property <color> surface: use-custom ? custom-surface : #000000;
+    out property <color> surface: use-custom ? custom-surface : default-black;
     // Behind the new tab page and the internal pages.
-    out property <color> page: use-custom ? custom-page : #000000;
-    out property <color> field: use-custom ? custom-field : #141414;
-    out property <color> field-hover: use-custom ? custom-field-hover : #1c1c1c;
-    out property <color> text: use-custom ? custom-text : #ededed;
-    out property <color> icon: use-custom ? custom-icon : #8a8a8a;
-    out property <color> dim: use-custom ? custom-dim : #666666;
-    out property <color> border: use-custom ? custom-border : #1c1c1c;
+    out property <color> page: use-custom ? custom-page : default-black;
+    out property <color> field: use-custom ? custom-field : default-field;
+    out property <color> field-hover: use-custom ? custom-field-hover : default-edge;
+    out property <color> text: use-custom ? custom-text : default-text;
+    out property <color> icon: use-custom ? custom-icon : default-icon;
+    out property <color> dim: use-custom ? custom-dim : default-dim;
+    out property <color> border: use-custom ? custom-border : default-edge;
     // A hovered background tab, as a solid color so its title fade can blend into it.
-    out property <color> tab-hover: use-custom ? custom-tab-hover : #262626;
-    out property <color> accent: use-custom ? custom-accent : #ffffff;
-    out property <color> danger: use-custom ? custom-danger : #e34234;
+    out property <color> tab-hover: use-custom ? custom-tab-hover : default-tab-hover;
+    out property <color> accent: use-custom ? custom-accent : default-white;
+    out property <color> danger: use-custom ? custom-danger : default-danger;
 
     // The rest follow from the colors above, so a theme.toml with other colors stays of a piece.
     // What is chosen: the open tab and page name, the solid button, a hovered icon.
-    out property <color> strong: use-custom ? custom-text : #ffffff;
+    out property <color> strong: use-custom ? custom-text : default-white;
     // Grey steps from the page toward the text: hints and what is off, names not chosen, a
     // hovered name.
     out property <color> inactive: text.mix(page, 0.32);
@@ -324,8 +334,8 @@ export global Theme {
     // A hovered tab in an agent group, as a solid color so its title fade can blend into it.
     out property <color> agent-hover: agent-bg.mix(agent-accent, 0.86);
     // Private tabs sit a shade darker than the strip.
-    out property <color> private-tab: frame.mix(#000000, 0.5);
-    out property <color> private-tab-hover: frame.mix(#000000, 0.75);
+    out property <color> private-tab: frame.mix(default-black, 0.5);
+    out property <color> private-tab-hover: frame.mix(default-black, 0.75);
     // Text on an accent or solid white fill, and that fill under the pointer and pressed.
     out property <color> on-accent: page;
     out property <color> accent-hover: accent.mix(page, 0.86);
@@ -416,6 +426,9 @@ component IconButton inherits Rectangle {
     in property <bool> active;
     in property <length> size: 32px;
     in property <length> icon-size: 18px;
+    in property <length> stroke-width: 1.6px;
+    in property <LineJoin> line-join: round;
+    in property <color> hover-color: Theme.strong;
     in property <color> icon-color: Theme.icon;
     callback pressed;
     callback clicked;
@@ -423,7 +436,7 @@ component IconButton inherits Rectangle {
 
     property <color> glyph: !root.enabled ? Theme.disabled
         : root.highlighted ? Theme.accent
-        : root.active || touch.has-hover ? Theme.strong : root.icon-color;
+        : root.active || touch.has-hover ? root.hover-color : root.icon-color;
 
     width: root.size;
     height: root.size;
@@ -455,9 +468,27 @@ component IconButton inherits Rectangle {
         commands: root.icon;
         stroke: root.solid ? transparent : root.glyph;
         fill: root.solid || root.highlighted ? root.glyph : transparent;
-        stroke-width: 1.6px;
+        stroke-width: root.stroke-width;
         stroke-line-cap: round;
-        stroke-line-join: round;
+        stroke-line-join: root.line-join;
+    }
+}
+
+component ScrollingInput inherits TextInput {
+    in property <length> viewport-width;
+    in-out property <length> computed-x;
+    x: min(0px, max(root.viewport-width - self.width - self.text-cursor-width, self.computed-x));
+    width: max(root.viewport-width - self.text-cursor-width, self.preferred-width);
+    height: 100%;
+    single-line: true;
+    vertical-alignment: center;
+
+    cursor-position-changed(pos) => {
+        if (pos.x + self.computed-x < 0px) {
+            self.computed-x = -pos.x;
+        } else if (pos.x + self.computed-x > root.viewport-width - self.text-cursor-width) {
+            self.computed-x = root.viewport-width - pos.x - self.text-cursor-width;
+        }
     }
 }
 
@@ -532,25 +563,12 @@ component FindBar inherits Rectangle {
                 overflow: elide;
             }
 
-            // Long text scrolls with the caret, as in the omnibox.
-            input := TextInput {
-                property <length> computed-x;
-                x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
-                width: max(parent.width - self.text-cursor-width, self.preferred-width);
-                height: 100%;
-                single-line: true;
-                vertical-alignment: center;
+            input := ScrollingInput {
+                viewport-width: parent.width;
                 font-size: 14px;
                 color: Theme.strong;
                 selection-background-color: self.has-focus ? Theme.selection : transparent;
                 selection-foreground-color: self.color;
-                cursor-position-changed(pos) => {
-                    if (pos.x + self.computed-x < 0px) {
-                        self.computed-x = -pos.x;
-                    } else if (pos.x + self.computed-x > parent.width - self.text-cursor-width) {
-                        self.computed-x = parent.width - pos.x - self.text-cursor-width;
-                    }
-                }
                 edited => {
                     root.edited(self.text);
                 }
@@ -646,13 +664,12 @@ component WindowButton inherits Rectangle {
 // Chrome's loading throbber: a 270° arc turning once every 0.9s. Driven by the window's shared
 // 20 Hz timer so high-refresh displays do not redraw the whole chrome at 144-240 Hz while a tab loads.
 component Throbber inherits Path {
-    in property <color> color: Theme.accent;
     in property <angle> turn;
     width: 16px;
     height: 16px;
     viewbox-width: 16;
     viewbox-height: 16;
-    stroke: root.color;
+    stroke: Theme.accent;
     stroke-width: 2px;
     stroke-line-cap: round;
     MoveTo {
@@ -667,6 +684,34 @@ component Throbber inherits Path {
         radius-y: 6;
         large-arc: true;
         sweep: true;
+    }
+}
+
+// Use a fallback glyph when the site has no favicon.
+component SiteIcon inherits Rectangle {
+    in property <image> favicon;
+    in property <string> icon: Icons.globe;
+    in property <color> tint: Theme.icon;
+    in property <LineCap> line-cap: round;
+    in property <LineJoin> line-join: round;
+    width: 16px;
+    height: 16px;
+    if root.favicon.width > 0: Image {
+        source: root.favicon;
+        width: root.width;
+        height: root.height;
+        image-fit: contain;
+    }
+    if root.favicon.width == 0: Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon;
+        stroke: root.tint;
+        stroke-width: 1.4px;
+        stroke-line-cap: root.line-cap;
+        stroke-line-join: root.line-join;
     }
 }
 
@@ -708,6 +753,8 @@ component TabItem inherits Rectangle {
         : root.tab.page == Page.bookmarks ? Icons.bookmarks
         : root.tab.page == Page.import ? Icons.import
         : root.tab.page == Page.passwords ? Icons.key : "";
+    property <string> icon-commands: root.sound-in-icon ? (root.tab.muted ? Icons.speaker-muted : Icons.speaker)
+        : root.tab.private ? Icons.private : root.page-icon;
 
     property <bool> lit: touch.has-hover && !root.active;
     // The solid color behind the title, for its fade-out.
@@ -796,59 +843,23 @@ component TabItem inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     turn: root.throbber-turn;
                 }
-                if root.sound-in-icon: Path {
+                if !root.tab.loading && root.icon-commands != "": Path {
                     y: (parent.height - self.height) / 2;
                     width: 16px;
                     height: 16px;
                     viewbox-width: 24;
                     viewbox-height: 24;
-                    commands: root.tab.muted ? Icons.speaker-muted : Icons.speaker;
+                    commands: root.icon-commands;
                     stroke: root.glyph;
                     stroke-width: 1.5px;
                     stroke-line-cap: round;
                     stroke-line-join: round;
                 }
-                if !root.tab.loading && !root.sound-in-icon && root.tab.private: Path {
+                if !root.tab.loading && root.icon-commands == "": SiteIcon {
                     y: (parent.height - self.height) / 2;
-                    width: 16px;
-                    height: 16px;
-                    viewbox-width: 24;
-                    viewbox-height: 24;
-                    commands: Icons.private;
-                    stroke: root.glyph;
-                    stroke-width: 1.5px;
-                    stroke-line-cap: round;
-                    stroke-line-join: round;
-                }
-                if !root.tab.loading && !root.sound-in-icon && !root.tab.private && root.page-icon != "": Path {
-                    y: (parent.height - self.height) / 2;
-                    width: 16px;
-                    height: 16px;
-                    viewbox-width: 24;
-                    viewbox-height: 24;
-                    commands: root.page-icon;
-                    stroke: root.glyph;
-                    stroke-width: 1.5px;
-                    stroke-line-cap: round;
-                    stroke-line-join: round;
-                }
-                if !root.tab.loading && !root.sound-in-icon && !root.tab.private && root.page-icon == "" && root.tab.favicon.width > 0: Image {
-                    y: (parent.height - self.height) / 2;
-                    source: root.tab.favicon;
-                    width: 16px;
-                    height: 16px;
-                    image-fit: contain;
-                }
-                if !root.tab.loading && !root.sound-in-icon && !root.tab.private && root.page-icon == "" && root.tab.favicon.width == 0: Path {
-                    y: (parent.height - self.height) / 2;
-                    width: 16px;
-                    height: 16px;
-                    viewbox-width: 24;
-                    viewbox-height: 24;
-                    commands: Icons.globe;
-                    stroke: root.glyph;
-                    stroke-width: 1.4px;
-                    stroke-line-cap: round;
+                    favicon: root.tab.favicon;
+                    tint: root.glyph;
+                    line-join: miter;
                 }
                 // A discarded tab's icon is washed out, so freed tabs read at a glance. A veil rather
                 // than `opacity`, which would need a layer the software renderer composites slowly.
@@ -903,58 +914,27 @@ component TabItem inherits Rectangle {
             // Chrome's audio indicator; clicking it mutes or unmutes the tab.
             if root.sound && !root.compact: VerticalLayout {
                 alignment: center;
-                Rectangle {
-                    width: 20px;
-                    height: 20px;
-                    border-radius: 10px;
-                    background: mute-touch.pressed ? Theme.pressed : mute-touch.has-hover ? Theme.hover : transparent;
-                    mute-touch := TouchArea {
-                        clicked => {
-                            root.toggle-mute();
-                        }
-                    }
-
-                    Path {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: 16px;
-                        height: 16px;
-                        viewbox-width: 24;
-                        viewbox-height: 24;
-                        commands: root.tab.muted ? Icons.speaker-muted : Icons.speaker;
-                        stroke: root.glyph;
-                        stroke-width: 1.75px;
-                        stroke-line-cap: round;
-                        stroke-line-join: round;
-                    }
+                IconButton {
+                    size: 20px;
+                    icon-size: 16px;
+                    stroke-width: 1.75px;
+                    icon: root.tab.muted ? Icons.speaker-muted : Icons.speaker;
+                    icon-color: root.glyph;
+                    hover-color: root.glyph;
+                    clicked => { root.toggle-mute(); }
                 }
             }
 
             if root.closable && !root.compact: VerticalLayout {
                 alignment: center;
-                Rectangle {
-                    width: 20px;
-                    height: 20px;
-                    border-radius: 10px;
-                    background: close-touch.pressed ? Theme.pressed : close-touch.has-hover ? Theme.hover : transparent;
-                    close-touch := TouchArea {
-                        clicked => {
-                            root.close();
-                        }
-                    }
-
-                    Path {
-                        x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
-                        width: 16px;
-                        height: 16px;
-                        viewbox-width: 24;
-                        viewbox-height: 24;
-                        commands: Icons.close;
-                        stroke: close-touch.has-hover ? Theme.strong : root.glyph;
-                        stroke-width: 1.75px;
-                        stroke-line-cap: round;
-                    }
+                IconButton {
+                    size: 20px;
+                    icon-size: 16px;
+                    stroke-width: 1.75px;
+                    line-join: miter;
+                    icon: Icons.close;
+                    icon-color: root.glyph;
+                    clicked => { root.close(); }
                 }
             }
         }
@@ -1014,10 +994,10 @@ component AgentGroup inherits Rectangle {
 component SuggestionRow inherits Rectangle {
     in property <SuggestionData> item;
     in property <bool> selected;
+    private property <bool> has-detail: root.item.kind == "bookmark" || root.item.kind == "history" || root.item.kind == "tab";
     callback clicked;
     callback middle-clicked;
 
-    height: 34px;
     border-radius: 8px;
     background: root.selected ? Theme.hover : touch.has-hover ? Theme.row-hover : transparent;
 
@@ -1060,7 +1040,7 @@ component SuggestionRow inherits Rectangle {
             max-width: self.preferred-width;
         }
 
-        if root.item.kind == "bookmark" || root.item.kind == "history" || root.item.kind == "tab": Text {
+        if root.has-detail: Text {
             text: root.item.kind == "tab" ? "Switch to tab" : root.item.url;
             font-size: 13px;
             color: root.item.kind == "tab" ? Theme.accent : Theme.dim;
@@ -1068,34 +1048,9 @@ component SuggestionRow inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
-        if root.item.kind != "bookmark" && root.item.kind != "history" && root.item.kind != "tab": Rectangle {
+        if !root.has-detail: Rectangle {
             horizontal-stretch: 1;
         }
-    }
-}
-
-// A 16px site icon, or a glyph in its place when the site has none.
-component SiteIcon inherits Rectangle {
-    in property <image> favicon;
-    in property <string> icon: Icons.globe;
-    width: 16px;
-    height: 16px;
-    if root.favicon.width > 0: Image {
-        source: root.favicon;
-        width: 16px;
-        height: 16px;
-        image-fit: contain;
-    }
-    if root.favicon.width == 0: Path {
-        width: 16px;
-        height: 16px;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        commands: root.icon;
-        stroke: Theme.icon;
-        stroke-width: 1.4px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
     }
 }
 
@@ -1238,9 +1193,16 @@ component TextButton inherits Rectangle {
     }
 }
 
-// A saved login: site and username, password masked until revealed, tier switch, copy/edit/delete.
-component PasswordRow inherits Rectangle {
-    in property <PasswordData> login;
+component AutofillRow inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> show-site;
+    in property <image> favicon;
+    in property <string> details;
+    in property <length> details-width;
+    in property <bool> secret;
+    in property <bool> revealed;
+    in property <bool> protected;
     callback toggle-reveal;
     callback copy;
     callback toggle-tier;
@@ -1257,10 +1219,10 @@ component PasswordRow inherits Rectangle {
             padding-right: 6px;
             spacing: 12px;
 
-            VerticalLayout {
+            if root.show-site: VerticalLayout {
                 alignment: center;
                 SiteIcon {
-                    favicon: root.login.favicon;
+                    favicon: root.favicon;
                 }
             }
 
@@ -1269,14 +1231,14 @@ component PasswordRow inherits Rectangle {
                 horizontal-stretch: 1;
                 spacing: 2px;
                 Text {
-                    text: root.login.site;
+                    text: root.title;
                     overflow: elide;
                     font-size: 13px;
                     color: Theme.text;
                 }
 
                 Text {
-                    text: root.login.username == "" ? "No username" : root.login.username;
+                    text: root.subtitle;
                     overflow: elide;
                     font-size: 12px;
                     color: Theme.dim;
@@ -1284,19 +1246,19 @@ component PasswordRow inherits Rectangle {
             }
 
             Text {
-                width: 170px;
-                text: root.login.revealed ? root.login.password : "••••••••";
+                width: root.details-width;
+                text: root.secret && !root.revealed ? "••••••••" : root.details;
                 vertical-alignment: center;
                 overflow: elide;
-                font-size: 13px;
-                color: root.login.revealed ? Theme.strong : Theme.muted;
+                font-size: root.secret ? 13px : 12px;
+                color: root.revealed ? Theme.strong : Theme.muted;
             }
 
             VerticalLayout {
                 alignment: center;
                 width: 72px;
                 TextButton {
-                    text: root.login.protected ? "Protected" : "Agent";
+                    text: root.protected ? "Protected" : "Agent";
                     font-size: 12px;
                     clicked => {
                         root.toggle-tier();
@@ -1304,229 +1266,15 @@ component PasswordRow inherits Rectangle {
                 }
             }
 
-            VerticalLayout {
+            if root.secret: VerticalLayout {
                 alignment: center;
                 IconButton {
                     size: 28px;
                     icon-size: 15px;
-                    icon: root.login.revealed ? Icons.eye-off : Icons.eye;
+                    icon: root.revealed ? Icons.eye-off : Icons.eye;
                     icon-color: touch.has-hover ? Theme.icon : Theme.inactive;
                     clicked => {
                         root.toggle-reveal();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                IconButton {
-                    size: 28px;
-                    icon-size: 15px;
-                    icon: Icons.copy;
-                    icon-color: touch.has-hover ? Theme.icon : Theme.inactive;
-                    clicked => {
-                        root.copy();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                IconButton {
-                    size: 28px;
-                    icon-size: 15px;
-                    icon: Icons.edit;
-                    icon-color: touch.has-hover ? Theme.icon : Theme.inactive;
-                    clicked => {
-                        root.edit();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                IconButton {
-                    size: 28px;
-                    icon-size: 15px;
-                    icon: Icons.close;
-                    icon-color: touch.has-hover ? Theme.icon : Theme.inactive;
-                    clicked => {
-                        root.delete();
-                    }
-                }
-            }
-        }
-    }
-}
-
-component CardRow inherits Rectangle {
-    in property <CardData> card;
-    callback toggle-reveal;
-    callback copy;
-    callback toggle-tier;
-    callback edit;
-    callback delete;
-
-    height: 46px;
-    border-radius: 6px;
-    background: touch.has-hover ? Theme.row-hover : transparent;
-
-    touch := TouchArea {
-        HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 6px;
-            spacing: 12px;
-
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 1;
-                spacing: 2px;
-                Text {
-                    text: root.card.title;
-                    overflow: elide;
-                    font-size: 13px;
-                    color: Theme.text;
-                }
-
-                Text {
-                    text: root.card.subtitle;
-                    overflow: elide;
-                    font-size: 12px;
-                    color: Theme.dim;
-                }
-            }
-
-            Text {
-                width: 190px;
-                text: root.card.revealed
-                    ? (root.card.cvc == "" ? root.card.number : root.card.number + "  CVC " + root.card.cvc)
-                    : "••••••••";
-                vertical-alignment: center;
-                overflow: elide;
-                font-size: 13px;
-                color: root.card.revealed ? Theme.strong : Theme.muted;
-            }
-
-            VerticalLayout {
-                alignment: center;
-                width: 72px;
-                TextButton {
-                    text: root.card.protected ? "Protected" : "Agent";
-                    font-size: 12px;
-                    clicked => {
-                        root.toggle-tier();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                IconButton {
-                    size: 28px;
-                    icon-size: 15px;
-                    icon: root.card.revealed ? Icons.eye-off : Icons.eye;
-                    icon-color: touch.has-hover ? Theme.icon : Theme.inactive;
-                    clicked => {
-                        root.toggle-reveal();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                IconButton {
-                    size: 28px;
-                    icon-size: 15px;
-                    icon: Icons.copy;
-                    icon-color: touch.has-hover ? Theme.icon : Theme.inactive;
-                    clicked => {
-                        root.copy();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                IconButton {
-                    size: 28px;
-                    icon-size: 15px;
-                    icon: Icons.edit;
-                    icon-color: touch.has-hover ? Theme.icon : Theme.inactive;
-                    clicked => {
-                        root.edit();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                IconButton {
-                    size: 28px;
-                    icon-size: 15px;
-                    icon: Icons.close;
-                    icon-color: touch.has-hover ? Theme.icon : Theme.inactive;
-                    clicked => {
-                        root.delete();
-                    }
-                }
-            }
-        }
-    }
-}
-
-component AddressRow inherits Rectangle {
-    in property <AddressData> addr;
-    callback copy;
-    callback toggle-tier;
-    callback edit;
-    callback delete;
-
-    height: 46px;
-    border-radius: 6px;
-    background: touch.has-hover ? Theme.row-hover : transparent;
-
-    touch := TouchArea {
-        HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 6px;
-            spacing: 12px;
-
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 1;
-                spacing: 2px;
-                Text {
-                    text: root.addr.title;
-                    overflow: elide;
-                    font-size: 13px;
-                    color: Theme.text;
-                }
-
-                Text {
-                    text: root.addr.subtitle;
-                    overflow: elide;
-                    font-size: 12px;
-                    color: Theme.dim;
-                }
-            }
-
-            Text {
-                width: 220px;
-                text: root.addr.details;
-                vertical-alignment: center;
-                overflow: elide;
-                font-size: 12px;
-                color: Theme.muted;
-            }
-
-            VerticalLayout {
-                alignment: center;
-                width: 72px;
-                TextButton {
-                    text: root.addr.protected ? "Protected" : "Agent";
-                    font-size: 12px;
-                    clicked => {
-                        root.toggle-tier();
                     }
                 }
             }
@@ -1703,30 +1451,38 @@ component Button inherits Rectangle {
     }
 }
 
-// An on/off switch: dark while off, white with a black knob while on.
+component SwitchTrack inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <bool> hot;
+
+    border-radius: self.height / 2;
+    background: root.checked
+        ? (root.enabled ? Theme.accent : Theme.accent.with-alpha(0.4))
+        : root.enabled && root.hot ? Theme.outline : Theme.border;
+
+    Rectangle {
+        width: root.height - 6px;
+        height: self.width;
+        border-radius: self.width / 2;
+        x: root.checked ? root.width - self.width - 3px : 3px;
+        y: 3px;
+        background: root.checked ? Theme.on-accent : root.enabled && root.hot ? Theme.muted : Theme.inactive;
+    }
+}
+
 component Toggle inherits Rectangle {
     in-out property <bool> checked;
-    in property <bool> enabled: true;
     callback toggled;
 
     width: 38px;
     height: 20px;
-    border-radius: 10px;
-    background: root.checked
-        ? (root.enabled ? Theme.accent : Theme.accent.with-alpha(0.4))
-        : root.enabled && touch.has-hover ? Theme.outline : Theme.border;
-
-    Rectangle {
-        width: 14px;
-        height: 14px;
-        border-radius: 7px;
-        x: root.checked ? root.width - self.width - 3px : 3px;
-        y: (root.height - self.height) / 2;
-        background: root.checked ? Theme.on-accent : root.enabled && touch.has-hover ? Theme.muted : Theme.inactive;
+    SwitchTrack {
+        checked: root.checked;
+        hot: touch.has-hover;
     }
 
     touch := TouchArea {
-        enabled: root.enabled;
         clicked => {
             root.checked = !root.checked;
             root.toggled();
@@ -1784,6 +1540,11 @@ component Checkbox inherits Rectangle {
     }
 }
 
+component FieldLabel inherits Text {
+    vertical-alignment: center;
+    color: Theme.dim;
+}
+
 // An underlined text field without a box, the hint in it while it is empty. Long text scrolls
 // with the caret, the way std LineEdit does it.
 component Field inherits Rectangle {
@@ -1794,7 +1555,6 @@ component Field inherits Rectangle {
     in property <bool> read-only;
     in property <InputType> input-type;
     in property <length> font-size: 13px;
-    out property <bool> has-focus: input.has-focus;
     // Enter was pressed.
     callback accepted(string);
     // Enter was pressed or the field was left: the moment a setting takes what was typed.
@@ -1826,28 +1586,16 @@ component Field inherits Rectangle {
             overflow: elide;
         }
 
-        input := TextInput {
-            property <length> computed-x;
-            x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
-            width: max(parent.width - self.text-cursor-width, self.preferred-width);
-            height: 100%;
+        input := ScrollingInput {
+            viewport-width: parent.width;
             text <=> root.text;
             enabled: root.enabled;
             read-only: root.read-only;
             input-type: root.input-type;
-            single-line: true;
             font-size: root.font-size;
-            vertical-alignment: center;
             color: !root.enabled ? Theme.disabled : root.read-only ? Theme.hover-text : Theme.text;
             selection-background-color: Theme.selection;
             selection-foreground-color: Theme.strong;
-            cursor-position-changed(pos) => {
-                if (pos.x + self.computed-x < 0px) {
-                    self.computed-x = -pos.x;
-                } else if (pos.x + self.computed-x > parent.width - self.text-cursor-width) {
-                    self.computed-x = parent.width - pos.x - self.text-cursor-width;
-                }
-            }
             edited => {
                 root.edited(self.text);
             }
@@ -1868,37 +1616,6 @@ component Field inherits Rectangle {
         y: parent.height - 1px;
         height: 1px;
         background: input.has-focus ? Theme.text : Theme.outline;
-    }
-}
-
-component StepButton inherits Rectangle {
-    in property <string> glyph;
-    in property <bool> enabled: true;
-    callback clicked;
-
-    width: 30px;
-    height: 30px;
-    border-radius: 15px;
-    background: root.enabled && touch.pressed ? Theme.pressed : root.enabled && touch.has-hover ? Theme.hover : transparent;
-
-    touch := TouchArea {
-        enabled: root.enabled;
-        clicked => {
-            root.clicked();
-        }
-    }
-
-    Path {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: 14px;
-        height: 14px;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        commands: root.glyph;
-        stroke: !root.enabled ? Theme.disabled : touch.has-hover ? Theme.strong : Theme.icon;
-        stroke-width: 1.8px;
-        stroke-line-cap: round;
     }
 }
 
@@ -1936,8 +1653,12 @@ component Stepper inherits HorizontalLayout {
     spacing: 2px;
     horizontal-stretch: 0;
 
-    StepButton {
-        glyph: Icons.minus;
+    IconButton {
+        size: 30px;
+        icon-size: 14px;
+        stroke-width: 1.8px;
+        line-join: miter;
+        icon: Icons.minus;
         enabled: root.enabled && root.value > root.minimum;
         clicked => {
             root.commit(root.value - root.step-size);
@@ -1983,8 +1704,12 @@ component Stepper inherits HorizontalLayout {
         }
     }
 
-    StepButton {
-        glyph: Icons.plus;
+    IconButton {
+        size: 30px;
+        icon-size: 14px;
+        stroke-width: 1.8px;
+        line-join: miter;
+        icon: Icons.plus;
         enabled: root.enabled && root.value < root.maximum;
         clicked => {
             root.commit(root.value + root.step-size);
@@ -2124,6 +1849,33 @@ component SettingRow inherits HorizontalLayout {
     }
 }
 
+component ActionToggle inherits HorizontalLayout {
+    in property <string> action-text;
+    in property <bool> danger;
+    in property <bool> checked;
+    callback action;
+    callback toggled(bool);
+
+    spacing: 24px;
+    VerticalLayout {
+        alignment: center;
+        TextButton {
+            text: root.action-text;
+            danger: root.danger;
+            clicked => { root.action(); }
+        }
+    }
+
+    // Keep the switch aligned with those in rows without an action.
+    VerticalLayout {
+        alignment: center;
+        Toggle {
+            checked: root.checked;
+            toggled => { root.toggled(self.checked); }
+        }
+    }
+}
+
 // A section of the settings page in the list at its left.
 component SideItem inherits Rectangle {
     in property <string> text;
@@ -2179,24 +1931,14 @@ component NtpTile inherits Rectangle {
         height: 44px;
         border-radius: 22px;
         background: Theme.tile;
-        if root.link.favicon.width > 0: Image {
+        SiteIcon {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: 22px;
             height: 22px;
-            source: root.link.favicon;
-            image-fit: contain;
-        }
-        if root.link.favicon.width == 0: Path {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: 22px;
-            height: 22px;
-            viewbox-width: 24;
-            viewbox-height: 24;
-            commands: Icons.globe;
-            stroke: Theme.icon;
-            stroke-width: 1.4px;
+            favicon: root.link.favicon;
+            line-cap: butt;
+            line-join: miter;
         }
     }
 
@@ -2209,30 +1951,6 @@ component NtpTile inherits Rectangle {
         color: touch.has-hover ? Theme.strong : Theme.muted;
         horizontal-alignment: center;
         overflow: elide;
-    }
-}
-
-// The settings page's switch, made small for a menu line.
-component MenuSwitch inherits Rectangle {
-    in property <bool> on;
-    in property <bool> enabled: true;
-    // The line is under the pointer or the keyboard.
-    in property <bool> hot;
-
-    width: 28px;
-    height: 16px;
-    border-radius: 8px;
-    background: root.on
-        ? (root.enabled ? Theme.accent : Theme.accent.with-alpha(0.4))
-        : root.enabled && root.hot ? Theme.outline : Theme.border;
-
-    Rectangle {
-        width: 10px;
-        height: 10px;
-        border-radius: 5px;
-        x: root.on ? root.width - self.width - 3px : 3px;
-        y: 3px;
-        background: root.on ? Theme.on-accent : root.enabled && root.hot ? Theme.muted : Theme.inactive;
     }
 }
 
@@ -2340,8 +2058,10 @@ component MenuRow inherits Rectangle {
         }
         if root.entry.toggle: VerticalLayout {
             alignment: center;
-            MenuSwitch {
-                on: root.entry.checked;
+            SwitchTrack {
+                width: 28px;
+                height: 16px;
+                checked: root.entry.checked;
                 enabled: root.entry.enabled;
                 hot: root.hot;
             }
@@ -2368,6 +2088,111 @@ component EmptyText inherits Text {
     font-size: 13px;
     horizontal-alignment: center;
     wrap: word-wrap;
+}
+
+component NoticeBanner inherits VerticalLayout {
+    in property <string> icon;
+    in property <color> icon-color: Theme.text;
+    in property <length> stroke-width: 1.7px;
+    in property <string> message;
+    in property <bool> dismissible: true;
+    in property <bool> divider-before;
+    in property <bool> divider-after;
+    callback close-pressed;
+    callback close;
+
+    vertical-stretch: 0;
+    if root.divider-before: Rectangle {
+        height: 1px;
+        background: Theme.outline;
+    }
+
+    Rectangle {
+        vertical-stretch: 0;
+        background: Theme.popup;
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: root.dismissible ? 8px : 12px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            spacing: 12px;
+
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 16px;
+                    height: 16px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: root.icon;
+                    stroke: root.icon-color;
+                    stroke-width: root.stroke-width;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                }
+            }
+
+            Text {
+                text: root.message;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                color: Theme.text;
+            }
+
+            @children
+
+            if root.dismissible: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: Icons.close;
+                    size: 28px;
+                    icon-size: 16px;
+                    pressed => { root.close-pressed(); }
+                    clicked => { root.close(); }
+                }
+            }
+        }
+    }
+
+    if root.divider-after: Rectangle {
+        height: 1px;
+        background: Theme.outline;
+    }
+}
+
+global DevtoolsLayout {
+    pure public function fraction(value: float) -> float {
+        return clamp(value, 0.15, 0.8);
+    }
+}
+
+component DevtoolsSplitter inherits Rectangle {
+    in property <DockSide> side;
+    in property <bool> shown;
+    in property <length> span;
+    in-out property <float> fraction;
+    out property <length> thickness: root.shown ? 6px : 0px;
+
+    background: touch.has-hover ? Theme.accent : Theme.border;
+    touch := TouchArea {
+        mouse-cursor: root.side == DockSide.bottom ? MouseCursor.row-resize : MouseCursor.col-resize;
+        property <float> start-fraction;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                self.start-fraction = root.fraction;
+            }
+        }
+        moved => {
+            if (root.shown && self.pressed) {
+                root.fraction = DevtoolsLayout.fraction(self.start-fraction
+                    + (root.side == DockSide.bottom ? self.pressed-y - self.mouse-y
+                        : root.side == DockSide.left ? self.mouse-x - self.pressed-x
+                        : self.pressed-x - self.mouse-x) / max(1px, root.span));
+            }
+        }
+    }
 }
 
 // One place DevTools can dock: a strip with the dock and close buttons, and under it the slot the
@@ -2455,6 +2280,9 @@ component DevtoolsPane inherits VerticalLayout {
 }
 
 export component AppWindow inherits Window {
+    // Movement within this distance still counts as a click on a tab or bookmark.
+    private property <length> drag-slack: 6px;
+
     // ---- state pushed from Rust ----
     in property <[TabData]> tabs;
     in property <int> active-tab;
@@ -2537,6 +2365,8 @@ export component AppWindow inherits Window {
     in property <bool> suggestions-open;
     in property <[SuggestionData]> suggestions;
     in-out property <int> selected-suggestion: -1;
+    private property <bool> has-selected-suggestion: root.suggestions-open
+        && root.selected-suggestion >= 0 && root.selected-suggestion < root.suggestions.length;
     in property <[LinkData]> bookmark-items;
     in property <[BarItemData]> bar-items;
     // The folder pinned to the bookmarks bar's right end ("Other Bookmarks"), or "" when empty.
@@ -2692,8 +2522,7 @@ export component AppWindow inherits Window {
     out property <length> devtools-y: root.dock == DockSide.left ? devtools-left.slot-y : root.dock == DockSide.right ? devtools-right.slot-y : devtools-bottom.slot-y;
     out property <length> devtools-width: root.dock == DockSide.left ? devtools-left.slot-width : root.dock == DockSide.right ? devtools-right.slot-width : devtools-bottom.slot-width;
     out property <length> devtools-height: root.dock == DockSide.left ? devtools-left.slot-height : root.dock == DockSide.right ? devtools-right.slot-height : devtools-bottom.slot-height;
-    // True while a page is playing full screen, or the user pressed F11: every piece of
-    // browser chrome goes away and the page gets the whole window.
+    // Page fullscreen or F11. Opening Find brings the toolbar back.
     in property <bool> fullscreen;
     in property <bool> devtools-open;
     // The docked pane's share of the content area, along the split.
@@ -3024,8 +2853,7 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 // Shift+Delete forgets the highlighted history suggestion, as in Chrome.
-                if (e.text == Key.Delete && e.modifiers.shift && root.selected-suggestion >= 0
-                    && root.selected-suggestion < root.suggestions.length
+                if (e.text == Key.Delete && e.modifiers.shift && root.has-selected-suggestion
                     && root.suggestions[root.selected-suggestion].kind == "history") {
                     root.remove-history(root.suggestions[root.selected-suggestion].url);
                     root.dismiss-completion();
@@ -3036,7 +2864,7 @@ export component AppWindow inherits Window {
             // Enter with Ctrl (www. and .com), Alt (new tab) or Shift (new window).
             if (address-input.has-focus && e.text == Key.Return
                 && (e.modifiers.control || e.modifiers.alt || e.modifiers.shift)) {
-                if (root.suggestions-open && root.selected-suggestion >= 0 && root.selected-suggestion < root.suggestions.length) {
+                if (root.has-selected-suggestion) {
                     if (root.suggestions[root.selected-suggestion].kind == "tab") {
                         root.switch-to-tab(root.suggestions[root.selected-suggestion].tab-id);
                     } else {
@@ -3120,27 +2948,23 @@ export component AppWindow inherits Window {
                 property <length> wide-w: max(self.normal-w, self.active-min);
                 // The slot a tab held over the strip from another window takes.
                 property <length> incoming-w: !self.incoming ? 0px : root.incoming-tab.pinned ? self.pin-w : self.wide-w;
+                property <length> incoming-x: self.incoming
+                    ? self.arrival-x(root.incoming-index, root.incoming-tab.pinned, root.incoming-tab.group-id) : 0px;
                 property <int> hover-index: -1;
 
-                // Where slot i starts in a row of pinned and plain tabs only, before the folded
-                // tabs and chips in front of it are counted.
-                function plain-x(i: int) -> length {
-                    return self.start + min(i, root.pinned-count) * self.pin-w + max(0, i - root.pinned-count) * self.normal-w;
-                }
-                // Where tab i's slot starts (i == tabs.length: the end of the row), before a held
-                // tab makes room. Rust counts the folded tabs and the chips that come before it.
-                function base-x(i: int) -> length {
+                // The preview uses the pitch after insertion. Folded tabs and chips keep their widths.
+                function base-x(i: int, pitch: length) -> length {
                     if (i < root.pinned-count) {
-                        return self.plain-x(i);
+                        return self.start + i * self.pin-w;
                     }
-                    return self.plain-x(i)
-                        + (i < root.tabs.length ? root.tabs[i].icons-before : root.folded-count) * (self.pin-w - self.normal-w)
+                    return self.start + root.pinned-count * self.pin-w + (i - root.pinned-count) * pitch
+                        + (i < root.tabs.length ? root.tabs[i].icons-before : root.folded-count) * (self.pin-w - pitch)
                         + (i < root.tabs.length ? root.tabs[i].lead : root.chips-width);
                 }
                 // Where tab i's slot starts while the wide slot is slot `wide`; tabs after it move
                 // over by the extra width.
                 function x-at(i: int, wide: int) -> length {
-                    return self.base-x(i) + (self.incoming && i >= root.incoming-index ? self.incoming-w : 0px)
+                    return self.base-x(i, self.normal-w) + (self.incoming && i >= root.incoming-index ? self.incoming-w : 0px)
                         + (wide >= 0 && i > wide ? self.wide-w - self.normal-w : 0px);
                 }
                 function tab-x(i: int) -> length {
@@ -3175,10 +2999,7 @@ export component AppWindow inherits Window {
                     return self.pitch(root.tabs.length + 1, root.pinned-count + (pinned ? 1 : 0), !pinned);
                 }
                 function arrival-x(q: int, pinned: bool, group: int) -> length {
-                    return self.start + min(q, root.pinned-count) * self.pin-w
-                        + max(0, q - root.pinned-count) * self.arrival-pitch(pinned)
-                        + (q < root.tabs.length ? root.tabs[q].icons-before : root.folded-count) * (self.pin-w - self.arrival-pitch(pinned))
-                        + (q < root.tabs.length ? root.tabs[q].lead : root.chips-width)
+                    return self.base-x(q, self.arrival-pitch(pinned))
                         - (q < root.tabs.length && root.tabs[q].group-start && (group == 0 || root.tabs[q].group-id != group)
                             ? root.tabs[q].chip-w : 0px);
                 }
@@ -3201,8 +3022,7 @@ export component AppWindow inherits Window {
                 // off into a window of its own, as in Chrome. A window's only tab carries the window
                 // along right away.
                 property <length> tear-distance: 15px;
-                // A few pixels of slack, so a click that wobbles stays a click.
-                property <bool> dragging: self.drag-index >= 0 && Math.abs(self.drag-dx) > 6px;
+                property <bool> dragging: self.drag-index >= 0 && Math.abs(self.drag-dx) > root.drag-slack;
                 property <bool> drag-pinned: self.drag-index >= 0 && self.drag-index < root.pinned-count;
                 property <length> drag-w: self.tab-w(self.drag-index);
                 // A group's only tab carries the group's chip along.
@@ -3341,7 +3161,7 @@ export component AppWindow inherits Window {
                             if (tab-strip.drag-index == i) {
                                 tab-strip.drag-dx = px - tab-strip.drag-start;
                                 if (root.tabs.length == 1
-                                    ? Math.abs(px - tab-strip.drag-start) > 6px || Math.abs(py - tab-strip.grab-y - self.y) > 6px
+                                    ? tab-strip.dragging || Math.abs(py - tab-strip.grab-y - self.y) > root.drag-slack
                                     : py < -tab-strip.tear-distance || py > tab-strip.height + tab-strip.tear-distance
                                         || px < -tab-strip.tear-distance || px > tab-strip.width + tab-strip.tear-distance) {
                                     root.end-tab-drag();
@@ -3371,7 +3191,7 @@ export component AppWindow inherits Window {
                     }
 
                     if tab-strip.incoming: TabItem {
-                        x: tab-strip.arrival-x(root.incoming-index, root.incoming-tab.pinned, root.incoming-tab.group-id) + 3px;
+                        x: tab-strip.incoming-x + 3px;
                         y: 4px;
                         width: tab-strip.incoming-w - 6px;
                         height: parent.height - 4px;
@@ -3383,8 +3203,7 @@ export component AppWindow inherits Window {
 
                     // Mark the exact landing slot even while the held tab is between slots.
                     if tab-strip.incoming || tab-strip.dragging: Rectangle {
-                        x: (tab-strip.incoming ? tab-strip.arrival-x(root.incoming-index, root.incoming-tab.pinned, root.incoming-tab.group-id)
-                            : tab-strip.landing-x) + 9px;
+                        x: (tab-strip.incoming ? tab-strip.incoming-x : tab-strip.landing-x) + 9px;
                         y: 4px;
                         z: 2;
                         width: (tab-strip.incoming ? tab-strip.incoming-w : tab-strip.drag-w) - 18px;
@@ -3410,7 +3229,7 @@ export component AppWindow inherits Window {
 
                     caption-buttons := HorizontalLayout {
                         x: parent.width - self.width;
-                        width: 138px;
+                        width: self.preferred-width;
                         height: parent.height;
 
                         WindowButton {
@@ -3571,7 +3390,7 @@ export component AppWindow inherits Window {
                             // Stays lit while its menu is open, as Chrome's does.
                             active: root.menu-open;
                             clicked => {
-                                root.main-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height);
+                                root.open-main-menu();
                             }
                         }
                     }
@@ -3596,8 +3415,7 @@ export component AppWindow inherits Window {
                 property <int> drag-index: -1;
                 property <length> drag-start;
                 property <length> drag-x;
-                // A few pixels of slack, so a click that wobbles stays a click.
-                property <bool> dragging: self.drag-index >= 0 && Math.abs(self.drag-x - self.drag-start) > 6px;
+                property <bool> dragging: self.drag-index >= 0 && Math.abs(self.drag-x - self.drag-start) > root.drag-slack;
                 property <int> drop-index: -1;
                 property <length> drop-x;
                 property <int> last-shown: self.overflow ? self.first-hidden - 1 : root.bar-items.length - 1;
@@ -3868,426 +3686,192 @@ export component AppWindow inherits Window {
                 vertical-stretch: 0;
                 // Active tab's renderer is unresponsive. It stays with its tab and auto-dismisses
                 // when the page recovers, navigates, or exits.
-                if root.show-page-prompts && root.unresponsive-prompt != "": VerticalLayout {
-                    vertical-stretch: 0;
-                    Rectangle {
-                        vertical-stretch: 0;
-                        background: Theme.popup;
+                if root.show-page-prompts && root.unresponsive-prompt != "": NoticeBanner {
+                    icon: Icons.warning;
+                    icon-color: Theme.warn;
+                    message: root.unresponsive-prompt;
+                    dismissible: false;
+                    divider-after: root.microphone-prompt != "" || root.site-prompt != "" || root.protocol-prompt-text != ""
+                        || root.autofill-prompt-text != "" || root.notices.length > 0;
 
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 12px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-                            spacing: 12px;
-
-                            VerticalLayout {
-                                alignment: center;
-                                Path {
-                                    width: 16px;
-                                    height: 16px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: Icons.warning;
-                                    stroke: Theme.warn;
-                                    stroke-width: 1.7px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                }
-                            }
-
-                            Text {
-                                text: root.unresponsive-prompt;
-                                wrap: word-wrap;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                color: Theme.text;
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Wait";
-                                    clicked => {
-                                        root.answer-unresponsive(false);
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Exit page";
-                                    primary: true;
-                                    clicked => {
-                                        root.answer-unresponsive(true);
-                                    }
-                                }
-                            }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Wait";
+                            clicked => { root.answer-unresponsive(false); }
                         }
                     }
 
-                    if root.microphone-prompt != "" || root.site-prompt != "" || root.protocol-prompt-text != "" || root.autofill-prompt-text != "" || root.notices.length > 0: Rectangle {
-                        height: 1px;
-                        background: Theme.outline;
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Exit page";
+                            primary: true;
+                            clicked => { root.answer-unresponsive(true); }
+                        }
                     }
                 }
 
                 // Keep permission prompts with their tab. Show a pending notification request after the microphone.
-                if root.show-page-prompts && (root.microphone-prompt != "" || root.site-prompt != ""): VerticalLayout {
-                    vertical-stretch: 0;
-                    Rectangle {
-                        vertical-stretch: 0;
-                        background: Theme.popup;
+                if root.show-page-prompts && (root.microphone-prompt != "" || root.site-prompt != ""): NoticeBanner {
+                    icon: root.microphone-prompt != "" ? Icons.microphone : Icons.bell;
+                    message: root.microphone-prompt != "" ? "Allow " + root.microphone-prompt + " to use your microphone?"
+                        : "Allow notifications from " + root.site-prompt + "?";
+                    divider-after: root.protocol-prompt-text != "" || root.autofill-prompt-text != "" || root.notices.length > 0;
+                    close => { root.answer-permission(0); }
 
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 8px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-                            spacing: 12px;
-
-                            VerticalLayout {
-                                alignment: center;
-                                Path {
-                                    width: 16px;
-                                    height: 16px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: root.microphone-prompt != "" ? Icons.microphone : Icons.bell;
-                                    stroke: Theme.text;
-                                    stroke-width: 1.7px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                }
-                            }
-
-                            Text {
-                                text: root.microphone-prompt != "" ? "Allow " + root.microphone-prompt + " to use your microphone?"
-                                    : "Allow notifications from " + root.site-prompt + "?";
-                                wrap: word-wrap;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                color: Theme.text;
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Block";
-                                    clicked => {
-                                        root.answer-permission(2);
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Allow";
-                                    primary: true;
-                                    clicked => {
-                                        root.answer-permission(1);
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    icon: Icons.close;
-                                    size: 28px;
-                                    icon-size: 16px;
-                                    clicked => {
-                                        root.answer-permission(0);
-                                    }
-                                }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Block";
+                            clicked => {
+                                root.answer-permission(2);
                             }
                         }
                     }
 
-                    if root.protocol-prompt-text != "" || root.autofill-prompt-text != "" || root.notices.length > 0: Rectangle {
-                        height: 1px;
-                        background: Theme.outline;
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Allow";
+                            primary: true;
+                            clicked => {
+                                root.answer-permission(1);
+                            }
+                        }
                     }
                 }
 
                 // Active tab asks before launching an external app / custom protocol link.
-                if root.show-page-prompts && root.protocol-prompt-text != "": VerticalLayout {
-                    vertical-stretch: 0;
-                    Rectangle {
-                        vertical-stretch: 0;
-                        background: Theme.popup;
+                if root.show-page-prompts && root.protocol-prompt-text != "": NoticeBanner {
+                    icon: Icons.external-link;
+                    message: root.protocol-prompt-text;
+                    divider-after: root.autofill-prompt-text != "" || root.notices.length > 0;
+                    close-pressed => { root.protocol-pressed-id = root.protocol-prompt-id; }
+                    close => { root.answer-protocol-prompt(root.protocol-pressed-id, 0); }
 
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 8px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-                            spacing: 12px;
-
-                            VerticalLayout {
-                                alignment: center;
-                                Path {
-                                    width: 16px;
-                                    height: 16px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: Icons.external-link;
-                                    stroke: Theme.text;
-                                    stroke-width: 1.7px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                }
+                    if root.protocol-prompt-can-allow: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Always allow";
+                            pressed => {
+                                root.protocol-pressed-id = root.protocol-prompt-id;
                             }
-
-                            Text {
-                                text: root.protocol-prompt-text;
-                                wrap: word-wrap;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                color: Theme.text;
-                            }
-
-                            if root.protocol-prompt-can-allow: VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Always allow";
-                                    pressed => {
-                                        root.protocol-pressed-id = root.protocol-prompt-id;
-                                    }
-                                    clicked => {
-                                        root.answer-protocol-prompt(root.protocol-pressed-id, 2);
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Open";
-                                    primary: true;
-                                    pressed => {
-                                        root.protocol-pressed-id = root.protocol-prompt-id;
-                                    }
-                                    clicked => {
-                                        root.answer-protocol-prompt(root.protocol-pressed-id, 1);
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    icon: Icons.close;
-                                    size: 28px;
-                                    icon-size: 16px;
-                                    pressed => {
-                                        root.protocol-pressed-id = root.protocol-prompt-id;
-                                    }
-                                    clicked => {
-                                        root.answer-protocol-prompt(root.protocol-pressed-id, 0);
-                                    }
-                                }
+                            clicked => {
+                                root.answer-protocol-prompt(root.protocol-pressed-id, 2);
                             }
                         }
                     }
 
-                    if root.autofill-prompt-text != "" || root.notices.length > 0: Rectangle {
-                        height: 1px;
-                        background: Theme.outline;
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Open";
+                            primary: true;
+                            pressed => {
+                                root.protocol-pressed-id = root.protocol-prompt-id;
+                            }
+                            clicked => {
+                                root.answer-protocol-prompt(root.protocol-pressed-id, 1);
+                            }
+                        }
                     }
                 }
 
                 // Active tab asks to save or update a password, payment card, or address.
-                if root.show-page-prompts && root.autofill-prompt-text != "": VerticalLayout {
-                    vertical-stretch: 0;
-                    Rectangle {
-                        vertical-stretch: 0;
-                        background: Theme.popup;
+                if root.show-page-prompts && root.autofill-prompt-text != "": NoticeBanner {
+                    icon: Icons.key;
+                    icon-color: Theme.icon;
+                    stroke-width: 1.6px;
+                    message: root.autofill-prompt-text;
+                    divider-after: root.notices.length > 0;
+                    close => { root.answer-autofill-prompt(0); }
 
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 8px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-                            spacing: 12px;
-
-                            VerticalLayout {
-                                alignment: center;
-                                Path {
-                                    width: 16px;
-                                    height: 16px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: Icons.key;
-                                    stroke: Theme.icon;
-                                    stroke-width: 1.6px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                }
+                    if root.autofill-prompt-login: VerticalLayout {
+                        alignment: center;
+                        Field {
+                            width: 200px;
+                            text <=> root.autofill-prompt-username;
+                            placeholder: "Username";
+                            edited(name) => {
+                                root.autofill-prompt-username-edited(name);
                             }
-
-                            Text {
-                                text: root.autofill-prompt-text;
-                                wrap: word-wrap;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                color: Theme.text;
+                            accepted => {
+                                root.answer-autofill-prompt(1);
                             }
+                        }
+                    }
 
-                            if root.autofill-prompt-login: VerticalLayout {
-                                alignment: center;
-                                Field {
-                                    width: 200px;
-                                    text <=> root.autofill-prompt-username;
-                                    placeholder: "Username";
-                                    edited(name) => {
-                                        root.autofill-prompt-username-edited(name);
-                                    }
-                                    accepted => {
-                                        root.answer-autofill-prompt(1);
-                                    }
-                                }
+                    if root.autofill-prompt-login: HorizontalLayout {
+                        spacing: 4px;
+                        VerticalLayout {
+                            alignment: center;
+                            Field {
+                                width: 170px;
+                                text: root.autofill-prompt-password;
+                                read-only: true;
+                                input-type: root.autofill-prompt-revealed ? InputType.text : InputType.password;
                             }
-
-                            if root.autofill-prompt-login: HorizontalLayout {
-                                spacing: 4px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Field {
-                                        width: 170px;
-                                        text: root.autofill-prompt-password;
-                                        read-only: true;
-                                        input-type: root.autofill-prompt-revealed ? InputType.text : InputType.password;
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    IconButton {
-                                        size: 28px;
-                                        icon-size: 15px;
-                                        icon: root.autofill-prompt-revealed ? Icons.eye-off : Icons.eye;
-                                        clicked => {
-                                            root.autofill-prompt-revealed = !root.autofill-prompt-revealed;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if root.autofill-prompt-has-never: VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Never";
-                                    clicked => {
-                                        root.answer-autofill-prompt(2);
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: root.autofill-prompt-action;
-                                    primary: true;
-                                    clicked => {
-                                        root.answer-autofill-prompt(1);
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    icon: Icons.close;
-                                    size: 28px;
-                                    icon-size: 16px;
-                                    clicked => {
-                                        root.answer-autofill-prompt(0);
-                                    }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                size: 28px;
+                                icon-size: 15px;
+                                icon: root.autofill-prompt-revealed ? Icons.eye-off : Icons.eye;
+                                clicked => {
+                                    root.autofill-prompt-revealed = !root.autofill-prompt-revealed;
                                 }
                             }
                         }
                     }
 
-                    if root.notices.length > 0: Rectangle {
-                        height: 1px;
-                        background: Theme.outline;
+                    if root.autofill-prompt-has-never: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Never";
+                            clicked => {
+                                root.answer-autofill-prompt(2);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: root.autofill-prompt-action;
+                            primary: true;
+                            clicked => {
+                                root.answer-autofill-prompt(1);
+                            }
+                        }
                     }
                 }
 
-                for notice[i] in root.notices: VerticalLayout {
-                    vertical-stretch: 0;
-                    if i > 0: Rectangle {
-                        height: 1px;
-                        background: Theme.outline;
+                for notice[i] in root.notices: NoticeBanner {
+                    icon: Icons.warning;
+                    icon-color: Theme.warn;
+                    message: notice.text;
+                    divider-before: i > 0;
+                    close => { root.dismiss-notice(notice.id); }
+
+                    if notice.restart: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Restart now";
+                            primary: true;
+                            clicked => {
+                                root.restart-to-update();
+                            }
+                        }
                     }
 
-                    Rectangle {
-                        vertical-stretch: 0;
-                        background: Theme.popup;
-
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 8px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-                            spacing: 12px;
-
-                            VerticalLayout {
-                                alignment: center;
-                                Path {
-                                    width: 16px;
-                                    height: 16px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: Icons.warning;
-                                    stroke: Theme.warn;
-                                    stroke-width: 1.7px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                }
-                            }
-
-                            Text {
-                                text: notice.text;
-                                wrap: word-wrap;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                color: Theme.text;
-                            }
-
-                            if notice.restart: VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Restart now";
-                                    primary: true;
-                                    clicked => {
-                                        root.restart-to-update();
-                                    }
-                                }
-                            }
-
-                            if notice.details: VerticalLayout {
-                                alignment: center;
-                                Button {
-                                    text: "Copy details";
-                                    clicked => {
-                                        root.copy-notice-details(notice.id);
-                                    }
-                                }
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    icon: Icons.close;
-                                    size: 28px;
-                                    icon-size: 16px;
-                                    clicked => {
-                                        root.dismiss-notice(notice.id);
-                                    }
-                                }
+                    if notice.details: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: "Copy details";
+                            clicked => {
+                                root.copy-notice-details(notice.id);
                             }
                         }
                     }
@@ -4302,7 +3886,7 @@ export component AppWindow inherits Window {
                 property <bool> dock-bottom: content.dock && root.dock == DockSide.bottom;
                 property <bool> dock-left: content.dock && root.dock == DockSide.left;
                 property <bool> dock-right: content.dock && root.dock == DockSide.right;
-                property <float> frac: clamp(root.devtools-fraction, 0.15, 0.8);
+                property <float> frac: DevtoolsLayout.fraction(root.devtools-fraction);
 
                 // WebView host slots. The page WebView always covers `web-slot`; DevTools covers the
                 // slot of the pane on its side. The splits are driven by stretch factors (not by
@@ -4325,26 +3909,13 @@ export component AppWindow inherits Window {
                     }
 
                     // Splitter right of a left-docked DevTools.
-                    Rectangle {
-                        width: content.dock-left ? 6px : 0px;
+                    DevtoolsSplitter {
+                        side: DockSide.left;
+                        shown: content.dock-left;
+                        span: content.width;
+                        fraction <=> root.devtools-fraction;
+                        width: self.thickness;
                         horizontal-stretch: 0;
-                        background: left-splitter.has-hover ? Theme.accent : Theme.border;
-                        left-splitter := TouchArea {
-                            mouse-cursor: col-resize;
-                            property <float> start-fraction;
-                            pointer-event(e) => {
-                                if (e.kind == PointerEventKind.down) {
-                                    self.start-fraction = root.devtools-fraction;
-                                }
-                            }
-                            moved => {
-                                if (content.dock-left && self.pressed) {
-                                    root.devtools-fraction = clamp(
-                                        self.start-fraction + (self.mouse-x - self.pressed-x) / max(1px, content.width),
-                                        0.15, 0.8);
-                                }
-                            }
-                        }
                     }
 
                     VerticalLayout {
@@ -4365,26 +3936,13 @@ export component AppWindow inherits Window {
 
                         // Splitter above a bottom-docked DevTools (a thin Slint strip, never covered
                         // by a WebView, so it stays clickable).
-                        Rectangle {
-                            height: content.dock-bottom ? 6px : 0px;
+                        DevtoolsSplitter {
+                            side: DockSide.bottom;
+                            shown: content.dock-bottom;
+                            span: content.height;
+                            fraction <=> root.devtools-fraction;
+                            height: self.thickness;
                             vertical-stretch: 0;
-                            background: bottom-splitter.has-hover ? Theme.accent : Theme.border;
-                            bottom-splitter := TouchArea {
-                                mouse-cursor: row-resize;
-                                property <float> start-fraction;
-                                pointer-event(e) => {
-                                    if (e.kind == PointerEventKind.down) {
-                                        self.start-fraction = root.devtools-fraction;
-                                    }
-                                }
-                                moved => {
-                                    if (content.dock-bottom && self.pressed) {
-                                        root.devtools-fraction = clamp(
-                                            self.start-fraction - (self.mouse-y - self.pressed-y) / max(1px, content.height),
-                                            0.15, 0.8);
-                                    }
-                                }
-                            }
                         }
 
                         devtools-bottom := DevtoolsPane {
@@ -4404,26 +3962,13 @@ export component AppWindow inherits Window {
                     }
 
                     // Splitter left of a right-docked DevTools.
-                    Rectangle {
-                        width: content.dock-right ? 6px : 0px;
+                    DevtoolsSplitter {
+                        side: DockSide.right;
+                        shown: content.dock-right;
+                        span: content.width;
+                        fraction <=> root.devtools-fraction;
+                        width: self.thickness;
                         horizontal-stretch: 0;
-                        background: right-splitter.has-hover ? Theme.accent : Theme.border;
-                        right-splitter := TouchArea {
-                            mouse-cursor: col-resize;
-                            property <float> start-fraction;
-                            pointer-event(e) => {
-                                if (e.kind == PointerEventKind.down) {
-                                    self.start-fraction = root.devtools-fraction;
-                                }
-                            }
-                            moved => {
-                                if (content.dock-right && self.pressed) {
-                                    root.devtools-fraction = clamp(
-                                        self.start-fraction - (self.mouse-x - self.pressed-x) / max(1px, content.width),
-                                        0.15, 0.8);
-                                }
-                            }
-                        }
                     }
 
                     devtools-right := DevtoolsPane {
@@ -4697,7 +4242,6 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Bookmarks page.
                 if root.page == Page.bookmarks: Rectangle {
                     background: Theme.page;
                     VerticalLayout {
@@ -4748,7 +4292,12 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        if i == root.editing-bookmark: HorizontalLayout {
+                                        if i == root.editing-bookmark: bookmark-edit := HorizontalLayout {
+                                            function commit() {
+                                                root.save-bookmark(i, title-edit.text, url-edit.text, folder-edit.text);
+                                                root.editing-bookmark = -1;
+                                            }
+
                                             width: parent.width;
                                             height: parent.height;
                                             spacing: 16px;
@@ -4761,20 +4310,14 @@ export component AppWindow inherits Window {
                                                 horizontal-stretch: 2;
                                                 placeholder: "Name";
                                                 text: b.title == b.url ? "" : b.title;
-                                                accepted => {
-                                                    root.save-bookmark(i, self.text, url-edit.text, folder-edit.text);
-                                                    root.editing-bookmark = -1;
-                                                }
+                                                accepted => { bookmark-edit.commit(); }
                                             }
 
                                             url-edit := Field {
                                                 horizontal-stretch: 3;
                                                 placeholder: "URL";
                                                 text: b.url;
-                                                accepted => {
-                                                    root.save-bookmark(i, title-edit.text, self.text, folder-edit.text);
-                                                    root.editing-bookmark = -1;
-                                                }
+                                                accepted => { bookmark-edit.commit(); }
                                             }
 
                                             // Typing a new name makes a new folder; "/" nests one.
@@ -4782,10 +4325,7 @@ export component AppWindow inherits Window {
                                                 horizontal-stretch: 2;
                                                 placeholder: "Folder (blank is the bar)";
                                                 text: b.detail;
-                                                accepted => {
-                                                    root.save-bookmark(i, title-edit.text, url-edit.text, self.text);
-                                                    root.editing-bookmark = -1;
-                                                }
+                                                accepted => { bookmark-edit.commit(); }
                                             }
 
                                             VerticalLayout {
@@ -4793,10 +4333,7 @@ export component AppWindow inherits Window {
                                                 Button {
                                                     text: "Save";
                                                     primary: true;
-                                                    clicked => {
-                                                        root.save-bookmark(i, title-edit.text, url-edit.text, folder-edit.text);
-                                                        root.editing-bookmark = -1;
-                                                    }
+                                                    clicked => { bookmark-edit.commit(); }
                                                 }
                                             }
 
@@ -4817,7 +4354,6 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // History page.
                 if root.page == Page.history: Rectangle {
                     background: Theme.page;
                     VerticalLayout {
@@ -5040,26 +4576,10 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 padding-bottom: 12px;
                                 spacing: 20px;
-                                Choice {
-                                    text: "Passwords";
-                                    selected: root.autofill-tab == 0;
-                                    clicked => {
-                                        root.autofill-tab-changed(0);
-                                    }
-                                }
-                                Choice {
-                                    text: "Payment methods";
-                                    selected: root.autofill-tab == 1;
-                                    clicked => {
-                                        root.autofill-tab-changed(1);
-                                    }
-                                }
-                                Choice {
-                                    text: "Addresses";
-                                    selected: root.autofill-tab == 2;
-                                    clicked => {
-                                        root.autofill-tab-changed(2);
-                                    }
+                                for name[i] in ["Passwords", "Payment methods", "Addresses"]: Choice {
+                                    text: name;
+                                    selected: root.autofill-tab == i;
+                                    clicked => { root.autofill-tab-changed(i); }
                                 }
                                 Rectangle {
                                     horizontal-stretch: 1;
@@ -5112,15 +4632,15 @@ export component AppWindow inherits Window {
                                         spacing-horizontal: 16px;
                                         spacing-vertical: 8px;
                                         Row {
-                                            Text { text: "Site"; width: 110px; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Site"; width: 110px; }
                                             Field { text <=> root.autofill-f1; placeholder: "github.com"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Username"; width: 90px; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Username"; width: 90px; }
                                             Field { text <=> root.autofill-f2; placeholder: "name@example.com"; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "Password"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Password"; }
                                             Field { text <=> root.autofill-f3; placeholder: "Password"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Note"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Note"; }
                                             Field { text <=> root.autofill-f4; placeholder: "Optional note"; accepted => { root.save-autofill-edit(); } }
                                         }
                                     }
@@ -5129,25 +4649,25 @@ export component AppWindow inherits Window {
                                         spacing-horizontal: 16px;
                                         spacing-vertical: 8px;
                                         Row {
-                                            Text { text: "Label"; width: 110px; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Label"; width: 110px; }
                                             Field { text <=> root.autofill-f1; placeholder: "Personal Visa"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Name on card"; width: 100px; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Name on card"; width: 100px; }
                                             Field { text <=> root.autofill-f2; placeholder: "Cardholder name"; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "Card number"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Card number"; }
                                             Field { text <=> root.autofill-f3; placeholder: "Card number"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "CVC"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "CVC"; }
                                             Field { text <=> root.autofill-f6; placeholder: "123"; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "Expiry month"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Expiry month"; }
                                             Field { text <=> root.autofill-f4; placeholder: "MM"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Expiry year"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Expiry year"; }
                                             Field { text <=> root.autofill-f5; placeholder: "YYYY"; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "Billing ZIP"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Billing ZIP"; }
                                             Field { text <=> root.autofill-f7; placeholder: "Optional postal code"; accepted => { root.save-autofill-edit(); } }
                                         }
                                     }
@@ -5156,37 +4676,37 @@ export component AppWindow inherits Window {
                                         spacing-horizontal: 16px;
                                         spacing-vertical: 8px;
                                         Row {
-                                            Text { text: "Label"; width: 110px; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Label"; width: 110px; }
                                             Field { text <=> root.autofill-f1; placeholder: "Home"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Full name"; width: 100px; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Full name"; width: 100px; }
                                             Field { text <=> root.autofill-f2; placeholder: "Full name"; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "Email"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Email"; }
                                             Field { text <=> root.autofill-f3; placeholder: "name@example.com"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Phone"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Phone"; }
                                             Field { text <=> root.autofill-f4; placeholder: "+49 ..."; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "Street"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Street"; }
                                             Field { text <=> root.autofill-f6; placeholder: "Street and number"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Line 2"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Line 2"; }
                                             Field { text <=> root.autofill-f7; placeholder: "Apt, suite"; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "City"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "City"; }
                                             Field { text <=> root.autofill-f8; placeholder: "City"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Postal code"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Postal code"; }
                                             Field { text <=> root.autofill-f10; placeholder: "ZIP / PLZ"; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "State / Region"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "State / Region"; }
                                             Field { text <=> root.autofill-f9; placeholder: "State"; accepted => { root.save-autofill-edit(); } }
-                                            Text { text: "Country"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Country"; }
                                             Field { text <=> root.autofill-f11; placeholder: "Country"; accepted => { root.save-autofill-edit(); } }
                                         }
                                         Row {
-                                            Text { text: "Organization"; vertical-alignment: center; color: Theme.dim; }
+                                            FieldLabel { text: "Organization"; }
                                             Field { text <=> root.autofill-f5; placeholder: "Optional company"; accepted => { root.save-autofill-edit(); } }
                                         }
                                     }
@@ -5229,26 +4749,28 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 vertical-stretch: 1;
-                                if root.autofill-tab == 0 && root.password-items.length == 0: EmptyText {
+                                if (root.autofill-tab == 0 && root.password-items.length == 0)
+                                    || (root.autofill-tab == 1 && root.card-items.length == 0)
+                                    || (root.autofill-tab == 2 && root.address-items.length == 0): EmptyText {
                                     y: 40px;
                                     width: parent.width;
-                                    text: root.passwords-message != "" ? root.passwords-message : "No saved passwords";
-                                }
-                                if root.autofill-tab == 1 && root.card-items.length == 0: EmptyText {
-                                    y: 40px;
-                                    width: parent.width;
-                                    text: root.passwords-message != "" ? root.passwords-message : "No saved payment methods";
-                                }
-                                if root.autofill-tab == 2 && root.address-items.length == 0: EmptyText {
-                                    y: 40px;
-                                    width: parent.width;
-                                    text: root.passwords-message != "" ? root.passwords-message : "No saved addresses";
+                                    text: root.passwords-message != "" ? root.passwords-message
+                                        : root.autofill-tab == 0 ? "No saved passwords"
+                                        : root.autofill-tab == 1 ? "No saved payment methods" : "No saved addresses";
                                 }
                                 if root.autofill-tab == 0: ListView {
                                     width: parent.width;
                                     height: parent.height;
-                                    for login in root.password-items: PasswordRow {
-                                        login: login;
+                                    for login in root.password-items: AutofillRow {
+                                        show-site: true;
+                                        favicon: login.favicon;
+                                        title: login.site;
+                                        subtitle: login.username == "" ? "No username" : login.username;
+                                        details: login.password;
+                                        details-width: 170px;
+                                        secret: true;
+                                        revealed: login.revealed;
+                                        protected: login.protected;
                                         toggle-reveal => { root.toggle-password(login.id); }
                                         copy => { root.copy-password(login.id); }
                                         toggle-tier => { root.toggle-autofill-tier(login.id); }
@@ -5259,8 +4781,14 @@ export component AppWindow inherits Window {
                                 if root.autofill-tab == 1: ListView {
                                     width: parent.width;
                                     height: parent.height;
-                                    for card in root.card-items: CardRow {
-                                        card: card;
+                                    for card in root.card-items: AutofillRow {
+                                        title: card.title;
+                                        subtitle: card.subtitle;
+                                        details: card.cvc == "" ? card.number : card.number + "  CVC " + card.cvc;
+                                        details-width: 190px;
+                                        secret: true;
+                                        revealed: card.revealed;
+                                        protected: card.protected;
                                         toggle-reveal => { root.toggle-card(card.id); }
                                         copy => { root.copy-card(card.id); }
                                         toggle-tier => { root.toggle-autofill-tier(card.id); }
@@ -5271,8 +4799,12 @@ export component AppWindow inherits Window {
                                 if root.autofill-tab == 2: ListView {
                                     width: parent.width;
                                     height: parent.height;
-                                    for addr in root.address-items: AddressRow {
-                                        addr: addr;
+                                    for addr in root.address-items: AutofillRow {
+                                        title: addr.title;
+                                        subtitle: addr.subtitle;
+                                        details: addr.details;
+                                        details-width: 220px;
+                                        protected: addr.protected;
                                         copy => { root.copy-address(addr.id); }
                                         toggle-tier => { root.toggle-autofill-tier(addr.id); }
                                         edit => { root.start-autofill-edit(addr.id); }
@@ -5323,7 +4855,6 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Extensions page.
                 if root.page == Page.extensions: Rectangle {
                     background: Theme.page;
                     VerticalLayout {
@@ -5395,29 +4926,12 @@ export component AppWindow inherits Window {
                                         padding-top: 16px;
                                         for ext in root.extensions: SettingRow {
                                             label: ext.name;
-                                            HorizontalLayout {
-                                                spacing: 24px;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    TextButton {
-                                                        text: "Remove";
-                                                        danger: true;
-                                                        clicked => {
-                                                            root.remove-extension(ext.id);
-                                                        }
-                                                    }
-                                                }
-
-                                                // Last, so it lines up with the switches of other rows.
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    Toggle {
-                                                        checked: ext.enabled;
-                                                        toggled => {
-                                                            root.toggle-extension(ext.id, self.checked);
-                                                        }
-                                                    }
-                                                }
+                                            ActionToggle {
+                                                action-text: "Remove";
+                                                danger: true;
+                                                checked: ext.enabled;
+                                                action => { root.remove-extension(ext.id); }
+                                                toggled(value) => { root.toggle-extension(ext.id, value); }
                                             }
                                         }
                                     }
@@ -5427,7 +4941,6 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Import page.
                 if root.page == Page.import: Rectangle {
                     background: Theme.page;
                     VerticalLayout {
@@ -5717,27 +5230,13 @@ export component AppWindow inherits Window {
 
                                             SettingRow {
                                                 label: "Block ads and trackers";
-                                                HorizontalLayout {
-                                                    spacing: 24px;
-                                                    VerticalLayout {
-                                                        alignment: center;
-                                                        TextButton {
-                                                            text: "Edit list";
-                                                            clicked => {
-                                                                root.edit-blocklist();
-                                                            }
-                                                        }
-                                                    }
-
-                                                    VerticalLayout {
-                                                        alignment: center;
-                                                        Toggle {
-                                                            checked: settings-page.draft.adblock;
-                                                            toggled => {
-                                                                settings-page.draft.adblock = self.checked;
-                                                                settings-page.save();
-                                                            }
-                                                        }
+                                                ActionToggle {
+                                                    action-text: "Edit list";
+                                                    checked: settings-page.draft.adblock;
+                                                    action => { root.edit-blocklist(); }
+                                                    toggled(value) => {
+                                                        settings-page.draft.adblock = value;
+                                                        settings-page.save();
                                                     }
                                                 }
                                             }
@@ -5758,29 +5257,12 @@ export component AppWindow inherits Window {
 
                                                 for site in root.notify-sites: SettingRow {
                                                     label: site.site;
-                                                    HorizontalLayout {
-                                                        spacing: 24px;
-                                                        VerticalLayout {
-                                                            alignment: center;
-                                                            TextButton {
-                                                                text: "Remove";
-                                                                danger: true;
-                                                                clicked => {
-                                                                    root.forget-site-notifications(site.origin);
-                                                                }
-                                                            }
-                                                        }
-
-                                                        // Last, so it lines up with the switches of other rows.
-                                                        VerticalLayout {
-                                                            alignment: center;
-                                                            Toggle {
-                                                                checked: site.allowed;
-                                                                toggled => {
-                                                                    root.set-site-notifications(site.origin, self.checked);
-                                                                }
-                                                            }
-                                                        }
+                                                    ActionToggle {
+                                                        action-text: "Remove";
+                                                        danger: true;
+                                                        checked: site.allowed;
+                                                        action => { root.forget-site-notifications(site.origin); }
+                                                        toggled(value) => { root.set-site-notifications(site.origin, value); }
                                                     }
                                                 }
                                             }
@@ -6118,28 +5600,11 @@ export component AppWindow inherits Window {
                                                 label: plugin.name;
                                                 status: plugin.error;
                                                 warning: true;
-                                                HorizontalLayout {
-                                                    spacing: 24px;
-                                                    VerticalLayout {
-                                                        alignment: center;
-                                                        TextButton {
-                                                            text: "Open folder";
-                                                            clicked => {
-                                                                root.open-plugin-folder(plugin.id);
-                                                            }
-                                                        }
-                                                    }
-
-                                                    // Last, so it lines up with the switches of other rows.
-                                                    VerticalLayout {
-                                                        alignment: center;
-                                                        Toggle {
-                                                            checked: plugin.enabled;
-                                                            toggled => {
-                                                                root.toggle-plugin(plugin.id, self.checked);
-                                                            }
-                                                        }
-                                                    }
+                                                ActionToggle {
+                                                    action-text: "Open folder";
+                                                    checked: plugin.enabled;
+                                                    action => { root.open-plugin-folder(plugin.id); }
+                                                    toggled(value) => { root.toggle-plugin(plugin.id, value); }
                                                 }
                                             }
                                         }
@@ -6472,11 +5937,13 @@ export component AppWindow inherits Window {
         // one card with the list below it, as Chrome's does, and the toolbar clips its children.
         omnibox := Rectangle {
             property <bool> open: root.suggestions-open && root.suggestions.length > 0;
+            property <length> row-height: 34px;
+            property <length> list-height: root.suggestions.length * self.row-height;
             visible: !root.fullscreen || root.find-open;
             x: omni-slot.absolute-position.x;
             y: omni-slot.absolute-position.y;
             width: omni-slot.width;
-            height: self.open ? omni-slot.height + 2px + root.suggestions.length * 34px + 6px : omni-slot.height;
+            height: self.open ? omni-slot.height + 2px + self.list-height + 6px : omni-slot.height;
             border-radius: self.open ? 16px : omni-slot.height / 2;
             background: self.open ? Theme.popup : address-input.has-focus || !field-touch.has-hover ? Theme.field : Theme.field-hover;
             // No drop shadow in the software renderer, so the open card gets an outline instead.
@@ -6583,21 +6050,14 @@ export component AppWindow inherits Window {
                             overflow: elide;
                         }
 
-                        // A bare TextInput scrolled the way std LineEdit does it, so the field can
-                        // be drawn here instead of LineEdit's own frame.
-                        address-input := TextInput {
+                        address-input := ScrollingInput {
+                            viewport-width: parent.width;
                             property <string> typed-key;
                             property <string> prefix;
                             property <bool> inline-selected: self.prefix != "" && self.text != self.prefix
                                 && self.cursor-position-byte-offset == self.prefix.character-count
                                 && self.anchor-position-byte-offset == self.text.character-count;
                             property <bool> trimmed: !self.has-focus && root.address == root.page-url && root.display-address != root.address;
-                            property <length> computed-x;
-                            x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
-                            width: max(parent.width - self.text-cursor-width, self.preferred-width);
-                            height: 100%;
-                            vertical-alignment: center;
-                            single-line: true;
                             font-size: 14px;
                             color: self.trimmed ? transparent : Theme.strong;
                             // Slint keeps the selection when focus moves to the page, and selected
@@ -6607,13 +6067,6 @@ export component AppWindow inherits Window {
                             selection-background-color: self.has-focus ? Theme.selection : transparent;
                             selection-foreground-color: self.color;
                             text <=> root.address;
-                            cursor-position-changed(pos) => {
-                                if (pos.x + self.computed-x < 0px) {
-                                    self.computed-x = -pos.x;
-                                } else if (pos.x + self.computed-x > parent.width - self.text-cursor-width) {
-                                    self.computed-x = parent.width - pos.x - self.text-cursor-width;
-                                }
-                            }
                             // Deleting, undoing or pasting should never reinsert a completion.
                             key-pressed(e) => {
                                 self.typed-key = e.modifiers.control || e.modifiers.alt ? "" : e.text;
@@ -6629,7 +6082,7 @@ export component AppWindow inherits Window {
                                 root.address-edited(self.text);
                             }
                             accepted => {
-                                if (root.suggestions-open && root.selected-suggestion >= 0 && root.selected-suggestion < root.suggestions.length) {
+                                if (root.has-selected-suggestion) {
                                     root.open-suggestion(root.suggestions[root.selected-suggestion]);
                                 } else {
                                     root.navigate(self.text);
@@ -6706,8 +6159,9 @@ export component AppWindow inherits Window {
                 x: 6px;
                 y: omni-slot.height + 2px;
                 width: parent.width - 12px;
-                height: root.suggestions.length * 34px;
+                height: omnibox.list-height;
                 for s[i] in root.suggestions: SuggestionRow {
+                    height: omnibox.row-height;
                     item: s;
                     selected: i == root.selected-suggestion;
                     clicked => {
@@ -6922,10 +6376,6 @@ export component BookmarkEditor inherits Window {
     default-font-size: 13px;
     forward-focus: name-edit;
 
-    init => {
-        Palette.color-scheme = ColorScheme.dark;
-    }
-
     public function begin() {
         name-edit.focus();
         name-edit.select-all();
@@ -6958,11 +6408,7 @@ export component BookmarkEditor inherits Window {
                 spacing-horizontal: 20px;
                 spacing-vertical: 6px;
                 Row {
-                    Text {
-                        text: "Name";
-                        vertical-alignment: center;
-                        color: Theme.dim;
-                    }
+                    FieldLabel { text: "Name"; }
                     name-edit := Field {
                         text <=> root.name-text;
                         accepted => {
@@ -6971,11 +6417,7 @@ export component BookmarkEditor inherits Window {
                     }
                 }
                 Row {
-                    Text {
-                        text: "URL";
-                        vertical-alignment: center;
-                        color: Theme.dim;
-                    }
+                    FieldLabel { text: "URL"; }
                     Field {
                         text <=> root.url-text;
                         accepted => {
@@ -6984,11 +6426,7 @@ export component BookmarkEditor inherits Window {
                     }
                 }
                 Row {
-                    Text {
-                        text: "Folder";
-                        vertical-alignment: center;
-                        color: Theme.dim;
-                    }
+                    FieldLabel { text: "Folder"; }
                     // Typing a new name makes a new folder; "/" nests one, as on the bookmarks page.
                     Field {
                         text <=> root.folder-text;
@@ -7087,10 +6525,6 @@ export component MenuWindow inherits Window {
     default-font-family: Theme.font-family;
     default-font-size: 13px;
     forward-focus: keys;
-
-    init => {
-        Palette.color-scheme = ColorScheme.dark;
-    }
 
     public function begin() {
         keys.focus();
@@ -7283,8 +6717,12 @@ export component BrowserHud inherits Window {
     if root.kind == HudKind.zoom: HorizontalLayout {
         padding: 8px;
         spacing: 5px;
-        StepButton {
-            glyph: Icons.minus;
+        IconButton {
+            size: 30px;
+            icon-size: 14px;
+            stroke-width: 1.8px;
+            line-join: miter;
+            icon: Icons.minus;
             clicked => { root.zoom(-1); }
         }
         Text {
@@ -7294,8 +6732,12 @@ export component BrowserHud inherits Window {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
-        StepButton {
-            glyph: Icons.plus;
+        IconButton {
+            size: 30px;
+            icon-size: 14px;
+            stroke-width: 1.8px;
+            line-join: miter;
+            icon: Icons.plus;
             clicked => { root.zoom(1); }
         }
         Button {
@@ -7334,10 +6776,6 @@ export component AutofillPopup inherits Window {
     background: Theme.popup;
     default-font-family: Theme.font-family;
     default-font-size: 13px;
-
-    init => {
-        Palette.color-scheme = ColorScheme.dark;
-    }
 
     Flickable {
         mouse-drag-pan-enabled: false;
@@ -7452,10 +6890,6 @@ export component ApprovalNotice inherits Window {
     background: Theme.surface;
     default-font-family: Theme.font-family;
     default-font-size: 13px;
-
-    init => {
-        Palette.color-scheme = ColorScheme.dark;
-    }
 
     // Collapsed: the cards behind first, so the one in front covers all but their top edges.
     Rectangle {
