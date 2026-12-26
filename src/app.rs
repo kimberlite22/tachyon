@@ -168,6 +168,8 @@ const FIRST_WINDOW: WinId = 1;
 
 pub enum Event {
     Ui(WinId, UiEvent),
+    // Keep credentials out of UiEvent, which is logged even at debug level.
+    AuthAnswer(WinId, i32, Option<(String, String)>),
     Engine(TabId, EngineEvent),
     InitNative,
     /// A window shown for the first time may have its native window now.
@@ -1020,6 +1022,13 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
         ui_post(UiEvent::AutofillPromptUsername(name.into()))
     });
     ui.on_passwords_menu(move |x, y, w, h| ui_post(UiEvent::PasswordsMenu([x, y, w, h])));
+    ui.on_answer_auth(move |id, submit, username, password| {
+        post(Event::AuthAnswer(
+            win,
+            id,
+            submit.then(|| (username.into(), password.into())),
+        ));
+    });
     ui.on_set_site_notifications(move |origin, allowed| {
         ui_post(UiEvent::SiteNotifications(origin.into(), Some(allowed)))
     });
@@ -1988,6 +1997,7 @@ impl App {
         // Each event acts on one window: the one it came from or whose tab it concerns, else the
         // one the user is in.
         let target = match &event {
+            Event::AuthAnswer(win, ..) => Some(*win),
             Event::Ui(_, UiEvent::BookmarkEditor(_)) => Some(self.editor_window),
             Event::Ui(_, UiEvent::Menu(_)) => Some(self.menu.over),
             Event::Ui(win, _) if *win != ANY_WINDOW => Some(*win),
@@ -2018,6 +2028,7 @@ impl App {
         }
         match event {
             Event::Ui(_, e) => self.handle_ui(e),
+            Event::AuthAnswer(_, id, credentials) => self.answer_auth(id, credentials),
             Event::Engine(tab, e) => self.handle_engine(tab, e),
             Event::RobloxName(tab, name) => self.remember_roblox_name(tab, name),
             Event::InitNative | Event::WindowNative(_) => self.on_window_native(),
@@ -3372,7 +3383,9 @@ impl App {
             Shortcut::Stop => self.with_active_view(WebView::stop),
             // Chrome's Esc: the find bar closes first, then a loading page stops.
             Shortcut::Escape => {
-                if self.tabs[self.active].find.is_some() {
+                if self.ui.get_auth_id() != 0 {
+                    self.answer_auth(self.ui.get_auth_id(), None);
+                } else if self.tabs[self.active].find.is_some() {
                     self.close_find();
                 } else if self.tabs[self.active].loading {
                     self.with_active_view(WebView::stop);
@@ -4671,6 +4684,12 @@ impl App {
                     self.scale_changed();
                 }
             }
+            EngineEvent::AuthChanged => {
+                if is_active {
+                    self.refresh_auth();
+                    self.layout_views();
+                }
+            }
             EngineEvent::TitleChanged(title) => {
                 trace!("tab {id}: title changed");
                 let tab = &mut self.tabs[idx];
@@ -5916,7 +5935,49 @@ impl App {
         self.ui.set_chips_width(totals.chips);
     }
 
+    fn refresh_auth(&self) {
+        let prompt = self
+            .tabs
+            .get(self.active)
+            .filter(|tab| !tab.agent && tab.blocked.is_none() && tab.cert_error.is_none())
+            .and_then(|tab| tab.view.as_ref())
+            .and_then(WebView::auth_prompt);
+        let id = prompt.as_ref().map_or(0, |p| p.id);
+        if self.ui.get_auth_id() == id {
+            return;
+        }
+        self.ui.set_auth_id(id);
+        if let Some(prompt) = prompt {
+            self.ui.set_auth_title(prompt.title.into());
+            self.ui.set_auth_realm(prompt.realm.into());
+            if self.win == self.focused {
+                if let Some(hwnd) = self.hwnd {
+                    win::focus_main_window(hwnd);
+                }
+            }
+        } else {
+            self.ui.set_auth_title(SharedString::new());
+            self.ui.set_auth_realm(SharedString::new());
+        }
+    }
+
+    fn answer_auth(&mut self, id: i32, credentials: Option<(String, String)>) {
+        if id == 0 || self.ui.get_auth_id() != id {
+            return;
+        }
+        if let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
+            view.answer_auth(id, credentials);
+        }
+        self.refresh_auth();
+        self.layout_views();
+        if self.ui.get_auth_id() == 0 {
+            self.ui.invoke_focus_shortcuts();
+            self.with_active_view(WebView::focus);
+        }
+    }
+
     fn refresh_toolbar(&self) {
+        self.refresh_auth();
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
