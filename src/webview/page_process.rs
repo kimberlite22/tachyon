@@ -71,18 +71,37 @@ fn script(private: bool) -> Rc<str> {
         if let Some(script) = &state.scripts[kind] {
             return script.clone();
         }
+        let launched;
         let answers = match &state.answers {
-            Some(answers) => answers[kind].clone(),
-            None => launch_answers(if private {
-                PRIVATE_ANSWERS_SWITCH
-            } else {
-                ANSWERS_SWITCH
-            }),
+            Some(answers) => &answers[kind],
+            None => {
+                launched = launch_answers(if private {
+                    PRIVATE_ANSWERS_SWITCH
+                } else {
+                    ANSWERS_SWITCH
+                });
+                &launched
+            }
         };
-        let script: Rc<str> = notifications::page_script(&answers).into();
+        let script: Rc<str> = notifications::page_script(answers).into();
         state.scripts[kind] = Some(script.clone());
         script
     })
+}
+
+/// Sends the process at the other end of `frame` a message of strings. False when CEF could not
+/// make one.
+pub(super) fn send_message(frame: &Frame, to: ProcessId, name: &str, args: &[&str]) -> bool {
+    let Some(mut message) = process_message_create(Some(&CefString::from(name))) else {
+        return false;
+    };
+    if let Some(list) = message.argument_list() {
+        for (i, arg) in args.iter().enumerate() {
+            list.set_string(i, Some(&CefString::from(*arg)));
+        }
+    }
+    frame.send_process_message(to, Some(&mut message));
+    true
 }
 
 wrap_v8_handler! {
@@ -113,14 +132,12 @@ wrap_v8_handler! {
             let Some(frame) = ctx.frame() else {
                 return 1;
             };
-            if let Some(mut msg) = process_message_create(Some(&CefString::from(AUTOFILL_EVENT_MSG)))
-            {
-                if let Some(args) = msg.argument_list() {
-                    args.set_string(0, Some(&CefString::from(self.frame_id.as_str())));
-                    args.set_string(1, Some(&CefString::from(payload.as_str())));
-                }
-                frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
-            }
+            send_message(
+                &frame,
+                ProcessId::BROWSER,
+                AUTOFILL_EVENT_MSG,
+                &[&self.frame_id, &payload],
+            );
             1
         }
     }
@@ -165,103 +182,69 @@ fn install_autofill(browser_id: i32, frame: &Frame, context: &mut V8Context) {
     }
 }
 
-fn call_frame_fill(frame_id: &str, payload_json: &str) -> String {
+/// Runs `run` with `method` of the frame's autofill closure, inside the frame's context. None when
+/// the frame or the method is gone, or `run` has no answer.
+fn with_frame_method<R>(
+    frame_id: &str,
+    method: &str,
+    run: impl FnOnce(&mut V8Context, &V8Value) -> Option<R>,
+) -> Option<R> {
     STATE.with_borrow(|state| {
-        let Some(entry) = state.frames.get(frame_id) else {
-            return r#"{"filled":[]}"#.into();
-        };
+        let entry = state.frames.get(frame_id)?;
         let mut ctx = entry.context.clone();
         if ctx.enter() == 0 {
-            return r#"{"filled":[]}"#.into();
+            return None;
         }
-        let result = (|| -> Option<String> {
-            let fill_fn = entry.api.value_bykey(Some(&CefString::from("fill")))?;
-            if fill_fn.is_function() == 0 {
-                return None;
-            }
-            let global = ctx.global()?;
-            let json_obj = global.value_bykey(Some(&CefString::from("JSON")))?;
-            let parse_fn = json_obj.value_bykey(Some(&CefString::from("parse")))?;
-            let stringify_fn = json_obj.value_bykey(Some(&CefString::from("stringify")))?;
-            let raw = v8_value_create_string(Some(&CefString::from(payload_json)))?;
-            let parsed =
-                parse_fn.execute_function_with_context(Some(&mut ctx), None, Some(&[Some(raw)]))?;
-            let out = fill_fn.execute_function_with_context(
-                Some(&mut ctx),
-                None,
-                Some(&[Some(parsed)]),
-            )?;
-            let str_val = stringify_fn.execute_function_with_context(
-                Some(&mut ctx),
-                None,
-                Some(&[Some(out)]),
-            )?;
-            Some(CefString::from(&str_val.string_value()).to_string())
-        })()
-        .unwrap_or_else(|| r#"{"filled":[]}"#.into());
+        let result = entry
+            .api
+            .value_bykey(Some(&CefString::from(method)))
+            .filter(|f| f.is_function() != 0)
+            .and_then(|f| run(&mut ctx, &f));
         ctx.exit();
         result
     })
 }
 
+fn json_object(ctx: &V8Context) -> Option<V8Value> {
+    ctx.global()?.value_bykey(Some(&CefString::from("JSON")))
+}
+
+fn call_stringify(ctx: &mut V8Context, stringify: &V8Value, value: V8Value) -> Option<String> {
+    let text = stringify.execute_function_with_context(Some(ctx), None, Some(&[Some(value)]))?;
+    Some(CefString::from(&text.string_value()).to_string())
+}
+
+fn call_frame_fill(frame_id: &str, payload_json: &str) -> String {
+    with_frame_method(frame_id, "fill", |ctx, fill| {
+        // Take both before the fill runs page event handlers, which could replace them.
+        let json = json_object(ctx)?;
+        let parse = json.value_bykey(Some(&CefString::from("parse")))?;
+        let stringify = json.value_bykey(Some(&CefString::from("stringify")))?;
+        let raw = v8_value_create_string(Some(&CefString::from(payload_json)))?;
+        let parsed = parse.execute_function_with_context(Some(ctx), None, Some(&[Some(raw)]))?;
+        let out = fill.execute_function_with_context(Some(ctx), None, Some(&[Some(parsed)]))?;
+        call_stringify(ctx, &stringify, out)
+    })
+    .unwrap_or_else(|| r#"{"filled":[]}"#.into())
+}
+
 fn call_frame_set_popup(frame_id: &str, open: bool) {
-    STATE.with_borrow(|state| {
-        let Some(entry) = state.frames.get(frame_id) else {
-            return;
-        };
-        let mut ctx = entry.context.clone();
-        if ctx.enter() == 0 {
-            return;
-        }
-        if let Some(set_fn) = entry.api.value_bykey(Some(&CefString::from("setPopup"))) {
-            if set_fn.is_function() != 0 {
-                if let Some(arg) = v8_value_create_bool(i32::from(open)) {
-                    let _ = set_fn.execute_function_with_context(
-                        Some(&mut ctx),
-                        None,
-                        Some(&[Some(arg)]),
-                    );
-                }
-            }
-        }
-        ctx.exit();
+    with_frame_method(frame_id, "setPopup", |ctx, set_popup| {
+        let arg = v8_value_create_bool(i32::from(open))?;
+        set_popup.execute_function_with_context(Some(ctx), None, Some(&[Some(arg)]))
     });
 }
 
 fn call_frame_active_rect(frame_id: &str) -> String {
-    STATE.with_borrow(|state| {
-        let Some(entry) = state.frames.get(frame_id) else {
-            return "null".into();
-        };
-        let mut ctx = entry.context.clone();
-        if ctx.enter() == 0 {
-            return "null".into();
+    with_frame_method(frame_id, "activeRect", |ctx, active_rect| {
+        let out = active_rect.execute_function_with_context(Some(ctx), None, Some(&[]))?;
+        if out.is_null() != 0 || out.is_undefined() != 0 {
+            return None;
         }
-        let result = (|| -> Option<String> {
-            let rect_fn = entry
-                .api
-                .value_bykey(Some(&CefString::from("activeRect")))?;
-            if rect_fn.is_function() == 0 {
-                return None;
-            }
-            let out = rect_fn.execute_function_with_context(Some(&mut ctx), None, Some(&[]))?;
-            if out.is_null() != 0 || out.is_undefined() != 0 {
-                return None;
-            }
-            let global = ctx.global()?;
-            let json_obj = global.value_bykey(Some(&CefString::from("JSON")))?;
-            let stringify_fn = json_obj.value_bykey(Some(&CefString::from("stringify")))?;
-            let str_val = stringify_fn.execute_function_with_context(
-                Some(&mut ctx),
-                None,
-                Some(&[Some(out)]),
-            )?;
-            Some(CefString::from(&str_val.string_value()).to_string())
-        })()
-        .unwrap_or_else(|| "null".into());
-        ctx.exit();
-        result
+        let stringify = json_object(ctx)?.value_bykey(Some(&CefString::from("stringify")))?;
+        call_stringify(ctx, &stringify, out)
     })
+    .unwrap_or_else(|| "null".into())
 }
 
 wrap_app! {
@@ -367,15 +350,12 @@ wrap_render_process_handler! {
                     let req_id = CefString::from(&args.string(1)).to_string();
                     let result = call_frame_fill(&frame_id, &payload);
                     if !req_id.is_empty() {
-                        if let Some(mut reply) =
-                            process_message_create(Some(&CefString::from(AUTOFILL_FILL_DONE_MSG)))
-                        {
-                            if let Some(out) = reply.argument_list() {
-                                out.set_string(0, Some(&CefString::from(req_id.as_str())));
-                                out.set_string(1, Some(&CefString::from(result.as_str())));
-                            }
-                            frame.send_process_message(ProcessId::BROWSER, Some(&mut reply));
-                        }
+                        send_message(
+                            frame,
+                            ProcessId::BROWSER,
+                            AUTOFILL_FILL_DONE_MSG,
+                            &[&req_id, &result],
+                        );
                     }
                     1
                 }
@@ -389,15 +369,12 @@ wrap_render_process_handler! {
                     let Some(args) = message.argument_list() else { return 1 };
                     let seq = CefString::from(&args.string(0)).to_string();
                     let rect = call_frame_active_rect(&frame_id);
-                    if let Some(mut reply) =
-                        process_message_create(Some(&CefString::from(AUTOFILL_RECT_RES_MSG)))
-                    {
-                        if let Some(out) = reply.argument_list() {
-                            out.set_string(0, Some(&CefString::from(seq.as_str())));
-                            out.set_string(1, Some(&CefString::from(rect.as_str())));
-                        }
-                        frame.send_process_message(ProcessId::BROWSER, Some(&mut reply));
-                    }
+                    send_message(
+                        frame,
+                        ProcessId::BROWSER,
+                        AUTOFILL_RECT_RES_MSG,
+                        &[&seq, &rect],
+                    );
                     1
                 }
                 _ => 0,

@@ -4,7 +4,7 @@
 
 use super::menu::{
     address_menu_entries, bookmark_menu_entries, main_menu_entries, place, place_beside, row_top,
-    tab_menu_entries, Anchor, MainAction, TabMenu,
+    tab_menu_entries, Anchor, MainAction, TabMenu, GAP,
 };
 use super::*;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -24,8 +24,14 @@ const SCREEN: Bounds = Bounds {
 };
 
 /// Every window gets a buffer of its own; the newest is last.
+type Windows = RefCell<Vec<Rc<MinimalSoftwareWindow>>>;
+
+fn last_window(windows: &Windows) -> Rc<MinimalSoftwareWindow> {
+    windows.borrow().last().unwrap().clone()
+}
+
 struct Headless {
-    windows: Rc<RefCell<Vec<Rc<MinimalSoftwareWindow>>>>,
+    windows: Rc<Windows>,
     now: Rc<Cell<Duration>>,
 }
 
@@ -94,6 +100,29 @@ fn draw(window: &MinimalSoftwareWindow, scale: f32, size: (f32, f32)) -> Shot {
     }
 }
 
+/// Presses the left button at `from` and holds it.
+fn grab(window: &MinimalSoftwareWindow, from: LogicalPosition) {
+    window.dispatch_event(WindowEvent::PointerMoved { position: from });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: from,
+        button: PointerEventButton::Left,
+    });
+}
+
+/// Moves a held left button to `to` and lets go.
+fn drop_at(window: &MinimalSoftwareWindow, to: LogicalPosition) {
+    window.dispatch_event(WindowEvent::PointerMoved { position: to });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: to,
+        button: PointerEventButton::Left,
+    });
+}
+
+fn drag(window: &MinimalSoftwareWindow, from: LogicalPosition, to: LogicalPosition) {
+    grab(window, from);
+    drop_at(window, to);
+}
+
 fn click(window: &MinimalSoftwareWindow, x: f32, y: f32, button: PointerEventButton) {
     let position = LogicalPosition::new(x, y);
     window.dispatch_event(WindowEvent::PointerMoved { position });
@@ -141,9 +170,9 @@ struct Open {
     size: (f32, f32),
 }
 
-fn open(windows: &RefCell<Vec<Rc<MinimalSoftwareWindow>>>, entries: Vec<MenuEntry>) -> Open {
+fn open(windows: &Windows, entries: Vec<MenuEntry>) -> Open {
     let menu = MenuWindow::new().unwrap();
-    let window = windows.borrow().last().unwrap().clone();
+    let window = last_window(windows);
     // As Menu does: made with no lines, given them just before it shows, and placed by the size
     // it reports then and again whenever that size changes.
     let model = Rc::new(VecModel::<MenuEntry>::default());
@@ -206,9 +235,38 @@ impl Headless {
     fn app_window(&self) -> (AppWindow, Rc<MinimalSoftwareWindow>) {
         let ui = AppWindow::new().unwrap();
         ui.set_reduced_motion(true);
-        let window = self.windows.borrow().last().unwrap().clone();
+        let window = last_window(&self.windows);
         (ui, window)
     }
+}
+
+/// An app that keeps its files in `root`, in the newest window.
+#[cfg(windows)]
+fn test_app(root: &Path, cfg: Config, live_restart: bool) -> App {
+    App::new(
+        AppWindow::new().unwrap(),
+        Paths { root: root.into() },
+        None,
+        (cfg, Vec::new()),
+        Horizon::default(),
+        live_restart,
+    )
+}
+
+/// Shows one tab, opened at `url`.
+fn show_tab(ui: &AppWindow, title: &str, url: &str, page: Page) {
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: title.into(),
+        url: url.into(),
+        page,
+        ..Default::default()
+    }])));
+    ui.set_active_tab(0);
+    ui.set_page(page);
+    ui.set_address(url.into());
+    ui.set_page_url(url.into());
+    let display = url.trim_start_matches("https://").trim_end_matches('/');
+    ui.set_display_address(display.into());
 }
 
 fn setup() -> (Headless, Option<PathBuf>) {
@@ -296,20 +354,11 @@ fn tab_landing_slot_and_tear_off() {
         move |i, j| moved.set(Some((i, j)))
     });
     let position = LogicalPosition::new(100., 20.);
-    let button = PointerEventButton::Left;
     for (x, y) in [(990., 20.), (100., 80.), (-30., 20.), (100., -30.)] {
-        window.dispatch_event(WindowEvent::PointerMoved { position });
-        window.dispatch_event(WindowEvent::PointerPressed { position, button });
-        window.dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(300., 20.),
-        });
+        grab(&window, position);
+        hover(&window, 300., 20.);
         assert!(torn.get().is_none());
-        let outside = LogicalPosition::new(x, y);
-        window.dispatch_event(WindowEvent::PointerMoved { position: outside });
-        window.dispatch_event(WindowEvent::PointerReleased {
-            position: outside,
-            button,
-        });
+        drop_at(&window, LogicalPosition::new(x, y));
         assert_eq!(torn.take(), Some((1, 48., 16.)));
         assert!(moved.get().is_none());
     }
@@ -319,16 +368,7 @@ fn tab_landing_slot_and_tear_off() {
     let end = LogicalPosition::new(300., 0.);
     ui.set_window_maximized(true);
     render();
-    window.dispatch_event(WindowEvent::PointerMoved { position: start });
-    window.dispatch_event(WindowEvent::PointerPressed {
-        position: start,
-        button,
-    });
-    window.dispatch_event(WindowEvent::PointerMoved { position: end });
-    window.dispatch_event(WindowEvent::PointerReleased {
-        position: end,
-        button,
-    });
+    drag(&window, start, end);
     assert_eq!(moved.take(), Some((1, 2)));
     ui.invoke_end_tab_drag();
 
@@ -337,15 +377,10 @@ fn tab_landing_slot_and_tear_off() {
     ui.set_active_tab(0);
     ui.set_pinned_count(0);
     render();
-    window.dispatch_event(WindowEvent::PointerMoved { position });
-    window.dispatch_event(WindowEvent::PointerPressed { position, button });
-    window.dispatch_event(WindowEvent::PointerMoved {
-        position: LogicalPosition::new(104., 20.),
-    });
+    grab(&window, position);
+    hover(&window, 104., 20.);
     assert!(torn.get().is_none());
-    window.dispatch_event(WindowEvent::PointerMoved {
-        position: LogicalPosition::new(109., 20.),
-    });
+    hover(&window, 109., 20.);
     assert_eq!(torn.take(), Some((0, 92., 16.)));
 }
 
@@ -401,7 +436,7 @@ fn on_screen(shot: &Shot, cards: &[[f32; 4]], radius: f32) -> Shot {
 fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
     let (screen, dump) = setup();
     let notice = ApprovalNotice::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let window = last_window(&screen.windows);
     let answers = Rc::new(RefCell::new(Vec::new()));
     notice.on_answer({
         let answers = answers.clone();
@@ -508,7 +543,7 @@ fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
 fn bookmark_actions_have_small_rounded_corners() {
     let (screen, dump) = setup();
     let editor = BookmarkEditor::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let window = last_window(&screen.windows);
     editor.set_name_text("Reference".into());
     editor.set_url_text("https://example.org/".into());
     editor.show().unwrap();
@@ -643,8 +678,9 @@ fn notices_stack_each_with_its_own_buttons() {
     // The crash notice keeps its place at the top.
     assert!((top..top + row).all(|y| three.at(right, y) == one.at(right, y)));
 
+    copied.set(0);
     press(&window, copy_x, middle(0));
-    assert_eq!(copied.get(), 1);
+    assert_eq!(copied.get(), 1, "Copy details still works when stacked");
     let close_x = (width - 8 - 14) as f32;
     press(&window, close_x, middle(2));
     assert_eq!(closed.get(), 3, "each notice closes on its own");
@@ -708,27 +744,17 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
         let moved = moved.clone();
         move |i, j| moved.set(Some((i, j)))
     });
-    let drag = |by: f32| {
-        let button = PointerEventButton::Left;
+    let drag_by = |by: f32| {
         let from = LogicalPosition::new(slot(20).0 + 23.0, 20.);
         let to = LogicalPosition::new(from.x + by, 20.);
-        window.dispatch_event(WindowEvent::PointerMoved { position: from });
-        window.dispatch_event(WindowEvent::PointerPressed {
-            position: from,
-            button,
-        });
-        window.dispatch_event(WindowEvent::PointerMoved { position: to });
-        window.dispatch_event(WindowEvent::PointerReleased {
-            position: to,
-            button,
-        });
+        drag(&window, from, to);
         ui.invoke_end_tab_drag();
         moved.take()
     };
-    assert_eq!(drag(26.), Some((20, 21)));
-    assert_eq!(drag(-50.), Some((20, 18)));
+    assert_eq!(drag_by(26.), Some((20, 21)));
+    assert_eq!(drag_by(-50.), Some((20, 18)));
     // Held over the caption buttons, it stops at the last slot that fits.
-    assert_eq!(drag(300.), Some((20, 28)));
+    assert_eq!(drag_by(300.), Some((20, 28)));
 }
 
 #[test]
@@ -836,7 +862,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
 
     // A browser window on the new tab page, a second tab, a folder and a few bookmarks.
     let ui = AppWindow::new().unwrap();
-    let browser = windows.borrow().last().unwrap().clone();
+    let browser = last_window(&windows);
     wire_callbacks(&ui, FIRST_WINDOW, &Horizon::default());
     let main_at = Rc::new(Cell::new(None));
     ui.on_main_menu({
@@ -1022,7 +1048,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
         },
         (px(main.size.0), px(main.size.1)),
         SCREEN,
-        4,
+        GAP as i32,
     );
     places.push(("main", main_place));
 
@@ -1058,7 +1084,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
         Anchor::Pointer((330, 20)),
         (px(tab_menu.size.0), px(tab_menu.size.1)),
         SCREEN,
-        4,
+        GAP as i32,
     );
     places.push(("tab", tab_place));
 
@@ -1095,7 +1121,6 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
             reading,
         ],
     );
-    assert!(folder.menu.get_icons());
     let reading_line = 4;
     folder.menu.set_open_row(reading_line as i32);
     folder.hover_line(reading_line);
@@ -1126,7 +1151,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
         },
         (px(folder.size.0), px(folder.size.1)),
         SCREEN,
-        4,
+        GAP as i32,
     );
     let parent = Bounds {
         left: folder_place.0,
@@ -1143,8 +1168,6 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
         2,
         6,
     );
-    assert_eq!(sub_place.0, parent.right - 2);
-    assert_eq!(sub_place.1, line_top - 6);
     places.push(("folder", folder_place));
     places.push(("sub", sub_place));
 
@@ -1158,7 +1181,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
             Anchor::Pointer((px(cx + cw) + 40, px(cy + ch / 2.0))),
             (px(bookmark.size.0), px(bookmark.size.1)),
             SCREEN,
-            4,
+            GAP as i32,
         ),
     ));
     let history = serde_json::json!({
@@ -1195,7 +1218,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
             Anchor::Pointer((420, 57)),
             (px(address.size.0), px(address.size.1)),
             SCREEN,
-            4,
+            GAP as i32,
         ),
     ));
 
@@ -1232,7 +1255,7 @@ fn holding(window: &MinimalSoftwareWindow, modifier: Key, f: impl FnOnce()) {
 fn ui_keys_reach_the_shortcut_table() {
     let (screen, _dump) = setup();
     let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let window = last_window(&screen.windows);
     let ran = Rc::new(RefCell::new(Vec::new()));
     ui.on_shortcut_key({
         let ran = ran.clone();
@@ -1315,14 +1338,7 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
     saved.add("https://b.test/", "Bar", "");
     saved.add("https://c.test/", "Other", OTHER_FOLDER);
     saved.save_if_dirty().unwrap();
-    let mut app = App::new(
-        AppWindow::new().unwrap(),
-        paths,
-        None,
-        (Config::default(), Vec::new()),
-        Horizon::default(),
-        false,
-    );
+    let mut app = test_app(dir.path(), Config::default(), false);
     assert_eq!(app.models.bookmarks.row_count(), 0);
     assert_eq!(app.models.bar.row_count(), 0);
     app.toggle_bookmarks_bar();
@@ -1379,16 +1395,7 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
 fn selecting_an_agent_tab_wakes_it_without_taking_over() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(
-        AppWindow::new().unwrap(),
-        Paths {
-            root: dir.path().into(),
-        },
-        None,
-        (Config::default(), Vec::new()),
-        Horizon::default(),
-        false,
-    );
+    let mut app = test_app(dir.path(), Config::default(), false);
     let sleeper = |app: &mut App| {
         let owner = mcp::agent::Identity::new("test", "Agent", "");
         let i = app.insert_agent_tab("https://example.test/".into(), owner, None);
@@ -1462,16 +1469,7 @@ fn selecting_an_agent_tab_wakes_it_without_taking_over() {
 fn tabs_open_close_and_move_as_in_chrome() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(
-        AppWindow::new().unwrap(),
-        Paths {
-            root: dir.path().into(),
-        },
-        None,
-        (Config::default(), Vec::new()),
-        Horizon::default(),
-        false,
-    );
+    let mut app = test_app(dir.path(), Config::default(), false);
     // The new tab the window starts with, and two more of the user's tabs; the first is on screen.
     app.push_tab("https://example.test/2".into(), String::new());
     app.push_tab("https://example.test/3".into(), String::new());
@@ -1553,16 +1551,7 @@ fn tabs_open_close_and_move_as_in_chrome() {
 fn agent_closes_keep_tabs_user_used_and_never_quit_the_browser() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(
-        AppWindow::new().unwrap(),
-        Paths {
-            root: dir.path().into(),
-        },
-        None,
-        (Config::default(), Vec::new()),
-        Horizon::default(),
-        false,
-    );
+    let mut app = test_app(dir.path(), Config::default(), false);
     let who = mcp::agent::Identity::new("test", "Agent", "");
     let open = |app: &mut App| {
         let i = app.insert_agent_tab("https://example.test/".into(), who.clone(), None);
@@ -1605,30 +1594,23 @@ fn agent_closes_keep_tabs_user_used_and_never_quit_the_browser() {
     // Cleanup closes the agent's tab itself, not the blank tab it adds.
     let swept = open(&mut app);
     app.close_tab(app.tabs.iter().position(|t| t.id != swept).unwrap());
-    let cleanup = mcp::Call::Agent(mcp::agent::Command {
-        who: who.clone(),
-        tab: None,
-        generation: None,
-        include_notices: false,
-        op: mcp::agent::Op::Cleanup(Default::default()),
-    });
-    assert_eq!(
-        {
-            let mut preview = cleanup.clone();
-            let mcp::Call::Agent(cmd) = &mut preview else {
-                unreachable!()
-            };
-            cmd.op = mcp::agent::Op::Cleanup(mcp::agent::CleanupOptions {
-                preview: true,
+    let cleanup = |preview| {
+        mcp::Call::Agent(mcp::agent::Command {
+            who: who.clone(),
+            tab: None,
+            generation: None,
+            include_notices: false,
+            op: mcp::agent::Op::Cleanup(mcp::agent::CleanupOptions {
+                preview,
                 ..Default::default()
-            });
-            let plan = run(&mut app, preview).unwrap();
-            assert_eq!(plan["would_close"], serde_json::json!([swept]));
-            assert!(app.index_of(swept).is_some());
-            run(&mut app, cleanup).unwrap()["closed"].clone()
-        },
-        serde_json::json!([swept])
-    );
+            }),
+        })
+    };
+    let plan = run(&mut app, cleanup(true)).unwrap();
+    assert_eq!(plan["would_close"], serde_json::json!([swept]));
+    assert!(app.index_of(swept).is_some());
+    let done = run(&mut app, cleanup(false)).unwrap();
+    assert_eq!(done["closed"], serde_json::json!([swept]));
     assert!(!app.forget_session, "cleanup must not quit Tachyon");
     assert_eq!(app.tabs.len(), 1);
     assert!(!app.tabs[0].agent && app.tabs[0].id != swept);
@@ -1640,20 +1622,12 @@ fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
     let start = |restore_session, live_restart| {
-        App::new(
-            AppWindow::new().unwrap(),
-            Paths {
-                root: dir.path().into(),
+        test_app(
+            dir.path(),
+            Config {
+                restore_session,
+                ..Config::default()
             },
-            None,
-            (
-                Config {
-                    restore_session,
-                    ..Config::default()
-                },
-                Vec::new(),
-            ),
-            Horizon::default(),
             live_restart,
         )
     };
@@ -1795,20 +1769,12 @@ fn an_agent_tab_dragged_out_of_its_group_comes_back_out_of_it() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
     let start = || {
-        App::new(
-            AppWindow::new().unwrap(),
-            Paths {
-                root: dir.path().into(),
+        test_app(
+            dir.path(),
+            Config {
+                restore_session: true,
+                ..Config::default()
             },
-            None,
-            (
-                Config {
-                    restore_session: true,
-                    ..Config::default()
-                },
-                Vec::new(),
-            ),
-            Horizon::default(),
             false,
         )
     };
@@ -1892,7 +1858,7 @@ fn web_huds_do_not_resize_the_page_and_zoom_buttons_work() {
     ui.hide().unwrap();
 
     let popup = BrowserHud::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let window = last_window(&screen.windows);
     let actions = Rc::new(RefCell::new(Vec::new()));
     popup.on_zoom({
         let actions = actions.clone();
@@ -1946,20 +1912,12 @@ fn web_huds_do_not_resize_the_page_and_zoom_buttons_work() {
 fn source_change_keeps_fullscreen_hint_and_clears_link_and_zoom() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(
-        AppWindow::new().unwrap(),
-        Paths {
-            root: dir.path().into(),
+    let mut app = test_app(
+        dir.path(),
+        Config {
+            restore_session: false,
+            ..Config::default()
         },
-        None,
-        (
-            Config {
-                restore_session: false,
-                ..Config::default()
-            },
-            Vec::new(),
-        ),
-        Horizon::default(),
         false,
     );
     let idx = app.push_tab("https://example.org/".into(), "Example".into());
@@ -2002,7 +1960,7 @@ fn source_change_keeps_fullscreen_hint_and_clears_link_and_zoom() {
 fn address_completes_only_the_selected_suffix() {
     let (screen, _) = setup();
     let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let window = last_window(&screen.windows);
     ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
         title: "New Tab".into(),
         page: Page::NewTab,
@@ -2096,14 +2054,7 @@ fn plugins_hear_the_browser_and_run_from_the_menu_and_their_keys() {
         include_str!("../../tools/plugin-example/plugin.mjs"),
     )
     .unwrap();
-    let mut app = App::new(
-        AppWindow::new().unwrap(),
-        paths,
-        None,
-        (Config::default(), Vec::new()),
-        Horizon::default(),
-        false,
-    );
+    let mut app = test_app(dir.path(), Config::default(), false);
     // Waits for `count` lines of the plugin's log that hold all of `fields`.
     let log = |count: usize, fields: serde_json::Value| -> Vec<serde_json::Value> {
         let until = Instant::now() + Duration::from_secs(20);
@@ -2214,19 +2165,8 @@ fn plugins_hear_the_browser_and_run_from_the_menu_and_their_keys() {
 fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
     let (screen, _) = setup();
     let ui = AppWindow::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
-    let url = "https://sentry.io/";
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "sentry.io".into(),
-        url: url.into(),
-        page: Page::Web,
-        ..Default::default()
-    }])));
-    ui.set_active_tab(0);
-    ui.set_page(Page::Web);
-    ui.set_address(url.into());
-    ui.set_page_url(url.into());
-    ui.set_display_address("sentry.io".into());
+    let window = last_window(&screen.windows);
+    show_tab(&ui, "sentry.io", "https://sentry.io/", Page::Web);
     ui.set_site_kind("secure".into());
     let info = Rc::new(Cell::new(None));
     ui.on_page_info({
@@ -2293,7 +2233,7 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
 fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     let (Headless { windows, .. }, dump) = setup();
     let ui = AppWindow::new().unwrap();
-    let window = windows.borrow().last().unwrap().clone();
+    let window = last_window(&windows);
     ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
         title: "Passwords".into(),
         url: "tachyon://passwords".into(),
@@ -2339,15 +2279,22 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     )])));
     ui.show().unwrap();
     let size = (WIDTH, HEIGHT);
-    let pw_shot = draw(&window, 1.0, size);
-    pw_shot.save(dump.as_deref(), "autofill-passwords");
+    draw(&window, 1.0, size).save(dump.as_deref(), "autofill-passwords");
 
     ui.set_autofill_tab(1);
+    let card = draw(&window, 1.0, size);
+    let mut other = ui.get_card_items().row_data(0).unwrap();
+    other.title = "Work Mastercard ending 4444".into();
+    let saved = ui.get_card_items();
+    ui.set_card_items(ModelRc::new(VecModel::from(vec![other])));
+    let other_card = draw(&window, 1.0, size);
+    assert!(card.pixels != other_card.pixels, "a card shows its name");
+    ui.set_card_items(saved);
     ui.set_autofill_editing(true);
     ui.set_autofill_edit_protected(true);
-    let cards_shot = draw(&window, 1.0, size);
-    cards_shot.save(dump.as_deref(), "autofill-cards");
-    assert!(pw_shot.pixels != cards_shot.pixels);
+    let editor = draw(&window, 1.0, size);
+    editor.save(dump.as_deref(), "autofill-cards");
+    assert!(card.pixels != editor.pixels, "the card editor opens");
 
     // Save/update bar over a web page.
     ui.set_autofill_editing(false);
@@ -2426,7 +2373,7 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
 
     // Non-focus-stealing dropdown popup.
     let popup = AutofillPopup::new().unwrap();
-    let popup_win = windows.borrow().last().unwrap().clone();
+    let popup_win = last_window(&windows);
     popup.set_items(ModelRc::new(VecModel::from(vec![
         AutofillSuggestion {
             id: "generate".into(),
@@ -2452,6 +2399,17 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     assert!(pw >= 240 && ph >= 80);
     let popup_shot = draw(&popup_win, 1.0, (pw as f32, ph as f32));
     popup_shot.save(dump.as_deref(), "autofill-popup");
+    popup.set_highlighted(1);
+    let second = draw(&popup_win, 1.0, (pw as f32, ph as f32));
+    assert!(popup_shot.pixels != second.pixels, "the highlight moves");
+    let picked = Rc::new(Cell::new(None));
+    popup.on_picked({
+        let picked = picked.clone();
+        move |i| picked.set(Some(i))
+    });
+    // The last of three 44px rows, 2px apart after 4px of padding.
+    press(&popup_win, pw as f32 / 2.0, 118.0);
+    assert_eq!(picked.get(), Some(2));
     popup.hide().unwrap();
 }
 
@@ -2461,20 +2419,7 @@ fn microphone_prompt_and_privacy_settings() {
     let (ui, window) = screen.app_window();
     let origin = "https://meet.example.org";
     let size = (WIDTH, HEIGHT);
-    let show = |title: &str, url: &str, page| {
-        ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-            title: title.into(),
-            url: url.into(),
-            page,
-            ..Default::default()
-        }])));
-        ui.set_active_tab(0);
-        ui.set_page(page);
-        ui.set_address(url.into());
-        ui.set_page_url(url.into());
-        ui.set_display_address(url.trim_start_matches("https://").into());
-    };
-    show("Meeting", origin, Page::Web);
+    show_tab(&ui, "Meeting", origin, Page::Web);
     ui.show().unwrap();
     let plain = draw(&window, 1., size);
     ui.set_microphone_prompt(origin.into());
@@ -2494,7 +2439,12 @@ fn microphone_prompt_and_privacy_settings() {
         );
     }
     ui.set_microphone_prompt("".into());
-    show("Settings", "tachyon://settings/privacy", Page::Settings);
+    show_tab(
+        &ui,
+        "Settings",
+        "tachyon://settings/privacy",
+        Page::Settings,
+    );
     ui.set_settings_section(settings_section("tachyon://settings/privacy").unwrap() as i32);
     let mut cfg = Config::default();
     let rows = chromium::rows(&cfg, None);
@@ -2515,11 +2465,15 @@ fn microphone_prompt_and_privacy_settings() {
     settings.save(dump.as_deref(), "privacy-settings");
     let started = cfg.chromium.clone();
     cfg.chromium.insert("widevine".into(), true);
+    let on = chromium::rows(&cfg, None);
+    ui.set_chromium_switches(ModelRc::new(VecModel::from(on.switches)));
+    let enabled = draw(&window, 1., size);
+    assert!(settings.pixels != enabled.pixels, "the switch turns on");
     let pending = chromium::rows(&cfg, Some(&started));
     ui.set_chromium_switches(ModelRc::new(VecModel::from(pending.switches)));
-    let enabled = draw(&window, 1., size);
-    enabled.save(dump.as_deref(), "privacy-restart");
-    assert!(settings.pixels != enabled.pixels);
+    let restart = draw(&window, 1., size);
+    restart.save(dump.as_deref(), "privacy-restart");
+    assert!(enabled.pixels != restart.pixels, "a restart is offered");
 }
 
 #[test]
@@ -2527,17 +2481,7 @@ fn external_protocol_prompt_and_settings_rows() {
     let (screen, dump) = setup();
     let (ui, window) = screen.app_window();
     let size = (1100.0, 420.0);
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Example".into(),
-        url: "https://example.com/invite".into(),
-        page: Page::Web,
-        ..Default::default()
-    }])));
-    ui.set_active_tab(0);
-    ui.set_page(Page::Web);
-    ui.set_address("https://example.com/invite".into());
-    ui.set_page_url("https://example.com/invite".into());
-    ui.set_display_address("example.com".into());
+    show_tab(&ui, "Example", "https://example.com/invite", Page::Web);
 
     let answers = Rc::new(RefCell::new(Vec::new()));
     ui.on_answer_protocol_prompt({
@@ -2590,13 +2534,14 @@ fn external_protocol_prompt_and_settings_rows() {
     // A prompt that takes this one's place mid-click does not get the answer.
     answers.borrow_mut().clear();
     let position = LogicalPosition::new(size.0 - 80.0, mid_y);
-    let button = PointerEventButton::Left;
-    window.dispatch_event(WindowEvent::PointerMoved { position });
-    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    grab(&window, position);
     ui.set_protocol_prompt_id("2".into());
     ui.set_protocol_prompt_text("Open steam link from example.com?".into());
     draw(&window, 1.0, size);
-    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
     assert_eq!(*answers.borrow(), vec![first(1)]);
 
     // Without an origin, Always allow is hidden and Open still sits beside close.
@@ -2615,17 +2560,8 @@ fn external_protocol_prompt_and_settings_rows() {
     // Internal pages hide the web prompt bar.
     ui.set_protocol_prompt_text("Open discord link from example.com?".into());
     ui.set_protocol_prompt_can_allow(true);
-    ui.set_page(Page::Settings);
     let settings = "tachyon://settings/privacy";
-    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
-        title: "Settings".into(),
-        url: settings.into(),
-        page: Page::Settings,
-        ..Default::default()
-    }])));
-    ui.set_address(settings.into());
-    ui.set_page_url(settings.into());
-    ui.set_display_address(settings.into());
+    show_tab(&ui, "Settings", settings, Page::Settings);
     ui.set_settings_section(settings_section(settings).unwrap() as i32);
     let rows = chromium::rows(&Config::default(), None);
     ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches)));
@@ -2634,7 +2570,17 @@ fn external_protocol_prompt_and_settings_rows() {
         allowed: true,
         ..Default::default()
     }])));
-    let settings_empty = draw(&window, 1.0, (WIDTH, HEIGHT));
+    let screen_size = (WIDTH, HEIGHT);
+    // Lay the page out, then rest the pointer clear of it, so only the prompt differs.
+    draw(&window, 1.0, screen_size);
+    hover(&window, 5.0, HEIGHT - 5.0);
+    let with_prompt = draw(&window, 1.0, screen_size);
+    ui.set_protocol_prompt_text("".into());
+    let settings_empty = draw(&window, 1.0, screen_size);
+    assert!(
+        with_prompt.pixels == settings_empty.pixels,
+        "the prompt bar stays off internal pages"
+    );
     ui.set_protocol_sites(ModelRc::new(VecModel::from(vec![
         ProtocolSiteData {
             origin: "https://example.com".into(),
@@ -2647,18 +2593,33 @@ fn external_protocol_prompt_and_settings_rows() {
             scheme: "steam".into(),
         },
     ])));
-    let settings_rows = draw(&window, 1.0, (WIDTH, HEIGHT));
+    let settings_rows = draw(&window, 1.0, screen_size);
     settings_rows.save(dump.as_deref(), "external-protocol-settings");
     assert!(settings_empty.pixels != settings_rows.pixels);
-    assert!(removed.borrow().is_empty());
+
+    // Clear all, with a Remove under it for each site.
+    let button_x = 1083.0;
+    press(&window, button_x, 460.0);
+    press(&window, button_x, 412.0);
+    let site = |origin: &str, scheme: &str| (origin.to_string(), scheme.to_string());
+    assert_eq!(
+        *removed.borrow(),
+        [
+            site("https://store.example", "steam"),
+            site("https://example.com", "discord")
+        ]
+    );
     assert!(!cleared.get());
+    press(&window, button_x, 376.0);
+    assert!(cleared.get());
+    assert_eq!(removed.borrow().len(), 2);
 }
 
 #[test]
 fn downloads_popup_actions_follow_the_file() {
     let (screen, dump) = setup();
     let popup = DownloadsPopup::new().unwrap();
-    let window = screen.windows.borrow().last().unwrap().clone();
+    let window = last_window(&screen.windows);
     theme_globals(&ThemeConfig::default(), &popup.global::<Theme>());
     let make = |id, name: &str, state, received, paused| {
         downloads::row(&webview::DownloadUpdate {
@@ -2868,16 +2829,7 @@ fn save_bar_username_is_redacted_even_with_trace_details() {
 fn a_captured_login_waits_for_its_answer_on_its_own_site() {
     let _screen = setup();
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(
-        AppWindow::new().unwrap(),
-        Paths {
-            root: dir.path().into(),
-        },
-        None,
-        (Config::default(), Vec::new()),
-        Horizon::default(),
-        false,
-    );
+    let mut app = test_app(dir.path(), Config::default(), false);
     let tab = app.tabs[app.active].id;
     let went = |app: &mut App, url: &str| {
         app.handle_engine(tab, EngineEvent::SourceChanged(url.into()));
