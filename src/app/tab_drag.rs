@@ -314,11 +314,9 @@ pub(crate) fn ended(hwnd: NativeWindow) {
 
 impl App {
     pub(super) fn start_window_drag(&self) {
-        let (Some(source), [tab], Some(data)) = (
-            self.hwnd,
-            self.tabs.as_slice(),
-            self.models.tabs.row_data(0),
-        ) else {
+        let (Some(source), [tab], Some(data)) =
+            (self.hwnd, self.tabs.as_slice(), self.tabs_model.row_data(0))
+        else {
             return;
         };
         let drag = Drag {
@@ -366,7 +364,7 @@ impl App {
         if held.id != tab || target.ui.get_fullscreen() {
             return;
         }
-        let target = target.id;
+        let target = target.win;
         // Move the live page before destroying its previous parent window.
         if let Some(view) = &held.view {
             view.set_visibility(PageVisibility::Covered);

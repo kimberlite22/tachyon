@@ -682,10 +682,8 @@ impl App {
                         }
                     }
                 }
-                for (id, list, selected, ui) in
-                    std::iter::once((self.win, &self.tabs, self.active, &self.ui))
-                        .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active, &s.ui)))
-                {
+                for slot in self.windows() {
+                    let (id, list, selected, ui) = (slot.win, &slot.tabs, slot.active, &slot.ui);
                     let visibility = details.then(|| {
                         let window = ui.window();
                         let minimized = window.is_minimized();
@@ -1130,13 +1128,15 @@ impl App {
             _ => unreachable!(),
         }
         let task = self.task_of(&self.tabs[idx]);
-        let t = &mut self.tabs[idx];
+        let current = &mut self.current;
+        let t = &mut current.tabs[idx];
         let tab_id = t.id;
         let mut status = t.work.status(t, &who, &task);
         if ended && include_notices && t.agent && t.work.untouched_and_owned_by(&who) {
             t.work.take_tab_notices(&t.url, &mut status);
         }
-        let background_client = (began && (idx != self.active || self.minimized || self.occluded))
+        let background_client = (began
+            && (idx != current.active || current.minimized || current.occluded))
             .then(|| t.view.as_ref().and_then(|v| v.renderer_clients().0))
             .flatten();
         if let Some(client) = background_client {

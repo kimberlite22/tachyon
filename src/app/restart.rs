@@ -424,7 +424,7 @@ impl App {
     ) {
         for t in saved {
             let i = self.insert_unsettled(self.tabs.len(), t.url, t.title, None);
-            let tab = &mut self.tabs[i];
+            let tab = &mut self.current.tabs[i];
             tab.pinned = t.pinned;
             tab.roblox_profile = t.roblox_profile;
             let Some(agent) = t.agent else {

@@ -231,9 +231,8 @@ impl App {
                     .is_some_and(|p| p.owner == win),
             );
         };
-        set(&self.ui, self.win, self.tabs.get(self.active));
-        for w in &self.parked {
-            set(&w.ui, w.id, w.tabs.get(w.active));
+        for w in self.windows() {
+            set(&w.ui, w.win, w.tabs.get(w.active));
         }
     }
 

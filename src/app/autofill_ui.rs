@@ -804,8 +804,9 @@ impl App {
                 .set_autofill_edit_error("Autofill store unavailable".into());
             return;
         };
-        let edit_id = self.ui.get_autofill_edit_id();
-        let tier = if self.ui.get_autofill_edit_protected() {
+        let ui = &self.current.ui;
+        let edit_id = ui.get_autofill_edit_id();
+        let tier = if ui.get_autofill_edit_protected() {
             Tier::Protected
         } else {
             Tier::Agent
@@ -813,10 +814,10 @@ impl App {
         let result = match self.autofill.active_tab {
             0 => {
                 let input = PasswordInput {
-                    site: self.ui.get_autofill_f1().to_string(),
-                    username: self.ui.get_autofill_f2().to_string(),
-                    password: self.ui.get_autofill_f3().to_string(),
-                    note: self.ui.get_autofill_f4().to_string(),
+                    site: ui.get_autofill_f1().to_string(),
+                    username: ui.get_autofill_f2().to_string(),
+                    password: ui.get_autofill_f3().to_string(),
+                    note: ui.get_autofill_f4().to_string(),
                     tier,
                 };
                 if edit_id.is_empty() {
@@ -828,16 +829,16 @@ impl App {
                 }
             }
             1 => {
-                let month = self.ui.get_autofill_f4().trim().parse::<u8>().unwrap_or(0);
-                let year = self.ui.get_autofill_f5().trim().parse::<u16>().unwrap_or(0);
+                let month = ui.get_autofill_f4().trim().parse::<u8>().unwrap_or(0);
+                let year = ui.get_autofill_f5().trim().parse::<u16>().unwrap_or(0);
                 let input = CardInput {
-                    label: self.ui.get_autofill_f1().to_string(),
-                    holder: self.ui.get_autofill_f2().to_string(),
-                    number: self.ui.get_autofill_f3().to_string(),
+                    label: ui.get_autofill_f1().to_string(),
+                    holder: ui.get_autofill_f2().to_string(),
+                    number: ui.get_autofill_f3().to_string(),
                     exp_month: month,
                     exp_year: year,
-                    cvc: self.ui.get_autofill_f6().to_string(),
-                    billing_zip: self.ui.get_autofill_f7().to_string(),
+                    cvc: ui.get_autofill_f6().to_string(),
+                    billing_zip: ui.get_autofill_f7().to_string(),
                     tier,
                 };
                 if edit_id.is_empty() {
@@ -850,17 +851,17 @@ impl App {
             }
             _ => {
                 let input = AddressInput {
-                    label: self.ui.get_autofill_f1().to_string(),
-                    full_name: self.ui.get_autofill_f2().to_string(),
-                    email: self.ui.get_autofill_f3().to_string(),
-                    phone: self.ui.get_autofill_f4().to_string(),
-                    organization: self.ui.get_autofill_f5().to_string(),
-                    street: self.ui.get_autofill_f6().to_string(),
-                    street2: self.ui.get_autofill_f7().to_string(),
-                    city: self.ui.get_autofill_f8().to_string(),
-                    state: self.ui.get_autofill_f9().to_string(),
-                    postal_code: self.ui.get_autofill_f10().to_string(),
-                    country: self.ui.get_autofill_f11().to_string(),
+                    label: ui.get_autofill_f1().to_string(),
+                    full_name: ui.get_autofill_f2().to_string(),
+                    email: ui.get_autofill_f3().to_string(),
+                    phone: ui.get_autofill_f4().to_string(),
+                    organization: ui.get_autofill_f5().to_string(),
+                    street: ui.get_autofill_f6().to_string(),
+                    street2: ui.get_autofill_f7().to_string(),
+                    city: ui.get_autofill_f8().to_string(),
+                    state: ui.get_autofill_f9().to_string(),
+                    postal_code: ui.get_autofill_f10().to_string(),
+                    country: ui.get_autofill_f11().to_string(),
                     tier,
                 };
                 if edit_id.is_empty() {
@@ -952,7 +953,7 @@ impl App {
         let Some(store) = self.autofill.store.as_ref() else {
             return;
         };
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.current.tabs.get_mut(self.current.active) else {
             return;
         };
         let edited = tab
@@ -976,8 +977,9 @@ impl App {
 
     pub(super) fn answer_autofill_prompt(&mut self, answer: i32) {
         let Some(tab) = self
+            .current
             .tabs
-            .get_mut(self.active)
+            .get_mut(self.current.active)
             .filter(|t| t.autofill.shown().is_some())
         else {
             return;
@@ -1093,7 +1095,7 @@ impl App {
             }
             None => return,
         };
-        let Some(view) = &self.tabs[idx].view else {
+        let Some(view) = &self.current.tabs[idx].view else {
             return;
         };
         self.autofill.fill_seq += 1;
@@ -1164,7 +1166,7 @@ impl App {
                     (EntryKind::Password, Some(view)) => {
                         Cow::Owned(view.frame_url(&frame_id).unwrap_or_default())
                     }
-                    _ => Cow::Borrowed(self.tabs[idx].url.as_str()),
+                    _ => Cow::Borrowed(self.current.tabs[idx].url.as_str()),
                 };
                 let mut suggestions = self
                     .autofill
@@ -1344,7 +1346,7 @@ impl App {
         let Some(idx) = self.index_of(tab_id) else {
             return;
         };
-        let Some(view) = &self.tabs[idx].view else {
+        let Some(view) = &self.current.tabs[idx].view else {
             return;
         };
         let (origin, _) = win::client_origin_and_width(hwnd);

@@ -1396,11 +1396,9 @@ impl Tab {
     }
 }
 
-/// The UI's lists. `tabs` and `suggestions` are each window's own; every window shows the rest.
+/// UI lists shared by all windows.
 #[derive(Default)]
 struct Models {
-    tabs: Rc<VecModel<TabData>>,
-    suggestions: Rc<VecModel<SuggestionData>>,
     bookmarks: Rc<VecModel<LinkData>>,
     bar: Rc<VecModel<BarItemData>>,
     history: Rc<VecModel<LinkData>>,
@@ -1436,10 +1434,9 @@ impl Models {
     }
 }
 
-/// A browser window's own state while another window's is in `App` (see `App::enter`). The fields
-/// match App's per-window ones, marked "Per window", which `App::swap_window` trades for these.
+/// One browser window, whether current or parked (see `App::enter`).
 struct WindowSlot {
-    id: WinId,
+    win: WinId,
     ui: AppWindow,
     hwnd: Option<NativeWindow>,
     tabs_model: Rc<VecModel<TabData>>,
@@ -1448,22 +1445,33 @@ struct WindowSlot {
     active: usize,
     suggestions_open: bool,
     address_focused: bool,
+    /// The user typed into the address bar since it last showed the tab's URL.
     address_edited: bool,
     minimized: bool,
+    /// Completely covered by opaque windows above it or on another virtual desktop.
     occluded: bool,
+    /// When the window became minimized or completely occluded.
     hidden_since_ms: Option<u64>,
+    /// The active page asked for full screen (a video player).
     page_fullscreen: bool,
+    /// The user pressed F11.
     user_fullscreen: bool,
     huds: hud::Huds,
     window_state: Option<WindowState>,
+    /// Last non-empty web content viewport so hidden or minimized tabs never shrink to 1x1.
     last_web_bounds: Option<Bounds>,
+    /// Last native state logged, to skip repeated entries.
     logged_window_state: Option<win::WindowStateSnapshot>,
     init_attempts: u32,
+    /// The docked DevTools WebView, once attached.
     devtools_view: Option<WebView>,
     devtools_creating: bool,
     devtools_generation: u64,
     pending_devtools_url: Option<String>,
+    /// The tab the docked DevTools inspect.
     devtools_tab: TabId,
+    /// Pointer offset in physical pixels from a torn-off window's top left until
+    /// its native window can follow the pointer.
     tear_grab: Option<(i32, i32)>,
 }
 
@@ -1474,7 +1482,7 @@ impl WindowSlot {
         ui.set_tabs(ModelRc::from(tabs_model.clone()));
         ui.set_suggestions(ModelRc::from(suggestions_model.clone()));
         Self {
-            id,
+            win: id,
             ui,
             hwnd: None,
             tabs_model,
@@ -1524,19 +1532,11 @@ macro_rules! shared_property {
 }
 
 struct App {
-    /// Per window: which window the per-window fields describe now.
-    win: WinId,
-    /// Every other browser window, holding its own per-window fields.
+    current: WindowSlot,
     parked: Vec<WindowSlot>,
     /// The window the user is in: events that name no window go there.
     focused: WinId,
     next_win: WinId,
-    /// Per window: a window just torn off a strip, while the pointer still holds it: from its
-    /// top-left corner to the pointer, physical pixels. Its native window follows the pointer as
-    /// soon as it exists.
-    tear_grab: Option<(i32, i32)>,
-    /// Per window.
-    ui: AppWindow,
     paths: Paths,
     cfg: Config,
     horizon: Horizon,
@@ -1545,18 +1545,9 @@ struct App {
     engine_starting: bool,
     /// The Chromium switches the running engine started with, to tell what needs a restart.
     engine_chromium: Option<std::collections::BTreeMap<String, bool>>,
-    /// Per window: `tabs` and `suggestions`.
     models: Models,
-    /// Per window.
-    hwnd: Option<NativeWindow>,
-    /// Per window.
-    init_attempts: u32,
     env: Option<CefEnvironment>,
     blocklist: Arc<Blocklist>,
-    /// Per window.
-    tabs: Vec<Tab>,
-    /// Per window.
-    active: usize,
     next_id: TabId,
     /// This run's first tab ID, and the IDs the run before it handed out (see `restart`).
     first_id: TabId,
@@ -1572,12 +1563,6 @@ struct App {
     bookmarks: Bookmarks,
     history: History,
     zoom: ZoomLevels,
-    /// Per window.
-    suggestions_open: bool,
-    /// Per window.
-    address_focused: bool,
-    /// Per window: the user typed into the address bar since it last showed the tab's URL.
-    address_edited: bool,
     /// What find in page last looked for, outside private tabs: a new find bar starts with it,
     /// as in Chrome.
     last_find: String,
@@ -1589,17 +1574,6 @@ struct App {
     started: Instant,
     last_save_ms: u64,
     session_dirty: bool,
-    /// Per window.
-    minimized: bool,
-    /// Per window: completely covered by opaque windows above it or on another virtual desktop.
-    occluded: bool,
-    /// Per window: when the window became minimized or completely occluded.
-    hidden_since_ms: Option<u64>,
-    /// Per window: the active page asked for full screen (a video player).
-    page_fullscreen: bool,
-    /// Per window: the user pressed F11.
-    user_fullscreen: bool,
-    huds: hud::Huds,
     /// Set when the browser is quitting because its last tab was closed: the next start is blank.
     forget_session: bool,
     /// A store download is in flight; the install button stays disabled until it lands.
@@ -1608,10 +1582,6 @@ struct App {
     status_message_ms: u64,
     /// The window the status message is about.
     status_window: WinId,
-    /// Per window.
-    window_state: Option<WindowState>,
-    /// Per window: last non-empty web content viewport so hidden or minimized tabs never shrink to 1x1.
-    last_web_bounds: Option<Bounds>,
     favicons: Rc<RefCell<FaviconCache>>,
     system_memory_free: u64,
     system_memory_total: u64,
@@ -1621,14 +1591,6 @@ struct App {
     import_profiles: Vec<Profile>,
     /// Tachyon's encrypted autofill store, dropdown popup, and agent fill coordinator.
     autofill: autofill_ui::AutofillState,
-    /// Per window: the docked DevTools WebView, once attached.
-    devtools_view: Option<WebView>,
-    /// Per window.
-    devtools_creating: bool,
-    devtools_generation: u64,
-    pending_devtools_url: Option<String>,
-    /// Per window: the tab the docked DevTools inspect.
-    devtools_tab: TabId,
     /// Tabs whose DevTools the user left open. Like Chrome they come back with the tab, but only
     /// the tab in front has a DevTools WebView: one per tab would cost a renderer each.
     devtools_tabs: HashSet<TabId>,
@@ -1653,8 +1615,6 @@ struct App {
     /// The MCP endpoint URL, when the server is running.
     mcp_url: String,
     last_tick_ms: u64,
-    /// Per window: its native state as last logged; a new line goes out only when it changes.
-    logged_window_state: Option<win::WindowStateSnapshot>,
     /// Start again once the event loop ends, so a downloaded update gets installed.
     restart: bool,
     /// An update check (and download) is running in the background.
@@ -1699,6 +1659,21 @@ struct App {
     plugin_menu: Vec<(String, String)>,
 }
 
+// Window handlers operate on the slot selected by App::enter.
+impl std::ops::Deref for App {
+    type Target = WindowSlot;
+
+    fn deref(&self) -> &WindowSlot {
+        &self.current
+    }
+}
+
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut WindowSlot {
+        &mut self.current
+    }
+}
+
 impl App {
     fn new(
         ui: AppWindow,
@@ -1712,8 +1687,6 @@ impl App {
         logging::set_level(Level::from_name(&cfg.log_level));
         let models = Models::default();
         models.bind_shared(&ui);
-        ui.set_tabs(ModelRc::from(models.tabs.clone()));
-        ui.set_suggestions(ModelRc::from(models.suggestions.clone()));
         // ListView requests only the rows it displays. Keep decoded icons in
         // the bounded cache, not pinned in every row of a large library.
         let favicons = Rc::new(RefCell::new(FaviconCache::new(paths.root.join("favicons"))));
@@ -1749,12 +1722,10 @@ impl App {
             history: History::load(&paths.history(), &mut unreadable),
             zoom: ZoomLevels::load(&paths.zoom(), &mut unreadable),
             favicons,
-            win: FIRST_WINDOW,
+            current: WindowSlot::new(FIRST_WINDOW, ui),
             parked: Vec::new(),
             focused: FIRST_WINDOW,
             next_win: FIRST_WINDOW + 1,
-            tear_grab: None,
-            ui,
             paths,
             cfg,
             horizon,
@@ -1763,20 +1734,13 @@ impl App {
             engine_starting: false,
             engine_chromium: None,
             models,
-            hwnd: None,
-            init_attempts: 0,
             env: None,
-            tabs: Vec::new(),
-            active: 0,
             // Set from the saved session below, before any tab exists.
             next_id: 0,
             first_id: 0,
             last_run: None,
             closed: Vec::new(),
             closed_tabs: std::collections::VecDeque::new(),
-            suggestions_open: false,
-            address_focused: false,
-            address_edited: false,
             last_find: String::new(),
             history_query: String::new(),
             usage: memory::Usage::default(),
@@ -1785,29 +1749,16 @@ impl App {
             started: Instant::now(),
             last_save_ms: 0,
             session_dirty: false,
-            minimized: false,
-            occluded: false,
-            hidden_since_ms: None,
-            page_fullscreen: false,
-            user_fullscreen: false,
-            huds: hud::Huds::default(),
             forget_session: false,
             extension_installing: false,
             status_message: String::new(),
             status_message_ms: 0,
             status_window: FIRST_WINDOW,
-            window_state: None,
-            last_web_bounds: None,
             system_memory_free: 0,
             system_memory_total: 0,
             cpu_percent: None,
             import_profiles: Vec::new(),
             autofill: autofill_ui::AutofillState::default(),
-            devtools_view: None,
-            devtools_creating: false,
-            devtools_generation: 0,
-            pending_devtools_url: None,
-            devtools_tab: 0,
             devtools_tabs: HashSet::new(),
             agent_groups: HashMap::new(),
             canvas_archive: None,
@@ -1821,7 +1772,6 @@ impl App {
             approvals: approval::Approvals::default(),
             mcp_url: String::new(),
             last_tick_ms: 0,
-            logged_window_state: None,
             restart: false,
             update_checking: false,
             restart_when_checked: false,
@@ -2121,59 +2071,28 @@ impl App {
     shared_property!(set_passwords_message: SharedString);
     shared_property!(set_other_folder: SharedString);
 
-    /// Makes window `id` the one App's per-window fields describe. False when it is gone.
+    /// Selects the current window. Returns false if it has closed.
     fn enter(&mut self, id: WinId) -> bool {
         if self.win == id {
             return true;
         }
-        let Some(i) = self.parked.iter().position(|s| s.id == id) else {
+        let Some(i) = self.parked.iter().position(|s| s.win == id) else {
             return false;
         };
         let mut slot = self.parked.swap_remove(i);
-        self.swap_window(&mut slot);
+        std::mem::swap(&mut self.current, &mut slot);
         self.parked.push(slot);
         true
     }
 
-    /// Trades App's per-window fields for the slot's: every field marked "Per window".
-    fn swap_window(&mut self, slot: &mut WindowSlot) {
-        use std::mem::swap;
-        swap(&mut self.win, &mut slot.id);
-        swap(&mut self.ui, &mut slot.ui);
-        swap(&mut self.hwnd, &mut slot.hwnd);
-        swap(&mut self.models.tabs, &mut slot.tabs_model);
-        swap(&mut self.models.suggestions, &mut slot.suggestions_model);
-        swap(&mut self.tabs, &mut slot.tabs);
-        swap(&mut self.active, &mut slot.active);
-        swap(&mut self.suggestions_open, &mut slot.suggestions_open);
-        swap(&mut self.address_focused, &mut slot.address_focused);
-        swap(&mut self.address_edited, &mut slot.address_edited);
-        swap(&mut self.minimized, &mut slot.minimized);
-        swap(&mut self.occluded, &mut slot.occluded);
-        swap(&mut self.hidden_since_ms, &mut slot.hidden_since_ms);
-        swap(&mut self.page_fullscreen, &mut slot.page_fullscreen);
-        swap(&mut self.user_fullscreen, &mut slot.user_fullscreen);
-        swap(&mut self.huds, &mut slot.huds);
-        swap(&mut self.window_state, &mut slot.window_state);
-        swap(&mut self.last_web_bounds, &mut slot.last_web_bounds);
-        swap(&mut self.logged_window_state, &mut slot.logged_window_state);
-        swap(&mut self.init_attempts, &mut slot.init_attempts);
-        swap(&mut self.devtools_view, &mut slot.devtools_view);
-        swap(&mut self.devtools_creating, &mut slot.devtools_creating);
-        swap(&mut self.devtools_generation, &mut slot.devtools_generation);
-        swap(
-            &mut self.pending_devtools_url,
-            &mut slot.pending_devtools_url,
-        );
-        swap(&mut self.devtools_tab, &mut slot.devtools_tab);
-        swap(&mut self.tear_grab, &mut slot.tear_grab);
+    /// The current window first, then the parked windows.
+    fn windows(&self) -> impl Iterator<Item = &WindowSlot> {
+        std::iter::once(&self.current).chain(&self.parked)
     }
 
     /// Every window's id, oldest first.
     fn window_ids(&self) -> Vec<WinId> {
-        let mut ids: Vec<WinId> = std::iter::once(self.win)
-            .chain(self.parked.iter().map(|s| s.id))
-            .collect();
+        let mut ids: Vec<WinId> = self.windows().map(|slot| slot.win).collect();
         ids.sort_unstable();
         ids
     }
@@ -2191,44 +2110,32 @@ impl App {
 
     /// Sets something on every window's UI.
     fn each_ui(&self, f: impl Fn(&AppWindow)) {
-        f(&self.ui);
-        for slot in &self.parked {
+        for slot in self.windows() {
             f(&slot.ui);
         }
     }
 
     /// Every window's tabs: this window's first, then the others'.
     fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
-        self.tabs
-            .iter()
-            .chain(self.parked.iter().flat_map(|s| s.tabs.iter()))
+        self.windows().flat_map(|slot| &slot.tabs)
     }
 
     /// `all_tabs`, in the same order, to change.
     fn all_tabs_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
-        self.tabs
+        self.current
+            .tabs
             .iter_mut()
             .chain(self.parked.iter_mut().flat_map(|s| s.tabs.iter_mut()))
     }
 
     fn window_of_tab(&self, id: TabId) -> Option<WinId> {
-        if self.index_of(id).is_some() {
-            return Some(self.win);
-        }
-        self.parked
-            .iter()
+        self.windows()
             .find(|s| s.tabs.iter().any(|t| t.id == id))
-            .map(|s| s.id)
+            .map(|s| s.win)
     }
 
     fn window_of_hwnd(&self, hwnd: NativeWindow) -> Option<WinId> {
-        if self.hwnd == Some(hwnd) {
-            return Some(self.win);
-        }
-        self.parked
-            .iter()
-            .find(|s| s.hwnd == Some(hwnd))
-            .map(|s| s.id)
+        self.windows().find(|s| s.hwnd == Some(hwnd)).map(|s| s.win)
     }
 
     /// Gives a new window's UI the lists and the state every window shows alike, as this
@@ -2293,7 +2200,7 @@ impl App {
         if let Err(e) = self.ui.show() {
             log!("cannot show another window: {e}");
             self.enter(from);
-            self.parked.retain(|s| s.id != id);
+            self.parked.retain(|s| s.win != id);
             return None;
         }
         self.ui
@@ -2451,7 +2358,7 @@ impl App {
             self.win,
             self.tabs.len()
         );
-        for (at, tab) in self.tabs.iter().enumerate() {
+        for (at, tab) in self.current.tabs.iter().enumerate() {
             Self::remember_closed(&mut self.closed, tab, at);
         }
         for idx in 0..self.tabs.len() {
@@ -2466,9 +2373,9 @@ impl App {
         let Some(next) = self
             .parked
             .iter()
-            .map(|s| s.id)
+            .map(|s| s.win)
             .find(|&id| id == self.focused)
-            .or_else(|| self.parked.first().map(|s| s.id))
+            .or_else(|| self.parked.first().map(|s| s.win))
         else {
             return;
         };
@@ -2489,7 +2396,7 @@ impl App {
         // Hide the native window immediately but keep its handle valid until
         // all of its CEF children have closed or moved into another window.
         self.devtools_view = None;
-        for tab in &self.tabs {
+        for tab in &self.current.tabs {
             Self::record_closed_tab(&mut self.closed_tabs, tab);
         }
         self.tabs.clear();
@@ -2507,7 +2414,7 @@ impl App {
             let _ = self.ui.hide();
         }
         self.enter(next);
-        self.parked.retain(|s| s.id != closing);
+        self.parked.retain(|s| s.win != closing);
         self.focused = next;
         if win::dialog_owner().is_none() {
             if let Some(hwnd) = self.hwnd {
@@ -3254,7 +3161,7 @@ impl App {
             Shortcut::LastTab => self.select_by_user(count - 1),
             Shortcut::FocusAddress => self.focus_address(),
             Shortcut::ToggleBookmark => {
-                let tab = &self.tabs[self.active];
+                let tab = &self.current.tabs[self.current.active];
                 if storage::is_recordable(&tab.url) {
                     let added = self.bookmarks.toggle(&tab.url, &tab.title);
                     self.save_bookmarks();
@@ -3430,7 +3337,7 @@ impl App {
             return;
         }
         let last = self.last_find.clone();
-        let tab = &mut self.tabs[self.active];
+        let tab = &mut self.current.tabs[self.current.active];
         let opening = tab.find.is_none();
         let text = tab.find.get_or_insert(last).clone();
         if opening {
@@ -3465,7 +3372,7 @@ impl App {
 
     /// What the find bar looks for changed: a new search, from the top.
     fn find_edited(&mut self, text: String) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.current.tabs.get_mut(self.current.active) else {
             return;
         };
         if tab.find.is_none() {
@@ -3487,7 +3394,7 @@ impl App {
     /// Esc or the bar's close button. The search ends the way Chrome's find bar ends it (keeping
     /// the selection rather than clearing it), and the keys go back to the page.
     fn close_find(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.current.tabs.get_mut(self.current.active) else {
             return;
         };
         if tab.find.take().is_none() {
@@ -3752,10 +3659,12 @@ impl App {
         let now = self.now_ms();
         if idx != self.active {
             self.remember_zoom(self.active);
-            if let Some(old) = self.tabs.get_mut(self.active) {
+            if let Some(old) = self.current.tabs.get_mut(self.current.active) {
                 old.last_active_ms = now;
-                if page_of(&old.url) == Page::Settings && self.ui.get_page() == Page::Settings {
-                    old.pending_section = Some(self.ui.get_settings_section() as u8);
+                if page_of(&old.url) == Page::Settings
+                    && self.current.ui.get_page() == Page::Settings
+                {
+                    old.pending_section = Some(self.current.ui.get_settings_section() as u8);
                 }
                 if std::mem::take(&mut old.opener_until_switch) {
                     old.strip_opener = None;
@@ -3996,7 +3905,7 @@ impl App {
         self.tabs[idx].clear_exited_unresponsive();
         self.wake_agent_page(idx, ResumeCause::Navigation);
         let page = page_of(&url);
-        let tab = &mut self.tabs[idx];
+        let tab = &mut self.current.tabs[idx];
         if tab.work.canvas {
             if url == mcp::agent::canvas::URL {
                 self.reload_tab(idx, false);
@@ -4365,7 +4274,7 @@ impl App {
             .filter(|t| t.residency() != Residency::Discarded)
             .count();
         self.ensure_usage();
-        let tab = &mut self.tabs[idx];
+        let tab = &mut self.current.tabs[idx];
         log!(
             "tab {id}: discarded ({}, {} MB, idle {idle_s}s, {}; {resident} tabs hold pages, browser {} MB, {} MB free)",
             tab.site(),
@@ -4382,8 +4291,8 @@ impl App {
         let Some(idx) = self.index_of(id) else { return };
         let now = self.now_ms();
         let hidden = self.minimized || self.occluded;
-        let tab = &mut self.tabs[idx];
-        if (idx == self.active && !hidden) || tab.suspended || tab.suspending {
+        let tab = &mut self.current.tabs[idx];
+        if (idx == self.current.active && !hidden) || tab.suspended || tab.suspending {
             return;
         }
         if let Some(view) = &tab.view {
@@ -4460,11 +4369,7 @@ impl App {
     }
 
     fn any_window_visible(&self) -> bool {
-        (!self.minimized && !self.occluded)
-            || self
-                .parked
-                .iter()
-                .any(|slot| !slot.minimized && !slot.occluded)
+        self.windows().any(|slot| !slot.minimized && !slot.occluded)
     }
 
     pub(super) fn update_power_throttling(&self) {
@@ -4524,6 +4429,7 @@ impl App {
         }
         if track {
             let pages = self
+                .current
                 .tabs
                 .iter_mut()
                 .chain(self.parked.iter_mut().flat_map(|slot| &mut slot.tabs))
@@ -4543,11 +4449,9 @@ impl App {
         let now = self.now_ms();
         let policy = Policy::from_config(&self.cfg);
         // One budget for every window; each window's tab on screen counts as active.
-        let windows = std::iter::once((&self.tabs, self.active, self.hidden_since_ms)).chain(
-            self.parked
-                .iter()
-                .map(|s| (&s.tabs, s.active, s.hidden_since_ms)),
-        );
+        let windows = self
+            .windows()
+            .map(|s| (&s.tabs, s.active, s.hidden_since_ms));
         let app = &*self;
         let mut snapshots: Vec<TabSnapshot> = windows
             .flat_map(|(list, active, hidden_since)| {
@@ -4648,7 +4552,7 @@ impl App {
             }
             EngineEvent::TitleChanged(title) => {
                 trace!("tab {id}: title changed");
-                let tab = &mut self.tabs[idx];
+                let tab = &mut self.current.tabs[idx];
                 tab.title = title;
                 if !tab.private {
                     self.history.update_title(&tab.url, &tab.title);
@@ -4693,7 +4597,7 @@ impl App {
                 // every change, not only when the URL differs: the omnibox and MCP set the tab's
                 // URL before the page loads.
                 self.apply_zoom(idx);
-                let tab = &mut self.tabs[idx];
+                let tab = &mut self.current.tabs[idx];
                 let had_prompt = tab.autofill.shown().is_some();
                 tab.autofill.moved_to(&tab.url);
                 let lost_prompt = had_prompt && tab.autofill.shown().is_none();
@@ -5175,7 +5079,7 @@ impl App {
             &self.history,
             &self.cfg.search_url,
         );
-        self.models.suggestions.set_vec(items);
+        self.suggestions_model.set_vec(items);
         self.ui.set_selected_suggestion(-1);
         self.set_suggestions_open(true);
     }
@@ -5731,7 +5635,7 @@ impl App {
             }
         } else {
             self.hidden_since_ms = None;
-            if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some(tab) = self.current.tabs.get_mut(self.current.active) {
                 if tab.suspended || tab.suspending {
                     tab.resume(ResumeCause::Activation);
                     self.refresh_tabs();
@@ -5865,7 +5769,7 @@ impl App {
         // moved on its own: the other tabs keep their items, so they slide to their new places,
         // and a tab being dragged is not dropped by any title or loading change. Resetting the
         // model would rebuild every tab item.
-        let model = &self.models.tabs;
+        let model = &self.tabs_model;
         let old: Vec<TabData> = model.iter().collect();
         let ids = |rows: &[TabData]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
         let change = row_change(&ids(&old), &ids(&data));
@@ -6209,7 +6113,7 @@ impl App {
     // Tab management: pinning, duplicate, context menu, reordering
 
     fn set_tab_favicon_from_cache(&mut self, idx: usize) {
-        if let Some(tab) = self.tabs.get_mut(idx) {
+        if let Some(tab) = self.current.tabs.get_mut(idx) {
             if let Some(image) = self.favicons.borrow_mut().get(&tab.url) {
                 tab.favicon = image;
             }
@@ -6508,7 +6412,8 @@ impl App {
         editor.set_url_text(b.url.as_str().into());
         editor.set_folder_text(b.folder.as_str().into());
 
-        let scale = self.ui.window().scale_factor();
+        let parent = self.current.ui.window();
+        let scale = parent.scale_factor();
         let (w, h) = ((440.0 * scale) as i32, (250.0 * scale) as i32);
         #[cfg(windows)]
         let (x, y) = {
@@ -6523,8 +6428,8 @@ impl App {
         };
         #[cfg(unix)]
         let (x, y) = {
-            let position = self.ui.window().position();
-            let size = self.ui.window().size();
+            let position = parent.position();
+            let size = parent.size();
             (
                 position.x + (size.width as i32 - w) / 2,
                 position.y + (size.height as i32 - h) / 2,
@@ -6964,9 +6869,7 @@ impl App {
                 self.sample_tasks_until_ms = self.now_ms() + 6_000;
                 // Every window's tabs, oldest window first; "active" is the tab its window shows.
                 let mut windows: Vec<(WinId, &Vec<Tab>, usize)> =
-                    std::iter::once((self.win, &self.tabs, self.active))
-                        .chain(self.parked.iter().map(|s| (s.id, &s.tabs, s.active)))
-                        .collect();
+                    self.windows().map(|s| (s.win, &s.tabs, s.active)).collect();
                 windows.sort_by_key(|w| w.0);
                 let this = &*self;
                 let who = who.as_ref();
@@ -7224,14 +7127,15 @@ impl App {
         let Some(port) = self.active_cdp_port() else {
             return;
         };
-        let tab = &self.tabs[self.active];
+        let current = &mut self.current;
+        let tab = &current.tabs[current.active];
         let Some(view) = &tab.view else { return };
-        self.devtools_creating = true;
-        self.devtools_tab = tab.id;
-        self.devtools_generation += 1;
-        let generation = self.devtools_generation;
-        self.ui.set_devtools_open(true);
-        let win = self.win;
+        current.devtools_creating = true;
+        current.devtools_tab = tab.id;
+        current.devtools_generation += 1;
+        let generation = current.devtools_generation;
+        current.ui.set_devtools_open(true);
+        let win = current.win;
         view.inspector_url(port, move |result| {
             post(Event::DevtoolsTarget(win, generation, result))
         });
@@ -7280,7 +7184,7 @@ impl App {
                     problems::DEVTOOLS_UNDOCKED,
                     format!("DevTools attach failed: {e}"),
                 ));
-                self.devtools_tabs.remove(&self.devtools_tab);
+                self.devtools_tabs.remove(&self.current.devtools_tab);
                 self.ui.set_devtools_open(false);
                 self.with_active_view(WebView::open_devtools_window);
             }
