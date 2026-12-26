@@ -1,14 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
-using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Windows.Automation;
+using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
@@ -56,46 +55,22 @@ sealed class Turn
 
 sealed partial class Desktop(Pair pair)
 {
-    [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
-    [DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW")]
-    static extern bool WTSQuerySessionInformation(IntPtr server, int session, int info, out IntPtr data, out int size);
-    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr data);
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
-    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
-    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
 
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static Desktop() { SetProcessDPIAware(); }
 
-    static bool ActiveRdp(int session)
-    {
-        // WTSConnectState must be WTSActive and WTSClientProtocolType must be RDP.
-        foreach (var info in new[] { 8, 16 })
-        {
-            if (!WTSQuerySessionInformation(IntPtr.Zero, session, info, out var data, out int size)) return false;
-            try
-            {
-                if (info == 8 ? size < 4 || Marshal.ReadInt32(data) != 0 : size < 2 || Marshal.ReadInt16(data) != 2)
-                    return false;
-            }
-            finally { WTSFreeMemory(data); }
-        }
-        return true;
-    }
-
     internal static void CheckSession(Pair pair)
     {
         using var user = WindowsIdentity.GetCurrent();
-        if (!ValidSession(pair, Session, WTSGetActiveConsoleSessionId(), ActiveRdp(Session), CurrentClient()) ||
+        if (!ValidSession(pair, Session, SessionList.ConsoleId(), SessionList.ActiveRdp(Session), CurrentClient()) ||
             user.User?.Value != pair.workerSid ||
             new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator))
             throw new UnauthorizedAccessException("Desk input is only allowed in the paired, non-elevated background session.");
-        if (GetSystemMetrics(0) != 1280 || GetSystemMetrics(1) != 720)
-            throw new InvalidOperationException("A 1280 by 720 remote desktop is required.");
+        if (GetSystemMetrics(0) != Input.Width || GetSystemMetrics(1) != Input.Height)
+            throw new InvalidOperationException($"A {Input.Width} by {Input.Height} remote desktop is required.");
     }
 
     readonly Turn turn = new();
@@ -105,6 +80,14 @@ sealed partial class Desktop(Pair pair)
     Dictionary<string, (string id, string fingerprint)> previous = new();
     IntPtr observed, snapshotWindow;
     long nextElement;
+
+    void SwitchViewer(string mode)
+    {
+        turn.Switch(mode);
+        Input.Release();
+        observed = IntPtr.Zero;
+        elements.Clear();
+    }
 
     internal object View(JsonObject op, out byte[]? frame)
     {
@@ -124,20 +107,11 @@ sealed partial class Desktop(Pair pair)
                 case "take":
                 case "pause":
                 case "resume":
-                    turn.Switch(verb switch { "stop" => "stopped", "take" => "human", "pause" => "paused", _ => "agent" });
-                    Input.Release();
-                    observed = IntPtr.Zero;
-                    elements.Clear();
+                    SwitchViewer(verb switch { "stop" => "stopped", "take" => "human", "pause" => "paused", _ => "agent" });
                     break;
                 case "down":
                 case "wheel":
-                    if (turn.Mode != "human")
-                    {
-                        turn.Switch("human");
-                        Input.Release();
-                        observed = IntPtr.Zero;
-                        elements.Clear();
-                    }
+                    if (turn.Mode != "human") SwitchViewer("human");
                     goto case "move";
                 case "key":
                 case "move":
@@ -158,8 +132,8 @@ sealed partial class Desktop(Pair pair)
         ["task"] = turn.Task,
         ["occupied"] = turn.Owner != null,
         ["mine"] = client == turn.Owner,
-        ["width"] = 1280,
-        ["height"] = 720,
+        ["width"] = Input.Width,
+        ["height"] = Input.Height,
         ["session"] = Session,
         ["mainAccount"] = pair.SameLogin,
         ["accountSharing"] = Pool.Sharing(pair.SameLogin),
@@ -278,20 +252,18 @@ sealed partial class Desktop(Pair pair)
     {
         string Text(string key) => a[key]?.GetValue<string>() ?? throw new ArgumentException("Missing " + key);
         int Number(string key) => a[key]?.GetValue<int>() ?? throw new ArgumentException("Missing " + key);
-        int ms = a["ms"]?.GetValue<int>() ?? tool switch { "wait" => 3000, "open" => 8000, _ => 0 };
+        int ms = Duration(a, tool);
         if (tool == "focus") return Focus(client, revision, new IntPtr(Number("window")));
         if (tool == "open")
         {
             string app = Text("app");
-            if (ms is < 1 or > 15000) throw new ArgumentException("Wait 1 to 15000 ms for the app's window.");
-            if (IsSystemCalculator(app)) return OpenCalculator(client, revision, ms, mark);
-            ValidateApp(app);
+            ValidateOpen(app, ms);
             return OpenApp(client, revision, app, ms, mark);
         }
         if (tool == "wait")
         {
             string target = Text("text");
-            if (target.Length == 0 || ms is < 1 or > 10000) throw new ArgumentException("Supply text and a timeout of 1 to 10000 ms.");
+            ValidateWait(target, ms);
             bool found = WaitForText(ms, budget =>
             {
                 lock (gate)
@@ -352,7 +324,7 @@ sealed partial class Desktop(Pair pair)
                         observed = IntPtr.Zero;
                         throw new InvalidOperationException("Focus changed during capture. Capture again.");
                     }
-                    return new { png, width = 1280, height = 720, window = observed.ToInt64() };
+                    return new { png, width = Input.Width, height = Input.Height, window = observed.ToInt64() };
             }
             if (observed == IntPtr.Zero || observed != GetForegroundWindow())
                 throw new InvalidOperationException("The foreground window changed. Read snapshot or capture first.");
@@ -399,7 +371,7 @@ sealed partial class Desktop(Pair pair)
                 {
                     case "press": Input.Chord(Text("key"), ms); break;
                     case "type": Input.Text(Text("text")); break;
-                    case "click": Input.Click(Number("x"), Number("y"), a["button"]?.ToString() ?? "left"); break;
+                    case "click": Input.Click(Number("x"), Number("y"), Button(a)); break;
                     case "scroll": Input.Scroll(Number("x"), Number("y"), Number("delta")); break;
                     case "drag": Input.Drag(Number("x"), Number("y"), Number("endX"), Number("endY")); break;
                     default: throw new ArgumentException("Unknown action or missing element.");

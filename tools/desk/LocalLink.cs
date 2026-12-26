@@ -73,7 +73,7 @@ static class LocalLink
 
     internal static async Task<int> Run(Pair p)
     {
-        bool ready = false;
+        bool ready = false, failed = false;
         int session = 0;
         try
         {
@@ -137,16 +137,21 @@ static class LocalLink
             }
             stop.Cancel();
             await done;
-            return 0;
+            failed = child.HasExited && child.ExitCode != 0;
+            return failed ? 1 : 0;
         }
         catch (Exception e)
         {
+            failed = true;
             if (!ready) Console.WriteLine(e.Message);
             return 1;
         }
         finally
         {
-            if (ready && session > 0) await Report(p, session, "connection_ended", 5000);
+            if (ready && session > 0)
+                await Report(p, session, failed ? "connection_failed" : "connection_ended", 5000);
+            else if (ready && failed)
+                ShutdownLog.Write(p.slot, session, "connection_failed", null, null);
         }
     }
 
@@ -181,6 +186,13 @@ static class LocalLink
         catch (Win32Exception) { ShutdownLog.Write(p.slot, session, stage, null, null); }
     }
 
+    // The local link produces 16-bit PCM, at most stereo at 48 kHz.
+    internal const int MinClipMs = 100, MaxClipMs = 10_000;
+    const int WavHeader = 44, MaxFramesPerSecond = 48_000, MaxChannels = 2;
+    const int MaxClipBytes = WavHeader + MaxFramesPerSecond * MaxClipMs / 1000 * MaxChannels * sizeof(short);
+
+    static bool ValidDuration(int ms) => ms is >= MinClipMs and <= MaxClipMs;
+
     static async Task ServeAudio(Pair pair, Process child, CancellationToken cancel)
     {
         while (!cancel.IsCancellationRequested)
@@ -189,33 +201,49 @@ static class LocalLink
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 65536, pair.Permissions());
             await pipe.WaitForConnectionAsync(cancel);
             if (!Desktop.FromDesk(pipe, pair)) continue;
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-            timeout.CancelAfter(14000);
-            var buffer = new byte[4];
-            try
-            {
-                await pipe.ReadExactlyAsync(buffer, timeout.Token);
-                int ms = BitConverter.ToInt32(buffer);
-                if (ms is < 100 or > 10000) continue;
-                await child.StandardInput.WriteLineAsync(ms.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                string data = await Line(child, 12);
-                var payload = data switch
-                {
-                    "silent" => new byte[] { 0 },
-                    "unavailable" => new byte[] { 1 },
-                    "unsupported" => new byte[] { 2 },
-                    _ => Convert.FromBase64String(data)
-                };
-                await pipe.WriteAsync(payload, timeout.Token);
-            }
+            try { await ServeClip(pipe, child.StandardInput, child.StandardOutput, cancel); }
             catch (IOException) when (!child.HasExited) { }
+        }
+    }
+
+    internal static async Task ServeClip(Stream pipe, TextWriter input, TextReader output, CancellationToken cancel)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        timeout.CancelAfter(MaxClipMs + 4000);
+        Task<string?>? reply = null;
+        try
+        {
+            var buffer = new byte[sizeof(int)];
+            await pipe.ReadExactlyAsync(buffer, timeout.Token);
+            int ms = BitConverter.ToInt32(buffer);
+            if (!ValidDuration(ms)) return;
+            await input.WriteLineAsync(ms.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            reply = output.ReadLineAsync();
+            var data = await reply.WaitAsync(TimeSpan.FromMilliseconds(MaxClipMs + 2000), timeout.Token);
+            var payload = data switch
+            {
+                null => throw new EndOfStreamException(),
+                "silent" => new byte[] { 0 },
+                "unavailable" => new byte[] { 1 },
+                "unsupported" => new byte[] { 2 },
+                _ => Convert.FromBase64String(data)
+            };
+            await pipe.WriteAsync(payload, timeout.Token);
+        }
+        catch (FormatException) { } // An empty reply reports a failed clip to Listen.
+        catch (Exception e) when (!cancel.IsCancellationRequested && e is TimeoutException or OperationCanceledException)
+        {
+            // WaitAsync leaves the read running. Close this request and discard its
+            // late line before starting another recording on the same connection.
+            pipe.Dispose();
+            if (reply is { IsCompleted: false }) await reply.WaitAsync(cancel);
         }
     }
 
     internal static object Listen(Pair pair, int ms)
     {
         if (!pair.SameLogin) throw new InvalidOperationException("Session audio needs the main-account desktop transport.");
-        if (ms is < 100 or > 10000) throw new ArgumentException("Choose 100 to 10000 milliseconds.");
+        if (!ValidDuration(ms)) throw new ArgumentException($"Choose {MinClipMs} to {MaxClipMs} milliseconds.");
         using var stream = new NamedPipeClientStream(".", pair.Name + "-audio", PipeDirection.InOut,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
         stream.Connect(1500);
@@ -227,7 +255,7 @@ static class LocalLink
         {
             int read = stream.ReadAsync(chunk.AsMemory(), cancel.Token).AsTask().GetAwaiter().GetResult();
             if (read == 0) break;
-            if (output.Length + read > 1920044) throw new InvalidDataException("Invalid audio clip size.");
+            if (output.Length + read > MaxClipBytes) throw new InvalidDataException("Invalid audio clip size.");
             output.Write(chunk, 0, read);
         }
         if (output.Length == 1) return new
@@ -240,8 +268,8 @@ static class LocalLink
                 _ => "No audio arrived in this interval."
             }
         };
-        if (output.Length <= 44 || !output.GetBuffer().AsSpan(0, 4).SequenceEqual("RIFF"u8))
+        if (output.Length <= WavHeader || !output.GetBuffer().AsSpan(0, 4).SequenceEqual("RIFF"u8))
             throw new InvalidDataException("The desktop audio connection ended without a valid response.");
-        return new { audioAvailable = true, wav = Convert.ToBase64String(output.GetBuffer(), 0, (int)output.Length), sampleBytes = output.Length - 44 };
+        return new { audioAvailable = true, wav = Convert.ToBase64String(output.GetBuffer(), 0, (int)output.Length), sampleBytes = output.Length - WavHeader };
     }
 }

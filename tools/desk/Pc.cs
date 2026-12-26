@@ -194,7 +194,7 @@ sealed class Pc : IDisposable
             Dispose();
             return new JsonObject { ["released"] = true };
         }
-        if (tool == "status") return new JsonObject { ["active"] = panel != null, ["mode"] = panel?.Grant.Mode,
+        if (tool == "status") return new JsonObject {
             ["windowTools"] = panel?.Grant.WindowTools() ?? new JsonArray(), ["reason"] = reason };
         if (tool == "request")
         {
@@ -212,11 +212,16 @@ sealed class Pc : IDisposable
         ui.Grant.Check(tool);
         PcWindow.Prepare();
         var window = ui.Target;
-        void Check()
+        void Check(bool disposeOnFailure = true)
         {
             ui.Grant.Check(tool);
             try { window.Check(); ui.CheckNotice(); }
-            catch (Exception e) { ui.Grant.End(e.Message); Dispose(); throw; }
+            catch (Exception e)
+            {
+                ui.Grant.End(e.Message);
+                if (disposeOnFailure) Dispose();
+                throw;
+            }
         }
         Check();
         var view = ui.TakeView();
@@ -225,13 +230,7 @@ sealed class Pc : IDisposable
             var next = new PcView(window.Bounds());
             // A timed-out provider can return late. Its read-only checks must
             // never dispose a later grant on this connection.
-            void CheckRead()
-            {
-                ui.Grant.Check(tool);
-                try { window.Check(); ui.CheckNotice(); }
-                catch (Exception e) { ui.Grant.End(e.Message); throw; }
-            }
-            var reply = tool == "snapshot" ? next.Snapshot(window, CheckRead) : next.Capture();
+            var reply = tool == "snapshot" ? next.Snapshot(window, () => Check(disposeOnFailure: false)) : next.Capture();
             Check();
             next.Verify(next.Id, window.Bounds());
             ui.Remember(next);

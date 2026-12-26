@@ -9,19 +9,13 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Windows.Automation;
 using Microsoft.Win32.SafeHandles;
+using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
 sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
 {
-    [StructLayout(LayoutKind.Sequential)]
-    struct Rect { public int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
-    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect bounds);
-    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
-    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);

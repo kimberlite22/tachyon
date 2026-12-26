@@ -1,14 +1,26 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
-using System.Windows.Automation;
 using Microsoft.Win32;
+using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
+
+static class WindowApi
+{
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Rect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] internal static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+    [DllImport("user32.dll")] internal static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] internal static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+}
 
 sealed partial class Desktop
 {
@@ -117,60 +129,16 @@ sealed partial class Desktop
 
     // The Desk worker is the session's shell. The Windows Calculator launcher
     // starts a process but its packaged app cannot activate without Explorer.
-    object OpenCalculator(string client, int revision, int patience, Action mark)
+    void PrepareCalculator(string client, int revision, AutoResetEvent changed)
     {
-        // Explorer's first input idle can precede its desktop window. Subscribe
-        // before launch and recheck the actual window after each focus event.
-        using var changed = new AutoResetEvent(false);
-        AutomationFocusChangedEventHandler signal = (_, _) => Wake(changed);
-        Automation.AddAutomationFocusChangedEventHandler(signal);
-        try
+        lock (gate)
         {
-            bool starting;
-            lock (gate)
-            {
-                turn.Check(client, revision);
-                CheckSession(pair);
-                starting = GetShellWindow() == IntPtr.Zero;
-                if (starting) StartCalculatorShell();
-            }
-            if (starting) WaitForShell(changed);
-            int started;
-            IntPtr previous;
-            HashSet<IntPtr> before;
-            Process launcher;
-            lock (gate)
-            {
-                turn.Check(client, revision);
-                CheckSession(pair);
-                previous = GetForegroundWindow();
-                before = ShownWindows().ToHashSet();
-                mark();
-                launcher = StartLocal(CalculatorPath);
-                started = launcher.Id;
-            }
-            using (launcher)
-            {
-                // calc.exe hands off to a different process. Confirm a real foreground
-                // window in this session instead of treating the launcher's PID as success.
-                var deadline = Environment.TickCount64 + patience;
-                while (true)
-                {
-                    long remaining;
-                    lock (gate)
-                    {
-                        turn.Check(client, revision);
-                        var window = GetForegroundWindow();
-                        if (window != IntPtr.Zero && window != previous && CalculatorWindow(window) && Inspect(window) is { } seen)
-                            return Ready(started, seen, window);
-                        remaining = deadline - Environment.TickCount64;
-                        if (remaining <= 0) return NoWindow(CalculatorPath, launcher, patience, before);
-                    }
-                    changed.WaitOne((int)remaining);
-                }
-            }
+            turn.Check(client, revision);
+            CheckSession(pair);
+            if (GetShellWindow() != IntPtr.Zero) return;
+            StartCalculatorShell();
         }
-        finally { Automation.RemoveAutomationFocusChangedEventHandler(signal); }
+        WaitForShell(changed);
     }
 
     static Process StartLocal(string path)
