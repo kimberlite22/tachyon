@@ -44,18 +44,26 @@ fn ease(from_ms: f32, to_ms: f32) -> f32 {
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
+// Sine and cosine of the viewer's height above the disk. They swing down into its plane as it
+// lights up, then drift up and back, so the bent light keeps changing shape.
+fn viewer() -> vec2f {
+    let drift = 0.5 - 0.5 * cos(TAU * 20.0 * frame.clock.y);
+    let angle = asin(VIEW.x) + radians(5.5 * drift + 16.0 * (1.0 - ease(-200.0, 2600.0)));
+    return vec2f(sin(angle), cos(angle));
+}
+
 @vertex
 fn vertex(@builtin(vertex_index) id: u32, @location(0) seed: vec4f) -> Quad {
     let corner = vec2f(f32(id & 1u), f32(id >> 1u)) * 2.0 - 1.0;
     if seed.w < 0.0 {
         let clip = (center() + corner * EDGE * unit()) / frame.view.xy * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
-        return Quad(vec4f(clip, 0.0, 1.0), vec4f(0.0), vec4f(0.0));
+        return Quad(vec4f(clip, 0.0, 1.0), vec4f(viewer(), 0.0, 0.0), vec4f(0.0));
     }
     // The sky slides along the disk as the viewer orbits. A mass bends the light
     // of every star around it, so none can cross the hole: they part and pass.
     let far = max(center(), frame.view.xy - center());
     let reach = 2.0 * length(far) + 80.0;
-    let along = (fract(seed.x + frame.clock.y * (1.0 + step(0.75, seed.z))) - 0.5) * reach;
+    let along = (fract(seed.x + frame.clock.y * (3.0 + floor(seed.z * 3.0))) - 0.5) * reach;
     let across = (seed.y - 0.5) * reach;
     let source = vec2f(along * TILT.x + across * TILT.y, across * TILT.x - along * TILT.y);
     let bend = RING * RING * unit() * unit() * step(1.0, frame.view.z);
@@ -115,11 +123,17 @@ fn heat(v: f32) -> vec3f {
     return vec3f(0.15 * v + 0.40 * v * v * v, 0.28 * v + 0.66 * v * v, 1.35 * v + 0.3 * v * v);
 }
 
-fn disk(r: f32, foot: f32, azimuth: f32, x: f32) -> f32 {
+// How far around the disk this gas is, from 0 to 1. Seen edge-on, a sliver of it behind the hole
+// is bent over the whole arch and would light up all at once. Spread the gas there evenly
+// instead, so that it streams along the arch.
+fn around(gas: vec2f, height: f32) -> f32 {
+    return atan2(gas.x, max(gas.y, gas.y * height)) / TAU;
+}
+
+fn disk(r: f32, foot: f32, turn: f32, x: f32) -> f32 {
     if r < INNER - 0.6 || r > OUTER {
         return 0.0;
     }
-    let turn = azimuth / TAU;
     let broad = orbiting(r, turn, LANES.x, ROWS.x, foot) - 0.5;
     let mid = orbiting(r, turn, LANES.y, ROWS.y, foot) - 0.5;
     let fine = orbiting(r, turn, LANES.z, ROWS.z, foot) - 0.5;
@@ -129,12 +143,14 @@ fn disk(r: f32, foot: f32, azimuth: f32, x: f32) -> f32 {
     let rim = fade(INNER + 2.0, OUTER, r);
     let fall = pow(INNER / max(r, INNER), 3.4);
     // Matter coming toward the viewer is brighter. Real beaming would leave the far side black.
-    let beam = pow(1.0 + x / (r * sqrt(r)) * VIEW.y, 1.25);
+    let beam = pow(1.0 + x / (r * sqrt(r)), 1.25);
     let thread = exp(3.5 * grain - 0.42);
+    let crest = 0.5 + 0.5 * cos(TAU * ARMS * (turn + frame.clock.y * SWEEP) + WIND * log(r / INNER));
+    let wave = 1.0 + SWELL * (2.0 * smoothstep(0.0, 1.0, crest) - 1.0);
     // The hottest gas hugs the inner edge.
     let core = exp(-pow((r - INNER - 0.35) / 0.62, 2.0));
-    return inner * rim * beam * (1.25 * fall * mix(1.0, thread, 0.8) + 0.19 * thread
-        + 0.62 * core * mix(1.0, thread, 0.6));
+    return inner * rim * beam * wave * (1.05 * fall * mix(1.0, thread, 0.85) + 0.19 * thread
+        + 0.42 * core * mix(1.0, thread, 0.6));
 }
 
 @fragment
@@ -143,6 +159,7 @@ fn fragment(q: Quad) -> @location(0) vec4f {
     if q.shape.w > 0.5 {
         return starlight(q, at);
     }
+    let view = q.star.xy;
     // The view settles toward the hole as it lights up.
     let m = at / (unit() * (0.94 + 0.06 * ease(-1500.0, 1500.0)));
     // Along the disk, and up from it.
@@ -154,19 +171,19 @@ fn fragment(q: Quad) -> @location(0) vec4f {
 
     // Where the ray meets the plane of the disk: once directly, and again after
     // the hole has bent it half a turn further around.
-    let phi = atan2(VIEW.x, -VIEW.y * sin_a);
+    let phi = atan2(view.x, -view.y * sin_a);
     let col = b - RING;
     let u = 0.5 + 0.5 * sign(col) * sqrt(min(1.0, abs(col) / 12.0));
     let first = 1.0 / max(1e-3, textureSampleLevel(rays, clamped, vec2f(u, phi / TAU), 0.0).x);
     let second = 1.0 / max(1e-3, textureSampleLevel(rays, clamped, vec2f(u, (phi + PI) / TAU), 0.0).x);
-    let azimuth = atan2(sin(phi) * cos_a, cos(phi) * VIEW.y - sin(phi) * sin_a * VIEW.x);
+    let gas = vec2f(sin(phi) * cos_a, cos(phi) * view.y - sin(phi) * sin_a * view.x);
 
     // Lanes pack tighter where the image is compressed. Fade what no longer fits in a pixel.
     let foot = clamp(vec2f(fwidth(first), fwidth(second)), vec2f(0.0), vec2f(2.0));
     // Seen edge-on, the near side of the disk is the crossbar of the T.
     let bar = 1.0 + 0.75 * fade(0.5, 1.7, phi) * fade(3.0, 9.0, abs(p.x));
-    let front = disk(first, foot.x, azimuth, p.x) * bar;
-    let behind = disk(second, foot.y, azimuth + PI, p.x) * smoothstep(RING, RING + 0.5, b) * fade(-0.9, 0.1, p.y);
+    let front = disk(first, foot.x, around(gas, view.x), p.x) * bar;
+    let behind = disk(second, foot.y, around(-gas, view.x), p.x) * smoothstep(RING, RING + 0.5, b) * fade(-0.9, 0.1, p.y);
     // A small mark has no room for faint threads.
     let gain = mix(1.7, 1.0, smoothstep(120.0, 1000.0, frame.view.z));
     // The disk heats from its inner edge outward, from indigo to white.
@@ -182,18 +199,19 @@ fn fragment(q: Quad) -> @location(0) vec4f {
     let ring = (exp(-e * e) + 0.05 / (1.0 + 0.10 * e * e)) * min(1.0, 0.085 / sharp) * (1.0 + 0.45 * cos_a);
     light += vec3f(0.42, 0.95, 1.9) * ring * 0.72 * ease(-250.0, 550.0);
 
-    // The jet that makes the T.
+    // The jet that makes the T. It leaves from the near inner edge, behind the gas in front of it.
     var jet = 0.0;
-    let y = -p.y - 0.42;
+    let y = -p.y - INNER * view.x + 0.02;
     if y > 0.0 && y < 12.6 {
         let k = y / 12.6;
         let w = 0.66 * pow(1.0 - k, 0.72) + 1.35 * exp(-y * 2.0);
         let c = p.x / max(w, px * 0.9);
-        let flow = textureSampleLevel(lanes, wrapped, vec2f(k * 0.16 - frame.clock.y * 12.0, (c * 4.0 + 128.5) / TABLE), 0.0).x;
+        let flow = textureSampleLevel(lanes, wrapped, vec2f(k * 0.3 - frame.clock.y * 36.0, (c * 4.0 + 128.5) / TABLE), 0.0).x;
         let thin = min(1.0, w / (px * 0.9));
         let head = smoothstep(0.0, 0.35, 1.35 * ease(450.0, 1500.0) - k);
-        jet = (1.25 * exp(-4.5 * c * c) + 0.72 * exp(-1.2 * c * c + 2.6 * (flow - 0.5)))
-            * pow(1.0 - k, 1.1) * smoothstep(0.0, 0.25, y) * thin * head;
+        jet = (1.25 * exp(-4.5 * c * c) + 0.72 * exp(-1.2 * c * c + 4.0 * min(1.0, 0.25 * w / px) * (flow - 0.5)))
+            * pow(1.0 - k, 1.1) * smoothstep(0.0, 0.25, y) * thin * head
+            * (1.0 - 0.8 * min(near * gain, 1.0) * smoothstep(0.08, 0.16, view.x));
         light = light * (1.0 - 0.6 * clamp(jet, 0.0, 1.0)) + vec3f(0.10, 0.52, 1.25) * jet + vec3f(0.30, 0.42, 0.40) * jet * jet;
     }
 

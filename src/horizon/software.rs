@@ -2,7 +2,8 @@
 //! that is worked out once per theme. A frame turns the lanes and looks the gas up in them.
 
 use super::{
-    is_light, ray_column, Random, INNER, LANES, OUTER, RING, ROWS, SPAN, TABLE, TILT, TURNS, VIEW,
+    is_light, ray_column, Random, ARMS, INNER, LANES, OUTER, RING, ROWS, SPAN, SWEEP, SWELL, TABLE,
+    TILT, TURNS, VIEW, WIND,
 };
 use slint::{Color, Image, Rgb8Pixel, SharedPixelBuffer};
 use std::f32::consts::{PI, TAU};
@@ -48,6 +49,8 @@ pub(super) struct Scene {
     lanes: Vec<u8>,
     /// Brightness of the threads for each sum of lanes, in quarter steps.
     contrast: Vec<u16>,
+    /// The wave of light from one arm to the next.
+    wave: Vec<u16>,
 }
 
 const WEIGHTS: [f32; 3] = [0.70, 1.15, 1.05];
@@ -219,8 +222,8 @@ fn shade(i: usize, hits: &[Hit], light: bool) -> ([u8; 4], u8, Option<Gas>) {
         let core = 0.62 * (-((r - INNER - 0.35) / 0.62).powi(2)).exp();
         // Even out threads too fine to show, which are about 1.1 on average.
         let blur = (foot * LANES[1] * 1.3 - 0.35).clamp(0., 1.);
-        let threads = level * (fall + 0.19 + 0.6 * core);
-        let still = level * (0.25 * fall + 0.4 * core) + 1.1 * blur * threads;
+        let threads = level * (0.89 * fall + 0.19 + 0.4 * core);
+        let still = level * (0.16 * fall + 0.27 * core) + 1.1 * blur * threads;
         let threads = (1. - blur) * threads;
         let fixed = |v: f32| (v * STEPS).min(65535.) as u16;
         let (still, thread) = (fixed(still), fixed(threads));
@@ -230,9 +233,11 @@ fn shade(i: usize, hits: &[Hit], light: bool) -> ([u8; 4], u8, Option<Gas>) {
         {
             continue;
         }
+        // Spread the sliver of gas behind the hole over the arch, so that it streams along it.
         let (sin, cos) = phi.sin_cos();
-        let azimuth =
-            (sin * x / b).atan2(cos * VIEW[1] - sin * y / b * VIEW[0]) + order as f32 * PI;
+        let side = 1. - 2. * order as f32;
+        let toward = side * (cos * VIEW[1] - sin * y / b * VIEW[0]);
+        let azimuth = (side * sin * x / b).atan2(toward.max(toward * VIEW[0]));
         best = Some(Gas {
             at: i as u32,
             lane: fixed(r.max(INNER - 0.5) * LANES[2] - FIRST as f32),
@@ -311,6 +316,12 @@ impl Scene {
             heat,
             lanes: super::lanes(),
             contrast,
+            wave: (0..TABLE)
+                .map(|i| {
+                    let crest = 0.5 + 0.5 * (i as f32 / TABLE as f32 * TAU).cos();
+                    ((1. + SWELL * (2. * smooth(0., 1., crest) - 1.)) * STEPS) as u16
+                })
+                .collect(),
         }
     }
 
@@ -343,8 +354,9 @@ impl Scene {
         }
     }
 
-    /// The light of the threads around the disk now, a row for each fine lane.
-    fn threads(&self, phase: f32) -> Vec<u16> {
+    /// The light around the disk now, a row for each fine lane: of the threads, and of the
+    /// wave that carries them and the gas between them.
+    fn threads(&self, phase: f32) -> Vec<[u16; 2]> {
         let lanes = self.lanes.as_chunks::<TABLE>().0;
         let mut map = Vec::with_capacity(THREADS * TABLE);
         for row in FIRST..FIRST + THREADS {
@@ -372,7 +384,15 @@ impl Scene {
                     }
                 }
             }
-            map.extend(sum.map(|v| self.contrast[(v as usize).min(self.contrast.len() - 1)]));
+            let arms = ARMS * TABLE as f32;
+            let start = arms * phase * SWEEP + WIND * (r / INNER).ln() / TAU * TABLE as f32;
+            let start = start.rem_euclid(TABLE as f32) as usize;
+            map.extend(sum.iter().enumerate().map(|(i, v)| {
+                let wave = self.wave[(start + i * ARMS as usize) % TABLE];
+                let thread = self.contrast[(*v as usize).min(self.contrast.len() - 1)];
+                let thread = (u32::from(thread) * u32::from(wave)) >> 8;
+                [thread.min(65535) as u16, wave]
+            }));
         }
         map
     }
@@ -417,10 +437,11 @@ impl Scene {
             let at = gas.at as usize;
             let row = usize::from(gas.lane >> 8) * TABLE + usize::from(gas.turn);
             let part = u32::from(gas.lane & 255);
+            let [thread, wave] = threads[row];
             let thread =
-                u32::from(threads[row]) * (256 - part) + u32::from(threads[row + TABLE]) * part;
-            let level =
-                u32::from(gas.still) + ((u64::from(gas.thread) * u64::from(thread)) >> 16) as u32;
+                u32::from(thread) * (256 - part) + u32::from(threads[row + TABLE][0]) * part;
+            let level = ((u32::from(gas.still) * u32::from(wave)) >> 8)
+                + ((u64::from(gas.thread) * u64::from(thread)) >> 16) as u32;
             let fade = fades[usize::from(gas.delay)];
             let heat = self.heat[((level * fade) >> 8).min(self.heat.len() as u32 - 1) as usize];
             let fade = warm(fades[usize::from(self.delays[at])]);

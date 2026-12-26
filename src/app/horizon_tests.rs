@@ -226,6 +226,14 @@ fn direct3d_draws_horizon_at_display_resolution() {
             assert!(changed > 5, "static sky at {x},{y}");
         }
     }
+    // The disk keeps visibly turning too, on a page that otherwise stays calm.
+    let page = first.as_slice().iter().zip(second.as_slice());
+    let moved = page
+        .skip(WIDTH * PAGE_TOP)
+        .filter(|(a, b)| a.r.abs_diff(b.r).max(a.b.abs_diff(b.b)) > 16)
+        .count();
+    let share = moved * 100 / (first.as_slice().len() - WIDTH * PAGE_TOP);
+    assert!((3..12).contains(&share), "{share}% of the page moved");
     ui.set_reduced_motion(true);
     let landed = draw(1., "desktop");
     advance();

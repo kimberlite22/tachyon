@@ -1,7 +1,10 @@
 //! Draw into a texture owned by Slint's device. The stars and both tables stay
 //! on the GPU. Only the viewport and clock change each frame.
 
-use super::{phase, Random, INNER, LANES, OUTER, RING, ROWS, SPAN, TABLE, TILT, TURNS, VIEW};
+use super::{
+    phase, Random, ARMS, INNER, LANES, OUTER, RING, ROWS, SPAN, SWEEP, SWELL, TABLE, TILT, TURNS,
+    VIEW, WIND,
+};
 use crate::app::HorizonView;
 use slint::wgpu_30::wgpu::{self, util::DeviceExt};
 use slint::{Color, Image};
@@ -54,6 +57,8 @@ impl Renderer {
         let source = format!(
             "const RING = {RING:?};\nconst SPAN = {SPAN:?};\nconst INNER = {INNER:?};\n\
              const OUTER = {OUTER:?};\nconst TURNS = {TURNS:?};\nconst TABLE = {TABLE}.0;\n\
+             const ARMS = {ARMS:?};\nconst SWEEP = {SWEEP:?};\nconst WIND = {WIND:?};\n\
+             const SWELL = {SWELL:?};\n\
              const TILT = vec2f({:?}, {:?});\nconst VIEW = vec2f({:?}, {:?});\n\
              const LANES = vec3f({:?}, {:?}, {:?});\nconst ROWS = vec3f({}.0, {}.0, {}.0);\n{}",
             TILT[0],

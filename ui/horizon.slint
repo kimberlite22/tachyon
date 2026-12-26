@@ -26,9 +26,11 @@ export component Horizon inherits Rectangle {
 
     property <duration> last-tick;
     property <int> ms;
-    // The opening has landed by now, before app.rs pauses a window in the background.
+    // The wordmark is up by now, before app.rs pauses a window in the background.
     property <int> landed: 1600;
-    property <int> time: root.reduced-motion ? root.landed : root.ms;
+    // viewer() in horizon.wgsl has come down into the disk. After this the scene repeats.
+    property <int> settled: 2600;
+    property <int> time: root.reduced-motion ? root.settled : root.ms;
     // Let the wordmark and stars drop out of the repaint region once they have landed.
     property <int> reveal;
     property <int> shown: root.reduced-motion ? root.landed : root.reveal;
@@ -55,7 +57,7 @@ export component Horizon inherits Rectangle {
     Timer {
         // The opening needs faster motion than the steady orbit. Keep the
         // clock bounded without replaying the opening.
-        interval: root.ms < root.landed ? 16ms : 32ms;
+        interval: root.ms < root.settled ? 16ms : 32ms;
         running: !root.reduced-motion && !root.paused;
         triggered => {
             // A tick can already be queued when the window pauses.
@@ -63,7 +65,7 @@ export component Horizon inherits Rectangle {
                 root.ms += Math.clamp((animation-tick() - root.last-tick) / 1ms, 0, 100);
                 root.last-tick = animation-tick();
                 if root.reveal < root.landed { root.reveal = min(root.landed, root.ms); }
-                if root.ms >= root.landed + root.view.period { root.ms -= root.view.period; }
+                if root.ms >= root.settled + root.view.period { root.ms -= root.view.period; }
             }
         }
     }

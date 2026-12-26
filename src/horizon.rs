@@ -18,7 +18,7 @@ const RING: f32 = 5.19615;
 const SPAN: f32 = 27.8;
 /// Cosine and sine of the angle the disk leans on the page.
 const TILT: [f32; 2] = [0.95233, 0.30506];
-/// Cosine and sine of the angle between the disk's axis and the viewer.
+/// Sine and cosine of the viewer's height above the disk, at its lowest.
 const VIEW: [f32; 2] = [0.0732, 0.99732];
 const INNER: f32 = 6.;
 const OUTER: f32 = 15.6;
@@ -27,7 +27,13 @@ const LANES: [f32; 3] = [1.2, 3.7, 9.5];
 /// Where each of those starts in the lane table.
 const ROWS: [usize; 3] = [0, 41, 97];
 /// Turns the innermost lane makes each time the sky repeats.
-const TURNS: f32 = 24.;
+const TURNS: f32 = 60.;
+/// A wave of light circles the whole disk at one speed: its arms, the turns it makes each time
+/// the sky repeats, how tightly it winds and how much it brightens and dims the gas.
+const ARMS: f32 = 2.;
+const SWEEP: f32 = 24.;
+const WIND: f32 = 5.;
+const SWELL: f32 = 0.45;
 /// Both tables are this many samples wide and high.
 const TABLE: usize = 256;
 
@@ -196,11 +202,11 @@ fn lanes() -> Vec<u8> {
         .collect();
     let mut table = Vec::with_capacity(TABLE * TABLE);
     for _ in 0..TABLE {
-        let level = 127.5 + 32. * random.spread();
+        let level = 127.5 + 26. * random.spread();
         let waves: Vec<_> = (1..15_usize)
             .map(|k| {
                 let start = (random.unit() * 255.) as usize;
-                (k, start, 17. * random.spread() / (k as f32).powf(0.55))
+                (k, start, 29. * random.spread() / (k as f32).powf(0.55))
             })
             .collect();
         table.extend((0..TABLE).map(|i| {
