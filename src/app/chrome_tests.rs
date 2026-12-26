@@ -505,6 +505,53 @@ fn approval_notice_stacks_requests_and_spreads_them_into_a_list() {
 }
 
 #[test]
+fn bookmark_actions_have_small_rounded_corners() {
+    let (screen, dump) = setup();
+    let editor = BookmarkEditor::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    editor.set_name_text("Reference".into());
+    editor.set_url_text("https://example.org/".into());
+    editor.show().unwrap();
+    let shot = draw(&window, 1., (440., 250.));
+    shot.save(dump.as_deref(), "bookmark-actions");
+
+    // Find the bottom of Save, skipping the window border. Along this row the
+    // outline and the solid fill both draw a continuous horizontal edge.
+    let bottom = (0..shot.height - 2)
+        .rev()
+        .find(|&y| shot.at(shot.width - 40, y).r > 200)
+        .expect("primary action");
+    let background = shot.at(shot.width - 10, bottom);
+    // Measure the outer corners of Cancel and Save without assuming label widths.
+    let edges = |y| {
+        let mut row = (shot.width / 2..shot.width - 2).filter(|&x| shot.at(x, y) != background);
+        (row.next().unwrap(), row.next_back().unwrap())
+    };
+    let (left, right) = edges(bottom - 15);
+    let (cancel, save) = edges(bottom);
+    assert!((1..=6).contains(&(cancel - left)), "Cancel corner");
+    assert!((1..=6).contains(&(right - save)), "Save corner");
+}
+
+#[test]
+fn settings_actions() {
+    let (screen, dump) = setup();
+    let (ui, window) = screen.app_window();
+    let requested = Rc::new(Cell::new(false));
+    ui.on_make_default_browser({
+        let requested = requested.clone();
+        move || requested.set(true)
+    });
+    ui.set_page(Page::Settings);
+    ui.show().unwrap();
+    draw(&window, 1., (WIDTH, HEIGHT)).save(dump.as_deref(), "general-settings");
+    press(&window, 1050., 173.);
+    assert!(requested.get());
+    ui.set_settings_section(settings_section("tachyon://settings/appearance").unwrap() as i32);
+    draw(&window, 1., (WIDTH, HEIGHT)).save(dump.as_deref(), "appearance-settings");
+}
+
+#[test]
 fn notices_stack_each_with_its_own_buttons() {
     let (screen, dump) = setup();
     let (ui, window) = screen.app_window();
@@ -687,7 +734,7 @@ fn many_tabs_shrink_to_icons_and_stop_before_the_new_tab_button() {
 #[test]
 fn agent_groups_fold_to_icons_behind_their_chip() {
     use agent_groups::Lane::{Free, Group, Pinned};
-    let (screen, _) = setup();
+    let (screen, dump) = setup();
     let (ui, window) = screen.app_window();
     tab_drag::connect(&ui);
     let icon = site_icon(255, 0, 51);
@@ -735,7 +782,7 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
     ui.set_folded_count(totals.folded as i32);
     ui.set_chips_width(totals.chips);
     ui.show().unwrap();
-    draw(&window, 1.0, (960., 540.));
+    draw(&window, 1.0, (960., 540.)).save(dump.as_deref(), "folded-group");
 
     // The chip takes the room before the group's first slot, where the user's tabs end. Folded,
     // the group's tabs take icon slots.
