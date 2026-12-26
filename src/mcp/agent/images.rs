@@ -69,6 +69,7 @@ impl Job<'_> {
     /// without the personal profile or the page that listed it, then closes it.
     pub(super) fn image(&mut self, args: &Value) -> ResultValue {
         let opened = self.send(Op::Open {
+            account: None,
             url: string(args, "url")?.into(),
             activate: false,
             muted: true,

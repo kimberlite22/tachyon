@@ -364,6 +364,7 @@ impl App {
             },
             "restart": {"blocked": blocked, "blocked_by": blockers},
         });
+        self.roblox.add_status(&mut status);
         if let Some(last) = &self.previous_run {
             status["last_run"] = last.status();
         }

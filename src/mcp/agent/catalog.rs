@@ -13,10 +13,10 @@ const TOOLS:&[Tool]=&[
     Tool{name:"canvas",desc:"Show or update a visual draft on a chosen display. A title alone opens a sketch. Reuse its tab for edits, feedback and selections. Current state and events are returned separately.",fields:"tab? title? html? patch? marks? label? activate? display? recent? restore? crop? preview? choose? after? wait_ms?"},
     Tool{name:"tabs",desc:"List tabs and stable IDs without waking them. Set mine=true for this session or details=true for window position, review labels, unsaved input and restart status. Sites in agent tabs never notify the user: what they showed or asked for is in notifications.",fields:"scope? mine? details? cpu_seconds?"},
     Tool{name:"review_tab",desc:"Keep your tab out of cleanup with keep=true. Release it with keep=false. This does not save edits, prevent manual closure or survive every restart.",fields:"tab keep label?"},
-    Tool{name:"open",desc:"Open a tab. Return its ID, status and snapshot.",fields:"url label? activate? private? muted? wait? timeout? snapshot? ready? unblock? always_allow?"},
+    Tool{name:"open",desc:"Open a tab. Return its ID, status and snapshot.",fields:"url label? activate? private? account? muted? wait? timeout? snapshot? ready? unblock? always_allow?"},
     Tool{name:"label",desc:"Set your tab group's label, up to 32 characters. An empty label clears it.",fields:"label"},
     Tool{name:"request_approval",desc:"Ask the user to approve an action.",fields:"reason timeout_seconds?"},
-    Tool{name:"browser_status",desc:"Show the running version, commit, uptime, known update and restart blockers. Set request_restart=true to offer the user a restart. This does not check for updates or restart the browser.",fields:"request_restart?"},
+    Tool{name:"browser_status",desc:"Show version, commit, uptime, saved Roblox account labels, known update and restart blockers. Set request_restart=true to offer the user a restart. This does not check for updates or restart the browser.",fields:"request_restart?"},
     Tool{name:"plugins",desc:"List plugins, commands, errors and the plugin folder by default. Enable or disable a plugin persistently. Reload one by ID or all if omitted. Run sends a command for the specified or foreground tab and returns without waiting for completion.",fields:"action? plugin? command? tab?"},
     Tool{name:"autofill",desc:"List, read, fill, save or delete Tachyon autofill passwords, payment methods and addresses. Agent-tier entries work immediately; Protected-tier entries ask the user via Tachyon's approval notice unless autofill_protected is switched off in guardrails.",fields:"action? kind? id? tab? site? query? tier? timeout_seconds? wait_ms? username? password? note? label? holder? number? exp_month? exp_year? cvc? billing_zip? full_name? email? phone? organization? street? street2? city? state? postal_code? country?"},
     Tool{name:"cleanup",desc:"Close this session's idle tabs. Report which tabs stayed open and why.",fields:"keep_canvas? keep_review? keep_user_modified? idle_seconds? preview?"},
@@ -248,6 +248,9 @@ fn describe(tool: &Tool) -> Value {
             }
             "account_rows" => {
                 json!({"type":"string","description":"With mask=true, hide labels and links in these CSS account rows unless explicitly selected. Scope the snapshot to the account list."})
+            }
+            "account" => {
+                json!({"type":"string","description":"Saved label from browser_status.roblox_accounts for an HTTPS Roblox tab. Uses that profile's cookies. Omit private=true."})
             }
             "private" => {
                 json!({"type":"boolean","description":"Use a temporary in-memory profile, separate from personal cookies and browsing history."})

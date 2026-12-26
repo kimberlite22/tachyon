@@ -118,6 +118,7 @@ pub enum Op {
     Label,
     Open {
         url: String,
+        account: Option<String>,
         activate: bool,
         muted: bool,
         private: bool,
@@ -403,6 +404,47 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
     }
 }
 
+// Only the browser can mark a Roblox tab with saved profiles. Reuse text already
+// returned by the page instead of running a second script to find login dialogs.
+fn roblox_hint(status: &mut Value, blocks: &[Value]) {
+    let Some(picker) = status
+        .as_object_mut()
+        .and_then(|fields| fields.remove("roblox_picker_open"))
+    else {
+        return;
+    };
+    let prompt = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        [
+            "log in",
+            "login",
+            "sign in",
+            "switch account",
+            "choose an account",
+            "select an account",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+    };
+    if picker == true
+        || status["url"].as_str().is_some_and(|url| {
+            url.split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .split('/')
+                .any(|part| {
+                    part.eq_ignore_ascii_case("login")
+                        || part.eq_ignore_ascii_case("account-switcher")
+                })
+        })
+        || status["title"].as_str().is_some_and(prompt)
+        || status["dialog"]["message"].as_str().is_some_and(prompt)
+        || blocks.iter().filter_map(|b| b["text"].as_str()).any(prompt)
+    {
+        status["roblox_account_hint"] = json!("See browser_status.roblox_accounts for saved labels. Open a new tab with account=<label>.");
+    }
+}
+
 /// Keep a chord in one representation for validation and dispatch.
 fn key_chord(args: &Value) -> Result<String, String> {
     let chord = match (args.get("key"), args.get("keys")) {
@@ -577,6 +619,16 @@ pub(crate) fn call_as(
     dispatch: &Dispatcher,
 ) -> ResultValue {
     catalog::validate(name, args)?;
+    // Profile selection belongs to the browser. Never pass it to page operations.
+    let mut page_args;
+    let account = args["account"].as_str();
+    let args = if account.is_some() {
+        page_args = args.clone();
+        page_args.as_object_mut().unwrap().remove("account");
+        &page_args
+    } else {
+        args
+    };
     let extra_budget = if matches!(name, "watch" | "listen") {
         args["seconds"].as_u64().unwrap_or(5).min(300)
     } else {
@@ -641,6 +693,7 @@ pub(crate) fn call_as(
             let url = string(args, "url")?;
             let visitor = args["visitor"] == true;
             let opened = job.send(Op::Open {
+                account: account.map(str::to_owned),
                 // A visitor tab starts empty, so its first request is recorded too.
                 url: if visitor { "about:blank" } else { url }.into(),
                 activate: args["activate"] == true,
@@ -740,6 +793,7 @@ pub(crate) fn call_as(
     }
     let mut info = match status {
         Ok(mut v) => {
+            roblox_hint(&mut v, &blocks);
             if args["verbose"] != true {
                 compact_status(name, &start, &mut v);
                 // loaded only says that the tab has a live page. While it still loads

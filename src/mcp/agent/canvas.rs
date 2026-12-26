@@ -206,6 +206,7 @@ impl Job<'_> {
                 self.who.label = "Canvas".into();
             }
             let opened = self.send(Op::Open {
+                account: None,
                 url: URL.into(),
                 activate: args["activate"] == true,
                 muted: true,

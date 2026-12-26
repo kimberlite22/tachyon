@@ -865,6 +865,7 @@ impl App {
             }
             Op::Open {
                 url,
+                account,
                 activate,
                 muted,
                 private,
@@ -874,6 +875,9 @@ impl App {
             } => {
                 let url = url_input::to_url_with_bangs(&url, &self.cfg.search_url, &self.cfg.bangs)
                     .ok_or("Invalid URL")?;
+                let profile = self
+                    .roblox
+                    .agent_profile(account.as_deref(), &url, private)?;
                 let board = canvas
                     .as_ref()
                     .map(|options| canvas::Board::new(options["restore"].as_str()))
@@ -895,6 +899,7 @@ impl App {
                 let idx = self.insert_agent_tab(url, who.clone(), None);
                 let t = &mut self.tabs[idx];
                 t.private = private;
+                t.roblox_profile = profile;
                 t.muted = muted;
                 t.work.canvas = canvas.is_some();
                 t.work.board = board.map(Box::new);
@@ -1148,6 +1153,9 @@ impl App {
         let t = &mut self.tabs[idx];
         let tab_id = t.id;
         let mut status = t.work.status(t, &who, &task);
+        if ended && include_notices && self.roblox.prompt_available(&t.url) {
+            status["roblox_picker_open"] = json!(idx == self.active && self.ui.get_accounts_open());
+        }
         if ended && include_notices && t.agent && t.work.untouched_and_owned_by(&who) {
             t.work.take_tab_notices(&t.url, &mut status);
         }

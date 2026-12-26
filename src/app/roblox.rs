@@ -11,6 +11,17 @@ fn is_roblox(url: &str) -> bool {
     url.starts_with("https://www.roblox.com/") || url.starts_with("https://roblox.com/")
 }
 
+// Saved sessions also work on Roblox subdomains such as Creator Hub.
+fn roblox_site(url: &str) -> bool {
+    url.starts_with("https://")
+        && url::Url::parse(url).is_ok_and(|u| {
+            u.username().is_empty()
+                && u.password().is_none()
+                && u.host_str()
+                    .is_some_and(|host| host == "roblox.com" || host.ends_with(".roblox.com"))
+        })
+}
+
 impl Tab {
     pub(super) fn has_account_picker(&self) -> bool {
         !self.private && !self.agent && (self.roblox_profile != 0 || is_roblox(&self.url))
@@ -93,15 +104,79 @@ impl Accounts {
         Ok(())
     }
 
+    fn labels(&self) -> Result<impl Iterator<Item = (u64, String)> + '_, String> {
+        let names = std::iter::once((0, self.default_name.as_str()))
+            .chain(self.entries()?.iter().map(|a| (a.id, a.name.as_str())));
+        Ok(names.enumerate().map(|(index, (id, name))| {
+            let label = if valid_name(name) {
+                format!("@{name}")
+            } else if index == 0 {
+                "Default account".into()
+            } else {
+                format!("Account {}", index + 1)
+            };
+            (id, label)
+        }))
+    }
+
+    fn has_saved_accounts(&self) -> bool {
+        self.entries()
+            .is_ok_and(|entries| !entries.is_empty() || !self.default_name.is_empty())
+    }
+
+    pub(super) fn add_status(&self, status: &mut serde_json::Value) {
+        match self.labels() {
+            Ok(labels) => {
+                status["roblox_accounts"] = if self.has_saved_accounts() {
+                    labels
+                        .map(|(_, label)| serde_json::Value::String(label))
+                        .collect()
+                } else {
+                    serde_json::json!([])
+                };
+            }
+            Err(error) => status["roblox_accounts_error"] = error.into(),
+        }
+    }
+
+    pub(super) fn agent_profile(
+        &self,
+        account: Option<&str>,
+        url: &str,
+        private: bool,
+    ) -> Result<u64, String> {
+        let Some(label) = account else { return Ok(0) };
+        if private {
+            return Err(
+                "Saved accounts use persistent cookies. Omit private or omit account.".into(),
+            );
+        }
+        if !roblox_site(url) {
+            return Err("Use account with an HTTPS Roblox URL or omit account.".into());
+        }
+        let mut matches = self
+            .labels()?
+            .filter(|(_, name)| name.eq_ignore_ascii_case(label.trim()));
+        let (id, _) = matches
+            .next()
+            .ok_or("Unknown Roblox account. Check browser_status for saved labels.")?;
+        if matches.next().is_some() {
+            return Err(
+                "Multiple Roblox profiles have this label. Check the browser account picker."
+                    .into(),
+            );
+        }
+        Ok(id)
+    }
+
+    pub(super) fn prompt_available(&self, url: &str) -> bool {
+        self.has_saved_accounts() && roblox_site(url)
+    }
+
     fn rows(&self, active: u64, search: &str) -> Result<Vec<RobloxAccount>, String> {
         let query = search.trim().to_ascii_lowercase();
         let mut rows = Vec::new();
-        let mut push = |id: u64, name: &str, fallback: String| {
-            let label = if name.is_empty() {
-                fallback
-            } else {
-                format!("@{name}")
-            };
+        for (id, label) in self.labels()? {
             if label.to_ascii_lowercase().contains(&query) {
                 rows.push(RobloxAccount {
                     key: id.to_string().into(),
@@ -109,10 +184,6 @@ impl Accounts {
                     current: active == id,
                 });
             }
-        };
-        push(0, &self.default_name, "Default account".into());
-        for (index, account) in self.entries()?.iter().enumerate() {
-            push(account.id, &account.name, format!("Account {}", index + 2));
         }
         Ok(rows)
     }
@@ -282,6 +353,77 @@ fn valid_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn agent_sees_picker_labels_only_and_selects_the_matching_profile() {
+        let mut accounts = Accounts {
+            path: PathBuf::new(),
+            entries: Ok(Vec::new()),
+            default_name: String::new(),
+        };
+        let mut status = json!({});
+        accounts.add_status(&mut status);
+        assert_eq!(status, json!({"roblox_accounts":[]}));
+        assert!(!accounts.prompt_available(LOGIN));
+        accounts.entries = Ok(serde_json::from_value(json!([
+            {"id":89123, "name":"Test_42", "password":"ignored", "cookie":"ignored"},
+            {"id":45678, "name":""}
+        ]))
+        .unwrap());
+        accounts.add_status(&mut status);
+        assert_eq!(
+            status,
+            json!({"roblox_accounts":["Default account", "@Test_42", "Account 3"]})
+        );
+        let rows = accounts.rows(0, "").unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            let label = status["roblox_accounts"][i].as_str().unwrap();
+            assert_eq!(label, row.label.as_str());
+            assert_eq!(
+                accounts
+                    .agent_profile(Some(label), HOME, false)
+                    .unwrap()
+                    .to_string(),
+                row.key.as_str()
+            );
+        }
+        assert!(accounts.prompt_available(LOGIN));
+        let creator = "https://create.roblox.com/dashboard";
+        assert_eq!(
+            accounts.agent_profile(Some(" @test_42 "), creator, false),
+            Ok(89123)
+        );
+        for url in [
+            "http://www.roblox.com/",
+            "https://roblox.com.test/",
+            "https://roblox.com@test.invalid/",
+            "https://notroblox.com/",
+        ] {
+            assert!(!accounts.prompt_available(url));
+            assert!(accounts
+                .agent_profile(Some("@Test_42"), url, false)
+                .is_err());
+            assert_eq!(accounts.agent_profile(None, url, true), Ok(0));
+        }
+        assert!(accounts
+            .agent_profile(Some("@Test_42"), HOME, true)
+            .is_err());
+        for invalid in ["", "@Test", "89123", "missing"] {
+            assert!(accounts.agent_profile(Some(invalid), HOME, false).is_err());
+        }
+        accounts.default_name = "test_42".into();
+        assert!(accounts
+            .agent_profile(Some("@Test_42"), HOME, false)
+            .is_err());
+        accounts.entries = Err("unavailable".into());
+        let mut status = json!({});
+        accounts.add_status(&mut status);
+        assert_eq!(status, json!({"roblox_accounts_error":"unavailable"}));
+        assert!(accounts
+            .agent_profile(Some("@Test_42"), HOME, false)
+            .is_err());
+    }
 
     #[test]
     fn picker_is_scoped_to_roblox_and_its_profiles() {

@@ -2,6 +2,76 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn saved_account_stays_in_native_open_and_out_of_page_scripts() {
+    const LABEL: &str = "@OnlyInBrowser_42";
+    const URL: &str = "https://www.roblox.com/home";
+    let dispatch: Dispatcher = Arc::new(|call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        assert!(cmd.who.label.is_empty());
+        match cmd.op {
+            Op::Open {
+                url,
+                account,
+                private,
+                ..
+            } => {
+                assert_eq!(url, URL);
+                assert_eq!(account.as_deref(), Some(LABEL));
+                assert!(!private);
+                Ok(json!({"tab":10}))
+            }
+            Op::Begin(_) | Op::Status => Ok(json!({"tab":10,"url":URL,"loaded":true})),
+            Op::End => Ok(json!({"tab":10,"url":URL,"loaded":true,"roblox_picker_open":false})),
+            Op::Cdp(method, params) => {
+                assert_eq!(method, "Runtime.evaluate");
+                assert!(!params.to_string().contains(LABEL));
+                Ok(json!({"result":{"value":{"matched":true,"url":URL,"view":"Switch Accounts"}}}))
+            }
+            Op::Target => Ok(Value::Null),
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let args = json!({"session":"s","url":URL,"account":LABEL,"ready":{"selector":"main"}});
+    let result = call("open", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(!result.to_string().contains(LABEL));
+    let status: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(status["roblox_account_hint"].is_string());
+    assert!(status.get("roblox_picker_open").is_none());
+    assert!(catalog::validate("open", &json!({"url": URL, "account": 42})).is_err());
+    assert!(catalog::validate("snapshot", &json!({"tab": 10, "account":LABEL})).is_err());
+}
+
+#[test]
+fn only_eligible_login_prompts_and_pickers_get_an_account_hint() {
+    for (mut status, content, expected) in [
+        (
+            json!({"roblox_picker_open":false,"url":"https://www.roblox.com/login?next=/"}),
+            "",
+            true,
+        ),
+        (json!({"roblox_picker_open":true}), "", true),
+        (json!({"roblox_picker_open":false}), "Log In", true),
+        (
+            json!({"roblox_picker_open":false}),
+            "Choose an account",
+            true,
+        ),
+        (json!({"roblox_picker_open":false}), "Games", false),
+        (
+            json!({"url":"https://example.test/login"}),
+            "Switch Accounts",
+            false,
+        ),
+    ] {
+        roblox_hint(&mut status, &[text(json!({"view":content}))]);
+        assert_eq!(status["roblox_account_hint"].is_string(), expected);
+        assert!(status.get("roblox_picker_open").is_none());
+    }
+}
+
+#[test]
 fn multi_step_history_uses_the_destination_entry_once_and_stays_on_the_same_tab() {
     let dispatch: Dispatcher = Arc::new(|call| {
         let Call::Agent(Command {
