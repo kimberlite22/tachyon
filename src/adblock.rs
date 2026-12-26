@@ -7,9 +7,11 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError, RwLock};
+
+use crate::logging::log;
 
 /// What a site on the built-in list does, which is why it is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,10 +198,18 @@ impl Blocklist {
     pub fn load(path: &Path) -> Self {
         let mut list = Self::builtin();
         list.path = Some(path.to_path_buf());
-        if let Ok(text) = std::fs::read_to_string(path) {
-            list.add_lines(&text);
-        } else {
-            let _ = std::fs::write(path, HEADER);
+        match std::fs::read_to_string(path) {
+            Ok(text) => list.add_lines(&text),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if let Err(e) = std::fs::write(path, HEADER) {
+                    log!("could not create {}: {e}", path.display());
+                }
+            }
+            // The user's rules may still be in there, so the file stays as it is.
+            Err(e) => log!(
+                "could not read {}, so its rules are off: {e}",
+                path.display()
+            ),
         }
         list
     }
@@ -221,11 +231,6 @@ impl Blocklist {
                 self.domains.entry(domain).or_insert(Source::User);
             }
         }
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.domains.len()
     }
 
     /// The listed domain that covers `host` (lowercase), allowed or not.
@@ -288,24 +293,27 @@ impl Blocklist {
         let Some(path) = &self.path else {
             return Ok(true);
         };
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        if text
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case(&format!("@@{domain}")))
-        {
+        let line = format!("@@{domain}");
+        let failed = |e| format!("Could not save {line} to {}: {e}", path.display());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(failed(e)),
+        };
+        if text.lines().any(|l| l.trim().eq_ignore_ascii_case(&line)) {
             return Ok(true);
         }
-        let line = if text.is_empty() || text.ends_with('\n') {
-            format!("@@{domain}\n")
+        let start = if text.is_empty() || text.ends_with('\n') {
+            ""
         } else {
-            format!("\n@@{domain}\n")
+            "\n"
         };
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .and_then(|mut file| file.write_all(line.as_bytes()))
-            .map_err(|e| format!("Could not save @@{domain} to {}: {e}", path.display()))?;
+            .and_then(|mut file| file.write_all(format!("{start}{line}\n").as_bytes()))
+            .map_err(failed)?;
         Ok(true)
     }
 
@@ -322,10 +330,13 @@ impl Blocklist {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Ok(());
-        };
         let line = format!("@@{domain}");
+        let failed = |e| format!("Could not remove {line} from {}: {e}", path.display());
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(failed(e)),
+        };
         if !text.lines().any(|l| l.trim().eq_ignore_ascii_case(&line)) {
             return Ok(());
         }
@@ -334,8 +345,7 @@ impl Blocklist {
             .filter(|l| !l.trim().eq_ignore_ascii_case(&line))
             .flat_map(|l| [l, "\n"])
             .collect();
-        std::fs::write(path, kept)
-            .map_err(|e| format!("Could not remove {line} from {}: {e}", path.display()))
+        std::fs::write(path, kept).map_err(failed)
     }
 }
 
@@ -460,7 +470,7 @@ mod tests {
         list.add_lines("# comment\n0.0.0.0 Tracker.Example.com\n*.ads.test.org  # trailing\n\nlocalhost\nnodot\n");
         assert!(list.is_blocked_host("tracker.example.com"));
         assert!(list.is_blocked_host("x.ads.test.org"));
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.domains.len(), 2);
     }
 
     #[test]
@@ -504,6 +514,22 @@ mod tests {
         assert!(!text.contains("\n@@sentry.io"));
         assert_eq!(text, header);
         assert!(list.allow_always("not a domain").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_left_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-blocklist-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocklist.txt");
+        let bytes = b"ads.example.com\n# caf\xe9";
+        std::fs::write(&path, bytes).unwrap();
+        let list = Blocklist::load(&path);
+        assert!(list.is_blocked_host("sentry.io"));
+        assert!(list.allow_always("sentry.io").is_err());
+        assert!(list.disallow("sentry.io").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

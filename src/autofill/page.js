@@ -34,18 +34,12 @@
 
   function collectElements(root, out) {
     if (!root) return;
-    const nodes = root.querySelectorAll('input, select, textarea');
+    const nodes = root.querySelectorAll('input, select');
     for (let i = 0; i < nodes.length; i++) out.push(nodes[i]);
     const all = root.querySelectorAll('*');
     for (let i = 0; i < all.length; i++) {
       if (all[i].shadowRoot) collectElements(all[i].shadowRoot, out);
     }
-  }
-
-  function allFields() {
-    const out = [];
-    collectElements(document, out);
-    return out;
   }
 
   function isPasswordInput(el) {
@@ -228,7 +222,7 @@
     if (ac.includes('name')) return { category: 'address', field: 'name' };
 
     // 5. Username / login field heuristics
-    if (el.tagName === 'INPUT' && (inputType === 'email' || inputType === 'text' || inputType === 'tel')) {
+    if (inputType === 'email' || inputType === 'text' || inputType === 'tel') {
       if (hasPasswordSibling(el)) {
         if (inputType === 'email' || /(user|login|email|e-mail|account|handle|identifier|phone|benutzer|kennung)/.test(hint)) {
           return { category: 'password', field: 'username' };
@@ -305,9 +299,10 @@
     }
   }
 
-  function notifyFocus(el, force) {
+  // `known` is what classify(el) said, from a caller that already asked.
+  function notifyFocus(el, known) {
     if (!isVisible(el)) return;
-    const info = classify(el);
+    const info = known || classify(el);
     if (!info) {
       if (popupOpen) emit({ type: 'blur' });
       return;
@@ -323,7 +318,6 @@
       field: info.field,
       query: query,
       max_length: el.maxLength > 0 ? el.maxLength : 0,
-      force: !!force,
       rect: rectOf(el)
     });
   }
@@ -367,8 +361,7 @@
     const str = String(value == null ? '' : value);
     activeEl = el;
     try { el.focus({ preventScroll: true }); } catch (_) {}
-    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
     if (desc && desc.set) {
       desc.set.call(el, str);
     } else {
@@ -429,7 +422,9 @@
   }
 
   function fillEntry(payload) {
-    const fields = allFields().filter(isVisible);
+    const all = [];
+    collectElements(document, all);
+    const fields = all.filter(isVisible);
     const filled = [];
     const scope = (activeEl && activeEl.isConnected && activeEl.form) ? activeEl.form : null;
 
@@ -723,14 +718,14 @@
     if (filling) return;
     const el = e.composedPath ? e.composedPath()[0] : e.target;
     if (el && (el.tagName === 'INPUT' || el.tagName === 'SELECT')) {
-      notifyFocus(el, false);
+      notifyFocus(el);
     }
   }, true);
 
   document.addEventListener('mousedown', function (e) {
     const el = e.composedPath ? e.composedPath()[0] : e.target;
     if (el && (el.tagName === 'INPUT' || el.tagName === 'SELECT') && el === document.activeElement) {
-      notifyFocus(el, true);
+      notifyFocus(el);
     }
   }, true);
 
@@ -746,7 +741,7 @@
     if (isPasswordInput(el) && el.value) {
       if (popupOpen) emit({ type: 'blur' });
     } else if (info) {
-      notifyFocus(el, false);
+      notifyFocus(el, info);
     }
   }, true);
 
@@ -836,9 +831,7 @@
 
   function activeRect() {
     const el = document.activeElement;
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), dpr: window.devicePixelRatio || 1 };
+    return el && rectOf(el);
   }
 
   return {
