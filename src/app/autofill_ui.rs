@@ -828,6 +828,7 @@ impl App {
             self.page() == Page::Web
                 && tab.is_some_and(|t| {
                     t.blocked.is_none()
+                        && t.cert_error.is_none()
                         && (t.autofill.unsaved_login().is_some()
                             || t.autofill.login_page.is_some()
                             || self.has_login_for(&t.url))

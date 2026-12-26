@@ -2414,6 +2414,193 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
 }
 
 #[test]
+#[cfg(windows)]
+fn bypassed_certificate_indicator_follows_the_host_and_request_context() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        App::new(
+            AppWindow::new().unwrap(),
+            Paths {
+                root: dir.path().into(),
+            },
+            None,
+            (Config::default(), Vec::new()),
+            Horizon::default(),
+            false,
+        )
+    };
+    let mut app = start();
+    let url = "https://Router.test:8443/admin";
+    let mut other = WindowSlot::new(2, AppWindow::new().unwrap());
+    other.tabs.push(Tab::new(42, url.into(), String::new()));
+    app.parked.push(other);
+    app.tabs = vec![Tab::new(1, url.into(), String::new())];
+    app.active = 0;
+    let check = |app: &mut App, expected: &str| {
+        app.sync_address();
+        assert_eq!(app.ui.get_site_kind().as_str(), expected);
+    };
+    check(&mut app, "secure");
+    app.remember_cert_bypass("Router.test".into());
+    check(&mut app, "cert-error");
+    assert_eq!(app.parked[0].ui.get_site_kind(), "cert-error");
+    app.tabs[0] = Tab::new(2, "https://router.test/status".into(), String::new());
+    check(&mut app, "cert-error");
+    app.tabs[0].url = "https://other.router.test/".into();
+    check(&mut app, "secure");
+    app.tabs[0].url = "http://router.test/".into();
+    check(&mut app, "insecure");
+    app.tabs[0].url = url.into();
+    app.tabs[0].roblox_profile = 7;
+    check(&mut app, "secure");
+    app.tabs[0].private = true;
+    check(&mut app, "secure");
+    app.remember_cert_bypass("router.test".into());
+    check(&mut app, "cert-error");
+    app.tabs[0].drop_view();
+    check(&mut app, "secure");
+    app.tabs[0].private = false;
+    check(&mut app, "secure");
+    drop(app);
+    let mut restarted = start();
+    restarted.tabs = vec![Tab::new(1, url.into(), String::new())];
+    restarted.active = 0;
+    check(&mut restarted, "secure");
+}
+
+#[test]
+fn cert_error_warning_renders_and_actions_fire() {
+    let (screen, dump) = setup();
+    let (ui, window) = screen.app_window();
+    let went_back = Rc::new(Cell::new(0));
+    let proceeded = Rc::new(Cell::new(0));
+    ui.on_cert_error_go_back({
+        let went_back = went_back.clone();
+        move || went_back.set(went_back.get() + 1)
+    });
+    ui.on_cert_error_proceed({
+        let proceeded = proceeded.clone();
+        move || proceeded.set(proceeded.get() + 1)
+    });
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "192.168.1.1".into(),
+        url: "https://192.168.1.1/".into(),
+        page: Page::Web,
+        ..Default::default()
+    }])));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_address("https://192.168.1.1/".into());
+    ui.set_page_url("https://192.168.1.1/".into());
+    ui.set_display_address("192.168.1.1".into());
+    ui.set_can_go_back(true);
+    ui.show().unwrap();
+    let plain = draw(&window, 1.0, (WIDTH, HEIGHT));
+
+    ui.set_site_kind("cert-error".into());
+    let warning = |code| {
+        // A click in the previous case leaves the pointer on a button, changing its fill.
+        hover(&window, 20.0, HEIGHT / 2.0);
+        let info = webview::info_from_cef(code, "https://192.168.1.1/", None);
+        cert_error::show_warning(&ui, Some(&info));
+        draw(&window, 1.0, (WIDTH, HEIGHT))
+    };
+    // Also verify cert error takes precedence if blocked_host happens to be non-empty.
+    ui.set_blocked_host("192.168.1.1".into());
+    ui.set_blocked_reason("on the ads list".into());
+    let shot = warning(cef::Errorcode::CERT_AUTHORITY_INVALID);
+    shot.save(dump.as_deref(), "cert-error-warning");
+    assert!(plain.pixels != shot.pixels);
+    ui.set_blocked_host("".into());
+    ui.set_site_prompt("page.test".into());
+    ui.set_autofill_prompt_text("Save password?".into());
+    assert!(draw(&window, 1.0, (WIDTH, HEIGHT)).pixels == shot.pixels);
+    ui.set_microphone_prompt("https://page.test".into());
+    assert!(draw(&window, 1.0, (WIDTH, HEIGHT)).pixels == shot.pixels);
+
+    let (go_back_x, go_back_y, right_of_back) = back_button(&shot);
+    press(&window, go_back_x, go_back_y);
+    assert_eq!(went_back.get(), 1);
+    assert_eq!(proceeded.get(), 0);
+
+    let danger_xs = |shot: &Shot, start: usize, y: f32| {
+        (start..WIDTH as usize)
+            .filter(|&x| {
+                let p = shot.at(x, y as usize);
+                p.r > p.g.saturating_add(40) && p.r > p.b.saturating_add(40)
+            })
+            .collect::<Vec<_>>()
+    };
+    let xs = danger_xs(&shot, right_of_back, go_back_y);
+    assert!(!xs.is_empty(), "Proceed anyway danger button is visible");
+    let proceed_x = (xs[0] + xs.last().unwrap()) as f32 / 2.0;
+    press(&window, proceed_x, go_back_y);
+    assert_eq!(went_back.get(), 1);
+    assert_eq!(proceeded.get(), 1);
+
+    for (code, name) in [
+        (cef::Errorcode::CERT_REVOKED, "cert-error-revoked"),
+        (
+            cef::Errorcode::CERT_KNOWN_INTERCEPTION_BLOCKED,
+            "cert-error-interception",
+        ),
+    ] {
+        let blocked = warning(code);
+        blocked.save(dump.as_deref(), name);
+        let (x, y, right) = back_button(&blocked);
+        assert!(danger_xs(&blocked, right, y).is_empty());
+        press(&window, proceed_x, y);
+        assert_eq!(proceeded.get(), 1);
+        let before = went_back.get();
+        press(&window, x, y);
+        assert_eq!(went_back.get(), before + 1);
+    }
+    let covered = draw(&window, 1.0, (WIDTH, HEIGHT));
+    cert_error::show_warning(&ui, None);
+    let restored = draw(&window, 1.0, (WIDTH, HEIGHT));
+    assert!(restored.pixels != covered.pixels);
+    ui.set_site_prompt("".into());
+    ui.set_microphone_prompt("".into());
+    ui.set_autofill_prompt_text("".into());
+    assert!(draw(&window, 1.0, (WIDTH, HEIGHT)).pixels != restored.pixels);
+}
+
+fn back_button(shot: &Shot) -> (f32, f32, usize) {
+    // Find the primary white Go back pill by looking for a contiguous horizontal white run.
+    let mut min_x = usize::MAX;
+    let mut max_x = 0;
+    let mut button_ys = Vec::new();
+    for y in 120..HEIGHT as usize {
+        let mut run_start = None;
+        for x in 0..WIDTH as usize {
+            let p = shot.at(x, y);
+            let white = p.r >= 245 && p.g >= 245 && p.b >= 245;
+            if white {
+                run_start.get_or_insert(x);
+            } else if let Some(start) = run_start.take() {
+                if x - start >= 40 {
+                    button_ys.push(y);
+                    min_x = min_x.min(start);
+                    max_x = max_x.max(x - 1);
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            if WIDTH as usize - start >= 40 {
+                button_ys.push(y);
+                min_x = min_x.min(start);
+                max_x = max_x.max(WIDTH as usize - 1);
+            }
+        }
+    }
+    assert!(!button_ys.is_empty(), "Go back primary button is visible");
+    let go_back_x = (min_x + max_x) as f32 / 2.0;
+    let go_back_y = (button_ys[0] + *button_ys.last().unwrap()) as f32 / 2.0;
+    (go_back_x, go_back_y, max_x + 8)
+}
+
+#[test]
 fn microphone_prompt_and_privacy_settings() {
     let (screen, dump) = setup();
     let (ui, window) = screen.app_window();

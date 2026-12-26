@@ -130,7 +130,16 @@ fn host_part(text: &str) -> &str {
 }
 
 fn strip_port(host: &str) -> &str {
-    if host.starts_with('[') {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((ip, after)) = rest.split_once(']') {
+            if after.is_empty()
+                || after
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            {
+                return &host[..ip.len() + 2];
+            }
+        }
         return host; // IPv6 literal
     }
     match host.rsplit_once(':') {

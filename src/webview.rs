@@ -27,6 +27,10 @@ use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use std::rc::Weak;
 
 mod audio;
+mod cert_error;
+#[cfg(test)]
+pub(crate) use cert_error::info_from_cef;
+pub use cert_error::CertErrorInfo;
 mod microphone;
 mod page_process;
 mod pdf;
@@ -232,6 +236,8 @@ pub enum EngineEvent {
         /// as for a sandboxed frame, a `data:` page or a typed address.
         origin: Option<String>,
     },
+    /// A main-frame HTTPS certificate failed validation and needs user attention.
+    CertError(CertErrorInfo),
 }
 
 /// Send changes to residency guards before a tab switch can trigger eviction.
@@ -1017,8 +1023,12 @@ impl<T> UnresponsiveState<T> {
 struct CdpState {
     tab: TabId,
     parent: NativeWindow,
+    is_agent: bool,
     pending: HashMap<i32, CdpCallback>,
     microphone: Option<Box<microphone::Request>>,
+    cert_nav_url: Option<String>,
+    cert_error: Option<Box<cert_error::Pending>>,
+    canceled_cert_url: Option<String>,
     /// The one outstanding request to this view's PDF frame: its callback key and CDP session.
     pdf_call: Option<(i32, Box<str>)>,
     dialog: Option<serde_json::Value>,
@@ -1040,8 +1050,12 @@ impl CdpState {
         Self {
             tab,
             parent,
+            is_agent: false,
             pending: HashMap::new(),
             microphone: None,
+            cert_nav_url: None,
+            cert_error: None,
+            canceled_cert_url: None,
             pdf_call: None,
             dialog: None,
             audio: Default::default(),
@@ -1518,6 +1532,7 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            cert_error::cancel_nav(&self.cdp);
             microphone::cancel(&self.cdp);
             BROWSERS.with_borrow_mut(|views| views.retain(|v| !Rc::ptr_eq(v, &self.cdp)));
             let mut state = self.cdp.borrow_mut();
@@ -1648,10 +1663,16 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             http_status_code: ::std::os::raw::c_int,
         ) {
-            if http_status_code > 0 && frame.is_some_and(|f| f.is_main() != 0)
-                && !self.cdp.borrow().pending_nav.as_ref().is_some_and(|p| matches!(p.retry, SocketRetry::Failed(_) | SocketRetry::Terminal(_) | SocketRetry::Queued(_)))
-            {
-                post_engine(self.tab, EngineEvent::HttpStatus(http_status_code));
+            if let Some(frame) = frame.filter(|f| f.is_main() != 0) {
+                if self.cdp.borrow().cert_nav_url.is_some() {
+                    let url = CefString::from(&frame.url()).to_string();
+                    cert_error::finish_nav(&self.cdp, Some(&url));
+                }
+                if http_status_code > 0
+                    && !self.cdp.borrow().pending_nav.as_ref().is_some_and(|p| matches!(p.retry, SocketRetry::Failed(_) | SocketRetry::Terminal(_) | SocketRetry::Queued(_)))
+                {
+                    post_engine(self.tab, EngineEvent::HttpStatus(http_status_code));
+                }
             }
         }
 
@@ -1665,6 +1686,23 @@ wrap_load_handler! {
         ) {
             if frame.is_some_and(|f| f.is_main() != 0) {
                 let failed = failed_url.map(|u| u.to_string()).filter(|s| !s.is_empty());
+                cert_error::finish_nav(&self.cdp, failed.as_deref());
+                if cert_error::is_cert_error_code(error_code) {
+                    if let Some(url) = failed.as_deref() {
+                        let mut state = self.cdp.borrow_mut();
+                        if state
+                            .canceled_cert_url
+                            .as_deref()
+                            .is_some_and(|u| cert_error::same_document_url(u, url))
+                        {
+                            state.canceled_cert_url = None;
+                            if state.pending_nav.as_ref().is_some_and(|p| p.url == url) {
+                                state.pending_nav = None;
+                            }
+                            return;
+                        }
+                    }
+                }
                 if error_code == Errorcode::ABORTED {
                     if let Some(url) = failed.as_deref() {
                         let mut state = self.cdp.borrow_mut();
@@ -1807,6 +1845,7 @@ wrap_request_handler! {
                 return 0;
             }
             let host = crate::url_input::host_of(&url);
+            cert_error::cancel_nav(&self.cdp);
             if let (Some(list), Some(host)) = (&self.blocklist, &host) {
                 if let Some(rule) = list.rule(host).filter(|_| !self.blocks.allows(host)) {
                     self.cdp.borrow_mut().invalidate_pending_nav();
@@ -1822,7 +1861,9 @@ wrap_request_handler! {
             }
             if url.starts_with("https://") || url.starts_with("http://") {
                 let method = CefString::from(&request.method()).to_string();
-                self.cdp.borrow_mut().record_browse(
+                let mut state = self.cdp.borrow_mut();
+                state.cert_nav_url = url.starts_with("https://").then(|| url.clone());
+                state.record_browse(
                     url,
                     &method,
                     method.eq_ignore_ascii_case("GET") && request.post_data().is_some(),
@@ -1833,6 +1874,49 @@ wrap_request_handler! {
                 self.cdp.borrow_mut().invalidate_pending_nav();
             }
             0
+        }
+
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            cert_error_code: Errorcode,
+            request_url: Option<&CefString>,
+            ssl_info: Option<&mut Sslinfo>,
+            callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(url_str), Some(callback)) = (request_url, callback) else {
+                return 0;
+            };
+            let url = url_str.to_string();
+            let allowed = {
+                let state = self.cdp.borrow();
+                cert_error::can_prompt(
+                    self.tab,
+                    state.closing,
+                    state.is_agent,
+                    state.cert_nav_url.as_deref(),
+                    &url,
+                )
+            };
+            if !allowed {
+                return 0;
+            }
+            let info = cert_error::info_from_cef(cert_error_code, &url, ssl_info);
+            let old = {
+                let mut state = self.cdp.borrow_mut();
+                if state.closing || state.is_agent {
+                    return 0;
+                }
+                state.canceled_cert_url = None;
+                state
+                    .cert_error
+                    .replace(Box::new(cert_error::Pending::new(info.clone(), callback.clone())))
+            };
+            if let Some(old) = old {
+                old.finish(false);
+            }
+            post_engine(self.tab, EngineEvent::CertError(info));
+            1
         }
 
         fn resource_request_handler(
@@ -2468,6 +2552,7 @@ pub struct WebView {
 
 impl Drop for WebView {
     fn drop(&mut self) {
+        cert_error::cancel_nav(&self.cdp);
         microphone::cancel(&self.cdp);
         self.close_pdf_decoder(None);
         self._cdp_reg = None;
@@ -2493,11 +2578,20 @@ pub fn create_view(
     bounds: Bounds,
     profile: Profile,
     tab: TabId,
+    is_agent: bool,
     blocklist: Option<Arc<Blocklist>>,
     blocks: Arc<TabBlocks>,
     done: impl FnOnce(Result<WebView, String>) + 'static,
 ) -> Result<(), String> {
     let cdp = Rc::new(RefCell::new(CdpState::new(tab, parent)));
+    {
+        let mut state = cdp.borrow_mut();
+        state.is_agent = is_agent;
+        state.unresponsive.set_agent(is_agent);
+        if !is_agent && tab != 0 && initial_url.starts_with("https://") {
+            state.cert_nav_url = Some(initial_url.to_string());
+        }
+    }
     let on_created: CreatedCb = Rc::new(RefCell::new(Some(Box::new(done))));
 
     let blocker = blocklist
@@ -2757,6 +2851,7 @@ impl WebView {
     }
 
     pub fn navigate(&self, url: &str) -> bool {
+        cert_error::cancel_nav(&self.cdp);
         let (tab, event) = {
             let mut state = self.cdp.borrow_mut();
             state.invalidate_pending_nav();
@@ -2798,18 +2893,21 @@ impl WebView {
     }
 
     pub fn go_back(&self) {
+        cert_error::cancel_nav(&self.cdp);
         self.cdp.borrow_mut().invalidate_pending_nav();
         self.browser.go_back();
         arm_pump(Instant::now());
     }
 
     pub fn go_forward(&self) {
+        cert_error::cancel_nav(&self.cdp);
         self.cdp.borrow_mut().invalidate_pending_nav();
         self.browser.go_forward();
         arm_pump(Instant::now());
     }
 
     pub fn reload(&self) {
+        cert_error::cancel_nav(&self.cdp);
         self.cdp.borrow_mut().invalidate_pending_nav();
         self.browser.reload();
         arm_pump(Instant::now());
@@ -2817,6 +2915,7 @@ impl WebView {
 
     /// Reloads the page and everything on it from the network, past the cache.
     pub fn reload_ignore_cache(&self) {
+        cert_error::cancel_nav(&self.cdp);
         self.cdp.borrow_mut().invalidate_pending_nav();
         self.browser.reload_ignore_cache();
         arm_pump(Instant::now());
@@ -2856,6 +2955,7 @@ impl WebView {
     }
 
     pub fn stop(&self) {
+        cert_error::cancel_nav(&self.cdp);
         self.cancel_retry();
         self.browser.stop_load();
         arm_pump(Instant::now());
@@ -3258,6 +3358,7 @@ impl WebView {
         if cleared {
             post_engine(tab, EngineEvent::PageUnresponsive(false));
         }
+        cert_error::set_agent(&self.cdp, agent);
     }
 
     pub fn answer_unresponsive(&self, terminate: bool) -> bool {

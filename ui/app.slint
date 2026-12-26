@@ -1655,6 +1655,7 @@ component BarChip inherits Rectangle {
 component Button inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
+    in property <bool> danger;
     in property <bool> enabled: true;
     callback pressed;
     callback clicked;
@@ -1666,10 +1667,14 @@ component Button inherits Rectangle {
     max-width: self.preferred-width;
     border-radius: Theme.action-radius;
     border-width: root.primary ? 0px : 1px;
-    border-color: root.enabled && touch.has-hover ? Theme.inactive : Theme.outline;
+    border-color: root.danger
+        ? (root.enabled && touch.has-hover ? Theme.danger : Theme.danger.with-alpha(0.65))
+        : (root.enabled && touch.has-hover ? Theme.inactive : Theme.outline);
     background: root.primary
         ? (!root.enabled ? Theme.hover : touch.pressed ? Theme.accent-pressed : touch.has-hover ? Theme.accent-hover : Theme.accent)
-        : (root.enabled && touch.pressed ? Theme.pressed : root.enabled && touch.has-hover ? Theme.hover : transparent);
+        : root.danger
+            ? (root.enabled && touch.pressed ? Theme.danger.with-alpha(0.22) : root.enabled && touch.has-hover ? Theme.danger.with-alpha(0.12) : transparent)
+            : (root.enabled && touch.pressed ? Theme.pressed : root.enabled && touch.has-hover ? Theme.hover : transparent);
 
     touch := TouchArea {
         enabled: root.enabled;
@@ -1689,7 +1694,10 @@ component Button inherits Rectangle {
         text: root.text;
         font-size: 13px;
         font-weight: root.primary ? 600 : 400;
-        color: !root.enabled ? Theme.disabled : root.primary ? Theme.on-accent : touch.has-hover ? Theme.strong : Theme.text;
+        color: !root.enabled ? Theme.disabled
+            : root.primary ? Theme.on-accent
+            : root.danger ? (touch.has-hover ? Theme.strong : Theme.danger)
+            : touch.has-hover ? Theme.strong : Theme.text;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -2464,13 +2472,21 @@ export component AppWindow inherits Window {
     // lone trailing slash, as Chrome and Firefox do).
     in property <string> page-url;
     in property <string> display-address;
-    // "secure" (https), "insecure" (http) or "" for anything else; picks the omnibox's site icon.
+    // "secure" (https), "insecure" (http), "cert-error" (invalid TLS cert) or "" for anything else.
     in property <string> site-kind;
     // The site the ad blocker kept the active tab from opening, and why; empty when none.
     in property <string> blocked-host;
     in property <string> blocked-reason;
     callback open-blocked-once();
     callback always-allow-blocked();
+    // Invalid or self-signed HTTPS certificate error for the active tab; empty when none.
+    in property <string> cert-error-host;
+    in property <string> cert-error-reason;
+    in property <string> cert-error-detail;
+    in property <bool> cert-error-can-proceed;
+    property <bool> show-page-prompts: root.page == Page.web && root.cert-error-host == "";
+    callback cert-error-go-back();
+    callback cert-error-proceed();
     // The page info button at the omnibox's start, at (x, y, width, height): Rust lists what the
     // ad blocker stopped on the page in a menu below it.
     callback page-info(length, length, length, length);
@@ -3729,7 +3745,7 @@ export component AppWindow inherits Window {
                 vertical-stretch: 0;
                 // Active tab's renderer is unresponsive. It stays with its tab and auto-dismisses
                 // when the page recovers, navigates, or exits.
-                if root.unresponsive-prompt != "" && root.page == Page.web: VerticalLayout {
+                if root.show-page-prompts && root.unresponsive-prompt != "": VerticalLayout {
                     vertical-stretch: 0;
                     Rectangle {
                         vertical-stretch: 0;
@@ -3795,7 +3811,7 @@ export component AppWindow inherits Window {
                 }
 
                 // Keep permission prompts with their tab. Show a pending notification request after the microphone.
-                if (root.microphone-prompt != "" || root.site-prompt != "") && root.page == Page.web: VerticalLayout {
+                if root.show-page-prompts && (root.microphone-prompt != "" || root.site-prompt != ""): VerticalLayout {
                     vertical-stretch: 0;
                     Rectangle {
                         vertical-stretch: 0;
@@ -3874,7 +3890,7 @@ export component AppWindow inherits Window {
                 }
 
                 // Active tab asks before launching an external app / custom protocol link.
-                if root.protocol-prompt-text != "" && root.page == Page.web: VerticalLayout {
+                if root.show-page-prompts && root.protocol-prompt-text != "": VerticalLayout {
                     vertical-stretch: 0;
                     Rectangle {
                         vertical-stretch: 0;
@@ -3961,7 +3977,7 @@ export component AppWindow inherits Window {
                 }
 
                 // Active tab asks to save or update a password, payment card, or address.
-                if root.autofill-prompt-text != "" && root.page == Page.web: VerticalLayout {
+                if root.show-page-prompts && root.autofill-prompt-text != "": VerticalLayout {
                     vertical-stretch: 0;
                     Rectangle {
                         vertical-stretch: 0;
@@ -4310,8 +4326,95 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                 }
 
+                // A site with an invalid or self-signed TLS certificate, held until the user chooses.
+                if root.page == Page.web && root.cert-error-host != "": Rectangle {
+                    background: Theme.page;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-left: 32px;
+                        padding-right: 32px;
+                        VerticalLayout {
+                            alignment: center;
+                            preferred-width: 520px;
+                            max-width: 520px;
+                            padding-bottom: 48px;
+                            Path {
+                                width: 44px;
+                                height: 44px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: Icons.warning;
+                                stroke: Theme.danger;
+                                stroke-width: 1.5px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                            }
+
+                            Rectangle {
+                                height: 22px;
+                            }
+
+                            Text {
+                                text: "Your connection to " + root.cert-error-host + " is not private (" + root.cert-error-reason + ")";
+                                font-size: 22px;
+                                font-weight: 600;
+                                color: Theme.strong;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                height: 10px;
+                            }
+
+                            Text {
+                                text: "Attackers might be trying to steal your information or modify this page."
+                                    + (root.cert-error-can-proceed ? " Only proceed if you know and trust this site." : "");
+                                font-size: 14px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
+
+                            if root.cert-error-detail != "": Rectangle {
+                                height: 14px;
+                            }
+
+                            if root.cert-error-detail != "": Text {
+                                text: root.cert-error-detail;
+                                font-size: 13px;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                height: 28px;
+                            }
+
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 10px;
+                                Button {
+                                    text: "Go back";
+                                    primary: true;
+                                    clicked => {
+                                        root.cert-error-go-back();
+                                    }
+                                }
+
+                                if root.cert-error-can-proceed: Button {
+                                    text: "Proceed anyway";
+                                    danger: true;
+                                    clicked => {
+                                        root.cert-error-proceed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // A site the ad blocker turned away, in the place of the page the tab stays on.
-                if root.page == Page.web && root.blocked-host != "": Rectangle {
+                if root.page == Page.web && root.cert-error-host == "" && root.blocked-host != "": Rectangle {
                     background: Theme.page;
 
                     HorizontalLayout {
@@ -6301,7 +6404,8 @@ export component AppWindow inherits Window {
                                 viewbox-width: 24;
                                 viewbox-height: 24;
                                 commands: root.suggestions-open || root.site-kind == "" ? Icons.search : root.site-kind == "secure" ? Icons.tune : Icons.warning;
-                                stroke: root.site-kind == "insecure" && !root.suggestions-open ? Theme.warn
+                                stroke: root.site-kind == "cert-error" && !root.suggestions-open ? Theme.danger
+                                    : root.site-kind == "insecure" && !root.suggestions-open ? Theme.warn
                                     : page-info-touch.has-hover && page-info-chip.info ? Theme.strong : Theme.icon;
                                 stroke-width: 1.6px;
                                 stroke-line-cap: round;
@@ -6321,13 +6425,13 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.site-kind == "insecure" && !root.suggestions-open && !address-input.has-focus: Text {
+                    if (root.site-kind == "insecure" || root.site-kind == "cert-error") && !root.suggestions-open && !address-input.has-focus: Text {
                         // Without a fixed width the label stretches like the address field next
                         // to it and takes half the bar.
                         width: self.preferred-width;
                         text: "Not secure";
                         font-size: 13px;
-                        color: Theme.warn;
+                        color: root.site-kind == "cert-error" ? Theme.danger : Theme.warn;
                         vertical-alignment: center;
                     }
 
