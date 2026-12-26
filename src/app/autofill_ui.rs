@@ -1376,7 +1376,9 @@ impl App {
 
         let need_new = self.autofill.popup.is_none() || self.autofill.popup_owner != Some(hwnd);
         if need_new {
-            let border = menu::rgb(self.ui.global::<Theme>().get_popup_border());
+            let border = theme::parse_hex_color(&self.theme.border)
+                .map(|(_, r, g, b)| (r, g, b))
+                .unwrap_or((60, 65, 74));
             win::own_later_windows(hwnd);
             let popup = match win::make_menu(border, false, AutofillPopup::new) {
                 Ok(p) => p,

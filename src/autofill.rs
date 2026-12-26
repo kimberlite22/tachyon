@@ -482,6 +482,8 @@ struct StoreFile {
     version: u32,
     #[serde(default)]
     migrated_cef: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    migrated_cef_dbs: BTreeSet<String>,
     #[serde(default)]
     passwords: Vec<PasswordEntry>,
     #[serde(default)]
@@ -504,7 +506,8 @@ pub struct MigrationReport {
     pub cards_failed: usize,
     /// Cards that came over without their security code.
     pub cvcs_failed: usize,
-    /// What kept a whole database from being read. The migration runs again at the next start.
+    /// Errors that kept a database from finishing migration. Unfinished databases run again at the
+    /// next start.
     pub errors: Vec<String>,
 }
 
@@ -1339,42 +1342,60 @@ impl AutofillStore {
 
     /// One-time non-destructive migration of saved logins and cards from CEF's `Login Data` and
     /// `Web Data`. Uses copies so it works even while CEF holds locks. A database that could not
-    /// be read is tried again at the next start; single entries that could not are not.
+    /// finish migrating is tried again at the next start without re-importing one that already
+    /// finished; single entries that could not be decoded are not retried.
     pub fn migrate_cef(&mut self, paths: &Paths) -> MigrationReport {
         self.migrate_cef_from(
             &paths.webview_data(),
             &paths.root.join("autofill-migrate-tmp"),
+            &platform::dpapi_unprotect,
         )
     }
 
-    fn migrate_cef_from(&mut self, data: &Path, scratch: &Path) -> MigrationReport {
+    fn migrate_cef_from(
+        &mut self,
+        data: &Path,
+        scratch: &Path,
+        unprotect: import::Unprotect,
+    ) -> MigrationReport {
         let mut report = MigrationReport::default();
         if self.file.migrated_cef {
             return report;
         }
-        let key = import::crypto::key_from_local_state(
-            &data.join("Local State"),
-            &platform::dpapi_unprotect,
-        );
+        let key = import::crypto::key_from_local_state(&data.join("Local State"), unprotect);
         let databases: [(&str, CefImport); 2] = [
             ("Login Data", Self::import_cef_logins),
             ("Web Data", Self::import_cef_cards),
         ];
         for (name, read) in databases {
-            let db = data.join("Default").join(name);
-            if !db.is_file() {
+            if self.file.migrated_cef_dbs.contains(name) {
                 continue;
+            }
+            let db = data.join("Default").join(name);
+            match db_file_state(std::fs::metadata(&db)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    report.errors.push(format!("{name}: {e}"));
+                    continue;
+                }
             }
             let result = import::copy_db(&db, scratch, name)
                 .and_then(|copy| import::open_db(&copy))
                 .and_then(|conn| read(self, &conn, key.as_ref(), &mut report));
-            if let Err(e) = result {
-                report.errors.push(format!("{name}: {e}"));
+            match result {
+                Ok(()) => {
+                    if self.file.migrated_cef_dbs.insert(name.to_string()) {
+                        self.dirty = true;
+                    }
+                }
+                Err(e) => report.errors.push(format!("{name}: {e}")),
             }
         }
         let _ = std::fs::remove_dir_all(scratch);
         if report.errors.is_empty() {
             self.file.migrated_cef = true;
+            self.file.migrated_cef_dbs.clear();
             self.dirty = true;
         }
         report
@@ -1453,6 +1474,7 @@ impl AutofillStore {
                 Err(e) => {
                     log!("could not migrate a CEF password: {e}");
                     report.passwords_failed += 1;
+                    return Err(e);
                 }
             }
         }
@@ -1512,7 +1534,7 @@ impl AutofillStore {
             })
             .map_err(|e| e.to_string())?;
         // Cards an earlier try that stopped halfway already brought over.
-        let saved: BTreeSet<(String, u8, u16)> = self
+        let mut saved: BTreeSet<(String, u8, u16)> = self
             .file
             .cards
             .iter()
@@ -1541,7 +1563,8 @@ impl AutofillStore {
             let number = digits_only(&number);
             let exp_month = u8::try_from(month.clamp(0, 12)).unwrap_or(0);
             let exp_year = normalize_year(u16::try_from(year.clamp(0, 9999)).unwrap_or(0));
-            if number.is_empty() || saved.contains(&(number.clone(), exp_month, exp_year)) {
+            let card_key = (number.clone(), exp_month, exp_year);
+            if number.is_empty() || saved.contains(&card_key) {
                 continue;
             }
             match self.add_card(CardInput {
@@ -1554,10 +1577,14 @@ impl AutofillStore {
                 billing_zip: String::new(),
                 tier: Tier::Protected,
             }) {
-                Ok(_) => report.cards += 1,
+                Ok(_) => {
+                    saved.insert(card_key);
+                    report.cards += 1;
+                }
                 Err(e) => {
                     log!("could not migrate a CEF card: {e}");
                     report.cards_failed += 1;
+                    return Err(e);
                 }
             }
         }
@@ -1579,6 +1606,16 @@ impl AutofillStore {
 }
 
 // Reading CEF's databases
+
+/// Distinguishes a present database file (`Ok(true)`), a missing or non-file path (`Ok(false)`),
+/// and metadata errors that must keep migration from marking complete (`Err`).
+fn db_file_state(meta: std::io::Result<std::fs::Metadata>) -> Result<bool, String> {
+    match meta {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
 
 fn has_table(conn: &rusqlite::Connection, name: &str) -> Result<bool, String> {
     conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
@@ -2131,10 +2168,11 @@ mod tests {
 
     #[test]
     fn migration_is_done_only_when_every_database_was_read() {
+        let no_key = |_: &[u8]| None;
         // Without a CEF profile there is nothing to move.
         let (dir, mut store) = test_store("migrate-none");
         let scratch = dir.join("tmp");
-        let report = store.migrate_cef_from(&dir.join("none"), &scratch);
+        let report = store.migrate_cef_from(&dir.join("none"), &scratch, &no_key);
         assert!(report.errors.is_empty());
         assert!(store.migrated_cef());
 
@@ -2143,7 +2181,7 @@ mod tests {
         let db = dir.join("Default/Login Data");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         std::fs::write(&db, "this is not a database, but it is long enough").unwrap();
-        let report = store.migrate_cef_from(&dir, &scratch);
+        let report = store.migrate_cef_from(&dir, &scratch, &no_key);
         assert_eq!(report.errors.len(), 1);
         assert!(!store.migrated_cef());
 
@@ -2157,10 +2195,151 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let report = store.migrate_cef_from(&dir, &scratch);
+        let report = store.migrate_cef_from(&dir, &scratch, &no_key);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.failed(), 1);
         assert!(store.is_never_save("https://never.example"));
+        assert!(store.migrated_cef());
+    }
+
+    #[test]
+    fn db_file_state_skips_missing_and_propagates_metadata_errors() {
+        let (dir, _store) = test_store("db-file-state");
+        let file = dir.join("Login Data");
+        std::fs::write(&file, "x").unwrap();
+
+        assert_eq!(db_file_state(std::fs::metadata(&file)), Ok(true));
+        assert_eq!(db_file_state(std::fs::metadata(&dir)), Ok(false));
+        assert_eq!(
+            db_file_state(Err(std::io::Error::from(std::io::ErrorKind::NotFound))),
+            Ok(false)
+        );
+        assert!(db_file_state(Err(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )))
+        .is_err());
+    }
+
+    #[test]
+    fn partial_migration_retry_does_not_restore_deleted_entries() {
+        let id_fn = |b: &[u8]| Some(b.to_vec());
+        let cef_key = [7u8; 32];
+        let write_local_state = |profile: &Path| {
+            let mut blob = b"DPAPI".to_vec();
+            blob.extend_from_slice(&cef_key);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&blob);
+            std::fs::create_dir_all(profile.join("Default")).unwrap();
+            std::fs::write(
+                profile.join("Local State"),
+                format!(r#"{{"os_crypt":{{"encrypted_key":"{encoded}"}}}}"#),
+            )
+            .unwrap();
+        };
+        let write_logins_db = |path: &Path| {
+            let _ = std::fs::remove_file(path);
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE logins (signon_realm, username_value, password_value, blacklisted_by_user);",
+            )
+            .unwrap();
+            let pw = import::crypto::encrypt_v10(&cef_key, b"pw1").unwrap();
+            conn.execute(
+                "INSERT INTO logins VALUES ('https://github.com/', 'alice', ?1, 0)",
+                [pw],
+            )
+            .unwrap();
+        };
+        let write_cards_db = |path: &Path| {
+            let _ = std::fs::remove_file(path);
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE credit_cards (guid, name_on_card, expiration_month, expiration_year, card_number_encrypted, nickname);",
+            )
+            .unwrap();
+            let num = import::crypto::encrypt_v10(&cef_key, b"4111111111111111").unwrap();
+            conn.execute(
+                "INSERT INTO credit_cards VALUES ('g1', 'Alice', 8, 2028, ?1, NULL)",
+                [num],
+            )
+            .unwrap();
+        };
+
+        // Case 1: Login Data succeeds while Web Data fails; deleting the migrated password must
+        // survive retrying Web Data after a restart.
+        let (dir, mut store) = test_store("migrate-partial-pw");
+        let data = dir.join("autofill.json");
+        let key_path = dir.join("autofill.key");
+        let profile = dir.join("cef");
+        let scratch = dir.join("tmp");
+        write_local_state(&profile);
+        write_logins_db(&profile.join("Default/Login Data"));
+        std::fs::write(
+            profile.join("Default/Web Data"),
+            "this is not a database, but it is long enough",
+        )
+        .unwrap();
+
+        let report = store.migrate_cef_from(&profile, &scratch, &id_fn);
+        assert_eq!(
+            (report.passwords, report.cards, report.errors.len()),
+            (1, 0, 1)
+        );
+        assert!(!store.migrated_cef());
+        store.save_to(&data).unwrap();
+
+        let mut store = AutofillStore::open_with(&data, &key_path, &id_fn, &id_fn).unwrap();
+        assert!(!store.migrated_cef());
+        let pw_id = store.passwords()[0].id.clone();
+        assert!(store.delete(&pw_id));
+        store.save_to(&data).unwrap();
+
+        write_cards_db(&profile.join("Default/Web Data"));
+        let mut store = AutofillStore::open_with(&data, &key_path, &id_fn, &id_fn).unwrap();
+        let report = store.migrate_cef_from(&profile, &scratch, &id_fn);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.passwords, report.cards), (0, 1));
+        assert!(store.passwords().is_empty());
+        assert_eq!(store.cards().len(), 1);
+        assert!(store.migrated_cef());
+        store.save_to(&data).unwrap();
+        let saved_json = std::fs::read_to_string(&data).unwrap();
+        assert!(!saved_json.contains("migrated_cef_dbs"));
+
+        // Case 2: Web Data succeeds while Login Data fails; deleting the migrated card must
+        // survive retrying Login Data after a restart.
+        let (dir, mut store) = test_store("migrate-partial-card");
+        let data = dir.join("autofill.json");
+        let key_path = dir.join("autofill.key");
+        let profile = dir.join("cef");
+        let scratch = dir.join("tmp");
+        write_local_state(&profile);
+        std::fs::write(
+            profile.join("Default/Login Data"),
+            "this is not a database, but it is long enough",
+        )
+        .unwrap();
+        write_cards_db(&profile.join("Default/Web Data"));
+
+        let report = store.migrate_cef_from(&profile, &scratch, &id_fn);
+        assert_eq!(
+            (report.passwords, report.cards, report.errors.len()),
+            (0, 1, 1)
+        );
+        assert!(!store.migrated_cef());
+        store.save_to(&data).unwrap();
+
+        let mut store = AutofillStore::open_with(&data, &key_path, &id_fn, &id_fn).unwrap();
+        let card_id = store.cards()[0].id.clone();
+        assert!(store.delete(&card_id));
+        store.save_to(&data).unwrap();
+
+        write_logins_db(&profile.join("Default/Login Data"));
+        let mut store = AutofillStore::open_with(&data, &key_path, &id_fn, &id_fn).unwrap();
+        let report = store.migrate_cef_from(&profile, &scratch, &id_fn);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.passwords, report.cards), (1, 0));
+        assert_eq!(store.passwords().len(), 1);
+        assert!(store.cards().is_empty());
         assert!(store.migrated_cef());
     }
 
