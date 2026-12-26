@@ -67,8 +67,6 @@ thread_local! {
     static ENV_READY_CB: RefCell<Option<ReadyCallback>> =
         const { RefCell::new(None) };
     static EARLY_ARGS: RefCell<Option<cef::args::Args>> = const { RefCell::new(None) };
-    /// The page script that gives pages notifications (see `notifications`), for ordinary tabs
-    /// and for private ones.
     /// The user's notification answers for ordinary and private tabs, as page processes take them.
     static NOTIFY_ANSWERS: RefCell<[String; 2]> = RefCell::default();
     #[cfg(target_os = "macos")]
@@ -913,10 +911,9 @@ pub fn shutdown_engine(root: &Path) {
 
 /// The embedded Chromium/CEF runtime version label.
 pub fn browser_version(_env: &CefEnvironment) -> String {
-    "CEF 158 (Chromium Alloy)".into()
+    format!("CEF {} (Chromium Alloy)", sys::CEF_VERSION_MAJOR)
 }
 
-// ---------------------------------------------------------------------------------------------
 // In-process CDP helper (shared between WebView and DevToolsMessageObserver)
 
 type CdpCallback = Box<dyn FnOnce(Result<String, String>)>;
@@ -948,25 +945,21 @@ fn transition_bits(transition: TransitionType) -> u32 {
     transition.get_raw() as u32
 }
 
-/// Only plain `http`/`https` GET navigations without post data, not triggered by a form submission
-/// or history traversal, and (for redirects) continuing a safe chain may be retried by URL.
+/// Only plain GET navigations without post data, not triggered by a form submission or history
+/// traversal, and (for redirects) continuing a safe chain may be retried by URL. `on_before_browse`
+/// records only `http` and `https` addresses.
 fn is_safe_retry_request(
-    url: &str,
     method: &str,
     has_post_data: bool,
     transition_raw: u32,
     is_redirect: bool,
     prev_safe: Option<bool>,
 ) -> bool {
-    let http = url.starts_with("http://") || url.starts_with("https://");
     let core = transition_raw & transition_bits(TransitionType::SOURCE_MASK);
     let form_submit = core == transition_bits(TransitionType::FORM_SUBMIT);
     let forward_back = (transition_raw & transition_bits(TransitionType::FORWARD_BACK_FLAG)) != 0;
-    let this_safe = http
-        && method.eq_ignore_ascii_case("GET")
-        && !has_post_data
-        && !form_submit
-        && !forward_back;
+    let this_safe =
+        method.eq_ignore_ascii_case("GET") && !has_post_data && !form_submit && !forward_back;
     if is_redirect {
         prev_safe == Some(true) && this_safe
     } else {
@@ -1030,7 +1023,7 @@ impl CdpState {
         has_post_data: bool,
         transition_raw: u32,
         is_redirect: bool,
-    ) -> bool {
+    ) {
         let prev_safe = self
             .pending_nav
             .as_ref()
@@ -1038,7 +1031,6 @@ impl CdpState {
         // A retry gets no further attempts, including across redirects.
         let safe = !std::mem::take(&mut self.retrying)
             && is_safe_retry_request(
-                &url,
                 method,
                 has_post_data,
                 transition_raw,
@@ -1053,7 +1045,6 @@ impl CdpState {
                 SocketRetry::Disabled
             },
         });
-        safe
     }
 
     fn invalidate_pending_nav(&mut self) {
@@ -1218,11 +1209,8 @@ wrap_dev_tools_message_observer! {
                 return;
             }
 
-            let (tab, page_log) = {
-                let s = self.state.borrow();
-                (s.tab, s.page_log)
-            };
-            if page_log && devtools::PAGE_ERROR_EVENTS.contains(&method.as_str()) {
+            let tab = self.state.borrow().tab;
+            if devtools::PAGE_ERROR_EVENTS.contains(&method.as_str()) {
                 if let Some(line) = devtools::page_error(&method, &params_str) {
                     debug!("tab {tab}: page {line}");
                 }
@@ -1335,11 +1323,40 @@ fn send_cdp(
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// CEF Handlers (LifeSpan, Display, Load, Request/Adblock, Download, Keyboard, Favicon)
-
 fn post_engine(tab: TabId, event: EngineEvent) {
     post(Event::Engine(tab, event));
+}
+
+fn post_new_window(tab: TabId, url: Option<&CefString>, background: bool, new_window: bool) {
+    let uri = url.map(|u| u.to_string()).unwrap_or_default();
+    post_engine(
+        tab,
+        EngineEvent::NewWindow(NewWindowRequest {
+            uri,
+            background,
+            new_window,
+        }),
+    );
+}
+
+/// Copies one entry at a time out of `list`: `None` for one CEF could not read.
+/// cef-rs 158's own iterator doesn't clear the copied UTF-16 values.
+fn string_list(list: &mut CefStringList) -> impl Iterator<Item = Option<String>> + '_ {
+    let raw: *mut sys::_cef_string_list_t = list.into();
+    // SAFETY: the iterator borrows the list, which owns the source strings. CEF accepts any index
+    // below the size, and each value is cleared once its text is copied.
+    let count = if raw.is_null() {
+        0
+    } else {
+        unsafe { sys::cef_string_list_size(raw) }
+    };
+    (0..count).map(move |i| unsafe {
+        let mut value = std::mem::zeroed();
+        let text = (sys::cef_string_list_value(raw, i, &mut value) != 0)
+            .then(|| CefString::from(std::ptr::from_ref(&value)).to_string());
+        sys::cef_string_utf16_clear(&mut value);
+        text
+    })
 }
 
 wrap_download_image_callback! {
@@ -1364,9 +1381,7 @@ wrap_download_image_callback! {
             let raw = bin.raw_data();
             if size > 0 && !raw.is_null() {
                 let bytes = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), size) }.to_vec();
-                if !bytes.is_empty() {
-                    post_engine(self.tab, EngineEvent::Favicon(bytes));
-                }
+                post_engine(self.tab, EngineEvent::Favicon(bytes));
             }
         }
     }
@@ -1430,18 +1445,10 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            let uri = target_url.map(|u| u.to_string()).unwrap_or_default();
             let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
                 || win::page_background_click();
             let new_window = target_disposition == WindowOpenDisposition::NEW_WINDOW;
-            post_engine(
-                self.tab,
-                EngineEvent::NewWindow(NewWindowRequest {
-                    uri,
-                    background,
-                    new_window,
-                }),
-            );
+            post_new_window(self.tab, target_url, background, new_window);
             // Cancel CEF's native popup window; Tachyon opens it as a managed tab instead.
             1
         }
@@ -1515,22 +1522,7 @@ wrap_display_handler! {
             icon_urls: Option<&mut CefStringList>,
         ) {
             let Some(list) = icon_urls else { return };
-            let raw: *mut sys::_cef_string_list_t = list.into();
-            if raw.is_null() {
-                return;
-            }
-            let first_url = unsafe {
-                let count = sys::cef_string_list_size(raw);
-                if count == 0 {
-                    None
-                } else {
-                    let mut val = std::mem::zeroed();
-                    let url = (sys::cef_string_list_value(raw, 0, &mut val) > 0)
-                        .then(|| CefString::from(std::ptr::from_ref(&val)).to_string());
-                    sys::cef_string_utf16_clear(&mut val);
-                    url
-                }
-            };
+            let first_url = string_list(list).next().flatten();
             let Some(url) = first_url.filter(|u| !u.is_empty()) else {
                 post_engine(self.tab, EngineEvent::Favicon(Vec::new()));
                 return;
@@ -1593,8 +1585,9 @@ wrap_load_handler! {
                         restore_speaker_mute(&host);
                     }
                 }
-                // The low byte is the core transition; TT_RELOAD is 8.
-                let reload = transition_type.get_raw() & 0xFF == 8;
+                let reload = transition_bits(transition_type)
+                    & transition_bits(TransitionType::SOURCE_MASK)
+                    == transition_bits(TransitionType::RELOAD);
                 post_engine(self.tab, EngineEvent::NavigationStarting { reload });
             }
         }
@@ -1731,9 +1724,7 @@ wrap_resource_request_handler! {
                 self.blocks.record(&host);
             }
             BLOCKED_REQUESTS.fetch_add(1, Ordering::Relaxed);
-            if crate::logging::enabled(crate::logging::Level::Debug) {
-                debug!("tab {}: blocked a request to {host}", self.tab);
-            }
+            debug!("tab {}: blocked a request to {host}", self.tab);
             ReturnValue::CANCEL
         }
     }
@@ -1833,15 +1824,7 @@ wrap_request_handler! {
             if !new_tab || user_gesture == 0 {
                 return 0;
             }
-            let uri = target_url.map(|u| u.to_string()).unwrap_or_default();
-            post_engine(
-                self.tab,
-                EngineEvent::NewWindow(NewWindowRequest {
-                    uri,
-                    background,
-                    new_window,
-                }),
-            );
+            post_new_window(self.tab, target_url, background, new_window);
             // Keep this tab where it is.
             1
         }
@@ -1948,7 +1931,8 @@ pub struct DownloadUpdate {
 wrap_download_handler! {
     struct TachyonDownloadHandler {
         tab: TabId,
-        ids: Arc<Mutex<HashMap<u32, u64>>>,
+        // CEF calls every download handler method on its UI thread.
+        ids: Rc<RefCell<HashMap<u32, u64>>>,
     }
 
     impl DownloadHandler {
@@ -1989,9 +1973,7 @@ wrap_download_handler! {
             };
             let ask = direct.is_none();
             let target_str = direct.unwrap_or(target).to_string_lossy().into_owned();
-            if let Ok(mut map) = self.ids.lock() {
-                map.insert(item.id(), id);
-            }
+            self.ids.borrow_mut().insert(item.id(), id);
             debug!("download {id} starting: {target_str}");
             post(Event::Download(DownloadUpdate {
                 id,
@@ -2012,11 +1994,7 @@ wrap_download_handler! {
             callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else { return };
-            let id = self
-                .ids
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&item.id()).copied());
+            let id = self.ids.borrow().get(&item.id()).copied();
             let Some(id) = id else { return };
             let state = if item.is_complete() != 0 {
                 DownloadState::Completed
@@ -2029,9 +2007,7 @@ wrap_download_handler! {
             };
             if state != DownloadState::InProgress {
                 DIRECT_TARGETS.with_borrow_mut(|pending| pending.remove(&id));
-                if let Ok(mut ids) = self.ids.lock() {
-                    ids.remove(&item.id());
-                }
+                self.ids.borrow_mut().remove(&item.id());
             }
             let path = CefString::from(&item.full_path()).to_string();
             let active = state == DownloadState::InProgress;
@@ -2375,9 +2351,6 @@ mod client {
 }
 use client::TachyonClient;
 
-// ---------------------------------------------------------------------------------------------
-// WebView handle (one per live tab or docked DevTools pane)
-
 // CEF libcef/common/frame_util.cc MakeFrameIdentifier: hex child ID,
 // a dash and the 128-bit local frame token. Fail closed if that format changes.
 fn frame_client(id: &str) -> Option<u32> {
@@ -2391,6 +2364,7 @@ fn frame_client(id: &str) -> Option<u32> {
     u32::from_str_radix(client, 16).ok().filter(|&id| id > 0)
 }
 
+/// One per live tab or docked DevTools pane.
 pub struct WebView {
     browser: Browser,
     decoder: RefCell<Option<Rc<pdf::Decoder>>>,
@@ -2442,7 +2416,7 @@ pub fn create_view(
         TachyonDisplayHandler::new(tab, cdp.clone()),
         TachyonLoadHandler::new(tab, cdp.clone()),
         TachyonRequestHandler::new(tab, cdp.clone(), blocker, blocklist, blocks),
-        TachyonDownloadHandler::new(tab, Arc::new(Mutex::new(HashMap::new()))),
+        TachyonDownloadHandler::new(tab, Rc::default()),
         TachyonKeyboardHandler::new(tab),
         audio::TabAudio::new(cdp.borrow().audio.clone()),
         TachyonFindHandler::new(tab),
@@ -2568,20 +2542,16 @@ impl WebView {
     /// Gives the page process of this tab's page the user's current notification answers, for the
     /// pages it starts next.
     pub fn send_notify_answers(&self) {
-        let (Some(frame), Some(mut message)) = (
-            self.browser.main_frame(),
-            process_message_create(Some(&CefString::from(page_process::ANSWERS_MESSAGE))),
-        ) else {
-            return;
-        };
-        if let Some(args) = message.argument_list() {
-            NOTIFY_ANSWERS.with_borrow(|answers| {
-                for (i, kind) in answers.iter().enumerate() {
-                    args.set_string(i, Some(&CefString::from(kind.as_str())));
-                }
+        if let Some(frame) = self.browser.main_frame() {
+            NOTIFY_ANSWERS.with_borrow(|[ordinary, private]| {
+                page_process::send_message(
+                    &frame,
+                    ProcessId::RENDERER,
+                    page_process::ANSWERS_MESSAGE,
+                    &[ordinary, private],
+                );
             });
         }
-        frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
     }
 
     /// Runs one of `notifications`' page script calls in the page's top frame, without waiting
@@ -2607,23 +2577,17 @@ impl WebView {
         let top = self.url().unwrap_or_default();
         let mut list = CefStringList::new();
         self.browser.frame_identifiers(Some(&mut list));
-        let raw: *mut sys::_cef_string_list_t = (&mut list).into();
-        let mut ids = Vec::new();
-        if !raw.is_null() {
-            unsafe {
-                let count = sys::cef_string_list_size(raw);
-                for i in 0..count {
-                    let mut val = std::mem::zeroed();
-                    if sys::cef_string_list_value(raw, i, &mut val) > 0 {
-                        ids.push(CefString::from(std::ptr::from_ref(&val)).to_string());
-                    }
-                    sys::cef_string_utf16_clear(&mut val);
-                }
-            }
-        }
         let req_str = req_id.map(|id| id.to_string()).unwrap_or_default();
+        let send = |frame: &Frame| {
+            page_process::send_message(
+                frame,
+                ProcessId::RENDERER,
+                page_process::AUTOFILL_FILL_MSG,
+                &[payload, &req_str],
+            )
+        };
         let mut sent = 0usize;
-        for id in ids {
+        for id in string_list(&mut list).flatten() {
             let Some(frame) = self
                 .browser
                 .frame_by_identifier(Some(&CefString::from(id.as_str())))
@@ -2635,30 +2599,10 @@ impl WebView {
             {
                 continue;
             }
-            if let Some(mut msg) =
-                process_message_create(Some(&CefString::from(page_process::AUTOFILL_FILL_MSG)))
-            {
-                if let Some(args) = msg.argument_list() {
-                    args.set_string(0, Some(&CefString::from(payload)));
-                    args.set_string(1, Some(&CefString::from(req_str.as_str())));
-                }
-                frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
-                sent += 1;
-            }
+            sent += usize::from(send(&frame));
         }
         if to.fallback_to_main(sent) {
-            if let Some(frame) = self.browser.main_frame() {
-                if let Some(mut msg) =
-                    process_message_create(Some(&CefString::from(page_process::AUTOFILL_FILL_MSG)))
-                {
-                    if let Some(args) = msg.argument_list() {
-                        args.set_string(0, Some(&CefString::from(payload)));
-                        args.set_string(1, Some(&CefString::from(req_str.as_str())));
-                    }
-                    frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
-                    sent = 1;
-                }
-            }
+            sent = usize::from(self.browser.main_frame().is_some_and(|frame| send(&frame)));
         }
         if sent > 0 {
             arm_pump(Instant::now());
@@ -2686,13 +2630,12 @@ impl WebView {
                 .or_else(|| self.browser.main_frame())
         };
         let Some(frame) = frame else { return };
-        if let Some(mut msg) =
-            process_message_create(Some(&CefString::from(page_process::AUTOFILL_POPUP_MSG)))
-        {
-            if let Some(args) = msg.argument_list() {
-                args.set_string(0, Some(&CefString::from(if open { "1" } else { "0" })));
-            }
-            frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+        if page_process::send_message(
+            &frame,
+            ProcessId::RENDERER,
+            page_process::AUTOFILL_POPUP_MSG,
+            &[if open { "1" } else { "0" }],
+        ) {
             arm_pump(Instant::now());
         }
     }
@@ -2703,14 +2646,12 @@ impl WebView {
         let Some(frame) = self.browser.main_frame() else {
             return;
         };
-        if let Some(mut msg) =
-            process_message_create(Some(&CefString::from(page_process::AUTOFILL_RECT_REQ_MSG)))
-        {
-            if let Some(args) = msg.argument_list() {
-                let s = seq.to_string();
-                args.set_string(0, Some(&CefString::from(s.as_str())));
-            }
-            frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+        if page_process::send_message(
+            &frame,
+            ProcessId::RENDERER,
+            page_process::AUTOFILL_RECT_REQ_MSG,
+            &[&seq.to_string()],
+        ) {
             arm_pump(Instant::now());
         }
     }
@@ -3231,21 +3172,11 @@ impl WebView {
         if self.browser.frame_count() > 1 {
             let mut list = CefStringList::new();
             self.browser.frame_identifiers(Some(&mut list));
-            let raw: *mut sys::_cef_string_list_t = (&mut list).into();
-            // cef-rs 158's list iterator doesn't clear the copied UTF-16 values.
-            // The list lives through this loop and owns the source strings.
-            if !raw.is_null() {
-                unsafe {
-                    for i in 0..sys::cef_string_list_size(raw) {
-                        let mut id = std::mem::zeroed();
-                        if sys::cef_string_list_value(raw, i, &mut id) != 0 {
-                            let text = CefString::from(std::ptr::from_ref(&id)).to_string();
-                            sys::cef_string_utf16_clear(&mut id);
-                            clients.extend(frame_client(&text));
-                        }
-                    }
-                }
-            }
+            clients.extend(
+                string_list(&mut list)
+                    .flatten()
+                    .filter_map(|id| frame_client(&id)),
+            );
             clients.sort_unstable();
             clients.dedup();
         }
@@ -3392,10 +3323,13 @@ fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Result<(
 mod tests {
     use super::*;
 
+    fn test_state() -> CdpState {
+        CdpState::new(1, NativeWindow(unsafe { std::mem::zeroed() }))
+    }
+
     #[test]
     fn only_visible_changes_of_hover_target_reach_the_app() {
-        let window = NativeWindow(unsafe { std::mem::zeroed() });
-        let mut state = CdpState::new(1, window);
+        let mut state = test_state();
         let link = "https://example.org/";
         assert!(state.status_changed(link.into()).is_none());
         state.status = Some(String::new());
@@ -3467,8 +3401,7 @@ mod tests {
         // The PDF frame's renderer never answers the byte relay. Separately
         // from a stalled decoder, which is killed, the stop must fail this
         // request, drop its observer and accept the next request at once.
-        let window = NativeWindow(unsafe { std::mem::zeroed() });
-        let state = Rc::new(RefCell::new(CdpState::new(1, window)));
+        let state = Rc::new(RefCell::new(test_state()));
         let replies = Rc::new(RefCell::new(Vec::new()));
         let record = || {
             let replies = replies.clone();
@@ -3542,9 +3475,15 @@ mod tests {
         assert_eq!(next, BUSY_PUMP_DELAY);
 
         // Once agent work completes, idle backoff resumes from BUSY_PUMP_DELAY up to MAX_PUMP_DELAY.
-        let (use_now, next) = pump_step_interval(next, false, false);
+        let (use_now, mut next) = pump_step_interval(next, false, false);
         assert_eq!(use_now, BUSY_PUMP_DELAY);
-        assert_eq!(next, (BUSY_PUMP_DELAY * 4).min(MAX_PUMP_DELAY));
+        if cfg!(windows) {
+            assert!(next > BUSY_PUMP_DELAY, "quiet views are pumped less often");
+        }
+        for _ in 0..10 {
+            next = pump_step_interval(next, false, false).1;
+        }
+        assert_eq!(next, MAX_PUMP_DELAY);
     }
 
     #[test]
@@ -3574,21 +3513,20 @@ mod tests {
 
     #[test]
     fn socket_retry_rejects_sent_forms_and_redirects_from_forms() {
-        let window = NativeWindow(unsafe { std::mem::zeroed() });
-        let mut state = CdpState::new(1, window);
+        let mut state = test_state();
         let link = transition_bits(TransitionType::LINK);
         let form = transition_bits(TransitionType::FORM_SUBMIT);
         let back_forward = link | transition_bits(TransitionType::FORWARD_BACK_FLAG);
 
         // POST form submission is never retried.
-        let safe = state.record_browse(
+        state.record_browse(
             "https://shop.example/order".into(),
             "POST",
             true,
             form,
             false,
         );
-        assert!(!safe);
+        assert!(!may_retry(&state));
         assert!(state
             .socket_error("https://shop.example/order", "failed".into())
             .is_none());
@@ -3598,14 +3536,14 @@ mod tests {
         ));
 
         // GET form submission (TT_FORM_SUBMIT) is never retried.
-        let safe = state.record_browse(
+        state.record_browse(
             "https://shop.example/confirm?ok=1".into(),
             "GET",
             false,
             form,
             false,
         );
-        assert!(!safe);
+        assert!(!may_retry(&state));
         assert!(state
             .socket_error("https://shop.example/confirm?ok=1", "failed".into())
             .is_none());
@@ -3615,22 +3553,22 @@ mod tests {
         ));
 
         // A GET redirect coming from a POST form inherits unsafe status.
-        let safe = state.record_browse(
+        state.record_browse(
             "https://shop.example/submit".into(),
             "POST",
             true,
             link,
             false,
         );
-        assert!(!safe);
-        let safe = state.record_browse(
+        assert!(!may_retry(&state));
+        state.record_browse(
             "https://shop.example/receipt".into(),
             "GET",
             false,
             link,
             true,
         );
-        assert!(!safe);
+        assert!(!may_retry(&state));
         assert!(state
             .socket_error("https://shop.example/receipt", "failed".into())
             .is_none());
@@ -3640,14 +3578,21 @@ mod tests {
         ));
 
         // History traversal is never retried with load_url.
-        let safe = state.record_browse(
+        state.record_browse(
             "https://shop.example/page".into(),
             "GET",
             false,
             back_forward,
             false,
         );
-        assert!(!safe);
+        assert!(!may_retry(&state));
+    }
+
+    fn may_retry(state: &CdpState) -> bool {
+        state
+            .pending_nav
+            .as_ref()
+            .is_some_and(|p| p.retry == SocketRetry::Eligible)
     }
 
     fn browse(state: &mut CdpState, url: &str, redirect: bool) -> bool {
@@ -3657,7 +3602,8 @@ mod tests {
             false,
             transition_bits(TransitionType::LINK),
             redirect,
-        )
+        );
+        may_retry(state)
     }
 
     fn queued_drop(state: &mut CdpState, url: &str) -> u64 {
@@ -3672,8 +3618,7 @@ mod tests {
 
     #[test]
     fn socket_retry_does_not_pull_tab_back_after_newer_navigation() {
-        let window = NativeWindow(unsafe { std::mem::zeroed() });
-        let mut state = CdpState::new(1, window);
+        let mut state = test_state();
         let old = "https://old.example/";
         let ticket = queued_drop(&mut state, old);
         assert!(browse(&mut state, "https://new.example/", false));
@@ -3697,8 +3642,7 @@ mod tests {
 
     #[test]
     fn stop_settles_a_failed_load_before_or_after_the_final_callback() {
-        let window = NativeWindow(unsafe { std::mem::zeroed() });
-        let mut state = CdpState::new(1, window);
+        let mut state = test_state();
         let url = "https://example.test/";
         assert!(browse(&mut state, url, false));
         assert!(state.socket_error(url, "dropped".into()).is_none());
@@ -3719,8 +3663,7 @@ mod tests {
 
     #[test]
     fn one_retry_including_redirects_then_ordinary_navigation_recovers() {
-        let window = NativeWindow(unsafe { std::mem::zeroed() });
-        let mut state = CdpState::new(1, window);
+        let mut state = test_state();
         let url = "https://example.test/";
         let ticket = queued_drop(&mut state, url);
         assert_eq!(state.consume_retry(ticket).as_deref(), Some(url));

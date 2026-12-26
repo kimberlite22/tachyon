@@ -249,15 +249,13 @@ impl WebView {
     }
 
     pub fn close_pdf_decoder(&self, session: Option<&str>) {
-        if self
+        // Stopping runs callbacks, so let go of the slot first.
+        let decoder = self
             .decoder
-            .borrow()
-            .as_ref()
-            .is_some_and(|d| session.is_none_or(|s| s == d.session))
-        {
-            if let Some(d) = self.decoder.take() {
-                d.stop("PDF request cancelled", session.is_none());
-            }
+            .borrow_mut()
+            .take_if(|d| session.is_none_or(|s| s == d.session));
+        if let Some(d) = decoder {
+            d.stop("PDF request cancelled", session.is_none());
         }
     }
 }
