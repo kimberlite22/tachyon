@@ -456,7 +456,12 @@ test('successive canvas selections reach only the originating session, even with
   assert.equal(await read(5),undefined);
 });
 
-test('a portable Tachyon named by TACHYON_EXE is reached through its own data folder', {timeout:20000}, async t => {
+for (const [title, exe, reached] of [
+  ['a portable Tachyon named by TACHYON_EXE is reached through its own data folder',
+    app => path.join(app,'tachyon.exe'), true],
+  ['a bare TACHYON_EXE name never takes a data folder from the working directory',
+    () => 'tachyon.exe', false],
+]) test(title, {timeout:20000}, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-portable-'));
   const data = path.join(root,'app','data');
   fs.mkdirSync(data,{recursive:true});
@@ -469,19 +474,22 @@ test('a portable Tachyon named by TACHYON_EXE is reached through its own data fo
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   fs.writeFileSync(path.join(data,'mcp-url.txt'),'http://127.0.0.1:'+server.address().port+'/mcp/portable');
   // Every installed data folder points into the empty test folder too.
-  const env = {...process.env, TACHYON_EXE:path.join(root,'app','tachyon.exe'), TACHYON_MCP:'native',
+  const app = path.join(root,'app');
+  const env = {...process.env, TACHYON_EXE:exe(app), TACHYON_MCP:'native',
     LOCALAPPDATA:root, XDG_DATA_HOME:root, HOME:root, USERPROFILE:root};
   delete env.TACHYON_DATA;
-  const child = spawn(process.execPath,[bridge],{windowsHide:true,stdio:['pipe','pipe','inherit'],env});
-  t.after(()=>{
-    child.kill();
+  const child = spawn(process.execPath,[bridge],{cwd:app,windowsHide:true,stdio:['pipe','pipe','inherit'],env});
+  t.after(async ()=>{
+    // The folder cannot be removed while it is the child's working directory.
+    if (child.exitCode === null && child.kill()) await new Promise(resolve=>child.once('exit',resolve));
     server.closeAllConnections();
     server.close();
     fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
   });
   const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
   child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n');
-  assert.equal(JSON.parse((await lines.next()).value).result.tools[0].name,'portable');
+  const {tools} = JSON.parse((await lines.next()).value).result;
+  assert.equal(tools.some(t=>t.name==='portable'),reached);
 });
 
 for (const mode of ['native', 'offline', 'legacy']) {

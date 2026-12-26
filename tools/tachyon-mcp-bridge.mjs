@@ -16,9 +16,10 @@ const defaultData = process.platform === 'win32'
   : process.platform === 'darwin'
     ? path.join(os.homedir(), 'Library', 'Application Support', 'Tachyon')
     : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'tachyon');
-// A portable Tachyon keeps its data beside the executable, as in src/paths.rs.
+// A portable Tachyon keeps its data beside the executable, as in src/paths.rs. A bare or
+// relative name says nothing about where that is, and must not pick up the working folder.
 function portableData(exe) {
-  if (!exe) return;
+  if (!exe || !path.isAbsolute(exe)) return;
   const folder = path.dirname(exe), data = path.join(folder, 'data');
   if (fs.existsSync(path.join(folder, 'portable.txt')) || fs.statSync(data, { throwIfNoEntry: false })?.isDirectory()) {
     return data;
