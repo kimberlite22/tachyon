@@ -141,7 +141,8 @@ fn shade(i: usize, hits: &[Hit], light: bool) -> ([u8; 4], u8, Option<Gas>) {
         return ([0; 4], step(100.), None);
     }
     let px = 1. / UNIT;
-    let e = (b - RING) / (0.62 * px);
+    // Wide enough that scaling the image never breaks the line.
+    let e = (b - RING) / (0.9 * px);
     let ring = ((-e * e).exp() + 0.05 / (1. + 0.1 * e * e)) * (1. + 0.45 * x / b);
     let mut jet = 0.;
     let k = (-y - 0.42) / 12.6;
@@ -245,7 +246,7 @@ fn shade(i: usize, hits: &[Hit], light: bool) -> ([u8; 4], u8, Option<Gas>) {
     let delay = match light {
         true if b < 7. => -250.,
         false if ring > 0.2 => -250.,
-        false if jet > 0.05 => 450. + 350. * k,
+        false if jet > 0.05 => 260. + 350. * k,
         _ => 100.,
     };
     (over, step(delay), best)
@@ -387,13 +388,28 @@ impl Scene {
         let fades: [u32; 256] = std::array::from_fn(|i| {
             (256. * smooth(0., LIGHTING, (ms + 256 - 8 * i as i32) as f32)) as u32
         });
+        // Light on a dark page rises through blue, as it does while it heats up.
+        let dark = !is_light(self.page);
+        let warm = |fade: u32| match dark {
+            true => [
+                (fade * fade) >> 8,
+                ((fade * fade) >> 9) + fade / 2,
+                fade,
+                fade,
+            ],
+            false => [fade; 4],
+        };
         if ms < LANDED {
             for (p, delay) in out.iter_mut().zip(&self.delays) {
-                let fade = fades[usize::from(*delay)];
-                let mix = |page: u8, lit: u8| {
+                let fade = warm(fades[usize::from(*delay)]);
+                let mix = |page: u8, lit: u8, fade: u32| {
                     ((u32::from(page) * (256 - fade) + u32::from(lit) * fade) >> 8) as u8
                 };
-                *p = Rgb8Pixel::new(mix(page.r, p.r), mix(page.g, p.g), mix(page.b, p.b));
+                *p = Rgb8Pixel::new(
+                    mix(page.r, p.r, fade[0]),
+                    mix(page.g, p.g, fade[1]),
+                    mix(page.b, p.b, fade[2]),
+                );
             }
         }
         let threads = self.threads(phase);
@@ -407,11 +423,11 @@ impl Scene {
                 u32::from(gas.still) + ((u64::from(gas.thread) * u64::from(thread)) >> 16) as u32;
             let fade = fades[usize::from(gas.delay)];
             let heat = self.heat[((level * fade) >> 8).min(self.heat.len() as u32 - 1) as usize];
-            let fade = fades[usize::from(self.delays[at])];
+            let fade = warm(fades[usize::from(self.delays[at])]);
             let mut light = [0; 4];
-            for ((light, heat), over) in light.iter_mut().zip(heat).zip(gas.over) {
+            for (i, (light, heat)) in light.iter_mut().zip(heat).enumerate() {
                 // Two exposures of the same film.
-                let over = u32::from(over) * fade >> 8;
+                let over = (u32::from(gas.over[i]) * fade[i]) >> 8;
                 *light = (u32::from(heat) + over - u32::from(heat) * over / 255) as u8;
             }
             out[at] = lay(page, light, 256);
