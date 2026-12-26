@@ -214,18 +214,26 @@ fn direct3d_draws_horizon_at_display_resolution() {
     let first = draw(1., "orbit");
     advance();
     let second = draw(1., "drift");
-    // All four corners must continue moving well after the opening burst.
-    for y in [PAGE_TOP, 700] {
-        for x in [0, WIDTH - 100] {
-            let changed = (y..y + 100)
+    // The few stars in each corner keep drifting after the opening has landed.
+    for y in [PAGE_TOP, 600] {
+        for x in [0, WIDTH - 200] {
+            let changed = (y..y + 200)
                 .filter(|row| {
                     let i = row * WIDTH + x;
-                    first.as_slice()[i..i + 100] != second.as_slice()[i..i + 100]
+                    first.as_slice()[i..i + 200] != second.as_slice()[i..i + 200]
                 })
                 .count();
-            assert!(changed > 50, "static sky at {x},{y}");
+            assert!(changed > 20, "static sky at {x},{y}");
         }
     }
+    // The disk keeps visibly turning too, on a page that otherwise stays calm.
+    let page = first.as_slice().iter().zip(second.as_slice());
+    let moved = page
+        .skip(WIDTH * PAGE_TOP)
+        .filter(|(a, b)| a.r.abs_diff(b.r).max(a.b.abs_diff(b.b)) > 16)
+        .count();
+    let share = moved * 100 / (first.as_slice().len() - WIDTH * PAGE_TOP);
+    assert!((3..12).contains(&share), "{share}% of the page moved");
     ui.set_reduced_motion(true);
     let landed = draw(1., "desktop");
     advance();
@@ -246,7 +254,8 @@ fn direct3d_draws_horizon_at_display_resolution() {
             height: 900,
             size: 630,
             center_y: 398,
-            compact: false,
+            density: 1.,
+            period: 480_000,
         };
         ui.invoke_home_frame(ms, Color::from_rgb_u8(0, 0, 0), view)
             .to_wgpu_30_texture()
