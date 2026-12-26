@@ -9,17 +9,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Scoped RAII guard that keeps a background renderer's priority and EcoQoS lifted
-/// for an active agent operation and unconditionally restores the exact original OS
-/// state on drop (including early returns, errors, or panics) unless already released
-/// by cancellation or takeover.
+/// for an active agent operation. Dropping the last active guard for a renderer
+/// (including on early returns, errors, or panics) attempts to restore its exact
+/// original OS state unless already released by cancellation or takeover; if a live
+/// renderer fails to restore, its saved handle and baseline are retained for retry.
 pub struct RendererBoostGuard {
     #[cfg(windows)]
     _inner: ScopedGuard<RealBackend>,
 }
 
 /// Cloneable, idempotent release handle for an in-flight or reserved renderer boost.
-/// Calling `release` restores the renderer immediately without waiting for the worker's
-/// CEF call to finish.
+/// Calling `release` drops this operation's hold immediately without waiting for the
+/// worker's CEF call to finish, attempting restoration once no other operation holds
+/// a boost on that renderer.
 #[derive(Clone)]
 pub struct RendererBoostCancel {
     #[cfg(windows)]
@@ -38,7 +40,8 @@ static BOOST_TABLE: std::sync::LazyLock<Arc<Mutex<BoostTable<RealBackend>>>> =
     std::sync::LazyLock::new(|| Arc::new(Mutex::new(BoostTable::new(RealBackend::new()))));
 
 /// Reserves an operation token and returns a cloneable, idempotent release handle so
-/// tab cancellation or takeover can release (or prevent) the boost immediately on Windows.
+/// tab cancellation or takeover can release this operation's boost (or prevent it
+/// before acquisition) on Windows, restoring once no other operation holds a ref.
 pub fn reserve_renderer_boost() -> Option<(u64, RendererBoostCancel)> {
     #[cfg(windows)]
     {
@@ -53,7 +56,8 @@ pub fn reserve_renderer_boost() -> Option<(u64, RendererBoostCancel)> {
 
 /// Temporarily lifts a background renderer's OS priority and EcoQoS on Windows while
 /// the returned guard is alive and its reserved operation has not been cancelled.
-/// Holds no handles or cached allocations while idle.
+/// Active boost tables shrink to zero capacity when idle, while the backend retains
+/// its renderer PID cache and any pending failed-restore handles for retry.
 pub fn boost_renderer(client_id: u32, op_id: u64) -> Option<RendererBoostGuard> {
     #[cfg(windows)]
     {
@@ -107,7 +111,7 @@ enum RestoreResult<H> {
 #[cfg(any(windows, test))]
 trait PriorityBackend {
     type Handle: Send;
-    fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>>;
+    fn acquire_boost(&mut self, client_id: u32) -> Option<Restorable<Self::Handle>>;
     fn restore_boost(&self, saved: Restorable<Self::Handle>) -> RestoreResult<Self::Handle>;
     fn is_handle_alive(&self, handle: &Self::Handle) -> bool;
     fn report_restore_failure(&self, client_id: u32, error: &str);
@@ -163,7 +167,7 @@ impl<B: PriorityBackend> BoostTable<B> {
 
     fn acquire_client(&mut self, client_id: u32) -> bool {
         self.prune_exited_failed_restores();
-        self.retry_failed_restores(Some(client_id));
+        self.retry_failed_restores(client_id);
         if let Some(entry) = self.active.get_mut(&client_id) {
             entry.refs += 1;
             return true;
@@ -212,30 +216,28 @@ impl<B: PriorityBackend> BoostTable<B> {
     }
 
     fn release_client(&mut self, client_id: u32) {
-        let remove = match self.active.get_mut(&client_id) {
-            Some(entry) if entry.refs > 1 => {
-                entry.refs -= 1;
-                false
-            }
-            Some(_) => true,
-            None => return,
+        let std::collections::hash_map::Entry::Occupied(mut occupied) =
+            self.active.entry(client_id)
+        else {
+            return;
         };
-        if remove {
-            if let Some(entry) = self.active.remove(&client_id) {
-                match self.backend.restore_boost(entry.saved) {
-                    RestoreResult::Restored | RestoreResult::ProcessExited => {}
-                    RestoreResult::Failed { saved, error } => {
-                        self.backend.report_restore_failure(client_id, &error);
-                        self.record_failed_restore(client_id, saved);
-                    }
-                }
-            }
-            if self.active.is_empty() {
-                // Drop the bucket allocation so idle agent state costs zero heap bytes.
-                self.active = HashMap::new();
-            }
-            self.retry_failed_restores(Some(client_id));
+        if occupied.get().refs > 1 {
+            occupied.get_mut().refs -= 1;
+            return;
         }
+        let entry = occupied.remove();
+        match self.backend.restore_boost(entry.saved) {
+            RestoreResult::Restored | RestoreResult::ProcessExited => {}
+            RestoreResult::Failed { saved, error } => {
+                self.backend.report_restore_failure(client_id, &error);
+                self.record_failed_restore(client_id, saved);
+            }
+        }
+        if self.active.is_empty() {
+            // Drop the bucket allocation so idle agent state costs zero heap bytes.
+            self.active = HashMap::new();
+        }
+        self.retry_failed_restores(client_id);
     }
 
     fn prune_exited_failed_restores(&mut self) {
@@ -255,31 +257,29 @@ impl<B: PriorityBackend> BoostTable<B> {
         self.failed_restores.insert(client_id, saved);
     }
 
-    fn retry_failed_restores(&mut self, skip_client: Option<u32>) {
-        if self.failed_restores.is_empty() {
+    /// Retries pending restorations for other clients. `active` and `failed_restores` are
+    /// kept disjoint by `acquire_client` and `release_client`.
+    fn retry_failed_restores(&mut self, skip_client: u32) {
+        if self.failed_restores.is_empty()
+            || (self.failed_restores.len() == 1 && self.failed_restores.contains_key(&skip_client))
+        {
             return;
         }
-        let ids: Vec<u32> = self
-            .failed_restores
-            .keys()
-            .copied()
-            .filter(|&id| Some(id) != skip_client && !self.active.contains_key(&id))
-            .collect();
-        for id in ids {
-            let Some(saved) = self.failed_restores.remove(&id) else {
+        let mut remaining = HashMap::new();
+        for (id, saved) in std::mem::take(&mut self.failed_restores) {
+            if id == skip_client {
+                remaining.insert(id, saved);
                 continue;
-            };
+            }
             match self.backend.restore_boost(saved) {
                 RestoreResult::Restored | RestoreResult::ProcessExited => {}
                 RestoreResult::Failed { saved, error } => {
                     self.backend.report_restore_failure(id, &error);
-                    self.failed_restores.insert(id, saved);
+                    remaining.insert(id, saved);
                 }
             }
         }
-        if self.failed_restores.is_empty() {
-            self.failed_restores = HashMap::new();
-        }
+        self.failed_restores = remaining;
     }
 }
 
@@ -411,7 +411,7 @@ struct CachedRenderer {
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct PidCache {
-    entries: Mutex<HashMap<u32, CachedRenderer>>,
+    entries: HashMap<u32, CachedRenderer>,
 }
 
 #[cfg(any(windows, test))]
@@ -421,37 +421,23 @@ impl PidCache {
     }
 
     fn resolve<H>(
-        &self,
+        &mut self,
         client_id: u32,
         open_cached: impl FnOnce(CachedRenderer) -> Option<H>,
         scan: impl FnOnce(&mut HashMap<u32, CachedRenderer>) -> Option<(H, CachedRenderer)>,
     ) -> Option<H> {
-        let cached = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_id)
-            .copied();
-        if let Some(entry) = cached {
+        if let Some(&entry) = self.entries.get(&client_id) {
             if let Some(handle) = open_cached(entry) {
                 return Some(handle);
             }
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(&client_id).copied() == Some(entry) {
-                map.remove(&client_id);
-                if map.is_empty() {
-                    *map = HashMap::new();
-                }
-            }
+            self.entries.remove(&client_id);
         }
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let found = scan(&mut map);
-        if let Some((handle, entry)) = found {
-            map.insert(client_id, entry);
+        if let Some((handle, entry)) = scan(&mut self.entries) {
+            self.entries.insert(client_id, entry);
             Some(handle)
         } else {
-            if map.is_empty() {
-                *map = HashMap::new();
+            if self.entries.is_empty() {
+                self.entries = HashMap::new();
             }
             None
         }
@@ -461,7 +447,7 @@ impl PidCache {
 #[cfg(windows)]
 struct RealBackend {
     pid_cache: PidCache,
-    parent_started: std::sync::OnceLock<u64>,
+    parent_started: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -469,17 +455,17 @@ impl RealBackend {
     fn new() -> Self {
         Self {
             pid_cache: PidCache::new(),
-            parent_started: std::sync::OnceLock::new(),
+            parent_started: None,
         }
     }
 
-    fn browser_started(&self, root: u32) -> Option<u64> {
-        if let Some(&started) = self.parent_started.get() {
+    fn browser_started(&mut self, root: u32) -> Option<u64> {
+        if let Some(started) = self.parent_started {
             return Some(started);
         }
         use windows::Win32::System::Threading::GetCurrentProcess;
         let started = imp::cpu_time(root, unsafe { GetCurrentProcess() })?.started;
-        let _ = self.parent_started.set(started);
+        self.parent_started = Some(started);
         Some(started)
     }
 }
@@ -594,34 +580,47 @@ fn write_eco_qos(
 }
 
 #[cfg(windows)]
-fn open_cached_renderer(
-    entry: CachedRenderer,
-    root: u32,
-) -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::Win32::Foundation::CloseHandle;
+struct OpenedProcess {
+    handle: OwnedHandle,
+    unique_pid: usize,
+    parent_pid: usize,
+    started: u64,
+}
+
+#[cfg(windows)]
+fn open_live_process(pid: u32) -> Option<OpenedProcess> {
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     };
-    unsafe {
-        let handle = OpenProcess(
+    let raw = unsafe {
+        OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
             false,
-            entry.pid,
+            pid,
         )
-        .ok()?;
-        let alive = !process_exited(handle);
-        let ids = alive.then(|| windows_basic_ids(handle)).flatten();
-        let started = ids
-            .is_some()
-            .then(|| imp::cpu_time(entry.pid, handle).map(|p| p.started))
-            .flatten();
-        if ids == Some((entry.pid as usize, root as usize)) && started == Some(entry.started) {
-            Some(handle)
-        } else {
-            let _ = CloseHandle(handle);
-            None
-        }
     }
+    .ok()?;
+    let handle = OwnedHandle(raw.0 as usize);
+    if process_exited(handle.raw()) {
+        return None;
+    }
+    let (unique_pid, parent_pid) = windows_basic_ids(handle.raw())?;
+    let started = imp::cpu_time(pid, handle.raw())?.started;
+    Some(OpenedProcess {
+        handle,
+        unique_pid,
+        parent_pid,
+        started,
+    })
+}
+
+#[cfg(windows)]
+fn open_cached_renderer(entry: CachedRenderer, root: u32) -> Option<OwnedHandle> {
+    let proc = open_live_process(entry.pid)?;
+    (proc.unique_pid == entry.pid as usize
+        && proc.parent_pid == root as usize
+        && proc.started == entry.started)
+        .then_some(proc.handle)
 }
 
 #[cfg(windows)]
@@ -630,54 +629,33 @@ fn open_verified_renderer(
     root: u32,
     parent_started: u64,
     client_id: u32,
-) -> Option<(windows::Win32::Foundation::HANDLE, u64)> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    };
-    unsafe {
-        let handle = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
-            false,
-            pid,
-        )
-        .ok()?;
-        if process_exited(handle) {
-            let _ = CloseHandle(handle);
-            return None;
-        }
-        let ids = windows_basic_ids(handle);
-        let started = imp::cpu_time(pid, handle).map(|p| p.started);
-        let client = windows_client(handle);
-        if is_verified_child(
-            ids.map(|(u, _)| u),
-            pid,
-            ids.map(|(_, p)| p),
-            root,
-            started,
-            parent_started,
-            client,
-            client_id,
-        ) {
-            Some((handle, started?))
-        } else {
-            let _ = CloseHandle(handle);
-            None
-        }
-    }
+) -> Option<(OwnedHandle, u64)> {
+    let proc = open_live_process(pid)?;
+    let client = windows_client(proc.handle.raw());
+    is_verified_child(
+        Some(proc.unique_pid),
+        pid,
+        Some(proc.parent_pid),
+        root,
+        Some(proc.started),
+        parent_started,
+        client,
+        client_id,
+    )
+    .then_some((proc.handle, proc.started))
 }
 
 #[cfg(windows)]
 impl PriorityBackend for RealBackend {
     type Handle = OwnedHandle;
 
-    fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>> {
+    fn acquire_boost(&mut self, client_id: u32) -> Option<Restorable<Self::Handle>> {
         use windows::Win32::System::Threading::{
             GetPriorityClass, SetPriorityClass, NORMAL_PRIORITY_CLASS,
         };
         let root = std::process::id();
         let parent_started = self.browser_started(root)?;
-        let found = self.pid_cache.resolve(
+        let handle = self.pid_cache.resolve(
             client_id,
             |entry| open_cached_renderer(entry, root),
             |cache| {
@@ -695,8 +673,7 @@ impl PriorityBackend for RealBackend {
                 }
                 None
             },
-        );
-        let handle = OwnedHandle(found?.0 as usize);
+        )?;
         let raw = handle.raw();
         let priority = match unsafe { GetPriorityClass(raw) } {
             0 => None,
@@ -1025,6 +1002,18 @@ mod tests {
         assert_eq!(after.percent(&before, 11, 2), None);
     }
 
+    use std::sync::atomic::AtomicUsize;
+
+    const THROTTLED_ECO_QOS: PowerThrottling = PowerThrottling {
+        control_mask: THROTTLING_EXECUTION_SPEED,
+        state_mask: THROTTLING_EXECUTION_SPEED,
+    };
+
+    const IDLE_THROTTLED_STATE: ProcessPriorityState = ProcessPriorityState {
+        priority: Some(PRIORITY_IDLE),
+        eco_qos: Some(THROTTLED_ECO_QOS),
+    };
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct ProcessIdentity {
         pid: u32,
@@ -1033,7 +1022,6 @@ mod tests {
 
     #[derive(Clone)]
     struct MockProc {
-        client_id: u32,
         state: ProcessPriorityState,
         alive: bool,
         fail_priority_restore: bool,
@@ -1044,8 +1032,8 @@ mod tests {
     struct MockBackend {
         current: Arc<Mutex<HashMap<u32, ProcessIdentity>>>,
         processes: Arc<Mutex<HashMap<ProcessIdentity, MockProc>>>,
-        log: Arc<Mutex<Vec<String>>>,
-        failures: Arc<Mutex<Vec<(u32, String)>>>,
+        event_count: Arc<AtomicUsize>,
+        failed_clients: Arc<Mutex<Vec<u32>>>,
     }
 
     impl MockBackend {
@@ -1061,7 +1049,6 @@ mod tests {
                 processes.insert(
                     identity,
                     MockProc {
-                        client_id,
                         state,
                         alive: true,
                         fail_priority_restore: false,
@@ -1072,14 +1059,13 @@ mod tests {
             Self {
                 current: Arc::new(Mutex::new(current)),
                 processes: Arc::new(Mutex::new(processes)),
-                log: Arc::new(Mutex::new(Vec::new())),
-                failures: Arc::new(Mutex::new(Vec::new())),
+                event_count: Arc::new(AtomicUsize::new(0)),
+                failed_clients: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
         fn state(&self, client_id: u32) -> ProcessPriorityState {
-            let identity = self.current.lock().unwrap()[&client_id];
-            self.processes.lock().unwrap()[&identity].state
+            self.state_of(self.identity_of(client_id))
         }
 
         fn identity_of(&self, client_id: u32) -> ProcessIdentity {
@@ -1097,16 +1083,24 @@ mod tests {
             proc.fail_eco_restore = eco;
         }
 
-        fn events(&self) -> Vec<String> {
-            self.log.lock().unwrap().clone()
+        fn event_count(&self) -> usize {
+            self.event_count.load(Ordering::Relaxed)
         }
 
-        fn failures(&self) -> Vec<(u32, String)> {
-            self.failures.lock().unwrap().clone()
+        fn failure_count(&self) -> usize {
+            self.failed_clients.lock().unwrap().len()
+        }
+
+        fn last_failure(&self) -> Option<u32> {
+            self.failed_clients.lock().unwrap().last().copied()
+        }
+
+        fn has_failure_for(&self, client_id: u32) -> bool {
+            self.failed_clients.lock().unwrap().contains(&client_id)
         }
 
         fn set_alive(&self, client_id: u32, alive: bool) {
-            let identity = self.current.lock().unwrap()[&client_id];
+            let identity = self.identity_of(client_id);
             self.processes
                 .lock()
                 .unwrap()
@@ -1116,11 +1110,7 @@ mod tests {
         }
 
         fn set_restore_failures(&self, client_id: u32, priority: bool, eco: bool) {
-            let identity = self.current.lock().unwrap()[&client_id];
-            let mut procs = self.processes.lock().unwrap();
-            let proc = procs.get_mut(&identity).unwrap();
-            proc.fail_priority_restore = priority;
-            proc.fail_eco_restore = eco;
+            self.set_restore_failures_of(self.identity_of(client_id), priority, eco);
         }
 
         fn replace_process(
@@ -1146,7 +1136,6 @@ mod tests {
             procs.insert(
                 new_id,
                 MockProc {
-                    client_id,
                     state: new_state,
                     alive: true,
                     fail_priority_restore: false,
@@ -1159,7 +1148,7 @@ mod tests {
     impl PriorityBackend for MockBackend {
         type Handle = ProcessIdentity;
 
-        fn acquire_boost(&self, client_id: u32) -> Option<Restorable<Self::Handle>> {
+        fn acquire_boost(&mut self, client_id: u32) -> Option<Restorable<Self::Handle>> {
             let identity = self.current.lock().unwrap().get(&client_id).copied()?;
             let mut procs = self.processes.lock().unwrap();
             let proc = procs.get_mut(&identity)?;
@@ -1173,9 +1162,7 @@ mod tests {
             if let Some(orig) = prev_eco_qos {
                 proc.state.eco_qos = Some(lifted_eco_qos(orig));
             }
-            self.log.lock().unwrap().push(format!(
-                "boost:{client_id}:p={prev_priority:?}:e={prev_eco_qos:?}"
-            ));
+            self.event_count.fetch_add(1, Ordering::Relaxed);
             Some(Restorable {
                 handle: identity,
                 prev_priority,
@@ -1212,10 +1199,7 @@ mod tests {
                 }
             }
             if errors.is_empty() {
-                self.log
-                    .lock()
-                    .unwrap()
-                    .push(format!("restore:{}", proc.client_id));
+                self.event_count.fetch_add(1, Ordering::Relaxed);
                 RestoreResult::Restored
             } else {
                 RestoreResult::Failed {
@@ -1233,16 +1217,13 @@ mod tests {
                 .is_some_and(|p| p.alive)
         }
 
-        fn report_restore_failure(&self, client_id: u32, error: &str) {
-            self.failures
-                .lock()
-                .unwrap()
-                .push((client_id, error.to_owned()));
+        fn report_restore_failure(&self, client_id: u32, _error: &str) {
+            self.failed_clients.lock().unwrap().push(client_id);
         }
     }
 
     #[test]
-    fn scoped_guard_restores_exact_state_on_exit_error_and_panic_with_zero_idle_memory() {
+    fn scoped_guard_restores_exact_state_on_exit_error_and_panic_and_frees_active_table() {
         let orig = ProcessPriorityState {
             priority: Some(PRIORITY_IDLE),
             eco_qos: Some(PowerThrottling {
@@ -1280,12 +1261,16 @@ mod tests {
         assert_eq!(table.lock().unwrap().active.capacity(), 0);
 
         // Panic while holding the guard still unwinds and restores exact state.
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ScopedGuard::acquire(&table, 42).unwrap();
-            assert_eq!(backend.state(42).priority, Some(0x20));
+        let guard = ScopedGuard::acquire(&table, 42).unwrap();
+        assert_eq!(backend.state(42).priority, Some(0x20));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
             panic!("simulated panic");
         }));
-        assert!(panicked.is_err());
+        assert_eq!(
+            panicked.unwrap_err().downcast_ref::<&str>(),
+            Some(&"simulated panic")
+        );
         assert_eq!(backend.state(42), orig);
         assert_eq!(table.lock().unwrap().active.capacity(), 0);
     }
@@ -1301,10 +1286,7 @@ mod tests {
         };
         let normal_with_eco = ProcessPriorityState {
             priority: Some(0x20),
-            eco_qos: Some(PowerThrottling {
-                control_mask: THROTTLING_EXECUTION_SPEED,
-                state_mask: THROTTLING_EXECUTION_SPEED,
-            }),
+            eco_qos: Some(THROTTLED_ECO_QOS),
         };
         let idle_unknown_eco = ProcessPriorityState {
             priority: Some(PRIORITY_IDLE),
@@ -1364,21 +1346,18 @@ mod tests {
     fn overlapping_guards_refcount_and_restore_only_once_after_last_drop() {
         let orig = ProcessPriorityState {
             priority: Some(PRIORITY_BELOW_NORMAL),
-            eco_qos: Some(PowerThrottling {
-                control_mask: THROTTLING_EXECUTION_SPEED,
-                state_mask: THROTTLING_EXECUTION_SPEED,
-            }),
+            eco_qos: Some(THROTTLED_ECO_QOS),
         };
         let backend = MockBackend::with([(7, orig)]);
         let table = Arc::new(Mutex::new(BoostTable::new(backend.clone())));
         let g1 = ScopedGuard::acquire(&table, 7).unwrap();
         let g2 = ScopedGuard::acquire(&table, 7).unwrap();
-        assert_eq!(backend.events().len(), 1);
+        assert_eq!(backend.event_count(), 1);
         drop(g1);
-        assert_eq!(backend.events().len(), 1);
+        assert_eq!(backend.event_count(), 1);
         assert_eq!(backend.state(7).priority, Some(0x20));
         drop(g2);
-        assert_eq!(backend.events().len(), 2);
+        assert_eq!(backend.event_count(), 2);
         assert_eq!(backend.state(7), orig);
         assert_eq!(table.lock().unwrap().active.capacity(), 0);
     }
@@ -1396,14 +1375,7 @@ mod tests {
 
     #[test]
     fn cancellation_releases_boost_immediately_before_guard_drops() {
-        let orig = ProcessPriorityState {
-            priority: Some(PRIORITY_IDLE),
-            eco_qos: Some(PowerThrottling {
-                control_mask: THROTTLING_EXECUTION_SPEED,
-                state_mask: THROTTLING_EXECUTION_SPEED,
-            }),
-        };
-        let backend = MockBackend::with([(42, orig)]);
+        let backend = MockBackend::with([(42, IDLE_THROTTLED_STATE)]);
         let table = Arc::new(Mutex::new(BoostTable::new(backend.clone())));
 
         let (op_id, cancel) = BoostTable::reserve(&table);
@@ -1417,26 +1389,26 @@ mod tests {
 
         // Cancellation restores immediately while the worker guard is still alive.
         cancel.release();
-        assert_eq!(backend.state(42), orig);
+        assert_eq!(backend.state(42), IDLE_THROTTLED_STATE);
         {
             let t = table.lock().unwrap();
             assert_eq!(t.active.capacity(), 0);
             assert_eq!(t.leases.capacity(), 0);
             assert_eq!(t.pending.capacity(), 0);
         }
-        assert_eq!(backend.events().len(), 2);
+        assert_eq!(backend.event_count(), 2);
 
         // Repeat release and later guard drop are idempotent no-ops.
         cancel.release();
         drop(guard);
-        assert_eq!(backend.events().len(), 2);
-        assert_eq!(backend.state(42), orig);
+        assert_eq!(backend.event_count(), 2);
+        assert_eq!(backend.state(42), IDLE_THROTTLED_STATE);
 
         // Cancelling before acquire prevents boosting completely.
         let (op_early, cancel_early) = BoostTable::reserve(&table);
         cancel_early.release();
         assert!(ScopedGuard::acquire_reserved(&table, op_early, 42).is_none());
-        assert_eq!(backend.events().len(), 2);
+        assert_eq!(backend.event_count(), 2);
         assert_eq!(table.lock().unwrap().pending.capacity(), 0);
 
         // Cancelling one overlapping op keeps the other op's boost active until it ends.
@@ -1449,22 +1421,18 @@ mod tests {
         drop(guard_a);
         assert_eq!(backend.state(42).priority, Some(0x20));
         cancel_b.release();
-        assert_eq!(backend.state(42), orig);
+        assert_eq!(backend.state(42), IDLE_THROTTLED_STATE);
         drop(guard_b);
         assert_eq!(table.lock().unwrap().active.capacity(), 0);
     }
 
     #[test]
     fn restore_failure_distinguishes_live_renderer_from_exited_renderer() {
-        let orig_eco = PowerThrottling {
-            control_mask: THROTTLING_EXECUTION_SPEED,
-            state_mask: THROTTLING_EXECUTION_SPEED,
-        };
-        let orig = ProcessPriorityState {
-            priority: Some(PRIORITY_IDLE),
-            eco_qos: Some(orig_eco),
-        };
-        let backend = MockBackend::with([(50, orig), (60, orig), (61, orig)]);
+        let backend = MockBackend::with([
+            (50, IDLE_THROTTLED_STATE),
+            (60, IDLE_THROTTLED_STATE),
+            (61, IDLE_THROTTLED_STATE),
+        ]);
         let table = Arc::new(Mutex::new(BoostTable::new(backend.clone())));
 
         // Already-exited renderer: restore failure is ignored cleanly with no retained state.
@@ -1472,7 +1440,7 @@ mod tests {
             let _g = ScopedGuard::acquire(&table, 50).unwrap();
             backend.set_alive(50, false);
         }
-        assert!(backend.failures().is_empty());
+        assert_eq!(backend.failure_count(), 0);
         {
             let t = table.lock().unwrap();
             assert_eq!(t.failed_restores.capacity(), 0);
@@ -1484,24 +1452,24 @@ mod tests {
             let _g = ScopedGuard::acquire(&table, 60).unwrap();
             backend.set_restore_failures(60, true, true);
         }
-        assert_eq!(backend.failures().len(), 1);
-        assert_eq!(backend.failures()[0].0, 60);
+        assert_eq!(backend.failure_count(), 1);
+        assert_eq!(backend.last_failure(), Some(60));
         assert_eq!(backend.state(60).priority, Some(0x20));
         {
             let t = table.lock().unwrap();
             let saved = &t.failed_restores[&60];
             assert_eq!(saved.prev_priority, Some(PRIORITY_IDLE));
-            assert_eq!(saved.prev_eco_qos, Some(orig_eco));
+            assert_eq!(saved.prev_eco_qos, Some(THROTTLED_ECO_QOS));
         }
         // While restoration still fails, acquire retries restore first, retains the entry, and
         // skips acquiring a new boost.
         assert!(ScopedGuard::acquire(&table, 60).is_none());
-        assert_eq!(backend.failures().len(), 2);
+        assert_eq!(backend.failure_count(), 2);
         {
             let t = table.lock().unwrap();
             let saved = &t.failed_restores[&60];
             assert_eq!(saved.prev_priority, Some(PRIORITY_IDLE));
-            assert_eq!(saved.prev_eco_qos, Some(orig_eco));
+            assert_eq!(saved.prev_eco_qos, Some(THROTTLED_ECO_QOS));
         }
         // Once restoration succeeds, retry-first clears the entry and the new operation boosts and
         // restores the exact original baseline cleanly.
@@ -1510,7 +1478,7 @@ mod tests {
             let _g = ScopedGuard::acquire(&table, 60).unwrap();
             assert_eq!(backend.state(60).priority, Some(0x20));
         }
-        assert_eq!(backend.state(60), orig);
+        assert_eq!(backend.state(60), IDLE_THROTTLED_STATE);
         {
             let t = table.lock().unwrap();
             assert_eq!(t.failed_restores.capacity(), 0);
@@ -1522,8 +1490,8 @@ mod tests {
             let _g = ScopedGuard::acquire(&table, 61).unwrap();
             backend.set_restore_failures(61, false, true);
         }
-        assert_eq!(backend.failures().len(), 3);
-        assert_eq!(backend.failures()[2].0, 61);
+        assert_eq!(backend.failure_count(), 3);
+        assert_eq!(backend.last_failure(), Some(61));
         assert_eq!(backend.state(61).priority, Some(PRIORITY_IDLE));
         assert_eq!(
             backend.state(61).eco_qos,
@@ -1536,7 +1504,7 @@ mod tests {
             let t = table.lock().unwrap();
             let saved = &t.failed_restores[&61];
             assert_eq!(saved.prev_priority, None);
-            assert_eq!(saved.prev_eco_qos, Some(orig_eco));
+            assert_eq!(saved.prev_eco_qos, Some(THROTTLED_ECO_QOS));
         }
         // Retrying while EcoQoS restore still fails skips re-boosting priority and keeps EcoQoS.
         assert!(ScopedGuard::acquire(&table, 61).is_none());
@@ -1546,7 +1514,7 @@ mod tests {
             let _g = ScopedGuard::acquire(&table, 61).unwrap();
             assert_eq!(backend.state(61).priority, Some(0x20));
         }
-        assert_eq!(backend.state(61), orig);
+        assert_eq!(backend.state(61), IDLE_THROTTLED_STATE);
         {
             let t = table.lock().unwrap();
             assert_eq!(t.failed_restores.capacity(), 0);
@@ -1556,13 +1524,6 @@ mod tests {
 
     #[test]
     fn failed_restore_state_never_transfers_to_a_replacement_process() {
-        let old_state = ProcessPriorityState {
-            priority: Some(PRIORITY_IDLE),
-            eco_qos: Some(PowerThrottling {
-                control_mask: THROTTLING_EXECUTION_SPEED,
-                state_mask: THROTTLING_EXECUTION_SPEED,
-            }),
-        };
         let new_state = ProcessPriorityState {
             priority: Some(PRIORITY_BELOW_NORMAL),
             eco_qos: Some(PowerThrottling {
@@ -1570,7 +1531,11 @@ mod tests {
                 state_mask: 0,
             }),
         };
-        let backend = MockBackend::with([(70, old_state), (71, old_state), (72, old_state)]);
+        let backend = MockBackend::with([
+            (70, IDLE_THROTTLED_STATE),
+            (71, IDLE_THROTTLED_STATE),
+            (72, IDLE_THROTTLED_STATE),
+        ]);
         let table = Arc::new(Mutex::new(BoostTable::new(backend.clone())));
 
         // Case 1: old process exited and was replaced by a new PID.
@@ -1605,13 +1570,13 @@ mod tests {
             let saved = &t.failed_restores[&71];
             assert_eq!(saved.handle, old_71);
             assert_eq!(saved.prev_priority, None);
-            assert_eq!(saved.prev_eco_qos, old_state.eco_qos);
+            assert_eq!(saved.prev_eco_qos, IDLE_THROTTLED_STATE.eco_qos);
         }
         // Once the original process can finish restoring, recovery clears it and boosts the new one.
         backend.set_restore_failures_of(old_71, false, false);
         {
             let _g = ScopedGuard::acquire(&table, 71).unwrap();
-            assert_eq!(backend.state_of(old_71), old_state);
+            assert_eq!(backend.state_of(old_71), IDLE_THROTTLED_STATE);
             assert_eq!(backend.state(71).priority, Some(0x20));
             assert_eq!(backend.state(71).eco_qos, new_state.eco_qos);
         }
@@ -1628,7 +1593,7 @@ mod tests {
         backend.set_restore_failures_of(old_72, false, false);
         {
             let _g = ScopedGuard::acquire(&table, 72).unwrap();
-            assert_eq!(backend.state_of(old_72), old_state);
+            assert_eq!(backend.state_of(old_72), IDLE_THROTTLED_STATE);
             assert_eq!(backend.state(72).priority, Some(0x20));
             assert_eq!(backend.state(72).eco_qos, new_state.eco_qos);
         }
@@ -1642,15 +1607,8 @@ mod tests {
 
     #[test]
     fn failed_restore_cap_prunes_exited_and_refuses_new_boosts_without_evicting_live_entries() {
-        let orig = ProcessPriorityState {
-            priority: Some(PRIORITY_IDLE),
-            eco_qos: Some(PowerThrottling {
-                control_mask: THROTTLING_EXECUTION_SPEED,
-                state_mask: THROTTLING_EXECUTION_SPEED,
-            }),
-        };
         let total = (MAX_FAILED_RESTORES + 2) as u32;
-        let backend = MockBackend::with((1..=total).map(|id| (id, orig)));
+        let backend = MockBackend::with((1..=total).map(|id| (id, IDLE_THROTTLED_STATE)));
         let table = Arc::new(Mutex::new(BoostTable::new(backend.clone())));
 
         // Fill all MAX_FAILED_RESTORES slots with live renderers whose restore fails.
@@ -1666,7 +1624,7 @@ mod tests {
         // Next client boost is refused explicitly instead of evicting any live pending entry.
         let overflow_id = (MAX_FAILED_RESTORES + 1) as u32;
         assert!(ScopedGuard::acquire(&table, overflow_id).is_none());
-        assert_eq!(backend.state(overflow_id), orig);
+        assert_eq!(backend.state(overflow_id), IDLE_THROTTLED_STATE);
         {
             let t = table.lock().unwrap();
             assert_eq!(t.failed_restores.len(), MAX_FAILED_RESTORES);
@@ -1674,7 +1632,7 @@ mod tests {
                 assert!(t.failed_restores.contains_key(&id));
             }
         }
-        assert!(backend.failures().iter().any(|(id, _)| *id == overflow_id));
+        assert!(backend.has_failure_for(overflow_id));
 
         // Once an occupied failed-restore renderer exits, pruning frees capacity without eviction.
         backend.set_alive(1, false);
@@ -1682,7 +1640,7 @@ mod tests {
             let _g = ScopedGuard::acquire(&table, overflow_id).unwrap();
             assert_eq!(backend.state(overflow_id).priority, Some(0x20));
         }
-        assert_eq!(backend.state(overflow_id), orig);
+        assert_eq!(backend.state(overflow_id), IDLE_THROTTLED_STATE);
         {
             let t = table.lock().unwrap();
             assert_eq!(t.failed_restores.len(), MAX_FAILED_RESTORES - 1);
@@ -1695,7 +1653,7 @@ mod tests {
 
     #[test]
     fn pid_cache_reuses_verified_entry_and_invalidates_on_exit_or_reuse() {
-        let cache = PidCache::new();
+        let mut cache = PidCache::new();
         let mut scans = 0usize;
         let mut live = CachedRenderer {
             pid: 4001,
@@ -1753,6 +1711,6 @@ mod tests {
         );
         assert_eq!(gone, None);
         assert_eq!(scans, 3);
-        assert_eq!(cache.entries.lock().unwrap().capacity(), 0);
+        assert_eq!(cache.entries.capacity(), 0);
     }
 }

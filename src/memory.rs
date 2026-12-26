@@ -7,7 +7,9 @@ pub use renderer::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
-    /// Private working set (what Task Manager shows as "Memory") summed over the process tree.
+    /// Platform-specific private memory estimate summed over the process tree: private working set
+    /// on Windows (falling back to `PrivateUsage` when unavailable), `RssAnon` on Linux, and
+    /// `ri_phys_footprint` on macOS.
     pub bytes: u64,
     pub processes: usize,
     /// When the sample was taken, in the same platform ticks as process start times.
@@ -37,11 +39,20 @@ impl Sampler {
     pub fn sample(&mut self) -> Usage {
         let at = imp::sample_time();
         let pids = imp::process_tree(std::process::id());
+        let mut bytes = 0u64;
+        let mut cpu = Vec::with_capacity(pids.len());
+        for &pid in &pids {
+            let (proc_bytes, proc_cpu) = imp::sample_process(pid);
+            bytes += proc_bytes;
+            if let Some(c) = proc_cpu {
+                cpu.push(c);
+            }
+        }
         Usage {
-            bytes: pids.iter().map(|&pid| imp::private_memory(pid)).sum(),
+            bytes,
             processes: pids.len(),
             at,
-            cpu: pids.iter().filter_map(|&pid| imp::cpu_time(pid)).collect(),
+            cpu,
         }
     }
 
@@ -91,32 +102,39 @@ fn cpu_share(used: u64, wall: u64, cpus: u32) -> f64 {
 /// The status bar's usage text, e.g. "CPU 2.4%, RAM 912 MB of 16 GB (5.6%)". `system_bytes` is
 /// the machine's physical memory, 0 when unknown.
 pub fn status_text(cpu: Option<f64>, browser_bytes: u64, system_bytes: u64) -> String {
+    use std::fmt::Write as _;
+
     const GB: f64 = (1u64 << 30) as f64;
-    let mut text = String::new();
+    let mut text = String::with_capacity(48);
     if let Some(cpu) = cpu {
-        text.push_str(&format!("CPU {}, ", percent(cpu)));
+        text.push_str("CPU ");
+        write_percent(&mut text, cpu);
+        text.push_str(", ");
     }
     if browser_bytes < 1 << 30 {
-        text.push_str(&format!("RAM {} MB", browser_bytes >> 20));
+        let _ = write!(text, "RAM {} MB", browser_bytes >> 20);
     } else {
-        text.push_str(&format!("RAM {:.1} GB", browser_bytes as f64 / GB));
+        let _ = write!(text, "RAM {:.1} GB", browser_bytes as f64 / GB);
     }
     if system_bytes > 0 {
-        text.push_str(&format!(
-            " of {:.0} GB ({})",
-            system_bytes as f64 / GB,
-            percent(browser_bytes as f64 * 100.0 / system_bytes as f64)
-        ));
+        let _ = write!(text, " of {:.0} GB (", system_bytes as f64 / GB);
+        write_percent(
+            &mut text,
+            browser_bytes as f64 * 100.0 / system_bytes as f64,
+        );
+        text.push(')');
     }
     text
 }
 
 /// One decimal below 10%, where small changes still mean something, as Task Manager does.
-fn percent(p: f64) -> String {
+fn write_percent(out: &mut String, p: f64) {
+    use std::fmt::Write as _;
+
     if p < 9.95 {
-        format!("{p:.1}%")
+        let _ = write!(out, "{p:.1}%");
     } else {
-        format!("{p:.0}%")
+        let _ = write!(out, "{p:.0}%");
     }
 }
 
@@ -365,18 +383,22 @@ mod imp {
         (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
     }
 
-    pub(super) fn cpu_time(
-        pid: u32,
-        handle: windows::Win32::Foundation::HANDLE,
-    ) -> Option<CpuTime> {
+    fn process_times(pid: u32, handle: HANDLE) -> Option<(CpuTime, u64)> {
         let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
         unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
             .ok()?;
-        Some(CpuTime {
-            pid,
-            started: filetime_ticks(created),
-            used: filetime_ticks(kernel) + filetime_ticks(user),
-        })
+        Some((
+            CpuTime {
+                pid,
+                started: filetime_ticks(created),
+                used: filetime_ticks(kernel) + filetime_ticks(user),
+            },
+            filetime_ticks(exited),
+        ))
+    }
+
+    pub(super) fn cpu_time(pid: u32, handle: HANDLE) -> Option<CpuTime> {
+        process_times(pid, handle).map(|(cpu, _)| cpu)
     }
 
     fn open_process(pid: u32) -> Option<HANDLE> {
@@ -396,22 +418,15 @@ mod imp {
         pid: u32,
         expected_started: Option<u64>,
     ) -> Option<(CpuTime, u64)> {
-        unsafe {
-            let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
-            if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_err() {
-                return None;
-            }
-            // A non-zero exit time means the process has already terminated.
-            if filetime_ticks(exited) != 0 {
-                return None;
-            }
-            let started = filetime_ticks(created);
-            if expected_started.is_some_and(|want| want != started) {
-                return None;
-            }
+        let (cpu, exited) = process_times(pid, handle)?;
+        // A non-zero exit time means the process has already terminated.
+        if exited != 0 || expected_started.is_some_and(|want| want != cpu.started) {
+            return None;
+        }
+        let bytes = unsafe {
             let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2::default();
             let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-            let bytes = if GetProcessMemoryInfo(
+            if GetProcessMemoryInfo(
                 handle,
                 &mut ex2 as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
                 size,
@@ -434,16 +449,9 @@ mod imp {
                 } else {
                     0
                 }
-            };
-            Some((
-                CpuTime {
-                    pid,
-                    started,
-                    used: filetime_ticks(kernel) + filetime_ticks(user),
-                },
-                bytes as u64,
-            ))
-        }
+            }
+        };
+        Some((cpu, bytes as u64))
     }
 }
 
@@ -476,6 +484,11 @@ mod imp {
         super::stat_cpu_time(pid, &stat)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn sample_process(pid: u32) -> (u64, Option<CpuTime>) {
+        (private_memory(pid), cpu_time(pid))
+    }
+
     #[cfg(target_os = "macos")]
     pub fn sample_time() -> u64 {
         // proc_pid_rusage reports Mach absolute time units.
@@ -486,13 +499,26 @@ mod imp {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn cpu_time(pid: u32) -> Option<CpuTime> {
-        let info = process_info(pid)?;
-        Some(CpuTime {
+    fn cpu_time_from_info(pid: u32, info: &libc::rusage_info_v2) -> CpuTime {
+        CpuTime {
             pid,
             started: info.ri_proc_start_abstime,
             used: info.ri_user_time.saturating_add(info.ri_system_time),
-        })
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn cpu_time(pid: u32) -> Option<CpuTime> {
+        let info = process_info(pid)?;
+        Some(cpu_time_from_info(pid, &info))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn sample_process(pid: u32) -> (u64, Option<CpuTime>) {
+        match process_info(pid) {
+            Some(info) => (info.ri_phys_footprint, Some(cpu_time_from_info(pid, &info))),
+            None => (0, None),
+        }
     }
 
     pub fn process_tree(root: u32) -> Vec<u32> {
@@ -526,7 +552,7 @@ mod imp {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn private_memory(pid: u32) -> u64 {
+    fn private_memory(pid: u32) -> u64 {
         // Anonymous resident pages avoid charging each renderer for the same
         // mapped libcef.so. No separate ps processes are spawned on each tick.
         std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -580,11 +606,6 @@ mod imp {
             }
         }
     }
-
-    #[cfg(target_os = "macos")]
-    pub fn private_memory(pid: u32) -> u64 {
-        process_info(pid).map_or(0, |info| info.ri_phys_footprint)
-    }
 }
 
 #[cfg(test)]
@@ -594,9 +615,9 @@ mod tests {
     #[test]
     fn a_reused_parent_pid_does_not_adopt_older_processes() {
         let pairs = [(10, 1), (20, 10), (30, 20), (40, 30), (50, 20)];
-        let sampled = std::cell::RefCell::new(Vec::new());
+        let mut sampled = Vec::new();
         let sample = |pid: u32| {
-            sampled.borrow_mut().push(pid);
+            sampled.push(pid);
             let started = match pid {
                 30 | 40 => 5,
                 10 => 100,
@@ -614,7 +635,7 @@ mod tests {
             ))
         };
         let usage = descendants(10, &pairs, sample);
-        assert_eq!(sampled.into_inner(), [10, 20, 30, 50]);
+        assert_eq!(sampled, [10, 20, 30, 50]);
         assert_eq!(usage.processes, 3);
         assert_eq!(usage.bytes, 80);
         assert_eq!(
