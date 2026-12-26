@@ -16,8 +16,9 @@ pub use imp::{os_build, pc_allowed, set_pc_allowed};
 
 pub use imp::{
     acquire_single_instance, copy_secret_to_clipboard, ctrl_down, dpapi_protect, dpapi_unprotect,
-    end_process, is_default_browser, make_default_browser, open_csv_dialog, os_version,
-    refresh_browser_registration, set_dark_menus, show_error, system_memory,
+    end_process, external_app_name, is_default_browser, make_default_browser, open_csv_dialog,
+    open_external, os_version, refresh_browser_registration, set_dark_menus, show_error,
+    system_memory,
 };
 
 #[cfg(windows)]
@@ -349,6 +350,57 @@ mod imp {
             return Ok(false);
         }
         write_registration(exe)
+    }
+
+    /// Friendly OS handler app name for a custom URL protocol, if Windows reports one.
+    pub fn external_app_name(scheme: &str) -> Option<String> {
+        use windows::Win32::UI::Shell::{
+            AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME,
+        };
+        if crate::external_protocol::validate_external_scheme(scheme).is_err() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let hr = unsafe {
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL,
+                ASSOCSTR_FRIENDLYAPPNAME,
+                &HSTRING::from(scheme),
+                PCWSTR::null(),
+                Some(windows::core::PWSTR(buf.as_mut_ptr())),
+                &mut len,
+            )
+        };
+        if hr.is_err() {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1).min(buf.len())]);
+        crate::external_protocol::clean_app_name(&raw, scheme)
+    }
+
+    /// Launches a validated external protocol URL via the registered OS handler.
+    pub fn open_external(url: &str) -> Result<(), String> {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let validated =
+            crate::external_protocol::validate_external_url(url).map_err(|e| e.to_string())?;
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                &HSTRING::from("open"),
+                &HSTRING::from(validated.url.as_str()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result.0 as isize;
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!("OS returned error code {code}"))
+        }
     }
 
     pub fn make_default_browser(exe: &std::path::Path) -> Result<(), String> {
@@ -822,6 +874,31 @@ mod imp {
                 total_bytes: bytes("MemTotal:"),
             }
         }
+    }
+
+    pub fn external_app_name(_scheme: &str) -> Option<String> {
+        None
+    }
+
+    /// Launches a validated external protocol URL via the OS handler.
+    pub fn open_external(url: &str) -> Result<(), String> {
+        let validated =
+            crate::external_protocol::validate_external_url(url).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        let mut child = std::process::Command::new(opener)
+            .arg(&validated.url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not launch {opener}: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     pub fn make_default_browser(_exe: &std::path::Path) -> Result<(), String> {

@@ -65,6 +65,7 @@ mod microphone;
 mod notices;
 mod plugin_host;
 mod problems;
+mod protocol;
 mod restart;
 mod roblox;
 mod site_notify;
@@ -348,6 +349,12 @@ pub enum UiEvent {
     SitePrompt(i32),
     MicrophonePrompt(String, i32),
     SetMicrophone(String, i32),
+    /// The user answered the external protocol prompt with this ID: 1 Open, 2 Always allow, 0 Cancel.
+    ProtocolPrompt(u64, i32),
+    /// Remove one saved `(origin, scheme)` external protocol allow rule from Settings.
+    RemoveProtocolAllow(String, String),
+    /// Remove all saved external protocol allow rules from Settings.
+    ClearProtocolAllows,
     /// A site's row in Settings: allow or block its notifications, or `None` to ask again.
     SiteNotifications(String, Option<bool>),
     GeometryChanged,
@@ -991,6 +998,14 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_set_microphone(move |origin, answer| {
         ui_post(UiEvent::SetMicrophone(origin.into(), answer))
     });
+    ui.on_answer_protocol_prompt(move |id, answer| {
+        // Slint has no 64-bit integer, so the ID crosses it as text. No prompt has ID 0.
+        ui_post(UiEvent::ProtocolPrompt(id.parse().unwrap_or(0), answer))
+    });
+    ui.on_remove_protocol_allow(move |origin, scheme| {
+        ui_post(UiEvent::RemoveProtocolAllow(origin.into(), scheme.into()))
+    });
+    ui.on_clear_protocol_allows(move || ui_post(UiEvent::ClearProtocolAllows));
     ui.on_answer_autofill_prompt(move |answer| ui_post(UiEvent::AutofillPrompt(answer)));
     ui.on_set_site_notifications(move |origin, allowed| {
         ui_post(UiEvent::SiteNotifications(origin.into(), Some(allowed)))
@@ -1175,6 +1190,8 @@ struct Tab {
     find_active: i32,
     /// The site in this tab asked to show notifications and waits for the user's answer: its origin.
     notify_ask: Option<String>,
+    /// Pending confirmation to open an external app / custom protocol link on this tab.
+    protocol_prompt: Option<crate::external_protocol::PendingPrompt>,
     /// Pending save/update prompt for a password, payment card, or address captured on this tab.
     autofill_prompt: Option<crate::autofill::SavePrompt>,
     /// What the site in an agent's tab notified or asked for, for the agent's tool results.
@@ -1227,6 +1244,7 @@ impl Tab {
             find_count: -1,
             find_active: 0,
             notify_ask: None,
+            protocol_prompt: None,
             autofill_prompt: None,
             notify_notes: VecDeque::new(),
             _toasts: site_notify::TabToasts(id),
@@ -1350,6 +1368,7 @@ struct Models {
     notices: Rc<VecModel<NoticeData>>,
     plugins: Rc<VecModel<PluginData>>,
     notify_sites: Rc<VecModel<SiteData>>,
+    protocol_sites: Rc<VecModel<ProtocolSiteData>>,
 }
 
 /// A browser window's own state while another window's is in `App` (see `App::enter`). The fields
@@ -1593,6 +1612,9 @@ struct App {
     /// The user's answers about site notifications, and those from private tabs, kept only in memory.
     notify: crate::notifications::Decisions,
     notify_private: crate::notifications::Decisions,
+    /// Saved `(origin, scheme)` external protocol allowlist, and private-tab in-memory choices.
+    protocols: crate::external_protocol::Allowlist,
+    protocols_private: crate::external_protocol::Allowlist,
     /// Sites whose push messages the user heard about this run.
     push_told: HashSet<String>,
     /// Why the last notification could not be shown, said once a run.
@@ -1638,10 +1660,12 @@ impl App {
             notices: Rc::new(VecModel::default()),
             plugins: Rc::new(VecModel::default()),
             notify_sites: Rc::new(VecModel::default()),
+            protocol_sites: Rc::new(VecModel::default()),
         };
         ui.set_tabs(ModelRc::from(models.tabs.clone()));
         ui.set_notices(ModelRc::from(models.notices.clone()));
         ui.set_notify_sites(ModelRc::from(models.notify_sites.clone()));
+        ui.set_protocol_sites(ModelRc::from(models.protocol_sites.clone()));
         ui.set_suggestions(ModelRc::from(models.suggestions.clone()));
         // ListView requests only the rows it displays. Keep decoded icons in
         // the bounded cache, not pinned in every row of a large library.
@@ -1677,6 +1701,8 @@ impl App {
         let user_css_script = theme::load_user_css_script(&paths.user_css());
         let paths_for_plugins = paths.clone();
         let notify = crate::notifications::Decisions::load(&paths.root.join("notifications.json"));
+        let protocols =
+            crate::external_protocol::Allowlist::load(&paths.root.join("external-protocols.json"));
         let mut app = Self {
             roblox: roblox::Accounts::load(paths.root.join("roblox-accounts.json")),
             blocklist: Arc::new(Blocklist::load(&paths.blocklist())),
@@ -1771,6 +1797,8 @@ impl App {
             unsaved: problems::Unsaved::default(),
             notify,
             notify_private: crate::notifications::Decisions::in_memory(),
+            protocols,
+            protocols_private: crate::external_protocol::Allowlist::in_memory(),
             push_told: HashSet::new(),
             toast_error: None,
             downloads_running: HashSet::new(),
@@ -1788,6 +1816,7 @@ impl App {
         // Before any page opens, so each finds its site's answer.
         app.publish_notify_answers();
         app.refresh_notify_sites();
+        app.refresh_protocol_sites();
         app.init_autofill();
         log!(
             "live tab limit {}, memory budget {} MB, default browser: {}",
@@ -2211,6 +2240,7 @@ impl App {
         ui.set_mcp_port_note(from.get_mcp_port_note());
         ui.set_notices(ModelRc::from(m.notices.clone()));
         ui.set_notify_sites(ModelRc::from(m.notify_sites.clone()));
+        ui.set_protocol_sites(ModelRc::from(m.protocol_sites.clone()));
         ui.set_update_status(from.get_update_status());
         ui.set_update_checking(from.get_update_checking());
         ui.set_restarting(from.get_restarting());
@@ -3074,6 +3104,11 @@ impl App {
                 self.answer_microphone_prompt(&origin, answer)
             }
             UiEvent::SetMicrophone(origin, answer) => self.set_microphone(&origin, answer),
+            UiEvent::ProtocolPrompt(id, answer) => self.answer_protocol_prompt(id, answer),
+            UiEvent::RemoveProtocolAllow(origin, scheme) => {
+                self.remove_protocol_allow(&origin, &scheme)
+            }
+            UiEvent::ClearProtocolAllows => self.clear_protocol_allows(),
             UiEvent::SiteNotifications(origin, allowed) => {
                 let decision = allowed.map(|on| {
                     if on {
@@ -3960,6 +3995,7 @@ impl App {
             tab.work.load_error = None;
             tab.title = site.title().to_string();
         }
+        tab.protocol_prompt = None;
         tab.pending_section = settings_section(&url).map(|i| i as u8);
         tab.url = url;
         self.session_dirty = true;
@@ -4690,12 +4726,16 @@ impl App {
                 // The new document starts without the old one's typing, or its question.
                 self.tabs[idx].unsaved = false;
                 self.tabs[idx].notify_ask = None;
+                let cleared_protocol = self.tabs[idx].protocol_prompt.take().is_some();
                 self.tabs[idx].audible = false;
                 self.tabs[idx].sound_stopped_ms = None;
                 self.refresh_tabs();
                 if is_active {
                     self.close_autofill_popup();
                     self.refresh_toolbar();
+                    if cleared_protocol {
+                        self.layout_views();
+                    }
                 }
             }
             EngineEvent::NavigationCompleted(error) => {
@@ -4881,6 +4921,9 @@ impl App {
                 self.refresh_tabs();
             }
             EngineEvent::Blocked { url, host, rule } => self.on_blocked(idx, url, host, rule),
+            EngineEvent::ExternalProtocol { url, origin } => {
+                self.on_external_protocol(idx, url, origin)
+            }
             EngineEvent::FullScreen(on) => {
                 debug!("tab {id}: page full screen {on}");
                 // A background tab's video must not take over the window.
@@ -5775,6 +5818,7 @@ impl App {
         self.ui.set_find_active(tab.find_active);
         self.refresh_site_prompt();
         self.refresh_microphone_prompt();
+        self.refresh_protocol_prompt();
         self.refresh_autofill_prompt();
         self.refresh_blocked();
     }

@@ -2455,3 +2455,135 @@ fn microphone_prompt_and_privacy_settings() {
     enabled.save(dump.as_deref(), "privacy-restart");
     assert!(settings.pixels != enabled.pixels);
 }
+
+#[test]
+fn external_protocol_prompt_and_settings_rows() {
+    let (screen, dump) = setup();
+    let (ui, window) = screen.app_window();
+    let size = (1100.0, 420.0);
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Example".into(),
+        url: "https://example.com/invite".into(),
+        page: Page::Web,
+        ..Default::default()
+    }])));
+    ui.set_active_tab(0);
+    ui.set_page(Page::Web);
+    ui.set_address("https://example.com/invite".into());
+    ui.set_page_url("https://example.com/invite".into());
+    ui.set_display_address("example.com".into());
+
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    ui.on_answer_protocol_prompt({
+        let answers = answers.clone();
+        move |id, answer| answers.borrow_mut().push((id.to_string(), answer))
+    });
+    let removed = Rc::new(RefCell::new(Vec::new()));
+    ui.on_remove_protocol_allow({
+        let removed = removed.clone();
+        move |origin, scheme| {
+            removed
+                .borrow_mut()
+                .push((origin.to_string(), scheme.to_string()))
+        }
+    });
+    let cleared = Rc::new(Cell::new(false));
+    ui.on_clear_protocol_allows({
+        let cleared = cleared.clone();
+        move || cleared.set(true)
+    });
+
+    ui.show().unwrap();
+    let plain = draw(&window, 1.0, size);
+
+    ui.set_protocol_prompt_text("Open discord link from example.com?".into());
+    ui.set_protocol_prompt_can_allow(true);
+    ui.set_protocol_prompt_id("1".into());
+    let shown = draw(&window, 1.0, size);
+    shown.save(dump.as_deref(), "external-protocol-prompt");
+    assert!(plain.pixels != shown.pixels);
+
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let rows: Vec<usize> = (0..h)
+        .filter(|&y| shown.at(w - 3, y) != plain.at(w - 3, y))
+        .collect();
+    assert!(
+        (40..=46).contains(&rows.len()),
+        "prompt height {}",
+        rows.len()
+    );
+    let mid_y = (rows[0] + rows.len() / 2) as f32;
+
+    // Close button, Open, and Always allow.
+    press(&window, size.0 - 22.0, mid_y);
+    press(&window, size.0 - 80.0, mid_y);
+    press(&window, size.0 - 175.0, mid_y);
+    let first = |answer| ("1".to_string(), answer);
+    assert_eq!(*answers.borrow(), vec![first(0), first(1), first(2)]);
+
+    // A prompt that takes this one's place mid-click does not get the answer.
+    answers.borrow_mut().clear();
+    let position = LogicalPosition::new(size.0 - 80.0, mid_y);
+    let button = PointerEventButton::Left;
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.set_protocol_prompt_id("2".into());
+    ui.set_protocol_prompt_text("Open steam link from example.com?".into());
+    draw(&window, 1.0, size);
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(*answers.borrow(), vec![first(1)]);
+
+    // Without an origin, Always allow is hidden and Open still sits beside close.
+    answers.borrow_mut().clear();
+    ui.set_protocol_prompt_text("Open discord link?".into());
+    ui.set_protocol_prompt_can_allow(false);
+    let no_allow = draw(&window, 1.0, size);
+    no_allow.save(dump.as_deref(), "external-protocol-prompt-no-allow");
+    assert!(no_allow.pixels != shown.pixels);
+    press(&window, size.0 - 175.0, mid_y);
+    press(&window, size.0 - 80.0, mid_y);
+    press(&window, size.0 - 22.0, mid_y);
+    let second = |answer| ("2".to_string(), answer);
+    assert_eq!(*answers.borrow(), vec![second(1), second(0)]);
+
+    // Internal pages hide the web prompt bar.
+    ui.set_protocol_prompt_text("Open discord link from example.com?".into());
+    ui.set_protocol_prompt_can_allow(true);
+    ui.set_page(Page::Settings);
+    let settings = "tachyon://settings/privacy";
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Settings".into(),
+        url: settings.into(),
+        page: Page::Settings,
+        ..Default::default()
+    }])));
+    ui.set_address(settings.into());
+    ui.set_page_url(settings.into());
+    ui.set_display_address(settings.into());
+    ui.set_settings_section(settings_section(settings).unwrap() as i32);
+    let rows = chromium::rows(&Config::default(), None);
+    ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches)));
+    ui.set_microphone_sites(ModelRc::new(VecModel::from(vec![SiteData {
+        origin: "https://meet.example.org".into(),
+        allowed: true,
+        ..Default::default()
+    }])));
+    let settings_empty = draw(&window, 1.0, (WIDTH, HEIGHT));
+    ui.set_protocol_sites(ModelRc::new(VecModel::from(vec![
+        ProtocolSiteData {
+            origin: "https://example.com".into(),
+            site: "example.com".into(),
+            scheme: "discord".into(),
+        },
+        ProtocolSiteData {
+            origin: "https://store.example".into(),
+            site: "store.example".into(),
+            scheme: "steam".into(),
+        },
+    ])));
+    let settings_rows = draw(&window, 1.0, (WIDTH, HEIGHT));
+    settings_rows.save(dump.as_deref(), "external-protocol-settings");
+    assert!(settings_empty.pixels != settings_rows.pixels);
+    assert!(removed.borrow().is_empty());
+    assert!(!cleared.get());
+}

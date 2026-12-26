@@ -186,6 +186,13 @@ pub enum EngineEvent {
         host: String,
         rule: Rule,
     },
+    /// A frame tried to open a URL that CEF cannot load; the request was cancelled.
+    ExternalProtocol {
+        url: String,
+        /// The `http`/`https` origin that started it. None when the engine names no such origin,
+        /// as for a sandboxed frame, a `data:` page or a typed address.
+        origin: Option<String>,
+    },
 }
 
 /// Send changes to residency guards before a tab switch can trigger eviction.
@@ -1615,6 +1622,44 @@ wrap_load_handler! {
     }
 }
 
+// One frame navigation to a scheme CEF cannot load. Cancelling it here keeps the page: letting it
+// run on to on_protocol_execution and declining there ends in ERR_UNKNOWN_URL_SCHEME, whose error
+// page replaces the site. Runs on CEF's IO thread.
+wrap_resource_request_handler! {
+    struct ProtocolResourceHandler {
+        tab: TabId,
+        origin: Option<String>,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            let Some(req) = request else {
+                return ReturnValue::CANCEL;
+            };
+            // An image or fetch must not open apps. It fails as an unknown scheme.
+            let kind = req.resource_type();
+            if kind != ResourceType::MAIN_FRAME && kind != ResourceType::SUB_FRAME {
+                return ReturnValue::CONTINUE;
+            }
+            let url = CefString::from(&req.url()).to_string();
+            let (tab, origin) = (self.tab, self.origin.clone());
+            // The app's event queue is per thread, so hop to the UI thread first.
+            if let Err(e) = slint::invoke_from_event_loop(move || {
+                post_engine(tab, EngineEvent::ExternalProtocol { url, origin });
+            }) {
+                log!("tab {tab}: could not ask about an external app link: {e}");
+            }
+            ReturnValue::CANCEL
+        }
+    }
+}
+
 // Runs on CEF's IO thread for every request. Only a host the list blocks costs more than the
 // lookup: the tab's sites opened once, and its page tally.
 wrap_resource_request_handler! {
@@ -1676,6 +1721,11 @@ wrap_request_handler! {
             let Some(request) = request else {return 0;};
             if !frame.is_some_and(|f| f.is_main() != 0) {return 0;}
             let url = CefString::from(&request.url()).to_string();
+            // This page stays, so its block counts and its load state still hold.
+            // ProtocolResourceHandler takes the link from here.
+            if crate::external_protocol::leaves_browser(&url) {
+                return 0;
+            }
             let host = crate::url_input::host_of(&url);
             if let (Some(list), Some(host)) = (&self.blocklist, &host) {
                 if let Some(rule) = list.rule(host).filter(|_| !self.blocks.allows(host)) {
@@ -1709,9 +1759,17 @@ wrap_request_handler! {
             _request: Option<&mut Request>,
             _is_navigation: ::std::os::raw::c_int,
             _is_download: ::std::os::raw::c_int,
-            _request_initiator: Option<&CefString>,
-            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+            request_initiator: Option<&CefString>,
+            disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
+            // CEF passes this in already set when it has no loader for the URL's scheme.
+            if disable_default_handling.is_some_and(|external| *external != 0) {
+                // An opaque initiator reads "null", which names no origin. Never fall back to the
+                // page's address: a sandboxed frame would borrow its site's saved permission.
+                let origin = request_initiator
+                    .and_then(|o| crate::notifications::origin_of(&o.to_string()));
+                return Some(ProtocolResourceHandler::new(self.tab, origin));
+            }
             self.blocker.clone()
         }
 
@@ -2268,20 +2326,15 @@ pub fn create_view(
     let cdp = Rc::new(RefCell::new(CdpState::new(tab, parent)));
     let on_created: CreatedCb = Rc::new(RefCell::new(Some(Box::new(done))));
 
+    let blocker = blocklist
+        .clone()
+        .map(|list| AdblockResourceHandler::new(tab, list, blocks.clone()));
     let mut client = TachyonClient::new(
         tab,
         TachyonLifeSpanHandler::new(tab, cdp.clone(), on_created),
         TachyonDisplayHandler::new(tab, cdp.clone()),
         TachyonLoadHandler::new(tab, cdp.clone()),
-        TachyonRequestHandler::new(
-            tab,
-            cdp.clone(),
-            blocklist
-                .clone()
-                .map(|list| AdblockResourceHandler::new(tab, list, blocks.clone())),
-            blocklist,
-            blocks,
-        ),
+        TachyonRequestHandler::new(tab, cdp.clone(), blocker, blocklist, blocks),
         TachyonDownloadHandler::new(tab, Arc::new(Mutex::new(HashMap::new()))),
         TachyonKeyboardHandler::new(tab),
         audio::TabAudio::new(cdp.borrow().audio.clone()),
