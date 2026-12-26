@@ -36,11 +36,8 @@ impl FaviconCache {
 
     fn file(&self, host: &str) -> PathBuf {
         // Hashed so odd host characters never break the path.
-        let mut hash: u64 = 1469598103934665603;
-        for b in host.bytes() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(1099511628211);
-        }
+        // Existing cache files use this offset, distinct from the standard FNV-1a basis.
+        let hash = crate::storage::fnv1a(host, 1_469_598_103_934_665_603);
         self.dir.join(format!("{hash:016x}.png"))
     }
 
@@ -103,7 +100,9 @@ impl FaviconCache {
     pub fn store(&mut self, url: &str, png_bytes: &[u8]) -> Option<Image> {
         let host = url_input::host_of(url)?;
         let img = decode_png(png_bytes)?;
-        let _ = crate::paths::write_atomic(&self.file(&host), png_bytes);
+        if let Err(e) = crate::paths::write_atomic(&self.file(&host), png_bytes) {
+            crate::logging::log!("Could not save favicon to disk: {e}");
+        }
         self.missing.remove(&host);
         self.remember(host, img.clone());
         Some(img)
@@ -189,9 +188,26 @@ mod tests {
     }
 
     #[test]
+    fn reads_existing_cache_names_and_keeps_icons_when_a_write_fails() {
+        let dir = crate::storage::TestDir::new();
+        std::fs::write(dir.join("c87a817c5c7e8436.png"), png(16)).unwrap();
+        let mut cache = FaviconCache::new(dir.to_path_buf());
+        let url = "https://a.example/";
+        assert_eq!(cache.get(url).unwrap().size().width, 16);
+
+        let file = dir.join("not-a-directory");
+        std::fs::write(&file, []).unwrap();
+        let mut cache = FaviconCache::new(file);
+        assert!(cache.get(url).is_none());
+        assert!(cache.store(url, &png(32)).is_some());
+        assert_eq!(cache.get(url).unwrap().size().width, 32);
+        assert!(cache.file_of(url).is_none());
+    }
+
+    #[test]
     fn large_icons_evict_by_last_use_and_reload_from_disk() {
-        let dir = crate::import::test_dir("bounded-icons");
-        let mut cache = FaviconCache::new(dir.clone());
+        let dir = crate::storage::TestDir::new();
+        let mut cache = FaviconCache::new(dir.to_path_buf());
         let bytes = png(512);
         for i in 0..4 {
             cache
@@ -207,14 +223,12 @@ mod tests {
         cache.store("https://1.example", &png(16)).unwrap();
         assert_eq!(cache.pixels, 3 * 512 * 512 + 16 * 16);
         assert!(decode_png(&png(513)).is_none());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn import_takes_the_best_drawable_icon_per_bookmarked_host() {
-        let dir = std::env::temp_dir().join(format!("tachyon-favicon-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut cache = FaviconCache::new(dir.clone());
+        let dir = crate::storage::TestDir::new();
+        let mut cache = FaviconCache::new(dir.join("icons"));
         cache.store("https://visited.example/", &png(8));
         let hosts: HashSet<String> = ["a.example", "visited.example"].map(String::from).into();
         let icons = vec![
@@ -233,6 +247,5 @@ mod tests {
             8
         );
         assert!(cache.get("https://not-bookmarked.example/").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

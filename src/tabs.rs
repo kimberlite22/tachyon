@@ -226,18 +226,21 @@ pub fn plan(
         discarded.push(t.id);
     }
 
+    let should_suspend = |t: &TabSnapshot, elapsed: u64| {
+        t.residency == Residency::Live
+            && !t.keep_running(now_ms)
+            && match t.agent {
+                AgentState::None => elapsed >= policy.suspend_after_ms,
+                AgentState::Idle => elapsed >= AGENT_IDLE_MS,
+                AgentState::Running => false,
+            }
+    };
+
     // 1. Timers.
     for t in &background {
         if !t.keep_loaded(now_ms) && policy.unload_after_ms.is_some_and(|ms| idle(t) >= ms) {
             discard(t, &mut actions, &mut discarded);
-        } else if t.residency == Residency::Live
-            && !t.keep_running(now_ms)
-            && match t.agent {
-                AgentState::None => idle(t) >= policy.suspend_after_ms,
-                AgentState::Idle => idle(t) >= AGENT_IDLE_MS,
-                AgentState::Running => false,
-            }
-        {
+        } else if should_suspend(t, idle(t)) {
             actions.push(Action::Suspend(t.id));
         }
     }
@@ -247,15 +250,7 @@ pub fn plan(
             continue;
         };
         let hidden_for = now_ms.saturating_sub(hidden_since);
-        if t.active
-            && t.residency == Residency::Live
-            && !t.keep_running(now_ms)
-            && match t.agent {
-                AgentState::None => hidden_for >= policy.suspend_after_ms,
-                AgentState::Idle => hidden_for >= AGENT_IDLE_MS,
-                AgentState::Running => false,
-            }
-        {
+        if t.active && should_suspend(t, hidden_for) {
             actions.push(Action::Suspend(t.id));
         }
     }

@@ -58,44 +58,74 @@ static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 
 /// A full log moves aside instead of being emptied: the run a user is reporting is usually the one
 /// before it filled up. Checked while running too, since trace can fill it within one session.
-const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// When the old copy cannot be replaced (open in an editor), the log keeps growing and tries
 /// again after this much more, rather than lose what it holds.
-const RETRY_BYTES: u64 = 1024 * 1024;
+pub(crate) const RETRY_BYTES: u64 = 1024 * 1024;
+
+fn append(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// The browser already has an append handle when its log fills. Plugins also rotate
+/// at startup, when the log may not exist yet.
+pub(crate) fn rotate(
+    path: &Path,
+    old: &Path,
+    current: Option<File>,
+) -> std::io::Result<(File, u64, u64)> {
+    let error = match std::fs::rename(path, old) {
+        Ok(()) => return Ok((append(path)?, 0, MAX_LOG_BYTES)),
+        Err(e) if current.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((append(path)?, 0, MAX_LOG_BYTES));
+        }
+        Err(e) => e,
+    };
+    let retry_mb = RETRY_BYTES >> 20;
+    let plugin = current.is_none();
+    let (mut file, note) = match current {
+        Some(file) => (
+            file,
+            format!(
+                "[{}] INFO  logging.rs could not move the full log to {} ({error}), so it keeps \
+             growing and tries again after {retry_mb} MB more\n",
+                timestamp(),
+                old.display()
+            ),
+        ),
+        None => (
+            append(path)?,
+            format!(
+                "\n[Tachyon could not move this log to {} ({error}), so it keeps growing and \
+             tries again after {retry_mb} MB more]\n",
+                old.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        ),
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let written = if file.write_all(note.as_bytes()).is_ok() {
+        note.len() as u64
+    } else {
+        0
+    };
+    let limit = if plugin { len + written } else { len } + RETRY_BYTES;
+    Ok((file, len + written, limit))
+}
 
 fn open(path: &Path) -> Option<Log> {
-    let append = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
-    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let mut log = Log {
-        file: append(path).ok()?,
+    let file = append(path).ok()?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let (file, len, limit) = if len > MAX_LOG_BYTES {
+        rotate(path, &path.with_extension("old.log"), Some(file)).ok()?
+    } else {
+        (file, len, MAX_LOG_BYTES)
+    };
+    Some(Log {
+        file,
         path: path.to_path_buf(),
         len,
-        limit: MAX_LOG_BYTES,
-    };
-    if len <= MAX_LOG_BYTES {
-        return Some(log);
-    }
-    // The open handle shares delete access, so the file can move while it is open.
-    let old = path.with_extension("old.log");
-    match std::fs::rename(path, &old) {
-        Ok(()) => {
-            log.file = append(path).ok()?;
-            log.len = 0;
-        }
-        Err(e) => {
-            log.limit = len + RETRY_BYTES;
-            let note = format!(
-                "[{}] INFO  logging.rs could not move the full log to {} ({e}), so it keeps \
-                 growing and tries again after {} MB more\n",
-                timestamp(),
-                old.display(),
-                RETRY_BYTES >> 20
-            );
-            let _ = log.file.write_all(note.as_bytes());
-            log.len += note.len() as u64;
-        }
-    }
-    Some(log)
+        limit,
+    })
 }
 
 pub fn init(path: &Path) {
@@ -126,9 +156,7 @@ pub fn timestamp() -> String {
 
 #[cfg(not(windows))]
 pub fn timestamp() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let now = crate::storage::unix_time();
     format!("{}.{:03}", now.as_secs(), now.subsec_millis())
 }
 
@@ -152,13 +180,11 @@ pub fn write_line(level: Level, file: &str, line: u32, msg: &str) {
     }
 }
 
-#[allow(unused_macros)]
 macro_rules! log {
     ($($arg:tt)*) => {
         $crate::logging::write_line($crate::logging::Level::Info, file!(), line!(), &format!($($arg)*))
     };
 }
-#[allow(unused_macros)]
 macro_rules! debug {
     ($($arg:tt)*) => {
         if $crate::logging::enabled($crate::logging::Level::Debug) {
@@ -166,7 +192,6 @@ macro_rules! debug {
         }
     };
 }
-#[allow(unused_macros)]
 macro_rules! trace {
     ($($arg:tt)*) => {
         if $crate::logging::enabled($crate::logging::Level::Trace) {
@@ -174,7 +199,6 @@ macro_rules! trace {
         }
     };
 }
-#[allow(unused_imports)]
 pub(crate) use {debug, log, trace};
 
 #[cfg(test)]
@@ -183,9 +207,7 @@ mod tests {
 
     #[test]
     fn a_full_log_rolls_over_to_old_log() {
-        let dir = std::env::temp_dir().join(format!("lb-log-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::storage::TestDir::new();
         let path = dir.join("tachyon.log");
         std::fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
         let log = open(&path).unwrap();
@@ -200,9 +222,7 @@ mod tests {
 
     #[test]
     fn a_full_log_that_cannot_move_is_kept() {
-        let dir = std::env::temp_dir().join(format!("lb-log-kept-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::storage::TestDir::new();
         let path = dir.join("tachyon.log");
         std::fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
         // A folder where the old copy goes: no file can replace it.

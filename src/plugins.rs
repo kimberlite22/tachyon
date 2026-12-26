@@ -34,17 +34,13 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::logging::{rotate, RETRY_BYTES};
 use crate::shortcuts::Chord;
 
 pub const MANIFEST: &str = "plugin.toml";
 pub const LOG: &str = "plugin.log";
-/// The output before the last `MAX_LOG_BYTES`, or from the run before.
+/// The preceding run or the last full plugin log.
 pub const OLD_LOG: &str = "plugin.old.log";
-/// What a plugin prints is kept to this much, as `tachyon.log` is. A plugin that wants more writes
-/// a file of its own.
-const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
-/// When the old copy cannot be replaced, the log grows this much more before it tries again.
-const RETRY_BYTES: u64 = 1024 * 1024;
 /// Which plugins are switched off, by ID, as the extensions folder keeps its own.
 const STATE: &str = ".tachyon-plugins.json";
 /// Raised when a message changes in a way an existing plugin could misread.
@@ -921,11 +917,7 @@ impl Host {
 }
 
 pub fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.starts_with('.')
-        && id.len() <= 128
-        && !id.contains(['/', '\\', ':'])
-        && id != ".."
+    !id.is_empty() && !id.starts_with('.') && id.len() <= 128 && !id.contains(['/', '\\', ':'])
 }
 
 /// What a plugin puts in `params._meta` of its MCP requests: its session, signed with this run's
@@ -961,8 +953,7 @@ pub fn log_tail(path: &Path) -> String {
     }
 }
 
-/// Where a plugin's output goes: `plugin.log`, which moves to `plugin.old.log` when it holds
-/// `MAX_LOG_BYTES` and as the plugin starts again, as `tachyon.log` does.
+/// Plugin output rotates before a write would exceed the limit and on every start.
 struct Output {
     path: PathBuf,
     file: std::fs::File,
@@ -983,33 +974,8 @@ impl Output {
         })
     }
 
-    /// `path` after moving what it holds to `plugin.old.log`, with its size and the size at which
-    /// it moves aside next. Should the old copy be locked (open in an editor), `path` is kept and
-    /// grows instead, rather than lose what it holds, and tries again after `RETRY_BYTES` more.
     fn fresh(path: &Path) -> std::io::Result<(std::fs::File, u64, u64)> {
-        let append = || {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-        };
-        match std::fs::rename(path, path.with_file_name(OLD_LOG)) {
-            Ok(()) => Ok((append()?, 0, MAX_LOG_BYTES)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((append()?, 0, MAX_LOG_BYTES)),
-            Err(e) => {
-                let mut file = append()?;
-                let mut len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                let note = format!(
-                    "\n[Tachyon could not move this log to {OLD_LOG} ({e}), so it keeps growing and \
-                     tries again after {} MB more]\n",
-                    RETRY_BYTES >> 20
-                );
-                if file.write_all(note.as_bytes()).is_ok() {
-                    len += note.len() as u64;
-                }
-                Ok((file, len, len + RETRY_BYTES))
-            }
-        }
+        rotate(path, &path.with_file_name(OLD_LOG), None)
     }
 
     /// Copies `from` until the plugin and everything it started have closed it.
@@ -1173,8 +1139,10 @@ impl Process {
         Ok(process)
     }
 
-    fn send(&self, line: String) -> bool {
-        self.input.as_ref().is_some_and(|i| i.send(line).is_ok())
+    fn send(&self, line: String) {
+        if let Some(input) = &self.input {
+            let _ = input.send(line);
+        }
     }
 }
 

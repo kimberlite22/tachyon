@@ -93,16 +93,7 @@ impl Decisions {
     }
 
     pub fn save_if_dirty(&mut self) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if !self.dirty {
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec_pretty(&self.sites).map_err(std::io::Error::other)?;
-        crate::paths::write_atomic(path, &bytes)?;
-        self.dirty = false;
-        Ok(())
+        crate::storage::save_sites(self.path.as_deref(), &self.sites, &mut self.dirty)
     }
 
     /// Every answer so far, as page processes take them ([`page_script`] reads it): one
@@ -160,10 +151,7 @@ pub fn origin_of(url: &str) -> Option<String> {
 
 /// How the user sees a site: its host, with the port when it has one.
 pub fn site_label(origin: &str) -> &str {
-    origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-        .unwrap_or(origin)
+    crate::url_input::strip_http_scheme(origin)
 }
 
 /// A notification a page asked to show.
@@ -487,8 +475,7 @@ mod tests {
 
     #[test]
     fn answers_are_remembered_per_site_and_forgotten_on_remove() {
-        let dir = std::env::temp_dir().join(format!("tachyon-notify-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::storage::TestDir::new();
         let path = dir.join("notifications.json");
         let mut decisions = Decisions::load(&path);
         assert!(!decisions.any_allowed());
@@ -521,11 +508,13 @@ mod tests {
         );
 
         // Private answers never reach a file.
+        let before = std::fs::read(&path).unwrap();
         let mut private = Decisions::in_memory();
+        assert!(private.path.is_none());
         private.set("https://mail.google.com", Some(Decision::Allow));
         private.save_if_dirty().unwrap();
         assert!(private.allows("https://mail.google.com"));
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]
