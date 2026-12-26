@@ -30,6 +30,7 @@ struct PendingIframeFocus {
     seq: u64,
     tab: TabId,
     frame_id: String,
+    password_origin: Option<url::Origin>,
     rect: FocusRect,
     suggestions: Vec<Suggestion>,
 }
@@ -184,6 +185,7 @@ pub(super) struct AutofillState {
     popup_owner: Option<NativeWindow>,
     popup_tab: Option<TabId>,
     popup_frame: String,
+    popup_password_origin: Option<url::Origin>,
     popup_anchor: Bounds,
     popup_suggestions: Vec<Suggestion>,
     /// The longest password the new password field takes; 0 for any.
@@ -932,6 +934,7 @@ impl App {
             return;
         };
         self.close_autofill_popup();
+        self.dismiss_transient();
         self.init_autofill();
         let Some(tab) = self.tabs.get(self.active).filter(|t| !t.agent) else {
             return;
@@ -1006,7 +1009,14 @@ impl App {
             FillFrames::Site(site),
             Some(request),
         );
-        self.autofill.menu_fill = Some((request, sent));
+        self.autofill.menu_fill = (sent > 0).then_some((request, sent));
+        if sent == 0 {
+            self.show_notice(
+                notices::Topic::Password,
+                "No matching frame received this login.",
+                None,
+            );
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1014,6 +1024,7 @@ impl App {
 
     pub(super) fn close_autofill_popup(&mut self) {
         self.autofill.pending_iframe = None;
+        self.autofill.popup_password_origin = None;
         if let Some(tab_id) = self.autofill.popup_tab.take() {
             let frame_id = std::mem::take(&mut self.autofill.popup_frame);
             if let Some(idx) = self.index_of(tab_id) {
@@ -1095,9 +1106,22 @@ impl App {
                     self.close_autofill_popup();
                     return;
                 }
+                // Remember the requesting origin before waiting for an iframe's position.
+                let password_origin = if cat == EntryKind::Password {
+                    url::Url::parse(&url).ok().map(|u| u.origin())
+                } else {
+                    None
+                };
                 let tab_id = self.tabs[idx].id;
                 if rect.top {
-                    self.show_autofill_popup(tab_id, frame_id, rect, (0.0, 0.0), suggestions);
+                    self.show_autofill_popup(
+                        tab_id,
+                        frame_id,
+                        password_origin,
+                        rect,
+                        (0.0, 0.0),
+                        suggestions,
+                    );
                 } else {
                     // Cross-origin iframe (e.g. Stripe Elements): ask main frame for iframe rect.
                     self.autofill.iframe_seq += 1;
@@ -1106,6 +1130,7 @@ impl App {
                         seq,
                         tab: tab_id,
                         frame_id,
+                        password_origin,
                         rect,
                         suggestions,
                     });
@@ -1294,6 +1319,7 @@ impl App {
         self.show_autofill_popup(
             pending.tab,
             pending.frame_id,
+            pending.password_origin,
             pending.rect,
             offset,
             pending.suggestions,
@@ -1304,6 +1330,7 @@ impl App {
         &mut self,
         tab_id: TabId,
         frame_id: String,
+        password_origin: Option<url::Origin>,
         rect: FocusRect,
         offset: (f64, f64),
         suggestions: Vec<Suggestion>,
@@ -1341,6 +1368,7 @@ impl App {
         self.autofill.popup_suggestions = suggestions;
         self.autofill.popup_tab = Some(tab_id);
         self.autofill.popup_frame = frame_id.clone();
+        self.autofill.popup_password_origin = password_origin;
         self.autofill.popup_anchor = anchor;
 
         let need_new = self.autofill.popup.is_none() || self.autofill.popup_owner != Some(hwnd);
@@ -1454,6 +1482,7 @@ impl App {
             return;
         };
         let frame_id = self.autofill.popup_frame.clone();
+        let password_origin = self.autofill.popup_password_origin.take();
         self.close_autofill_popup();
         let payload = if suggestion.id == GENERATE {
             // The page script reports it back with the form's username, which opens the save bar.
@@ -1474,7 +1503,15 @@ impl App {
         };
         // A login goes only to the frame that asked for it.
         let to = match suggestion.kind {
-            EntryKind::Password => FillFrames::One(&frame_id),
+            EntryKind::Password => {
+                let Some(origin) = password_origin.as_ref() else {
+                    return;
+                };
+                FillFrames::One {
+                    id: &frame_id,
+                    origin,
+                }
+            }
             EntryKind::Card | EntryKind::Address => FillFrames::All,
         };
         if let Some(view) = self
@@ -1923,7 +1960,7 @@ impl App {
                 "filled": [],
                 "frames_total": 0,
                 "frames_responded": 0,
-                "note": "No live frame in this tab",
+                "note": "No matching frame received the fill",
             })));
             return Ok(());
         }

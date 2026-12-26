@@ -2853,6 +2853,17 @@ fn downloads_keep_their_audience_and_save_preference() {
 }
 
 #[test]
+fn save_bar_username_is_redacted_even_with_trace_details() {
+    let input = "typed-login@example.test";
+    let event = UiEvent::AutofillPromptUsername(input.into());
+    for details in [false, true] {
+        let text = App::ui_event_text(&event, details);
+        assert!(!text.is_empty());
+        assert!(!text.contains(input));
+    }
+}
+
+#[test]
 #[cfg(windows)]
 fn a_captured_login_waits_for_its_answer_on_its_own_site() {
     let _screen = setup();

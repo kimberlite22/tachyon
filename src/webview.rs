@@ -121,10 +121,34 @@ impl CefEnvironment {
 pub enum FillFrames<'a> {
     /// Every frame: card fields sit in payment providers' iframes.
     All,
-    /// The frame with this identifier.
-    One(&'a str),
+    /// The requesting frame, provided it still has the origin that opened the dropdown.
+    One {
+        id: &'a str,
+        origin: &'a url::Origin,
+    },
     /// Frames of the page's own site or the one the password is saved for, never another's.
     Site(&'a str),
+}
+
+impl FillFrames<'_> {
+    fn accepts(self, id: &str, url: impl FnOnce() -> String, top: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::One {
+                id: requested,
+                origin,
+            } => requested == id && url::Url::parse(&url()).is_ok_and(|u| &u.origin() == origin),
+            Self::Site(saved) => {
+                let url = url();
+                autofill::site_match_score(&url, saved) > 0
+                    || autofill::site_match_score(&url, top) > 0
+            }
+        }
+    }
+
+    fn fallback_to_main(self, sent: usize) -> bool {
+        sent == 0 && matches!(self, Self::All)
+    }
 }
 
 pub enum EngineEvent {
@@ -2581,15 +2605,6 @@ impl WebView {
         req_id: Option<u64>,
     ) -> usize {
         let top = self.url().unwrap_or_default();
-        let wanted = |frame: &Frame, id: &str| match to {
-            FillFrames::All => true,
-            FillFrames::One(frame_id) => frame_id == id,
-            FillFrames::Site(saved) => {
-                let url = CefString::from(&frame.url()).to_string();
-                autofill::site_match_score(&url, saved) > 0
-                    || autofill::site_match_score(&url, &top) > 0
-            }
-        };
         let mut list = CefStringList::new();
         self.browser.frame_identifiers(Some(&mut list));
         let raw: *mut sys::_cef_string_list_t = (&mut list).into();
@@ -2615,7 +2630,9 @@ impl WebView {
             else {
                 continue;
             };
-            if frame.is_valid() == 0 || !wanted(&frame, &id) {
+            if frame.is_valid() == 0
+                || !to.accepts(&id, || CefString::from(&frame.url()).to_string(), &top)
+            {
                 continue;
             }
             if let Some(mut msg) =
@@ -2629,7 +2646,7 @@ impl WebView {
                 sent += 1;
             }
         }
-        if sent == 0 && !matches!(to, FillFrames::One(_)) {
+        if to.fallback_to_main(sent) {
             if let Some(frame) = self.browser.main_frame() {
                 if let Some(mut msg) =
                     process_message_create(Some(&CefString::from(page_process::AUTOFILL_FILL_MSG)))
@@ -3404,6 +3421,35 @@ mod tests {
         assert_ne!(second, target);
         assert_eq!(second.extension(), target.extension());
         assert_eq!(second.parent(), target.parent());
+    }
+
+    #[test]
+    fn only_unrestricted_fills_can_fall_back_to_the_main_frame() {
+        let site = FillFrames::Site("https://login.example.org");
+        let top = "data:text/html,login";
+        assert!(!site.accepts("main", || top.into(), top));
+        assert!(!site.fallback_to_main(0));
+        assert!(FillFrames::All.fallback_to_main(0));
+        assert!(!FillFrames::All.fallback_to_main(1));
+    }
+
+    #[test]
+    fn password_pick_requires_the_requesting_frame_and_origin() {
+        let origin = url::Url::parse("https://login.example.org/start")
+            .unwrap()
+            .origin();
+        let target = FillFrames::One {
+            id: "frame",
+            origin: &origin,
+        };
+        let accepts = |id, url: &str| target.accepts(id, || url.into(), "https://example.org");
+        assert!(accepts("frame", "https://login.example.org/next"));
+        assert!(!accepts("other", "https://login.example.org/next"));
+        assert!(!accepts("frame", "https://other.example.org"));
+        assert!(!accepts("frame", "http://login.example.org"));
+        assert!(!accepts("frame", "https://login.example.org:8443"));
+        assert!(!accepts("frame", ""));
+        assert!(!target.fallback_to_main(0));
     }
 
     #[test]

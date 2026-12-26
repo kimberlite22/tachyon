@@ -2811,6 +2811,24 @@ impl App {
         if !logging::enabled(Level::Debug) || matches!(event, UiEvent::NavigationReady(..)) {
             return;
         }
+        let text = || {
+            let private = self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| t.private || t.agent);
+            Self::ui_event_text(event, logging::enabled(Level::Trace) && !private)
+        };
+        match event {
+            // One per keystroke, one per resize step.
+            UiEvent::AddressEdited(_)
+            | UiEvent::AutofillPromptUsername(_)
+            | UiEvent::FindEdited(_)
+            | UiEvent::GeometryChanged => trace!("ui {}", text()),
+            _ => debug!("ui {}", text()),
+        }
+    }
+
+    fn ui_event_text(event: &UiEvent, trace_details: bool) -> String {
         // What the user typed or which page they asked for: only at trace, never in private.
         let personal = matches!(
             event,
@@ -2819,6 +2837,7 @@ impl App {
                 | UiEvent::OpenUrl(_)
                 | UiEvent::OpenUrlNewTab(..)
                 | UiEvent::AddressEdited(_)
+                | UiEvent::AutofillPromptUsername(_)
                 | UiEvent::FindEdited(_)
                 | UiEvent::HistorySearch(_)
                 | UiEvent::Roblox(_)
@@ -2827,21 +2846,11 @@ impl App {
                 | UiEvent::SaveBookmark { .. }
                 | UiEvent::OpenUrlFromOtherInstance(_)
         );
-        let private = self
-            .tabs
-            .get(self.active)
-            .is_some_and(|t| t.private || t.agent);
-        let text = describe(
+        // Even trace logs must not contain login names from the save bar.
+        describe(
             event,
-            !personal || (logging::enabled(Level::Trace) && !private),
-        );
-        match event {
-            // One per keystroke, one per resize step.
-            UiEvent::AddressEdited(_) | UiEvent::FindEdited(_) | UiEvent::GeometryChanged => {
-                trace!("ui {text}")
-            }
-            _ => debug!("ui {text}"),
-        }
+            !personal || (trace_details && !matches!(event, UiEvent::AutofillPromptUsername(_))),
+        )
     }
 
     fn handle_ui(&mut self, event: UiEvent) {
