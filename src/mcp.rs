@@ -451,6 +451,7 @@ fn call_tool(
     };
 
     let is_screenshot = matches!(call, Call::Screenshot { .. });
+    let is_execute_js = matches!(call, Call::ExecuteJs { .. });
     let call = match who {
         Some(who) => Call::As(who, Box::new(call)),
         None => call,
@@ -464,9 +465,13 @@ fn call_tool(
             json!({ "content": [{ "type": "image", "data": data, "mimeType": "image/png" }] })
         }
         Ok(value) => {
-            let text = value.as_str().map(str::to_string).unwrap_or_else(|| {
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
-            });
+            let text = match value.as_str() {
+                Some(s) if is_execute_js => {
+                    serde_json::to_string(s).unwrap_or_else(|_| value.to_string())
+                }
+                Some(s) => s.to_string(),
+                None => serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+            };
             json!({ "content": [{ "type": "text", "text": text }] })
         }
         Err(message) => tool_error(&message),
@@ -784,6 +789,76 @@ mod tests {
                 && **call == Call::CloseTab { tab: 7, force: i % 2 == 1 })
             );
         }
+    }
+
+    #[test]
+    fn execute_js_encodes_strings_as_json_while_page_text_and_html_stay_plain() {
+        let dispatch: Dispatcher = Arc::new(|call| {
+            let inner = match call {
+                Call::As(_, inner) => *inner,
+                other => other,
+            };
+            match inner {
+                Call::ExecuteJs { ref script, .. } => match script.as_str() {
+                    "str" => Ok(json!("Page \"0\"\nline 2")),
+                    "num" => Ok(json!(42)),
+                    "bool" => Ok(json!(true)),
+                    "null" => Ok(Value::Null),
+                    "obj" => Ok(json!({ "ok": true })),
+                    _ => Err(format!("unexpected script: {script}")),
+                },
+                Call::PageText { .. } => Ok(json!("hello \"page\"\nline 2")),
+                Call::PageHtml { .. } => Ok(json!("<h1>Hello</h1>")),
+                other => Err(format!("unexpected call: {other:?}")),
+            }
+        });
+
+        for (script, expected_text, expected_value) in [
+            (
+                "str",
+                r#""Page \"0\"\nline 2""#,
+                json!("Page \"0\"\nline 2"),
+            ),
+            ("num", "42", json!(42)),
+            ("bool", "true", json!(true)),
+            ("null", "null", Value::Null),
+        ] {
+            let reply = handle_message(
+                &http_call("execute_js", json!({ "script": script })),
+                &dispatch,
+            )
+            .unwrap();
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, expected_text, "script={script}");
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                expected_value,
+                "script={script}"
+            );
+        }
+
+        let obj_reply = handle_message(
+            &http_call("execute_js", json!({ "script": "obj" })),
+            &dispatch,
+        )
+        .unwrap();
+        let obj_text = obj_reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(obj_text).unwrap(),
+            json!({ "ok": true })
+        );
+
+        let page_text = handle_message(&http_call("get_page_text", json!({})), &dispatch).unwrap();
+        assert_eq!(
+            page_text["result"]["content"][0]["text"],
+            json!("hello \"page\"\nline 2")
+        );
+
+        let page_html = handle_message(&http_call("get_page_html", json!({})), &dispatch).unwrap();
+        assert_eq!(
+            page_html["result"]["content"][0]["text"],
+            json!("<h1>Hello</h1>")
+        );
     }
 
     #[test]

@@ -258,17 +258,17 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     time.sleep(.5)
     print("Minimized page", width(child), call("execute_js", script=
           "({state: document.visibilityState, width: innerWidth, frames: framesDrawn})")["text"], flush=True)
-    if call("execute_js", script="document.visibilityState")["text"] != "hidden":
+    if json.loads(call("execute_js", script="document.visibilityState")["text"]) != "hidden":
         time.sleep(.5)
         print("Minimized frame count after another half second", frames(), flush=True)
-    wait_for("the minimized page to hide", lambda: call(
-        "execute_js", script="document.visibilityState")["text"] == "hidden", 6)
+    wait_for("the minimized page to hide", lambda: json.loads(call(
+        "execute_js", script="document.visibilityState")["text"]) == "hidden", 6)
     paused = frames()
     time.sleep(.5)
     assert frames() == paused, "Animation kept drawing while minimized"
     assert user.PostMessageW(window, 0x0112, 0xF120, 0)  # SC_RESTORE
-    wait_for("the restored page to resume", lambda: call(
-        "execute_js", script="document.visibilityState")["text"] == "visible", 6)
+    wait_for("the restored page to resume", lambda: json.loads(call(
+        "execute_js", script="document.visibilityState")["text"]) == "visible", 6)
     wait_for("animation after restore", lambda: frames() > paused, 6)
     call("execute_js", script="cancelAnimationFrame(window.frame)")
     assert call("execute_js", script="window.detachMarker")["text"] == "81"
@@ -603,9 +603,9 @@ def check_canvas(call, state, wait_for, pid):
     click("#pause")
     queued = canvas(tab=tab, patch={"count": "49"}, title="Windows checks")
     assert queued["pending"] and queued["paused"] and queued["revision"] == 2, queued
-    assert js("document.title") == "Build monitor - Tachyon Canvas"
+    assert json.loads(js("document.title")) == "Build monitor - Tachyon Canvas"
     click("#pause")
-    wait_for("the queued update", lambda: js("document.title") == "Windows checks - Tachyon Canvas")
+    wait_for("the queued update", lambda: json.loads(js("document.title")) == "Windows checks - Tachyon Canvas")
     if sys.platform == "win32":
         (previews / "canvas.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
 
@@ -678,7 +678,7 @@ def check_canvas(call, state, wait_for, pid):
         assert "still here" in exported and "Content-Security-Policy" in exported
         print("Canvas HTML saved with latest patch and sandbox", flush=True)
     call("navigate", tab_id=tab, url="data:text/html,Other%20page")
-    wait_for("regular page after Canvas", lambda: js("document.body?.innerText ?? ''") == "Other page")
+    wait_for("regular page after Canvas", lambda: json.loads(js("document.body?.innerText ?? ''")) == "Other page")
     listing = json.loads(call("tabs", session="display")["text"])
     assert not next(t for t in listing["tabs"] if t["tab"] == tab).get("canvas")
     call("activate_tab", tab_id=original)
@@ -693,7 +693,7 @@ def check_canvas(call, state, wait_for, pid):
              {"points": [[36, 38], [60, 38], [58, 35], [60, 38], [58, 41]]},
              {"points": [[70, 38]], "label": "Try it"}]
     tab = canvas(title="First idea", marks=marks, activate=True)["tab"]
-    assert js("document.querySelector('#pen').getAttribute('aria-pressed')") == "true"
+    assert json.loads(js("document.querySelector('#pen').getAttribute('aria-pressed')")) == "true"
     assert js("document.querySelector('#agent').childElementCount") == "3"
     try:
         call("canvas", session="other", tab=tab, after=0)
@@ -806,10 +806,10 @@ def check_canvas(call, state, wait_for, pid):
     click("#pick")
     # Give the compositor a frame to hand input from the embedded document
     # to the drawing layer before dispatching the very first pointer event.
-    assert js("document.querySelector('#pick').getAttribute('aria-pressed')") == "true"
+    assert json.loads(js("document.querySelector('#pick').getAttribute('aria-pressed')")) == "true"
     js("requestAnimationFrame(()=>requestAnimationFrame(()=>window.selectionPainted=true));true")
     wait_for("the selection overlay to paint",lambda: js("window.selectionPainted === true") == "true",4)
-    assert js(f"document.elementFromPoint({width*.6},{top+height*.25}).id") == "ink"
+    assert json.loads(js(f"document.elementFromPoint({width*.6},{top+height*.25}).id")) == "ink"
     mouse("mousePressed", 60, 25)
     mouse("mouseMoved", 88, 48)
     mouse("mouseReleased", 88, 48)
@@ -824,7 +824,7 @@ def check_canvas(call, state, wait_for, pid):
     snapshot = call("snapshot",session="display",tab=tab,all_blocks=True)
     assert json.loads(snapshot[-1]["text"])["canvas"]["controls"][1]["selected"]
     click("#keep")
-    wait_for("the review to be saved", lambda: js("document.querySelector('#keep span').textContent") == "Saved", 5)
+    wait_for("the review to be saved", lambda: json.loads(js("document.querySelector('#keep span').textContent")) == "Saved", 5)
     item, = canvas(recent=True)["recent"]
     assert item["title"] == "Cover review"
     assert not json.loads(call("canvas",session="other",recent=True)["text"])["recent"]
@@ -847,7 +847,7 @@ def check_canvas(call, state, wait_for, pid):
         except RuntimeError as err:
             assert reason in str(err), err
         assert js("window.goodFrame === document.querySelector('iframe')") == "true"
-        assert js("document.querySelector('#state').textContent") == "Check"
+        assert json.loads(js("document.querySelector('#state').textContent")) == "Check"
     assert canvas(tab=tab)["revision"] == 1
     call("close_tab", session="display", tab_id=tab)
     resumed = canvas(restore=item["id"],activate=True)
@@ -895,7 +895,7 @@ def check_canvas(call, state, wait_for, pid):
         <script>setTimeout(()=>{throw Error('Late error')},800)</script>""")
     assert late["health"]["controlCount"] == 1 and "not-for-agents" not in str(late)
     assert late["health"]["state"]["mode"] == "phone"
-    wait_for("the late exception",lambda: js("document.querySelector('#state').textContent") == "Check",5)
+    wait_for("the late exception",lambda: json.loads(js("document.querySelector('#state').textContent")) == "Check",5)
     assert not canvas(tab=tab)["health"]["ready"]
     call("activate_tab",tab_id=original)
     call("close_tab", session="display", tab_id=tab)
@@ -1327,7 +1327,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             # Closing needs a verified owner. Unsigned callers get the key instructions.
             refused(denial if meta else "sessionKey", "close_tab", meta=meta, tab_id=tab)
         refused(denial, "read", meta=signed, tab=tab)
-        assert call("execute_js", meta=owner, tab_id=tab, script="document.title")["text"] == "Page 0"
+        assert json.loads(call("execute_js", meta=owner, tab_id=tab, script="document.title")["text"]) == "Page 0"
         assert json.loads(call("close_agent_tabs", meta=signed)["text"])["closed"] == 0
         call("review_tab", meta=owner, tab=tab, keep=True, label="Private review")
         assert json.loads(call("close_agent_tabs", meta=owner)["text"])["closed"] == 0
@@ -1416,8 +1416,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         info = json.loads(a[0]["text"])
         assert info["muted"] and info["mine"] and "Tachyon page 0" in a[1]["text"], a
         tab = info["tab"]
-        keys = call("execute_js", session="first", tab_id=tab,
-                    script="JSON.stringify([...window[Symbol.for('tachyon.page.v1')].snapshots.keys()])")["text"]
+        keys = json.loads(call("execute_js", session="first", tab_id=tab,
+                               script="JSON.stringify([...window[Symbol.for('tachyon.page.v1')].snapshots.keys()])")["text"])
         assert json.loads(keys) and info["session"] not in keys
         if sys.platform == "win32":
             # Install a recurring animation while idle, then make a real command
@@ -1868,7 +1868,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             # context or to a temporary context must fail this check.
             for index, tag in enumerate(["ordinary", "first", "second"]):
                 activate(index)
-                prior = call("execute_js", tab_id=ids[index + 1], script="localStorage.getItem('scope') || 'empty'")["text"]
+                prior = json.loads(call("execute_js", tab_id=ids[index + 1], script="localStorage.getItem('scope') || 'empty'")["text"])
                 assert prior == (tag if restored else "empty"), (index, tag, prior)
                 call("execute_js", tab_id=ids[index + 1], script=f"localStorage.setItem('scope', '{tag}')")
             print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
@@ -1921,8 +1921,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     sticky=json.loads(call("canvas", session="automatic",title="Sticky draft",
                                            activate=True)["text"])["tab"]
                     call("click",session="automatic",tab=sticky,selector="#keep",snapshot=False)
-                    wait_for("sticky review saved",lambda: call("execute_js",session="automatic",tab_id=sticky,
-                             script="document.querySelector('#keep span').textContent")["text"]=="Saved",5)
+                    wait_for("sticky review saved",lambda: json.loads(call("execute_js",session="automatic",tab_id=sticky,
+                             script="document.querySelector('#keep span').textContent")["text"])=="Saved",5)
         elif agent_only:
             benchmark_agent()
         elif defaults:
@@ -1975,14 +1975,14 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     call("close_tab", session="bench", tab_id=tab)
                 benchmark_agent()
             activate(5)
-            assert call("execute_js", script="typeof window.payload")["text"] == "undefined"
+            assert json.loads(call("execute_js", script="typeof window.payload")["text"]) == "undefined"
         else:
             activate(0)
             if not benchmark:
                 wait_for("the CDP page target", check_cdp)
-                wait_for("the custom stylesheet", lambda: call(
+                wait_for("the custom stylesheet", lambda: json.loads(call(
                     "execute_js", script="getComputedStyle(document.querySelector('h1')).color"
-                )["text"] == "rgb(17, 34, 51)", timeout=5)
+                )["text"]) == "rgb(17, 34, 51)", timeout=5)
                 call("execute_js", script="window.freezeMarker = 42")
                 assert base64.b64decode(call("screenshot")["data"])[:8] == b"\x89PNG\r\n\x1a\n"
             info = sample("One local page")
@@ -2044,12 +2044,12 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     entered: document.querySelector('input').value === 'Draft',
                     watching: typeof window.__tachyonWatching, binding: typeof window.__tachyonUnsaved
                 })""")["text"])
-                assert call("execute_js", script="document.querySelector('input').value")["text"] == "Draft"
+                assert json.loads(call("execute_js", script="document.querySelector('input').value")["text"]) == "Draft"
                 activate(0)
                 activate(2)
                 assert state()["tabs"][2]["loaded"], "Unsaved form was discarded"
                 activate(1)
-                assert call("execute_js", script="document.querySelector('input').value")["text"] == "Draft"
+                assert json.loads(call("execute_js", script="document.querySelector('input').value")["text"]) == "Draft"
                 print("Unsent text protected under tab pressure", flush=True)
                 if sys.platform in ("win32", "linux"):
                     call("execute_js", script="window.detachMarker = 81")
@@ -2061,7 +2061,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     moved = next(t for t in state()["tabs"] if t["tab_id"] == ids[2])
                     assert moved["active"] and moved["window"] != state()["tabs"][0]["window"]
                     assert call("execute_js", tab_id=ids[2], script="window.detachMarker")["text"] == "81"
-                    assert call("execute_js", tab_id=ids[2], script="document.querySelector('input').value")["text"] == "Draft"
+                    assert json.loads(call("execute_js", tab_id=ids[2], script="document.querySelector('input').value")["text"]) == "Draft"
                     assert base64.b64decode(call("screenshot", tab_id=ids[2])["data"])[:8] == b"\x89PNG\r\n\x1a\n"
                     print("Detached native page retained its renderer, draft and script state", flush=True)
                     if sys.platform == "linux":
@@ -2070,7 +2070,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                                  lambda: len({t["window"] for t in state()["tabs"]}) == 1, 10)
                         assert len(state()["tabs"]) == len(ids)
                         assert call("execute_js", tab_id=ids[2], script="window.detachMarker")["text"] == "81"
-                        assert call("execute_js", tab_id=ids[2], script="document.querySelector('input').value")["text"] == "Draft"
+                        assert json.loads(call("execute_js", tab_id=ids[2], script="document.querySelector('input').value")["text"]) == "Draft"
                         print("The live tab rejoined the original window with its draft intact", flush=True)
                         subprocess.run(["xdotool", "key", "ctrl+w"], check=True, timeout=4)
                     else:
@@ -2604,10 +2604,10 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
     # A document that leaves F5 alone gets reloaded by it.
     call("execute_js", script=f"location.href = {json.dumps(pages[1])}")
     wait_for("the second page", lambda: active_title() == "Page 1")
-    wait_for("the second document", lambda: js("document.title") == "Page 1")
+    wait_for("the second document", lambda: js("document.title") == '"Page 1"')
     js("window.keyMarker = 2")
     key(0x74, 0x3F)  # F5
-    wait_for("F5 to reload the page", lambda: js("typeof window.keyMarker") == "undefined", 10)
+    wait_for("F5 to reload the page", lambda: js("typeof window.keyMarker") == '"undefined"', 10)
     print("An F5 the page left alone reloaded it", flush=True)
 
     # Mouse back and forward buttons: Chromium leaves them to Windows, which sends a browser
@@ -2626,7 +2626,7 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
 
     # Find in page, end to end: F3 in the page opens the find bar, what is typed there is looked
     # for in the page, and Esc closes the bar and gives the keys back to the page.
-    wait_for("the page document", lambda: js("document.title") == "Page 1")
+    wait_for("the page document", lambda: js("document.title") == '"Page 1"')
     window = int(subprocess.check_output([
         "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
     ]))
@@ -3475,11 +3475,7 @@ def check_notifications(executable, root, benchmark=False):
             until = time.monotonic() + 20
             while True:
                 try:
-                    text = call("execute_js", tab_id=tab, script=script)[0]["text"]
-                    try:
-                        return json.loads(text)
-                    except ValueError:
-                        return text  # Strings come back as they are.
+                    return json.loads(call("execute_js", tab_id=tab, script=script)[0]["text"])
                 except RuntimeError as error:
                     # A page that just opened or woke answers a moment later.
                     if "loading" not in str(error) or time.monotonic() > until:
