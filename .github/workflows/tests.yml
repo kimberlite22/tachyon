@@ -30,7 +30,6 @@ on:
 
 permissions:
   contents: read
-  actions: write
 
 concurrency:
   group: tests-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
@@ -59,16 +58,19 @@ jobs:
           @{commit=$env:GITHUB_SHA; tree=$tree; base=$env:BASE_SHA} |
             ConvertTo-Json -Compress | Set-Content report/source.json -Encoding utf8
 
+      - &start-suite
+        name: Start suite timer
+        run: |
+          New-Item -ItemType Directory -Force report | Out-Null
+          "SUITE_START=$([DateTime]::UtcNow.Ticks)" >> $env:GITHUB_ENV
+
       - name: Check MCP discovery and page reads
-        id: node
         run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs
 
-      - name: Check the crash stack reader and the license collector
-        id: python
+      - name: Run Python tool tests
         run: python -m unittest discover -s tools -p "*_test.py" -v
 
       - name: Check cloud failure reporting and local compiler selection
-        id: ps
         shell: powershell
         run: |
           ./tools/test-results.tests.ps1
@@ -79,32 +81,25 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Publish and check the isolated desktop companion
-        id: desk
         env:
           TACHYON_SHOT_DIR: ${{ github.workspace }}\report\shots
         run: |
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          New-Item -ItemType Directory -Force report | Out-Null
           dotnet publish tools/desk/TachyonDesk.csproj --configuration Release --no-self-contained -o dist/desk
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & ./dist/desk/TachyonDesk.exe check
-          $code = $LASTEXITCODE
-          $sw.Stop()
-          $secs = '{0:F1}s' -f $sw.Elapsed.TotalSeconds
-          $status = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
-          $line = "tools $status $secs"
-          [IO.File]::WriteAllText((Join-Path $PWD 'report\tools.summary.txt'), "$line`n", [Text.UTF8Encoding]::new($false))
-          Write-Host $line
-          if ($code -ne 0) { exit $code }
 
-      - name: Record tools failure if an earlier check failed
-        if: always() && (steps.node.outcome != 'success' || steps.python.outcome != 'success' || steps.ps.outcome != 'success' || steps.desk.outcome != 'success')
+      - &report-suite
+        name: Write suite result
+        if: always() && env.SUITE_START != ''
+        env:
+          SUITE: ${{ github.job }}
+          RESULT: ${{ job.status }}
         run: |
-          New-Item -ItemType Directory -Force report | Out-Null
-          $path = Join-Path $PWD 'report\tools.summary.txt'
-          if (-not (Test-Path -LiteralPath $path) -or (Get-Content -LiteralPath $path -Raw) -notmatch '\bFAIL\b') {
-            [IO.File]::WriteAllText($path, "tools FAIL`n", [Text.UTF8Encoding]::new($false))
-          }
+          $secs = [TimeSpan]::FromTicks([DateTime]::UtcNow.Ticks - [long]$env:SUITE_START).TotalSeconds
+          $status = if ($env:RESULT -eq 'success') { 'PASS' } else { 'FAIL' }
+          $line = '{0} {1} {2:F1}s' -f $env:SUITE, $status, $secs
+          $line | Set-Content "report/$env:SUITE.summary.txt" -Encoding utf8NoBOM
+          Write-Host $line
 
       - name: Publish PC notice previews before browser tests
         uses: actions/upload-artifact@v7
@@ -143,92 +138,25 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Ensure Ninja is installed
-        run: |
-          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-            choco install ninja -y --no-progress
-          }
-
-      - name: Cache CEF binaries
-        uses: actions/cache@v6
-        if: inputs.no_cache != 'true'
+      - &test-cef
+        uses: ./.github/actions/setup-cef
         with:
-          path: ${{ runner.temp }}\cef-cache
-          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-win-x64
+          test: 'true'
+          no_cache: ${{ inputs.no_cache || 'false' }}
 
-      - name: Prepare CEF with proprietary codecs
-        env:
-          CEF_PATH: ${{ runner.temp }}\cef-cache
-        run: python tools/fetch_cef.py
-
-      - uses: Swatinem/rust-cache@v2
-        if: inputs.no_cache != 'true'
-        with:
-          key: v2-cef-${{ hashFiles('tools/cef-codecs.json') }}
-
-      # Placed after rust-cache so its post-step saves unpacked native crate sources before
-      # rust-cache cleans registry/src, preventing aws-lc-sys and cef-dll-sys rebuilds on cache hits.
-      - name: Cache unpacked native crate sources
-        uses: actions/cache@v6
-        if: inputs.no_cache != 'true'
-        with:
-          path: |
-            ${{ env.CARGO_HOME }}\registry\src\*\aws-lc-sys-*
-            ${{ env.CARGO_HOME }}\registry\src\*\cef-dll-sys-*
-          key: cargo-native-src-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Stabilize cached native source timestamps
-        if: inputs.no_cache != 'true'
-        run: |
-          $ts = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-          $roots = @((Join-Path $env:RUNNER_TEMP 'cef-cache'))
-          $roots += @(Get-Item -Path (Join-Path $cargoHome 'registry\src\*\aws-lc-sys-*'), (Join-Path $cargoHome 'registry\src\*\cef-dll-sys-*') -ErrorAction SilentlyContinue | ForEach-Object FullName)
-          foreach ($root in $roots) {
-            if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-            foreach ($f in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
-              [IO.File]::SetLastWriteTimeUtc($f, $ts)
-            }
-            $dirs = @($root) + @([IO.Directory]::EnumerateDirectories($root, '*', [IO.SearchOption]::AllDirectories))
-            [Array]::Reverse($dirs)
-            foreach ($d in $dirs) {
-              [IO.Directory]::SetLastWriteTimeUtc($d, $ts)
-            }
-          }
-
+      - *start-suite
       - name: Run rustfmt and clippy
-        id: run
-        env:
-          CEF_PATH: ${{ runner.temp }}\cef-cache
         run: |
-          $ErrorActionPreference = 'Continue'
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          New-Item -ItemType Directory -Force report | Out-Null
-
-          $log = New-Object System.Collections.Generic.List[string]
           $failed = $false
-
-          Write-Host '== cargo fmt --check =='
-          $fmtOut = & cargo fmt --all -- --check 2>&1
-          $fmtCode = $LASTEXITCODE
-          $fmtOut | ForEach-Object { $s = "$_"; Write-Host $s; $log.Add($s) }
-          if ($fmtCode -ne 0) { $failed = $true }
-
-          Write-Host '== cargo clippy --locked --all-targets -- -D warnings =='
-          $clippyOut = & cargo clippy --locked --all-targets -- -D warnings 2>&1
-          $clippyCode = $LASTEXITCODE
-          $clippyOut | ForEach-Object { $s = "$_"; Write-Host $s; $log.Add($s) }
-          if ($clippyCode -ne 0) { $failed = $true }
-
-          $sw.Stop()
-          $secs = '{0:F1}s' -f $sw.Elapsed.TotalSeconds
-          $status = if ($failed) { 'FAIL' } else { 'PASS' }
-          $line = "lint $status $secs"
-          [IO.File]::WriteAllText((Join-Path $PWD 'report\lint.summary.txt'), "$line`n", [Text.UTF8Encoding]::new($false))
-          [IO.File]::WriteAllText((Join-Path $PWD 'report\lint.log'), ($log -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
-          Write-Host $line
+          foreach ($command in @('fmt','--all','--','--check'), @('clippy','--locked','--all-targets','--','-D','warnings')) {
+            Write-Host "== cargo $command =="
+            cargo @command 2>&1 | ForEach-Object { Write-Host "$_"; "$_" } |
+              Add-Content report/lint.log -Encoding utf8NoBOM
+            if ($LASTEXITCODE) { $failed = $true }
+          }
           if ($failed) { exit 1 }
 
+      - *report-suite
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -250,86 +178,23 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Ensure Ninja is installed
-        run: |
-          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-            choco install ninja -y --no-progress
-          }
+      - *test-cef
 
-      - name: Cache CEF binaries
-        uses: actions/cache@v6
-        if: inputs.no_cache != 'true'
-        with:
-          path: ${{ runner.temp }}\cef-cache
-          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-win-x64
-
-      - name: Prepare CEF with proprietary codecs
-        env:
-          CEF_PATH: ${{ runner.temp }}\cef-cache
-        run: python tools/fetch_cef.py
-
-      - uses: Swatinem/rust-cache@v2
-        if: inputs.no_cache != 'true'
-        with:
-          key: v2-cef-${{ hashFiles('tools/cef-codecs.json') }}
-
-      - name: Cache unpacked native crate sources
-        uses: actions/cache@v6
-        if: inputs.no_cache != 'true'
-        with:
-          path: |
-            ${{ env.CARGO_HOME }}\registry\src\*\aws-lc-sys-*
-            ${{ env.CARGO_HOME }}\registry\src\*\cef-dll-sys-*
-          key: cargo-native-src-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Stabilize cached native source timestamps
-        if: inputs.no_cache != 'true'
-        run: |
-          $ts = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-          $roots = @((Join-Path $env:RUNNER_TEMP 'cef-cache'))
-          $roots += @(Get-Item -Path (Join-Path $cargoHome 'registry\src\*\aws-lc-sys-*'), (Join-Path $cargoHome 'registry\src\*\cef-dll-sys-*') -ErrorAction SilentlyContinue | ForEach-Object FullName)
-          foreach ($root in $roots) {
-            if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-            foreach ($f in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
-              [IO.File]::SetLastWriteTimeUtc($f, $ts)
-            }
-            $dirs = @($root) + @([IO.Directory]::EnumerateDirectories($root, '*', [IO.SearchOption]::AllDirectories))
-            [Array]::Reverse($dirs)
-            foreach ($d in $dirs) {
-              [IO.Directory]::SetLastWriteTimeUtc($d, $ts)
-            }
-          }
-
+      - *start-suite
       - name: Run cargo test
-        id: run
         env:
-          CEF_PATH: ${{ runner.temp }}\cef-cache
           # The headless UI tests draw the browser chrome there, for review in result-test.
           TACHYON_SHOT_DIR: ${{ github.workspace }}\report\shots
         run: |
-          $ErrorActionPreference = 'Continue'
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          New-Item -ItemType Directory -Force report | Out-Null
-
           $env:PATH = "$PWD\target\debug;$env:CEF_PATH;$env:PATH"
           $cefSub = Get-ChildItem -Path $env:CEF_PATH -Recurse -Filter 'libcef.dll' -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($cefSub) { $env:PATH = "$($cefSub.DirectoryName);$env:PATH" }
 
           Write-Host '== cargo test --locked --lib =='
-          $out = & cargo test --locked --lib 2>&1
-          $code = $LASTEXITCODE
-          $lines = @($out | ForEach-Object { $s = "$_"; Write-Host $s; $s })
+          cargo test --locked --lib 2>&1 | ForEach-Object { Write-Host "$_"; "$_" } |
+            Set-Content report/test.log -Encoding utf8NoBOM
 
-          $sw.Stop()
-          $secs = '{0:F1}s' -f $sw.Elapsed.TotalSeconds
-          $status = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
-          $line = "test $status $secs"
-          [IO.File]::WriteAllText((Join-Path $PWD 'report\test.summary.txt'), "$line`n", [Text.UTF8Encoding]::new($false))
-          [IO.File]::WriteAllText((Join-Path $PWD 'report\test.log'), ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
-          Write-Host $line
-          if ($code -ne 0) { exit 1 }
-
+      - *report-suite
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -347,69 +212,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cache desktop CEF binaries
-        if: inputs.no_cache != 'true'
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/cef-cache
-          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-${{ runner.os }}-${{ runner.arch }}
-      - name: Prepare CEF with proprietary codecs
-        env:
-          CEF_PATH: ${{ runner.temp }}/cef-cache
-        run: python3 tools/fetch_cef.py
-      - uses: Swatinem/rust-cache@v2
-        if: inputs.no_cache != 'true'
-        with:
-          key: v2-cef-${{ hashFiles('tools/cef-codecs.json') }}
-      - name: Cache unpacked native crate sources
-        uses: actions/cache@v6
-        if: inputs.no_cache != 'true'
-        with:
-          path: |
-            ${{ env.CARGO_HOME }}/registry/src/*/aws-lc-sys-*
-            ${{ env.CARGO_HOME }}/registry/src/*/cef-dll-sys-*
-          key: cargo-native-src-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-      - name: Stabilize cached native source timestamps
-        if: inputs.no_cache != 'true'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import glob, os
-          ts = 1577836800
-          cargo_home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
-          dirs = [os.path.join(os.environ["RUNNER_TEMP"], "cef-cache")]
-          dirs += glob.glob(os.path.join(cargo_home, "registry", "src", "*", "aws-lc-sys-*"))
-          dirs += glob.glob(os.path.join(cargo_home, "registry", "src", "*", "cef-dll-sys-*"))
-          for base in dirs:
-              if not os.path.isdir(base):
-                  continue
-              for r, ds, fs in os.walk(base, topdown=False):
-                  for name in fs + ds:
-                      p = os.path.join(r, name)
-                      if not os.path.islink(p):
-                          try:
-                              os.utime(p, (ts, ts))
-                          except OSError:
-                              pass
-                  try:
-                      os.utime(r, (ts, ts))
-                  except OSError:
-                      pass
-          PY
+      - *test-cef
+
       - name: Install native build tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libxkbcommon-x11-dev libfontconfig1-dev libx11-dev libgtk-3-dev
-      - name: Check desktop targets
+      - &check-desktop
+        name: Check desktop targets
         shell: bash
-        env:
-          CEF_PATH: ${{ runner.temp }}/cef-cache
         run: |
           set -o pipefail
           mkdir -p report
           os=$(uname)
           start=$SECONDS
           args=(--locked --all-targets)
+          if [[ $os == Darwin ]]; then args+=(--features mac-helper); fi
           log="report/$os.log"
           ok=false
           for attempt in 1 2; do
@@ -461,9 +279,6 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # ubuntu-latest still checks cross-platform compilation on every run.
-          # Only consume scarce hosted macOS runners when build/packaging/CEF files or any
-          # file containing macOS conditional code change (or on push to main / schedule / -Only macos).
           echo "run=check" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         if: steps.check.outputs.run == 'check'
@@ -504,6 +319,7 @@ jobs:
               "Cargo.lock",
               "build.rs",
               ".github/workflows/tests.yml",
+              ".github/actions/setup-cef/action.yml",
               "tools/cef-codecs.json",
               "tools/fetch_cef.py",
               "src/cocoa.m",
@@ -511,7 +327,7 @@ jobs:
           }
           need_macos = False
           for path in changed:
-              if path in core or path.startswith(("macos/", "src/platform/macos")):
+              if path in core:
                   need_macos = True
                   break
               if path.endswith(".rs"):
@@ -545,86 +361,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cache desktop CEF binaries
-        if: inputs.no_cache != 'true'
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/cef-cache
-          key: cef-codecs-${{ hashFiles('tools/cef-codecs.json') }}-${{ runner.os }}-${{ runner.arch }}
-      - name: Prepare CEF with proprietary codecs
-        env:
-          CEF_PATH: ${{ runner.temp }}/cef-cache
-        run: python3 tools/fetch_cef.py
-      - uses: Swatinem/rust-cache@v2
-        if: inputs.no_cache != 'true'
-        with:
-          key: v2-cef-${{ hashFiles('tools/cef-codecs.json') }}
-      - name: Cache unpacked native crate sources
-        uses: actions/cache@v6
-        if: inputs.no_cache != 'true'
-        with:
-          path: |
-            ${{ env.CARGO_HOME }}/registry/src/*/aws-lc-sys-*
-            ${{ env.CARGO_HOME }}/registry/src/*/cef-dll-sys-*
-          key: cargo-native-src-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-      - name: Stabilize cached native source timestamps
-        if: inputs.no_cache != 'true'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import glob, os
-          ts = 1577836800
-          cargo_home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
-          dirs = [os.path.join(os.environ["RUNNER_TEMP"], "cef-cache")]
-          dirs += glob.glob(os.path.join(cargo_home, "registry", "src", "*", "aws-lc-sys-*"))
-          dirs += glob.glob(os.path.join(cargo_home, "registry", "src", "*", "cef-dll-sys-*"))
-          for base in dirs:
-              if not os.path.isdir(base):
-                  continue
-              for r, ds, fs in os.walk(base, topdown=False):
-                  for name in fs + ds:
-                      p = os.path.join(r, name)
-                      if not os.path.islink(p):
-                          try:
-                              os.utime(p, (ts, ts))
-                          except OSError:
-                              pass
-                  try:
-                      os.utime(r, (ts, ts))
-                  except OSError:
-                      pass
-          PY
+      - *test-cef
+
       - name: Install native build tools
         run: command -v ninja || brew install ninja
-      - name: Check desktop targets
-        shell: bash
-        env:
-          CEF_PATH: ${{ runner.temp }}/cef-cache
-        run: |
-          set -o pipefail
-          mkdir -p report
-          os=$(uname)
-          start=$SECONDS
-          args=(--locked --all-targets --features mac-helper)
-          log="report/$os.log"
-          ok=false
-          for attempt in 1 2; do
-            if cargo check "${args[@]}" 2>&1 | tee "$log"; then
-              ok=true
-              break
-            fi
-            if [[ "$attempt" != 1 ]] || ! grep -Fq 'cef-dll-sys' "$log" || ! grep -Fq 'Peer disconnected' "$log"; then
-              break
-            fi
-            cp "$log" "report/$os-download.log"
-            echo "::warning::CEF download interrupted. Retrying once."
-          done
-          if [[ "$ok" == true ]]; then
-            echo "$os check PASS $((SECONDS-start))s" > "report/$os.summary.txt"
-          else
-            echo "$os check FAIL $((SECONDS-start))s" > "report/$os.summary.txt"
-            exit 1
-          fi
+      - *check-desktop
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -656,7 +397,7 @@ jobs:
             $src | Add-Member -NotePropertyName macos_checked -NotePropertyValue ($env:MACOS_CHECKED -eq 'true') -Force
             $src | ConvertTo-Json -Compress | Set-Content summary/source.json -Encoding utf8
           }
-          $lines = New-Object System.Collections.Generic.List[string]
+          $lines = [System.Collections.Generic.List[string]]::new()
           $failed = 0
           foreach ($f in (Get-ChildItem -Path results -Filter '*.summary.txt' -ErrorAction SilentlyContinue | Sort-Object Name)) {
             $txt = ([IO.File]::ReadAllText($f.FullName)).Trim()

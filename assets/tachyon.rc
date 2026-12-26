@@ -3,9 +3,14 @@
 1 ICON "icon.ico"
 1 24 "app.manifest"
 
+#ifndef VERSION_NUM
+#define VERSION_NUM 0,1,0,0
+#define VERSION_STR "0.1.0.0"
+#endif
+
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION VERSION_NUM
+PRODUCTVERSION VERSION_NUM
 FILEOS 0x4L
 FILETYPE 0x1L
 BEGIN
@@ -15,11 +20,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Tachyon"
             VALUE "FileDescription", "Tachyon"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", VERSION_STR
             VALUE "InternalName", "tachyon"
             VALUE "OriginalFilename", "tachyon.exe"
             VALUE "ProductName", "Tachyon"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

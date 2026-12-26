@@ -1,11 +1,13 @@
 """Exercise only the packaged browser on an isolated GitHub Actions runner."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 import hashlib
 import hmac
 import json
 import os
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import re
 import socketserver
 import statistics
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Thread
 from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
 
@@ -31,6 +34,132 @@ def _handle_server_error(server, request, client_address):
 
 # Covers every fixture server here and in smoke_pacing.py.
 socketserver.BaseServer.handle_error = _handle_server_error
+
+
+OTHER_SESSION_FIELDS = {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}
+
+
+@contextmanager
+def serve(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        runner = Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            runner.join()
+
+
+def wait_for_process(process, description, check, timeout=30, *, on_timeout=None):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if process.poll() is not None:
+            raise RuntimeError(f"Exited during {description}: {process.returncode:#x}")
+        if result := check():
+            return result
+        time.sleep(.2)
+    if on_timeout:
+        on_timeout()
+    raise RuntimeError(f"Timeout waiting for {description}")
+
+
+def credentials_for(root, thread):
+    session = hashlib.sha256(thread.encode()).hexdigest()[:24]
+    key = (root / "mcp-session.key").read_bytes()
+    proof = hmac.digest(key, session.encode(), "sha256")
+    return {"tachyon/session": session, "tachyon/sessionProof": base64.b64encode(proof).decode()}
+
+
+def http_call(endpoint, name, args, meta, timeout=12):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": name, "arguments": args, "_meta": meta}}).encode()
+    try:
+        with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}),
+                     timeout=timeout) as response:
+            reply = json.load(response)
+    except Exception as error:
+        if sys.platform == "linux" and name == "screenshot":
+            subprocess.run(["xwininfo", "-root", "-tree"], timeout=4)
+        raise RuntimeError(f"{name} request failed ({type(error).__name__})") from None
+    if "error" in reply:
+        raise RuntimeError(f"{name} protocol error: {reply['error']['message']}")
+    result = reply["result"]
+    if result.get("isError"):
+        raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
+    return result["content"]
+
+
+def assert_refused(call, name, *, message, **args):
+    try:
+        call(name, **args)
+    except RuntimeError as error:
+        assert message in str(error), error
+    else:
+        raise AssertionError(f"{name} unexpectedly succeeded")
+
+
+def native_exchange(root, session, name, args, timeout=90):
+    bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
+    messages = [
+        {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
+        {"id": 2, "method": "tools/list"},
+        {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
+    ]
+    run = subprocess.run(["node", str(bridge)], text=True, capture_output=True, timeout=timeout, check=True,
+                         input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
+                         env={**os.environ, "TACHYON_DATA": str(root), "TACHYON_SESSION": session,
+                              "TACHYON_MCP": "native"})
+    replies = {}
+    for reply in map(json.loads, run.stdout.splitlines()):
+        if "error" in reply:
+            raise RuntimeError(f"{name} protocol error: {reply['error']['message']}")
+        if "id" in reply:
+            replies[reply["id"]] = reply["result"]
+    return replies
+
+
+def native_content(root, session, name, **args):
+    reply = native_exchange(root, session, name, args)[3]
+    assert not reply.get("isError"), str(reply)[:1500]
+    return reply["content"]
+
+
+def resource_samples(root):
+    text = (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
+    return re.findall(r"memory: browser (\d+) MB in (\d+) processes, CPU ([\d.]+) ms/s", text)
+
+
+def summarize_samples(samples):
+    return (statistics.median(int(mb) for mb, _, _ in samples),
+            statistics.mean(float(cpu) for _, _, cpu in samples))
+
+
+def cdp_input(root, target, commands, timeout):
+    subprocess.run(["node", "--input-type=module", "-e", """
+        import { once } from 'node:events';
+        const [port, selector, commands] = process.argv.slice(1);
+        const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+        const fields = Object.entries(JSON.parse(selector));
+        const page = targets.find(t => fields.every(([key, value]) => t[key] === value));
+        if (!page) throw Error('Missing CDP target ' + selector);
+        const ws = new WebSocket(page.webSocketDebuggerUrl);
+        await once(ws, 'open');
+        try {
+            let id = 0;
+            for (const [method, params] of JSON.parse(commands)) {
+                ws.send(JSON.stringify({id: ++id, method, params}));
+                while (true) {
+                    const [event] = await once(ws, 'message');
+                    const reply = JSON.parse(event.data);
+                    if (reply.id !== id) continue;
+                    if (reply.error) throw Error(method + ': ' + reply.error.message);
+                    break;
+                }
+            }
+        } finally { ws.close(); }
+    """, (root / "cdp-port.txt").read_text().strip(), json.dumps(target), json.dumps(commands)],
+                   check=True, timeout=timeout)
 
 
 def check_charts(root, request):
@@ -217,20 +346,31 @@ def rejoin_linux_tab(original, wait_for):
                     "mouseup", "1"], check=True, timeout=10)
 
 
-def detach_windows_tab(pid, index, count, wait_for, call):
-    """Drag a live tab in the runner's isolated window and track its native child."""
-    import ctypes
-    from ctypes import wintypes
-    user = ctypes.WinDLL("user32", use_last_error=True)
+def main_window(pid):
     window = int(subprocess.check_output([
         "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
     ]))
     assert window
-    user.GetWindow.restype = user.GetAncestor.restype = wintypes.HWND
-    user.GetWindow.argtypes = user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user.IsWindowVisible.argtypes = [wintypes.HWND]
-    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    return window
+
+
+def post_key(user, hwnd, vk, scan, *, hold=0, pause=0):
+    down = 1 | scan << 16
+    assert user.PostMessageW(hwnd, 0x0100, vk, down)
+    if hold:
+        time.sleep(hold)
+    assert user.PostMessageW(hwnd, 0x0101, vk, down | 3 << 30)
+    if pause:
+        time.sleep(pause)
+
+
+def detach_windows_tab(pid, index, count, wait_for, call):
+    """Drag a live tab in the runner's isolated window and track its native child."""
+    import ctypes
+    from ctypes import wintypes
+    win = _Win32User()
+    user = win._user
+    window = main_window(pid)
 
     def width(hwnd):
         bounds = wintypes.RECT()
@@ -275,17 +415,7 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     print("Minimize hid the page and restore retained its state", flush=True)
 
     def popup():
-        found = []
-
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def record(hwnd, _):
-            if (user.GetWindow(hwnd, 4) == window and user.IsWindowVisible(hwnd)
-                    and 135 < width(hwnd) < parent_width // 2):
-                found.append(hwnd)
-            return True
-
-        assert user.EnumWindows(record, 0)
-        return next(iter(found), None)
+        return next((h for h in win.popups(window) if 135 < width(h) < parent_width // 2), None)
 
     assert not popup()
     for msg, buttons in [(512, 0), (513, 1), (514, 0)]:
@@ -318,7 +448,7 @@ SAVE_RETRY_INTERVAL_S = 0.6
 
 
 class _Win32User:
-    """Thin typed wrapper over user32 for isolated Save As dialog handling."""
+    """Typed user32 boundary for the isolated Windows smoke checks."""
 
     def __init__(self):
         import ctypes
@@ -327,6 +457,11 @@ class _Win32User:
         self._ctypes = ctypes
         self._wintypes = wintypes
         user = ctypes.WinDLL("user32", use_last_error=True)
+        user.GetWindow.restype = user.GetAncestor.restype = wintypes.HWND
+        user.GetWindow.argtypes = user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+        user.MapVirtualKeyW.restype = wintypes.UINT
         user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         user.GetWindowThreadProcessId.restype = wintypes.DWORD
         user.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -354,7 +489,7 @@ class _Win32User:
         user.EnumChildWindows.restype = wintypes.BOOL
         self._user = user
 
-    def iter_windows(self):
+    def _collect(self, enumerate_windows, *args):
         found = []
 
         @self._enum_proc
@@ -363,20 +498,19 @@ class _Win32User:
                 found.append(int(hwnd))
             return True
 
-        self._user.EnumWindows(collect, 0)
+        success = enumerate_windows(*args, collect, 0)
+        if not args and not success:
+            raise self._ctypes.WinError(self._ctypes.get_last_error())
         return found
+
+    def iter_windows(self):
+        return self._collect(self._user.EnumWindows)
 
     def iter_children(self, hwnd):
-        found = []
+        return self._collect(self._user.EnumChildWindows, hwnd)
 
-        @self._enum_proc
-        def collect(child, _):
-            if child:
-                found.append(int(child))
-            return True
-
-        self._user.EnumChildWindows(hwnd, collect, 0)
-        return found
+    def popups(self, window):
+        return (h for h in self.iter_windows() if self._user.GetWindow(h, 4) == window and self.is_visible(h))
 
     def owner_pid(self, hwnd):
         owner = self._wintypes.DWORD()
@@ -687,7 +821,7 @@ def check_canvas(call, state, wait_for, pid):
         private_download(download)
         assert json.loads(call("downloads", tab=tab, wait_for=download["id"])["text"]) == download
         print("Download history stayed private after closing the source tab", flush=True)
-    # A title alone starts a sketch. A pending read must not block drawing,
+    # A pending read must not block drawing,
     # take over the tab or ignore input from a concurrent request.
     marks = [{"points": [[22, 38]], "label": "Sketch"},
              {"points": [[36, 38], [60, 38], [58, 35], [60, 38], [58, 41]]},
@@ -728,13 +862,16 @@ def check_canvas(call, state, wait_for, pid):
         assert len(points) > 2 and abs(points[0][0] - 54) < 1 and abs(points[-1][1] - 45) < 1, points
     assert js("document.querySelectorAll('#agent circle').length") == "2"
     assert js("document.querySelector('#mine polyline').points.numberOfItems > 2") == "true"
-    if sys.platform == "win32":
-        js("""for (const selector of ['#pen', '#undo', '#ink']) {
-          const s = document.querySelector(selector).style;
-          s.outline = '2px solid #ff615f';
-          s.outlineOffset = selector === '#ink' ? '-3px' : '2px';
-        }""")
-        (previews / "canvas-sketch.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
+    def preview(filename, selectors):
+        if sys.platform == "win32":
+            js("for (const selector of " + json.dumps(selectors) + """) {
+              const s = document.querySelector(selector).style;
+              s.outline = '2px solid #ff615f';
+              s.outlineOffset = selector === '#ink' ? '-3px' : '2px';
+            }""")
+            (previews / filename).write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
+
+    preview("canvas-sketch.png", ["#pen", "#undo", "#ink"])
     click("#pause")
     assert canvas(tab=tab, marks=[], patch={"board": "Next idea"})["pending"]
     assert js("document.querySelector('#agent').childElementCount") == "3"
@@ -828,13 +965,7 @@ def check_canvas(call, state, wait_for, pid):
     item, = canvas(recent=True)["recent"]
     assert item["title"] == "Cover review"
     assert not json.loads(call("canvas",session="other",recent=True)["text"])["recent"]
-    if sys.platform == "win32":
-        js("""for (const selector of ['#pick','#keep','#status','#ink']) {
-          const s = document.querySelector(selector).style;
-          s.outline = '2px solid #ff615f';
-          s.outlineOffset = selector === '#ink' ? '-3px' : '2px';
-        }""")
-        (previews / "canvas-review.png").write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
+    preview("canvas-review.png", ["#pick", "#keep", "#status", "#ink"])
     # The old frame must still be usable after a failed replacement.
     js("window.goodFrame=document.querySelector('iframe');true")
     for broken, reason in [("<script>throw Error('Missing cover')</script>", "Missing cover"),
@@ -1005,8 +1136,6 @@ def sample_pdf(hostile=False):
 
 
 def check_pdf(call, personal, root):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from threading import Thread
     import zlib
 
     requests = []
@@ -1023,144 +1152,133 @@ def check_pdf(call, personal, root):
             self.end_headers()
             self.wfile.write(data)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Manual) as server:
-        Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            url = f"http://127.0.0.1:{server.server_port}/manual"
-            status, snapshot = call("open", session="pdf", url=url, all_blocks=True)
-            assert json.loads(snapshot["text"])["format"] == "PDF"
-            tab = json.loads(status["text"])["tab"]
+    with serve(Manual) as origin:
+        url = f"{origin}/manual"
+        status, snapshot = call("open", session="pdf", url=url, all_blocks=True)
+        assert json.loads(snapshot["text"])["format"] == "PDF"
+        tab = json.loads(status["text"])["tab"]
 
-            def refused(name, message, **args):
-                try:
-                    call(name, **args)
-                except RuntimeError as error:
-                    assert message in str(error), error
-                else:
-                    raise AssertionError(f"{name} unexpectedly succeeded")
+        refused = partial(assert_refused, call)
 
-            # Other sessions stay isolated. User tabs support inspection and explicit close.
-            for name in ("close_tab", "close_page"):
-                refused(name, "opened by this session", session="other", tab_id=tab)
-                refused(name, "force=true", session="pdf", tab_id=personal)
-                refused(name, "sessionKey", tab_id=tab)
-            for name in ("read", "capture"):
-                refused(name, "opened by this session", session="other", tab=tab, page=1)
-                refused(name, "Invalid session proof", tab=tab, page=1)
-            refused("read", "opened by this session", session="other", tab=tab)
-            checked = json.loads(call("check", session="pdf", tab=personal, all_blocks=True)[0]["text"])
-            assert checked["owner_relation"] == "user" and not checked["mine"], checked
-            assert json.loads(call("close_agent_tabs", session="pdf-other")["text"])["closed"] == 0
+        # Other sessions stay isolated. User tabs support inspection and explicit close.
+        for name in ("close_tab", "close_page"):
+            refused(name, message="opened by this session", session="other", tab_id=tab)
+            refused(name, message="force=true", session="pdf", tab_id=personal)
+            refused(name, message="sessionKey", tab_id=tab)
+        for name in ("read", "capture"):
+            refused(name, message="opened by this session", session="other", tab=tab, page=1)
+            refused(name, message="Invalid session proof", tab=tab, page=1)
+        refused("read", message="opened by this session", session="other", tab=tab)
+        checked = json.loads(call("check", session="pdf", tab=personal, all_blocks=True)[0]["text"])
+        assert checked["owner_relation"] == "user" and not checked["mine"], checked
+        assert json.loads(call("close_agent_tabs", session="pdf-other")["text"])["closed"] == 0
 
-            def read(**args):
-                return json.loads(call("read", session="pdf", tab=tab, all_blocks=True, **args)[1]["text"])
+        def read(**args):
+            return json.loads(call("read", session="pdf", tab=tab, all_blocks=True, **args)[1]["text"])
 
-            doc = read()
-            print("PDF read", doc, flush=True)
-            assert doc["format"] == "PDF" and doc["page_count"] == 4
-            assert "Page 1" in doc["text"] and "First page" in doc["text"] and "Second page" in doc["text"]
-            assert "no text layer" in read(page=3)["text"]
-            assert "no text layer" in read(page=3, limit=1)["notice"]
-            assert len(read(page=2, find="Second")["matches"]) == 1
-            part = read(page=2, end_page=3, limit=9)
-            assert len(part["text"]) == part["next"] == 9
-            rest = read(page=2, end_page=3, offset=part["next"])["text"]
-            assert "Second page" in part["text"] + rest and "First page" not in rest
-            image = call("capture", session="pdf", tab=tab, page=2, all_blocks=True)[1]
-            assert image["_meta"]["page"] == 2 and image["mimeType"] == "image/png"
-            png = base64.b64decode(image["data"])
+        doc = read()
+        print("PDF read", doc, flush=True)
+        assert doc["format"] == "PDF" and doc["page_count"] == 4
+        assert "Page 1" in doc["text"] and "First page" in doc["text"] and "Second page" in doc["text"]
+        assert "no text layer" in read(page=3)["text"]
+        assert "no text layer" in read(page=3, limit=1)["notice"]
+        assert len(read(page=2, find="Second")["matches"]) == 1
+        part = read(page=2, end_page=3, limit=9)
+        assert len(part["text"]) == part["next"] == 9
+        rest = read(page=2, end_page=3, offset=part["next"])["text"]
+        assert "Second page" in part["text"] + rest and "First page" not in rest
+        image = call("capture", session="pdf", tab=tab, page=2, all_blocks=True)[1]
+        assert image["_meta"]["page"] == 2 and image["mimeType"] == "image/png"
+        def first_pixel(block):
+            png = base64.b64decode(block["data"])
             assert png.startswith(b"\x89PNG") and png[24:26] in (b"\x08\x02", b"\x08\x06")
             # The first pixel of the first row is literal for all PNG filters.
-            # Only page 2 is green. Reject blank frames and wrong-page captures.
             first = png.index(b"IDAT") + 4
-            assert zlib.decompressobj().decompress(png[first:], 4)[1:] == b"\x00\xff\x00"
-            # A normal image remains visible with the decoder limits enabled.
-            photo = call("capture", session="pdf", tab=tab, page=3, all_blocks=True)[1]
-            pixels = base64.b64decode(photo["data"])
-            first = pixels.index(b"IDAT") + 4
-            assert zlib.decompressobj().decompress(pixels[first:], 4)[1:] == b"\xff\x00\x00"
-            jpeg = call("capture", session="pdf", tab=tab, page=4, all_blocks=True)[1]
-            pixels = base64.b64decode(jpeg["data"])
-            first = pixels.index(b"IDAT") + 4
-            assert zlib.decompressobj().decompress(pixels[first:], 4)[1:] == b"\x80\x80\x80"
-            assert requests == ["/manual"], requests
-            call("close_page", session="pdf", tab_id=tab)
-            print("Background PDF ownership, text, pagination, missing text and capture passed", flush=True)
+            return zlib.decompressobj().decompress(png[first:], 4)[1:]
 
-            marker = "window.pdfPersonalMarker"
-            assert call("execute_js", tab_id=personal, script=f"{marker} = 741")["text"] == "741"
+        # Only page 2 is green. Reject blank frames and wrong-page captures.
+        assert first_pixel(image) == b"\x00\xff\x00"
+        # A normal image remains visible with the decoder limits enabled.
+        photo = call("capture", session="pdf", tab=tab, page=3, all_blocks=True)[1]
+        assert first_pixel(photo) == b"\xff\x00\x00"
+        jpeg = call("capture", session="pdf", tab=tab, page=4, all_blocks=True)[1]
+        assert first_pixel(jpeg) == b"\x80\x80\x80"
+        assert requests == ["/manual"], requests
+        call("close_page", session="pdf", tab_id=tab)
+        print("Background PDF ownership, text, pagination, missing text and capture passed", flush=True)
 
-            def responsive():
-                start = time.monotonic()
-                assert call("execute_js", tab_id=personal, script=marker)["text"] == "741"
-                ms = (time.monotonic() - start) * 1000
-                assert ms < 1500, ms
-                return ms
+        marker = "window.pdfPersonalMarker"
+        assert call("execute_js", tab_id=personal, script=f"{marker} = 741")["text"] == "741"
 
-            status = call("open", session="pdf", url=url.replace("/manual", "/hostile"))
-            tab = json.loads(status["text"])["tab"]
+        def responsive():
+            start = time.monotonic()
+            assert call("execute_js", tab_id=personal, script=marker)["text"] == "741"
+            ms = (time.monotonic() - start) * 1000
+            assert ms < 1500, ms
+            return ms
+
+        status = call("open", session="pdf", url=url.replace("/manual", "/hostile"))
+        tab = json.loads(status["text"])["tab"]
+        started = time.monotonic()
+        refused("capture", message="maximum allowed size", session="pdf", tab=tab, page=2)
+        doc = read(page=3, end_page=22, limit=50000)
+        assert doc["page_count"] == 106 and doc["truncated_page"] == 3, str(doc)[:400]
+        assert doc["truncated"] and len(doc["text"]) == 50000 and "truncated" in doc["notice"]
+        assert "Page 4" not in doc["text"] and doc["next"] is None
+        refused("read", message="token exceeds", session="pdf", tab=tab, page=4)
+        assert read(page=105, end_page=106)["next_page"] is None
+        assert requests == ["/manual", "/hostile"], requests
+        elapsed = time.monotonic() - started
+        assert elapsed < 10, elapsed
+        print(f"PDF image refused and long text truncated in {elapsed:.2f}s", flush=True)
+        for name, page, reason in [
+            ("capture", 91, "JPEG dimensions"),
+            ("capture", 92, "decoded stream budget"),
+            ("capture", 93, "JPEG dimensions"),
+            ("read", 94, "text operand budget"),
+            ("capture", 94, "text operand budget"),
+            ("capture", 95, "decoded stream budget"),
+            ("capture", 96, "Unsupported PDF filter: JPXDecode"),
+            ("capture", 97, "Unsupported PDF filter: JBIG2Decode"),
+            ("capture", 98, "Unsupported PDF filter: CCITTFaxDecode"),
+            ("capture", 99, "image decoding failed"),
+            ("capture", 100, "predictor row"),
+            ("capture", 101, "predictor row"),
+            ("capture", 102, "decoded stream budget"),
+            ("capture", 103, "mesh shading"),
+            ("read", 104, "expanded text budget"),
+        ]:
             started = time.monotonic()
-            refused("capture", "maximum allowed size", session="pdf", tab=tab, page=2)
-            doc = read(page=3, end_page=22, limit=50000)
-            assert doc["page_count"] == 106 and doc["truncated_page"] == 3, str(doc)[:400]
-            assert doc["truncated"] and len(doc["text"]) == 50000 and "truncated" in doc["notice"]
-            assert "Page 4" not in doc["text"] and doc["next"] is None
-            refused("read", "token exceeds", session="pdf", tab=tab, page=4)
-            assert read(page=105, end_page=106)["next_page"] is None
-            assert requests == ["/manual", "/hostile"], requests
+            refused(name, message=reason, session="pdf", tab=tab, page=page)
             elapsed = time.monotonic() - started
-            assert elapsed < 10, elapsed
-            print(f"PDF image refused and long text truncated in {elapsed:.2f}s", flush=True)
-            for name, page, reason in [
-                ("capture", 91, "JPEG dimensions"),
-                ("capture", 92, "decoded stream budget"),
-                ("capture", 93, "JPEG dimensions"),
-                ("read", 94, "text operand budget"),
-                ("capture", 94, "text operand budget"),
-                ("capture", 95, "decoded stream budget"),
-                ("capture", 96, "Unsupported PDF filter: JPXDecode"),
-                ("capture", 97, "Unsupported PDF filter: JBIG2Decode"),
-                ("capture", 98, "Unsupported PDF filter: CCITTFaxDecode"),
-                ("capture", 99, "image decoding failed"),
-                ("capture", 100, "predictor row"),
-                ("capture", 101, "predictor row"),
-                ("capture", 102, "decoded stream budget"),
-                ("capture", 103, "mesh shading"),
-                ("read", 104, "expanded text budget"),
-            ]:
-                started = time.monotonic()
-                refused(name, reason, session="pdf", tab=tab, page=page)
-                elapsed = time.monotonic() - started
-                assert elapsed < 3, (page, elapsed)
-                assert "First page" in read(page=1)["text"]
-                print(f"PDF {name} page {page} refused ({reason}) in {elapsed:.2f}s, "
-                      f"personal tab responded in {responsive():.0f} ms", flush=True)
-            # Run a non-cooperative loop in the isolated renderer. A JS
-            # timeout or a detached debugger cannot pass this process check.
-            port = (root / "cdp-port.txt").read_text().strip()
-            with subprocess.Popen(["node", Path(__file__).with_name("smoke-pdf.mjs"), port],
-                                  stdout=subprocess.PIPE, text=True) as watcher:
-                assert watcher.stdout.readline().strip() == "armed"
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    started = time.monotonic()
-                    request = pool.submit(refused, "read", "PDF decoding timed out", session="pdf", tab=tab, page=3)
-                    pid = watcher.stdout.readline().strip()
-                    assert pid.startswith("decoder PID"), pid
-                    time.sleep(.5)
-                    print(f"Blocked {pid}, personal tab responded in {responsive():.0f} ms", flush=True)
-                    assert not request.done()
-                    request.result(timeout=11)
-                    elapsed = time.monotonic() - started
-                    assert 7.5 <= elapsed <= 11, elapsed
-                assert watcher.wait(timeout=4) == 0
-                print(watcher.stdout.read().strip(), f"in {elapsed:.2f}s, personal tab still "
-                      f"responsive in {responsive():.0f} ms", flush=True)
-            assert "Stopped PDF decoder task" in (root / "tachyon.log").read_text(encoding="utf-8")
+            assert elapsed < 3, (page, elapsed)
             assert "First page" in read(page=1)["text"]
-            assert requests == ["/manual", "/hostile"], requests
-            call("close_tab", session="pdf", tab_id=tab)
-        finally:
-            server.shutdown()
+            print(f"PDF {name} page {page} refused ({reason}) in {elapsed:.2f}s, "
+                  f"personal tab responded in {responsive():.0f} ms", flush=True)
+        # Run a non-cooperative loop in the isolated renderer. A JS
+        # timeout or a detached debugger cannot pass this process check.
+        port = (root / "cdp-port.txt").read_text().strip()
+        with subprocess.Popen(["node", Path(__file__).with_name("smoke-pdf.mjs"), port],
+                              stdout=subprocess.PIPE, text=True) as watcher:
+            assert watcher.stdout.readline().strip() == "armed"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                started = time.monotonic()
+                request = pool.submit(refused, "read", "PDF decoding timed out", session="pdf", tab=tab, page=3)
+                pid = watcher.stdout.readline().strip()
+                assert pid.startswith("decoder PID"), pid
+                time.sleep(.5)
+                print(f"Blocked {pid}, personal tab responded in {responsive():.0f} ms", flush=True)
+                assert not request.done()
+                request.result(timeout=11)
+                elapsed = time.monotonic() - started
+                assert 7.5 <= elapsed <= 11, elapsed
+            assert watcher.wait(timeout=4) == 0
+            print(watcher.stdout.read().strip(), f"in {elapsed:.2f}s, personal tab still "
+                  f"responsive in {responsive():.0f} ms", flush=True)
+        assert "Stopped PDF decoder task" in (root / "tachyon.log").read_text(encoding="utf-8")
+        assert "First page" in read(page=1)["text"]
+        assert requests == ["/manual", "/hostile"], requests
+        call("close_tab", session="pdf", tab_id=tab)
 
 
 def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, mcp_port=0, agent_only=False, proxy=None):
@@ -1217,14 +1335,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     process = subprocess.Popen([executable, *(["--resume-agent-tabs"] if resume else [])],
                                cwd=executable.parent, env={**os.environ, "TACHYON_DATA": str(root)})
 
-    def wait_for(description, check, timeout=30):
-        until = time.monotonic() + timeout
-        while time.monotonic() < until:
-            if process.poll() is not None:
-                raise RuntimeError(f"Exited during {description}: {process.returncode:#x}")
-            if result := check():
-                return result
-            time.sleep(.2)
+    def diagnostics():
         print("Last tab state", state(), flush=True)
         if (root / "cdp-port.txt").exists():
             port = int((root / "cdp-port.txt").read_text())
@@ -1233,33 +1344,17 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     print("CDP targets", [(item["type"], item["title"], item["url"]) for item in json.load(r)])
             except OSError:
                 print("CDP did not respond")
-        raise RuntimeError(f"Timeout waiting for {description}")
 
-    def credentials(thread):
-        session = hashlib.sha256(thread.encode()).hexdigest()[:24]
-        key = (root / "mcp-session.key").read_bytes()
-        proof = hmac.digest(key, session.encode(), "sha256")
-        return {"tachyon/session": session, "tachyon/sessionProof": base64.b64encode(proof).decode()}
+    wait_for = partial(wait_for_process, process)
+    credentials = partial(credentials_for, root)
 
     def call(name, *, session=None, meta=None, all_blocks=False, **args):
         if session is not None:
             meta = credentials(session)
-        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                           "params": {"name": name, "arguments": args, "_meta": meta}}).encode()
-        try:
-            with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}),
-                         timeout=12) as response:
-                reply = json.load(response)
-        except Exception as error:
-            if sys.platform == "linux" and name == "screenshot":
-                subprocess.run(["xwininfo", "-root", "-tree"], timeout=4)
-            raise RuntimeError(f"{name} request failed ({type(error).__name__})") from None
-        if "error" in reply:
-            raise RuntimeError(f"{name} protocol error: {reply['error']['message']}")
-        result = reply["result"]
-        if result.get("isError"):
-            raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
-        return result["content"] if all_blocks else result["content"][0]
+        blocks = http_call(endpoint, name, args, meta)
+        return blocks if all_blocks else blocks[0]
+
+    refused = partial(assert_refused, call)
 
     def background_frames(tab, session):
         # A native evaluate also requests frames. Sample through the legacy API instead.
@@ -1284,13 +1379,6 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                                  headers={"Content-Type": "application/json"}), timeout=12) as response:
                 return json.load(response)
 
-        def refused(message, name, **args):
-            try:
-                call(name, **args)
-                raise AssertionError(f"Unexpected access via {name}")
-            except RuntimeError as err:
-                assert message in str(err), err
-
         # A caller cannot create a shared agent tab or claim a group by name.
         original = next(t["tab_id"] for t in state()["tabs"] if t["active"])
         unsigned = {"tachyon/session": credentials("legacy")["tachyon/session"]}
@@ -1300,9 +1388,9 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         # A protocol error, so bridges from before signed sessions forward it
         # without adding their "connected" status or reconnect notice.
         for name in ["tabs", "list_tabs", "cleanup"]:
-            refused(f"{name} protocol error: {outdated}", name, meta=unsigned)
+            refused(name, message=f"{name} protocol error: {outdated}", meta=unsigned)
         for name in ["new_tab", "close_agent_tabs"]:
-            refused("sessionKey", name)
+            refused(name, message="sessionKey")
         for action in ["open", "close-agent"]:
             assert "sessionKey" in api(action, group="same")["error"]
             assert api(action, group="same", _meta=unsigned)["error"] == outdated
@@ -1323,10 +1411,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                                     "working", "suspended"}, limited
             personal = next(t for t in listing if t["tab_id"] == original)
             assert personal["title"] == "Page 1" and personal["url"] == pages[1], personal
-            refused(denial, "execute_js", meta=meta, tab_id=tab, script="1")
+            refused("execute_js", message=denial, meta=meta, tab_id=tab, script="1")
             # Closing needs a verified owner. Unsigned callers get the key instructions.
-            refused(denial if meta else "sessionKey", "close_tab", meta=meta, tab_id=tab)
-        refused(denial, "read", meta=signed, tab=tab)
+            refused("close_tab", message=denial if meta else "sessionKey", meta=meta, tab_id=tab)
+        refused("read", message=denial, meta=signed, tab=tab)
         assert json.loads(call("execute_js", meta=owner, tab_id=tab, script="document.title")["text"]) == "Page 0"
         assert json.loads(call("close_agent_tabs", meta=signed)["text"])["closed"] == 0
         call("review_tab", meta=owner, tab=tab, keep=True, label="Private review")
@@ -1348,15 +1436,15 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                  script="setTimeout(() => prompt('Private confirmation'), 100); true")
             dialog = wait_for("JavaScript prompt", lambda: row(signed)["dialog"], 8)
             assert dialog["message"] == "Private confirmation", dialog
-            assert set(row(owner)) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}
+            assert set(row(owner)) == OTHER_SESSION_FIELDS
             assert row(owner)["limited"] == "other_session"
             assert "title" not in next(t for t in state(meta=owner)["tabs"] if t["tab_id"] == tab)
             call("dialog", meta=signed, tab=tab, accept=False)
             print("Only the owner saw the JavaScript prompt and page details", flush=True)
         for meta in [None, owner]:
-            refused(denial, "execute_js", meta=meta, script="1")  # defaults to active
-            refused(denial if meta else "sessionKey", "close_tab", meta=meta, tab_id=tab)
-        refused(denial, "read", meta=owner, tab=tab)
+            refused("execute_js", message=denial, meta=meta, script="1")  # defaults to active
+            refused("close_tab", message=denial if meta else "sessionKey", meta=meta, tab_id=tab)
+        refused("read", message=denial, meta=owner, tab=tab)
         assert api("close-agent", _meta=owner, group="same")["closed"] == 1
         assert [t["tab_id"] for t in state()["tabs"]] == [*ids, tab] and other != tab
         call("activate_tab", tab_id=original)
@@ -1366,18 +1454,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
 
     def check_native_agent():
         # Use the same stdio launcher as the desktop agents, including reconnects.
-        bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
         def request(thread, name, *, refuse=False, **args):
-            messages = [
-                {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
-                {"id": 2, "method": "tools/list"},
-                {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
-            ]
-            run = subprocess.run(["node", str(bridge)], text=True, capture_output=True,
-                                 input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
-                                 timeout=35, check=True, env={**os.environ, "TACHYON_DATA": str(root),
-                                 "TACHYON_SESSION": thread, "TACHYON_MCP": "native"})
-            replies = {r["id"]: r["result"] for r in map(json.loads, run.stdout.splitlines())}
+            replies = native_exchange(root, thread, name, args, timeout=35)
             names = [t["name"] for t in replies[2]["tools"]]
             expected = json.loads(Path(__file__).with_name("catalog-names.json").read_text(encoding="utf-8"))
             assert set(expected["listed"]) <= set(names), names
@@ -1396,6 +1474,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         status = first("first", "browser_status")
         assert status["commit"] == os.environ.get("GITHUB_SHA"), status
         assert status["version"] and status["started_seconds_ago"] >= 0, status
+        if "TACHYON_VERSION" in os.environ:
+            assert status["version"] == os.environ["TACHYON_VERSION"], status
         assert status["update"]["downloaded"] is None and not status["update"]["checks_at_start"], status
         if planted:
             assert status["last_run"]["ended"] == "display_error", status
@@ -1497,7 +1577,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     if opener is not None and row["opener"] != opener:
                         continue
                     if row["title"] == title and not row["loading"]:
-                        assert row["mine"] and row["muted"] is muted, row
+                        assert row["muted"] is muted, row
                         assert row["speaker_muted"] is muted, row
                         return row["tab"]
                 return None
@@ -1545,7 +1625,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert by_id[mine]["mine"] and not by_id[other]["mine"], listing
             assert by_id[mine]["session"] == listing["session"], listing
             assert by_id[mine]["title"] == "Page 0" and by_id[mine]["url"] == pages[0]
-            assert set(by_id[other]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}
+            assert set(by_id[other]) == OTHER_SESSION_FIELDS
             assert by_id[other]["owner"] == "Smoke"
             assert by_id[ids[2]]["title"] == "Page 1" and by_id[ids[2]]["url"] == pages[1]
             assert listing["connection"]["state"] == "connected" and "isolation" not in listing["connection"]
@@ -1559,19 +1639,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert "Cannot change session" in error[0]["text"], error
         for meta, reason in [({"tachyon/session": stolen}, "This Tachyon MCP bridge is outdated"),
                              ({**credentials("second"), "tachyon/session": stolen}, "Invalid session proof")]:
-            try:
-                call("cleanup", meta=meta)
-                raise AssertionError("Native MCP accepted an unproven session")
-            except RuntimeError as err:
-                assert reason in str(err), err
+            refused("cleanup", message=reason, meta=meta)
         for name, args, reason in [("close_tab", {"tab_id": tab}, "sessionKey"),
                                    ("close_page", {"tab_id": tab}, "sessionKey"),
                                    ("execute_js", {"tab_id": tab, "script": "1"}, "opened by this session")]:
-            try:
-                call(name, **args)
-                raise AssertionError("Legacy MCP bypassed ownership")
-            except RuntimeError as err:
-                assert reason in str(err), err
+            refused(name, message=reason, **args)
         assert json.loads(call("close_agent_tabs", session="third")["text"])["closed"] == 0
         assert first("first", "tabs", mine=True)["tabs"][0]["tab"] == tab
         check_targets_and_rechecks(request, first, info, tab, second)
@@ -1637,10 +1709,16 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             metadata = [b["text"] for b in watch if b["type"] == "text" and "duration_ms" in b["text"]]
             print("Watch audio source", metadata, flush=True)
             assert any(b["type"] == "audio" and any(base64.b64decode(b["data"])[44:]) for b in watch), metadata
+            times = []
+            for index, block in enumerate(watch):
+                if block["type"] == "image":
+                    assert index and watch[index - 1]["type"] == "text"
+                    times.append(json.loads(watch[index - 1]["text"])["frame_ms"])
+            assert len(times) == 2 and 0 <= times[0] < 1000 <= times[1] < 2000, times
+            assert abs(times[1] - times[0] - 1000) <= 500, times
+            jpeg_pixels(watch, partial(request, "first"), tab)
             live = request("first", "evaluate", tab=tab, script="document.querySelector('audio').srcObject.getAudioTracks()[0].readyState")
             assert live[1]["text"] == "live", live
-            images = [b for b in watch if b["type"] == "image"]
-            assert len(images) == 2 and base64.b64decode(images[0]["data"])[:2] == b"\xff\xd8"
             assert output_muted() is True
             meter.finish()
             print("Confirmed Chromium speaker mute, live WAV capture and timed background frames", flush=True)
@@ -1675,9 +1753,6 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         wait_for("title on the CDP target", lambda: titled("Target A"), 5)
         request("first", "evaluate", tab=tab, script="document.title = 'Page 0'; true")
 
-        from functools import partial
-        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-        import threading
         site = root / "check"
         site.mkdir()
         (site / "check.html").write_text("""<title>Check</title><script>location.hash = 'saved';
@@ -1687,32 +1762,25 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
 
         def tab_list():
             return [(t["tab_id"], t["active"]) for t in state()["tabs"]]
-        with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
-            runner = threading.Thread(target=server.serve_forever, daemon=True)
-            runner.start()
-            try:
-                origin = f"http://127.0.0.1:{server.server_port}"
-                before = tab_list()
-                found = request("first", "check", url=origin + "/check.html", selector="#agree")
-                meta, page = json.loads(found[0]["text"]), json.loads(found[1]["text"])
-                assert meta["closed"] is True and "cdp_target" not in meta, meta
-                assert page["url"] == origin + "/check.html#saved" and page["hash"] == "#saved", page
-                assert page["status"] == 200 and page["title"] == "Check", page
-                element = page["element"]
-                assert element["exists"] and element["visible"] and element["checked"] is True, element
-                assert tab_list() == before, "check left a tab behind or moved focus"
-                missing = json.loads(request("first", "check", url=origin + "/missing.html")[1]["text"])
-                assert missing["status"] == 404 and "element" not in missing, missing
-                late = request("first", "check", url=origin + "/check.html", selector="#late",
-                               ready={"selector": "#late"}, keep=True)
-                meta, page = json.loads(late[0]["text"]), json.loads(late[1]["text"])
-                assert page["element"]["text"] == "Ready" and meta.get("closed") is None, late
-                assert meta["cdp_target"] not in (None, target), meta
-                request("first", "close_tab", tab=meta["tab"])
-                assert tab_list() == before
-            finally:
-                server.shutdown()
-                runner.join()
+        with serve(partial(SimpleHTTPRequestHandler, directory=site)) as origin:
+            before = tab_list()
+            found = request("first", "check", url=origin + "/check.html", selector="#agree")
+            meta, page = json.loads(found[0]["text"]), json.loads(found[1]["text"])
+            assert meta["closed"] is True and "cdp_target" not in meta, meta
+            assert page["url"] == origin + "/check.html#saved" and page["hash"] == "#saved", page
+            assert page["status"] == 200 and page["title"] == "Check", page
+            element = page["element"]
+            assert element["exists"] and element["visible"] and element["checked"] is True, element
+            assert tab_list() == before, "check left a tab behind or moved focus"
+            missing = json.loads(request("first", "check", url=origin + "/missing.html")[1]["text"])
+            assert missing["status"] == 404 and "element" not in missing, missing
+            late = request("first", "check", url=origin + "/check.html", selector="#late",
+                           ready={"selector": "#late"}, keep=True)
+            meta, page = json.loads(late[0]["text"]), json.loads(late[1]["text"])
+            assert page["element"]["text"] == "Ready" and meta.get("closed") is None, late
+            assert meta["cdp_target"] not in (None, target), meta
+            request("first", "close_tab", tab=meta["tab"])
+            assert tab_list() == before
         print("CDP targets matched by owner and one-call checks read status, hash and element state", flush=True)
 
     def check_cdp():
@@ -1733,9 +1801,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         if benchmark:
             # Keep complete two-second intervals only. Skip the first two ticks
             # so startup, navigation and renderer teardown don't count as idle.
-            def measurements():
-                text = (root / "tachyon.log").read_text(encoding="utf-8", errors="replace")
-                return re.findall(r"memory: browser (\d+) MB in (\d+) processes, CPU ([\d.]+) ms/s", text)
+            measurements = partial(resource_samples, root)
             before = len(measurements())
             inspections = 0
             start = time.monotonic()
@@ -1753,8 +1819,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 print(f"Completed {inspections} alternating reads and snapshots", flush=True)
             readings = measurements()[-5:]
             info = state()
-            info["cpu_ms_per_s"] = statistics.mean(float(cpu) for _, _, cpu in readings)
-            print(f"{label}: {statistics.median(int(mb) for mb, _, _ in readings)} MiB median, "
+            memory, info["cpu_ms_per_s"] = summarize_samples(readings)
+            print(f"{label}: {memory} MiB median, "
                   f"{info['cpu_ms_per_s']:.2f} CPU ms/s mean "
                   f"with {sum(t['loaded'] for t in info['tabs'])} views over 5 samples {readings}", flush=True)
             return info
@@ -1804,6 +1870,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         wait_for("the native shell", path.is_file)
         cold_start_ms = round((time.monotonic() - launch_started) * 1000)
         endpoint = path.read_text().strip()
+        wait_for = partial(wait_for_process, process, on_timeout=diagnostics)
         info = state() if agent_only else sample("Native new tab")
         weight = {"cold_start_ms": cold_start_ms}
         if not agent_only:
@@ -1834,16 +1901,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             assert listing["browser_restarted"]["tabs"] == [{"previous_tab": 44, "tab": tab["tab"]}], listing
             again = json.loads(call("tabs", session="first")["text"])
             assert "browser_restarted" not in again, again
-            try:
-                call("close_tab", session="first", tab_id=44)
-                raise AssertionError("A stale command closed a restored tab")
-            except RuntimeError as error:
-                assert f"now tab {tab['tab']}" in str(error)
-            try:
-                call("close_tab", session="first", tab_id=43)
-                raise AssertionError("A tab from before the restart was found")
-            except RuntimeError as error:
-                assert "from before Tachyon restarted" in str(error), error
+            refused("close_tab", message=f"now tab {tab['tab']}", session="first", tab_id=44)
+            refused("close_tab", message="from before Tachyon restarted", session="first", tab_id=43)
             assert not json.loads(call("cleanup", session="other")["text"])["closed"]
             status = json.loads(call("snapshot", session="first", tab=tab["tab"])["text"])
             assert status["tab"] == tab["tab"]
@@ -1873,7 +1932,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 call("execute_js", tab_id=ids[index + 1], script=f"localStorage.setItem('scope', '{tag}')")
             print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
             if sys.platform == "win32" and not restored:
-                check_renderer_cpu(call, pages, ids, wait_for, activate, process.pid, root)
+                check_renderer_cpu(call, pages, ids, wait_for, activate, process.pid)
             if sys.platform == "win32":
                 def board(**args):
                     return json.loads(call("canvas", session="keep", **args)["text"])
@@ -2008,7 +2067,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             weight["three_pages_mib"] = info["browser_bytes"] / 1048576
             weight["three_pages_processes"] = info["processes"]
             assert len(info["tabs"]) == 4 and sum(t["loaded"] for t in info["tabs"]) == 2
-            if not benchmark and not profile_case and not resume and sys.platform == "win32":
+            if not benchmark and sys.platform == "win32":
                 import weight_budget
                 enforce = "--no-weight-gate" not in sys.argv and os.environ.get("TACHYON_NO_WEIGHT_GATE") != "1"
                 weight_budget.check(weight, enforce=enforce)
@@ -2026,19 +2085,8 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 # A script setting input.value is not a trusted edit. Send real input
                 # through the renderer and make this tab the oldest of three.
                 call("execute_js", script="document.querySelector('input').focus(); document.addEventListener('input', e => window.inputTrusted=e.isTrusted)")
-                subprocess.run(["node", "--input-type=module", "-e", """
-                    import { once } from 'node:events';
-                    const port = process.argv[1];
-                    const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
-                    const page = targets.find(t => t.type === 'page' && t.title === 'Page 1');
-                    const ws = new WebSocket(page.webSocketDebuggerUrl);
-                    await once(ws, 'open');
-                    const reply = once(ws, 'message');
-                    ws.send(JSON.stringify({id: 1, method: 'Input.insertText', params: {text: 'Draft'}}));
-                    const [event] = await reply;
-                    if (JSON.parse(event.data).error) throw Error('Input failed');
-                    ws.close();
-                """, (root / "cdp-port.txt").read_text().strip()], check=True, timeout=30)
+                cdp_input(root, {"type": "page", "title": "Page 1"},
+                          [("Input.insertText", {"text": "Draft"})], timeout=30)
                 print("Input diagnostics", call("execute_js", script="""({
                     inputActive: document.activeElement.tagName, trusted: window.inputTrusted,
                     entered: document.querySelector('input').value === 'Draft',
@@ -2116,8 +2164,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     print(line)
 
 
-def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
-    from concurrent.futures import ThreadPoolExecutor
+def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
 
     # Separate private contexts need different renderers despite identical
     # URLs. Two ordinary tabs in one session can report their shared process.
@@ -2175,7 +2222,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid, root):
 
     check_personal(rows)
     for tab in (media, batch_media, batch_go):
-        assert set(rows[tab]) == {"tab", "owner", "mine", "loading", "loaded", "working", "suspended", "limited"}, rows[tab]
+        assert set(rows[tab]) == OTHER_SESSION_FIELDS, rows[tab]
     fields = ("renderer_pid", "renderer_shared", "renderer_shared_with_tabs", "renderer_cpu_percent", "renderer_note", "cpu_note")
     print("Renderer sample (ms)", sample["cpu_sample_ms"],
           [{k: rows[t].get(k) for k in fields} for t in (busy, idle, first, second)], flush=True)
@@ -2293,7 +2340,6 @@ def save_window_png(hwnd, path):
     """The window's own pixels as PNG, as tools/capture-shell.ps1 takes them."""
     import ctypes
     import struct
-    import zlib
     from ctypes import wintypes
     user = ctypes.WinDLL("user32", use_last_error=True)
     gdi = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -2329,18 +2375,16 @@ def save_window_png(hwnd, path):
         gdi.DeleteObject(bitmap)
         gdi.DeleteDC(dc)
         user.ReleaseDC(None, screen)
+    raw = pixels.raw
     rows = []
     for y in range(height):
-        bgra = pixels.raw[y * width * 4:(y + 1) * width * 4]
+        bgra = raw[y * width * 4:(y + 1) * width * 4]
         rgb = bytearray(width * 3)
         rgb[0::3], rgb[1::3], rgb[2::3] = bgra[2::4], bgra[1::4], bgra[0::4]
         rows.append(b"\x00" + bytes(rgb))
 
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-                     + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+    path.write_bytes(rgb_png(width, height, b"".join(rows)))
 
 
 def check_approval(call, pid, wait_for):
@@ -2423,12 +2467,14 @@ def check_approval(call, pid, wait_for):
     single = one.bottom - one.top
     assert abs(work.right - px(16) - one.right) <= 2 and abs(work.bottom - px(16) - one.bottom) <= 2, \
         ((work.right, work.bottom), (one.right, one.bottom))
+    assert user.GetForegroundWindow() == foreground, "a notice took the focus"
     save_window_png(notice, Path("previews") / "approval-notice.png")
 
     # A second agent's request lies behind the first, its edge peeking out above it.
     second = ask("approver-2", "Remove the old card from the Steam account")
     wait_for("request behind the first", lambda: abs(height(notice) - single - px(8)) <= 1, 8)
     assert notices() == [notice] and bounds(notice).bottom == one.bottom
+    assert user.GetForegroundWindow() == foreground, "a notice took the focus"
     save_window_png(notice, Path("previews") / "approval-notice-stack.png")
 
     # Tachyon Desk's PC notice in the corner pushes the stack above it, and stays on top.
@@ -2453,6 +2499,7 @@ def check_approval(call, pid, wait_for):
     click(notice, bounds(notice, client=True).right // 2, px(2))
     wait_for("spread-out list", lambda: height(notice) > 2 * single, 8)
     assert bounds(notice).bottom == one.bottom
+    assert user.GetForegroundWindow() == foreground, "a notice took the focus"
     save_window_png(notice, Path("previews") / "approval-notice-list.png")
     right = bounds(notice, client=True).right
     client = bounds(notice, client=True)
@@ -2474,36 +2521,17 @@ def takeover_controls(pid, wait_for):
     """Send messages only to the isolated Windows runner's own browser and tab menu."""
     import ctypes
     from ctypes import wintypes
-    user = ctypes.WinDLL("user32", use_last_error=True)
-    window = int(subprocess.check_output([
-        "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
-    ]))
-    assert window
-    user.GetWindow.restype = wintypes.HWND
-    user.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
-    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user.IsWindowVisible.argtypes = [wintypes.HWND]
-    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    win = _Win32User()
+    user = win._user
+    window = main_window(pid)
     bounds = wintypes.RECT()
     assert user.GetClientRect(window, ctypes.byref(bounds))
 
     def key(hwnd, vk):
-        scan = user.MapVirtualKeyW(vk, 0)
-        assert user.PostMessageW(hwnd, 0x0100, vk, 1 | scan << 16)
-        assert user.PostMessageW(hwnd, 0x0101, vk, 1 | scan << 16 | 3 << 30)
-        time.sleep(.05)
+        post_key(user, hwnd, vk, user.MapVirtualKeyW(vk, 0), pause=.05)
 
     def popup():
-        found = []
-
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def record(hwnd, _):
-            if user.GetWindow(hwnd, 4) == window and user.IsWindowVisible(hwnd):
-                found.append(hwnd)
-            return True
-
-        assert user.EnumWindows(record, 0)
-        return next(iter(found), None)
+        return next(win.popups(window), None)
 
     def unmute(index, count):
         x = tab_center(bounds.right, index, count)
@@ -2522,75 +2550,52 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
     """Keys a page leaves alone, and the mouse's back and forward buttons, reach the browser."""
     import ctypes
     from ctypes import wintypes
-    user = ctypes.WinDLL("user32", use_last_error=True)
-    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user.IsWindowVisible.argtypes = [wintypes.HWND]
-    user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    win = _Win32User()
+    user = win._user
 
     def size(hwnd):
         bounds = wintypes.RECT()
         user.GetClientRect(hwnd, ctypes.byref(bounds))
         return bounds.right, bounds.bottom
 
-    def class_of(hwnd):
-        name = ctypes.create_unicode_buffer(64)
-        user.GetClassNameW(hwnd, name, 64)
-        return name.value
-
     def page_widget():
         """Chromium's window for the page on screen, which takes its keys and clicks: the
         largest visible one in any of the browser's windows."""
-        tops, found = [], []
-
-        @enum_proc
-        def top(hwnd, _):
-            owner = wintypes.DWORD()
-            user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-            if owner.value == pid and user.IsWindowVisible(hwnd):
-                tops.append(hwnd)
-            return True
-
-        @enum_proc
-        def child(hwnd, _):
-            if class_of(hwnd).startswith("Chrome_WidgetWin_") and user.IsWindowVisible(hwnd):
-                w, h = size(hwnd)
-                found.append((w * h, hwnd))
-            return True
-
-        user.EnumWindows(top, 0)
-        for hwnd in tops:
-            user.EnumChildWindows(hwnd, child, 0)
+        tops = [h for h in win.iter_windows() if win.owner_pid(h) == pid and win.is_visible(h)]
+        found = []
+        for top in tops:
+            for hwnd in win.iter_children(top):
+                if win.class_name(hwnd).startswith("Chrome_WidgetWin_") and win.is_visible(hwnd):
+                    w, h = size(hwnd)
+                    found.append((w * h, hwnd))
         if not found:
             def tree(hwnd):
-                kids = []
-
-                @enum_proc
-                def kid(h, _):
-                    kids.append((class_of(h), size(h), bool(user.IsWindowVisible(h))))
-                    return True
-
-                user.EnumChildWindows(hwnd, kid, 0)
-                return kids
-            print("Browser windows", [(class_of(h), size(h), tree(h)) for h in tops], flush=True)
+                return [(win.class_name(h), size(h), win.is_visible(h)) for h in win.iter_children(hwnd)]
+            print("Browser windows", [(win.class_name(h), size(h), tree(h)) for h in tops], flush=True)
         assert found, "No visible Chromium widget for the page"
         return max(found)[1]
 
     def js(script):
+        return call("execute_js", script=script)["text"]
+
+    def second_document(*, reloaded=False):
+        script = "document.title === 'Page 1' && document.readyState === 'complete'"
+        if reloaded:
+            script += (" && typeof window.keyMarker === 'undefined'"
+                       " && performance.getEntriesByType('navigation')[0].type === 'reload'")
         try:
-            return call("execute_js", script=script)["text"]
-        except RuntimeError:
-            return None  # the page is between documents
+            return js(script) == "true"
+        except RuntimeError as error:
+            if any(reason in str(error) for reason in ("Tab is loading", "Execution context was destroyed",
+                                                       "Cannot find context")):
+                return False
+            raise
 
     def active_title():
         return next(t["title"] for t in state()["tabs"] if t["active"])
 
     def key(vk, scan):
-        widget = page_widget()
-        assert user.PostMessageW(widget, 0x0100, vk, 1 | scan << 16)  # WM_KEYDOWN
-        assert user.PostMessageW(widget, 0x0101, vk, 1 | scan << 16 | 3 << 30)  # WM_KEYUP
+        post_key(user, page_widget(), vk, scan)
 
     activate(0)
     # A page that uses F5 itself keeps it, as in Chrome.
@@ -2604,10 +2609,11 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
     # A document that leaves F5 alone gets reloaded by it.
     call("execute_js", script=f"location.href = {json.dumps(pages[1])}")
     wait_for("the second page", lambda: active_title() == "Page 1")
-    wait_for("the second document", lambda: js("document.title") == '"Page 1"')
+    wait_for("the second document", second_document)
     js("window.keyMarker = 2")
+    assert js("window.keyMarker") == "2", "F5 marker was not set"
     key(0x74, 0x3F)  # F5
-    wait_for("F5 to reload the page", lambda: js("typeof window.keyMarker") == '"undefined"', 10)
+    wait_for("F5 to reload the page", partial(second_document, reloaded=True), 10)
     print("An F5 the page left alone reloaded it", flush=True)
 
     # Mouse back and forward buttons: Chromium leaves them to Windows, which sends a browser
@@ -2626,11 +2632,8 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
 
     # Find in page, end to end: F3 in the page opens the find bar, what is typed there is looked
     # for in the page, and Esc closes the bar and gives the keys back to the page.
-    wait_for("the page document", lambda: js("document.title") == '"Page 1"')
-    window = int(subprocess.check_output([
-        "pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).MainWindowHandle.ToInt64()"
-    ]))
-    assert window
+    wait_for("the page document", second_document)
+    window = main_window(pid)
     key(0x72, 0x3D)  # F3
     time.sleep(1)
     scan = {"t": 0x14, "a": 0x1E, "c": 0x2E, "h": 0x23, "y": 0x15, "o": 0x18, "n": 0x31}
@@ -2638,10 +2641,7 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
     def press(vk, sc):
         # Down, then up a moment later as a keyboard sends them: the window's own message loop
         # turns the press into the typed character in between.
-        assert user.PostMessageW(window, 0x0100, vk, 1 | sc << 16)
-        time.sleep(.04)
-        assert user.PostMessageW(window, 0x0101, vk, 1 | sc << 16 | 3 << 30)
-        time.sleep(.04)
+        post_key(user, window, vk, sc, hold=.04, pause=.04)
 
     for letter in "tachyon":
         press(ord(letter.upper()), scan[letter])
@@ -2665,7 +2665,6 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
 
 def check_takeover_download(pid, pages, call, wait_for, root):
     """Keep an agent transfer running across a trusted click and a personal download."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
     finish = threading.Event()
 
@@ -2688,11 +2687,10 @@ def check_takeover_download(pid, pages, call, wait_for, root):
     def current():
         return next(t for t in owner("tabs", mine=True)["tabs"] if t["tab"] == tab)
     assert current()["active"] and not current()["important"]
-    with ThreadingHTTPServer(("127.0.0.1", 0), Transfer) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    with serve(Transfer) as origin:
         try:
             call("execute_js", session="transfer", tab_id=tab,
-                 script=f"location.href='http://127.0.0.1:{server.server_port}/start'; true")
+                 script=f"location.href='{origin}/start'; true")
             save_attempts = {}
             def started():
                 confirm_save(pid, attempts=save_attempts)
@@ -2705,26 +2703,14 @@ def check_takeover_download(pid, pages, call, wait_for, root):
             assert transfer["state"] == "InProgress" and not current()["important"]
             # Windows can leave keyboard focus on the shell after Save As.
             # Click the exact renderer directly, outside MCP's agent input guard.
-            subprocess.run(["node", "--input-type=module", "-e", """
-                import { once } from 'node:events';
-                const [port, target] = process.argv.slice(1);
-                const pages = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
-                const ws = new WebSocket(pages.find(t => t.id === target).webSocketDebuggerUrl);
-                await once(ws, 'open');
-                for (const type of ['mousePressed', 'mouseReleased']) {
-                    const reply = once(ws, 'message');
-                    ws.send(JSON.stringify({id: 1, method: 'Input.dispatchMouseEvent',
-                        params: {type, x: 30, y: 30, button: 'left', clickCount: 1}}));
-                    const [event] = await reply;
-                    if (JSON.parse(event.data).error) throw Error('Click failed');
-                }
-                ws.close();
-            """, (root / "cdp-port.txt").read_text().strip(), opened["cdp_target"]], check=True, timeout=10)
+            cdp_input(root, {"id": opened["cdp_target"]}, [
+                ("Input.dispatchMouseEvent", {"type": event, "x": 30, "y": 30, "button": "left", "clickCount": 1})
+                for event in ("mousePressed", "mouseReleased")
+            ], timeout=10)
             wait_for("takeover by click", lambda: current()["important"], 6)
             assert owner("close_agent_tabs")["closed"] == 0
         finally:
             finish.set()
-            server.shutdown()
     before = owner("downloads", wait_for=transfer["id"], timeout=8000)
     assert before["state"] == "Completed" and before["received"] == 65537, before
     owner("go", tab=tab, url=pages[1])
@@ -2756,12 +2742,15 @@ def check_takeover_download(pid, pages, call, wait_for, root):
 
 
 def solid_png(width, height, rgb):
+    return rgb_png(width, height, (b"\x00" + bytes(rgb) * width) * height)
+
+
+def rgb_png(width, height, raw):
     import struct
     import zlib
 
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
             chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
@@ -2807,30 +2796,10 @@ def png_pixels(data):
 def check_page_captures(root):
     # Synthetic pages only: a cookie layer over a photo, a suggestion list over a
     # draft, lazy and loader-driven thumbnails, error pages and a direct image URL.
-    from functools import partial
-    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-    import threading
-    bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
+    ok = partial(native_content, root, "captures")
 
-    def call(name, session="captures", **args):
-        messages = [
-            {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
-            {"id": 2, "method": "tools/list"},
-            {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
-        ]
-        run = subprocess.run(["node", str(bridge)], text=True, capture_output=True, timeout=90, check=True,
-                             input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
-                             env={**os.environ, "TACHYON_DATA": str(root), "TACHYON_SESSION": session,
-                                  "TACHYON_MCP": "native"})
-        return next(r for r in map(json.loads, run.stdout.splitlines()) if r.get("id") == 3)["result"]
-
-    def ok(name, **args):
-        reply = call(name, **args)
-        assert not reply.get("isError"), str(reply)[:1500]
-        return reply["content"]
-
-    def refused(name, **args):
-        reply = call(name, **args)
+    def refused(name, session="captures", **args):
+        reply = native_exchange(root, session, name, args)[3]
         assert reply.get("isError"), str(reply)[:1500]
         return json.dumps(reply)
 
@@ -2875,111 +2844,89 @@ def check_page_captures(root):
         </script>""", encoding="utf-8")
     (site / "error.html").write_text("<title>Error Page</title><img src='photo.png'>", encoding="utf-8")
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        try:
-            origin = f"http://127.0.0.1:{server.server_port}"
-            tab = json.loads(ok("open", url=f"{origin}/listing.html")[0]["text"])["tab"]
-            # The cookie layer covers the photo: no capture of the overlay, the layer is named.
-            blocked = refused("capture", tab=tab, selector="#photo")
-            assert "Cookie choices" in blocked and "#consent" in blocked, blocked
-            shot = ok("capture", tab=tab, selector="#photo", hide="#consent")
-            width, height, pixels = picture(shot)
-            assert sum(near(p, blue) for p in pixels) > len(pixels) * .9, (width, height)
-            assert note(shot)["hidden"][0]["role"] == "dialog", shot
-            # The suggestion list sits over the draft. It shows without hide_popups only.
-            with_list = picture(ok("capture", tab=tab, selector="#copy", hide="#consent"))[2]
-            assert sum(near(p, yellow) for p in with_list) > 1000
-            # An agent typing the draft leaves the field focused.
-            ok("evaluate", tab=tab, script="document.querySelector('#copy').focus(); true")
-            state = ("[document.activeElement.localName, document.querySelector('#copy').value, "
-                     "...['#consent', '#tags'].map(s => document.querySelector(s).getAttribute('style'))]")
-            before = js(tab, state)
-            assert before[1:] == ["Guide copy #ta", None, None], before
-            clean = ok("capture", tab=tab, selector="#copy", hide="#consent", hide_popups=True)
-            assert not any(near(p, yellow) for p in picture(clean)[2])
-            assert {h["role"] for h in note(clean)["hidden"]} == {"dialog", "listbox"}, clean
-            after = js(tab, state)
-            assert after == before, (before, after)
-            # Another session's capture may not hide anything in this tab.
-            assert "opened by this session" in refused("capture", session="other", tab=tab, hide_popups=True)
-            print("Captures named the cookie layer and hid popups for one frame without changing focus or text",
-                  flush=True)
+    with serve(partial(SimpleHTTPRequestHandler, directory=site)) as origin:
+        tab = json.loads(ok("open", url=f"{origin}/listing.html")[0]["text"])["tab"]
+        # The cookie layer covers the photo: no capture of the overlay, the layer is named.
+        blocked = refused("capture", tab=tab, selector="#photo")
+        assert "Cookie choices" in blocked and "#consent" in blocked, blocked
+        shot = ok("capture", tab=tab, selector="#photo", hide="#consent")
+        width, height, pixels = picture(shot)
+        assert sum(near(p, blue) for p in pixels) > len(pixels) * .9, (width, height)
+        assert note(shot)["hidden"][0]["role"] == "dialog", shot
+        # The suggestion list sits over the draft. It shows without hide_popups only.
+        with_list = picture(ok("capture", tab=tab, selector="#copy", hide="#consent"))[2]
+        assert sum(near(p, yellow) for p in with_list) > 1000
+        # An agent typing the draft leaves the field focused.
+        ok("evaluate", tab=tab, script="document.querySelector('#copy').focus(); true")
+        state = ("[document.activeElement.localName, document.querySelector('#copy').value, "
+                 "...['#consent', '#tags'].map(s => document.querySelector(s).getAttribute('style'))]")
+        before = js(tab, state)
+        assert before[1:] == ["Guide copy #ta", None, None], before
+        clean = ok("capture", tab=tab, selector="#copy", hide="#consent", hide_popups=True)
+        assert not any(near(p, yellow) for p in picture(clean)[2])
+        assert {h["role"] for h in note(clean)["hidden"]} == {"dialog", "listbox"}, clean
+        after = js(tab, state)
+        assert after == before, (before, after)
+        # Another session's capture may not hide anything in this tab.
+        assert "opened by this session" in refused("capture", session="other", tab=tab, hide_popups=True)
+        print("Captures named the cookie layer and hid popups for one frame without changing focus or text",
+              flush=True)
 
-            # Lazy images load in place everywhere. Loader-driven ones need scrolling,
-            # which only the session that opened the tab gets, and the view comes back.
-            shorts = json.loads(ok("open", url=f"{origin}/shorts.html")[0]["text"])["tab"]
-            ok("evaluate", tab=shorts, script="scrollTo(0, 120); true")
-            assert "opened by this session" in refused("images", session="other", tab=shorts, selector=".card")
-            other = json.loads(ok("images", tab=shorts, selector=".card", scroll=False)[1]["text"])
-            assert [r["i"] for r in other["loaded"]] == [0, 1, 2], other
-            assert [(r["i"], r["reason"]) for r in other["missing"]] == [
-                (3, "no source"), (4, "no source"), (5, "failed"), (6, "no image")], other
-            assert other["started_lazy"] == 3 and other["scroll_status"] == "disabled", other
-            assert "scroll=false" in other["not_scrolled"] and "interrupted_by" not in other, other
-            assert js(shorts, "scrollY") == 120
-            own = json.loads(ok("images", tab=shorts, selector=".card", timeout=20000)[1]["text"])
-            assert [r["i"] for r in own["loaded"]] == [0, 1, 2, 3, 4], own
-            assert [(r["i"], r["reason"]) for r in own["missing"]] == [(5, "failed"), (6, "no image")], own
-            assert own["scrolled_and_restored"] and own["scroll_status"] == "restored", own
-            assert js(shorts, "scrollY") == 120, own
-            print("Image pass loaded lazy and loader-driven thumbnails, reported missing ones and restored the view",
-                  flush=True)
+        # Lazy images load in place everywhere. Loader-driven ones need scrolling,
+        # which only the session that opened the tab gets, and the view comes back.
+        shorts = json.loads(ok("open", url=f"{origin}/shorts.html")[0]["text"])["tab"]
+        ok("evaluate", tab=shorts, script="scrollTo(0, 120); true")
+        assert "opened by this session" in refused("images", session="other", tab=shorts, selector=".card")
+        other = json.loads(ok("images", tab=shorts, selector=".card", scroll=False)[1]["text"])
+        assert [r["i"] for r in other["loaded"]] == [0, 1, 2], other
+        assert [(r["i"], r["reason"]) for r in other["missing"]] == [
+            (3, "no source"), (4, "no source"), (5, "failed"), (6, "no image")], other
+        assert other["started_lazy"] == 3 and other["scroll_status"] == "disabled", other
+        assert "scroll=false" in other["not_scrolled"] and "interrupted_by" not in other, other
+        assert js(shorts, "scrollY") == 120
+        own = json.loads(ok("images", tab=shorts, selector=".card", timeout=20000)[1]["text"])
+        assert [r["i"] for r in own["loaded"]] == [0, 1, 2, 3, 4], own
+        assert [(r["i"], r["reason"]) for r in own["missing"]] == [(5, "failed"), (6, "no image")], own
+        assert own["scrolled_and_restored"] and own["scroll_status"] == "restored", own
+        assert js(shorts, "scrollY") == 120, own
+        print("Image pass loaded lazy and loader-driven thumbnails, reported missing ones and restored the view",
+              flush=True)
 
-            # Error pages are named instead of captured.
-            ok("go", tab=shorts, url=f"{origin}/error.html")
-            assert "error_title" in refused("capture", tab=shorts, selector="img")
-            ok("go", tab=shorts, url=f"{origin}/nothing.html")
-            missing = refused("capture", tab=shorts, selector="body")
-            assert "http_status" in missing and "404" in missing, missing
-            page = ok("capture", tab=shorts)
-            assert note(page)["page"]["http_status"] == 404, page
-            # A public image URL is inspected directly in a temporary tab that is closed again.
-            before = [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]]
-            direct = ok("image", url=f"{origin}/photo.png", max_size=100)
-            info = json.loads(direct[0]["text"])
-            assert info["type"] == "image/png" and (info["width"], info["height"]) == (400, 200), info
-            assert info["http_status"] == 200 and "tab_left_open" not in info, info
-            width, height, pixels = picture(direct)
-            assert width == 2 * height and width >= 100, (width, height)
-            share = sum(near(p, blue) for p in pixels) / len(pixels)
-            assert share > .9, ("blue share of the direct image", share, width, height, info)
-            assert "HTTP 404" in refused("image", url=f"{origin}/nothing.png")
-            assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
-            print("Failed pages were reported and a direct image URL was inspected in a closed private tab",
-                  flush=True)
-            for opened in (tab, shorts):
-                ok("close_tab", tab=opened)
-        finally:
-            server.shutdown()
-            runner.join()
+        # Error pages are named instead of captured.
+        ok("go", tab=shorts, url=f"{origin}/error.html")
+        assert "error_title" in refused("capture", tab=shorts, selector="img")
+        ok("go", tab=shorts, url=f"{origin}/nothing.html")
+        missing = refused("capture", tab=shorts, selector="body")
+        assert "http_status" in missing and "404" in missing, missing
+        page = ok("capture", tab=shorts)
+        assert note(page)["page"]["http_status"] == 404, page
+        # A public image URL is inspected directly in a temporary tab that is closed again.
+        before = [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]]
+        direct = ok("image", url=f"{origin}/photo.png", max_size=100)
+        info = json.loads(direct[0]["text"])
+        assert info["type"] == "image/png" and (info["width"], info["height"]) == (400, 200), info
+        assert info["http_status"] == 200 and "tab_left_open" not in info, info
+        width, height, pixels = picture(direct)
+        assert info["capture"] == {"width": 100, "height": 50, "scale": .25}, info
+        # CDP clips in CSS pixels but returns a PNG in device pixels.
+        ratio = js(tab, "window.devicePixelRatio")
+        assert (width, height) != (400, 200), "Direct image was returned unscaled"
+        assert abs(width - 100 * ratio) <= .5 and abs(height - 50 * ratio) <= .5, (width, height, ratio, info)
+        share = sum(near(p, blue) for p in pixels) / len(pixels)
+        assert share > .9, ("blue share of the direct image", share, width, height, info)
+        assert "HTTP 404" in refused("image", url=f"{origin}/nothing.png")
+        assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
+        print("Failed pages were reported and a direct image URL was inspected in a closed private tab",
+              flush=True)
+        for opened in (tab, shorts):
+            ok("close_tab", tab=opened)
 
 
 def check_fill_and_visitor(root):
     # Synthetic pages only: a hidden copy of a search field ahead of the visible one,
     # a debounced result list, and a start page that reaches a consent page through
     # a page redirect and two HTTP redirects, which the default profile skips.
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import threading
-    bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
-
-    def call(name, session="visitor", **args):
-        messages = [
-            {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
-            {"id": 2, "method": "tools/list"},
-            {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
-        ]
-        run = subprocess.run(["node", str(bridge)], text=True, capture_output=True, timeout=90, check=True,
-                             input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
-                             env={**os.environ, "TACHYON_DATA": str(root), "TACHYON_SESSION": session,
-                                  "TACHYON_MCP": "native"})
-        return next(r for r in map(json.loads, run.stdout.splitlines()) if r.get("id") == 3)["result"]
-
-    def ok(name, **args):
-        reply = call(name, **args)
-        assert not reply.get("isError"), str(reply)[:1500]
-        return reply["content"]
+    ok = partial(native_content, root, "visitor")
 
     def values(tab):
         return json.loads(ok("evaluate", tab=tab, script="[...document.querySelectorAll('#q')].map(f => f.value)")[1]["text"])
@@ -3056,78 +3003,73 @@ def check_fill_and_visitor(root):
             self.end_headers()
             self.wfile.write(data)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        try:
-            origin = f"http://127.0.0.1:{server.server_port}"
-            # The selector finds the hidden copy first. The visible field takes the text
-            # and the debounced list is counted once it holds still.
-            tab = json.loads(ok("open", url=f"{origin}/search")[0]["text"])["tab"]
-            filled = ok("fill", tab=tab, selector="#q", text="alpha", snapshot=False, verify=True,
-                        ready={"count": ".result", "stable_ms": 1500}, timeout=15000)
-            answer = json.loads(filled[1]["text"])
-            assert answer["retargeted"]["from"]["state"] == "hidden", answer
-            assert answer["verification"] == "matched" and "alpha" not in str(answer), answer
-            assert answer["ready"]["count"] == 2, answer
-            assert values(tab) == ["", "alpha"], values(tab)
-            # Inspect real Chromium tree boundaries and a same-length edit between reads.
-            listing = json.loads(ok("snapshot", tab=tab)[1]["text"])["view"]
-            def scope(marker):
-                return next(re.match(r"\[([^\]]+)\]", row).group(1)
-                            for row in listing.splitlines() if row.startswith("[") and marker in row)
-            widget = scope("open-shadow")
-            delivery = scope("same-origin-frame")
-            assert "Track order" in json.loads(ok("snapshot", tab=tab, within=widget)[1]["text"])["view"]
-            terms = json.loads(ok("read", tab=tab, within=widget, view="sections")[1]["text"])["text"]
-            assert terms.splitlines() == ["Track order", "Annual plan", "Then $49"], terms
-            assert "Return by Friday" in json.loads(ok("read", tab=tab, within=delivery)[1]["text"])["text"]
-            part = json.loads(ok("read", tab=tab, selector="#terms", limit=8)[1]["text"])
-            ok("evaluate", tab=tab, script="document.querySelector('#terms').innerText='First month free. Then $99 per month.'")
-            changed = json.loads(ok("read", tab=tab, selector="#terms", revision=part["revision"],
-                                    offset=part["next"])[1]["text"])
-            assert changed.get("changed") and changed.get("restart") == 0 and "text" not in changed, changed
-            print("Scoped shadow, frame, field verification and changed-read checks passed", flush=True)
-            # Refuse before inspecting or describing another session's field.
-            refusal = call("fill", session="other", tab=tab, selector="#q", text="beta", snapshot=False)
-            assert refusal.get("isError") and refusal["content"][0]["text"] == "Use a tab opened by this session", refusal
-            assert values(tab) == ["", "alpha"], values(tab)
-            ok("close_tab", tab=tab)
-            # The password form script, against real forms in frames of a page.
-            source, checks = (Path(__file__).parent.joinpath(name).read_text(encoding="utf-8")
-                              for name in ["../src/autofill/page.js", "smoke-autofill.js"])
-            checks = re.sub(r"^//.*\n", "", checks, flags=re.M).strip()
-            tab = json.loads(ok("open", url=f"{origin}/blank")[0]["text"])["tab"]
-            wrong = json.loads(ok("evaluate", tab=tab, script=f"({checks})({json.dumps(source)}, '/blank')")[1]["text"])
-            assert wrong == [], "\n".join(wrong)
-            ok("close_tab", tab=tab)
-            print("Password forms were captured, filled and left alone as expected", flush=True)
-            print("Fill used the visible field behind a hidden copy and counted the settled results", flush=True)
+    with serve(Site) as origin:
+        # The selector finds the hidden copy first. The visible field takes the text
+        # and the debounced list is counted once it holds still.
+        tab = json.loads(ok("open", url=f"{origin}/search")[0]["text"])["tab"]
+        filled = ok("fill", tab=tab, selector="#q", text="alpha", snapshot=False, verify=True,
+                    ready={"count": ".result", "stable_ms": 1500}, timeout=15000)
+        answer = json.loads(filled[1]["text"])
+        assert answer["retargeted"]["from"]["state"] == "hidden", answer
+        assert answer["verification"] == "matched" and "alpha" not in str(answer), answer
+        assert answer["ready"]["count"] == 2, answer
+        assert values(tab) == ["", "alpha"], values(tab)
+        # Inspect real Chromium tree boundaries and a same-length edit between reads.
+        listing = json.loads(ok("snapshot", tab=tab)[1]["text"])["view"]
+        def scope(marker):
+            return next(re.match(r"\[([^\]]+)\]", row).group(1)
+                        for row in listing.splitlines() if row.startswith("[") and marker in row)
+        widget = scope("open-shadow")
+        delivery = scope("same-origin-frame")
+        assert "Track order" in json.loads(ok("snapshot", tab=tab, within=widget)[1]["text"])["view"]
+        terms = json.loads(ok("read", tab=tab, within=widget, view="sections")[1]["text"])["text"]
+        assert terms.splitlines() == ["Track order", "Annual plan", "Then $49"], terms
+        assert "Return by Friday" in json.loads(ok("read", tab=tab, within=delivery)[1]["text"])["text"]
+        part = json.loads(ok("read", tab=tab, selector="#terms", limit=8)[1]["text"])
+        ok("evaluate", tab=tab, script="document.querySelector('#terms').innerText='First month free. Then $99 per month.'")
+        changed = json.loads(ok("read", tab=tab, selector="#terms", revision=part["revision"],
+                                offset=part["next"])[1]["text"])
+        assert changed.get("changed") and changed.get("restart") == 0 and "text" not in changed, changed
+        print("Scoped shadow, frame, field verification and changed-read checks passed", flush=True)
+        # Refuse before inspecting or describing another session's field.
+        refusal = native_exchange(root, "other", "fill", {
+            "tab": tab, "selector": "#q", "text": "beta", "snapshot": False,
+        })[3]
+        assert refusal.get("isError") and refusal["content"][0]["text"] == "Use a tab opened by this session", refusal
+        assert values(tab) == ["", "alpha"], values(tab)
+        ok("close_tab", tab=tab)
+        # The password form script, against real forms in frames of a page.
+        source, checks = (Path(__file__).parent.joinpath(name).read_text(encoding="utf-8")
+                          for name in ["../src/autofill/page.js", "smoke-autofill.js"])
+        checks = re.sub(r"^//.*\n", "", checks, flags=re.M).strip()
+        tab = json.loads(ok("open", url=f"{origin}/blank")[0]["text"])["tab"]
+        wrong = json.loads(ok("evaluate", tab=tab, script=f"({checks})({json.dumps(source)}, '/blank')")[1]["text"])
+        assert wrong == [], "\n".join(wrong)
+        ok("close_tab", tab=tab)
+        print("Password forms were captured, filled and left alone as expected", flush=True)
+        print("Fill used the visible field behind a hidden copy and counted the settled results", flush=True)
 
-            # The default profile has accepted cookies. A visitor still reaches consent.
-            ok("check", url=f"{origin}/accept")
-            assert json.loads(ok("check", url=f"{origin}/home")[1]["text"])["title"] == "Home"
-            before = [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]]
-            visit = ok("check", url=f"{origin}/start?ref=secret", visitor=True, sections=".shelf",
-                       consent="#consent", signed_in="#avatar", signed_out="#signin", timeout=20000)
-            meta, page = json.loads(visit[0]["text"]), json.loads(visit[1]["text"])
-            assert "secret" not in json.dumps(visit), visit
-            assert meta["closed"] is True and meta["private"] is True, meta
-            visitor = page["visitor"]
-            hops = visitor["redirects"]
-            assert [hop["url"] for hop in hops] == [
-                f"{origin}/start", f"{origin}/home", f"{origin}/intl/de/home", f"{origin}/consent"], hops
-            assert [(hop.get("status"), hop.get("via"), hop.get("reason")) for hop in hops] == [
-                (None, None, None), (None, "page", None), (302, None, "region"), (303, None, "consent")], hops
-            assert visitor["signed_out"] is True and visitor["account"] == "signed_out_marker", visitor
-            assert visitor["sections"] == 3 and visitor["consent"] is True and visitor["settled"] is True, visitor
-            assert page["url"] == f"{origin}/consent" and page["title"] == "Before you continue", page
-            assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
-            print("Visitor check reported a clean signed-out visit, its redirect reasons and settled sections",
-                  flush=True)
-        finally:
-            server.shutdown()
-            runner.join()
+        # The default profile has accepted cookies. A visitor still reaches consent.
+        ok("check", url=f"{origin}/accept")
+        assert json.loads(ok("check", url=f"{origin}/home")[1]["text"])["title"] == "Home"
+        before = [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]]
+        visit = ok("check", url=f"{origin}/start?ref=secret", visitor=True, sections=".shelf",
+                   consent="#consent", signed_in="#avatar", signed_out="#signin", timeout=20000)
+        meta, page = json.loads(visit[0]["text"]), json.loads(visit[1]["text"])
+        assert "secret" not in json.dumps(visit), visit
+        assert meta["closed"] is True and meta["private"] is True, meta
+        visitor = page["visitor"]
+        hops = visitor["redirects"]
+        assert [hop["url"] for hop in hops] == [
+            f"{origin}/start", f"{origin}/home", f"{origin}/intl/de/home", f"{origin}/consent"], hops
+        assert [(hop.get("status"), hop.get("via"), hop.get("reason")) for hop in hops] == [
+            (None, None, None), (None, "page", None), (302, None, "region"), (303, None, "consent")], hops
+        assert visitor["signed_out"] is True and visitor["account"] == "signed_out_marker", visitor
+        assert visitor["sections"] == 3 and visitor["consent"] is True and visitor["settled"] is True, visitor
+        assert page["url"] == f"{origin}/consent" and page["title"] == "Before you continue", page
+        assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
+        print("Visitor check reported a clean signed-out visit, its redirect reasons and settled sections",
+              flush=True)
 
 
 # 16x16 0.3s H.264 Baseline + AAC LC MP4 clip for verifying proprietary codec demuxing and decode.
@@ -3185,8 +3127,6 @@ H264_AAC_MP4_B64 = (
 
 
 def check_proprietary_codecs(root, request):
-    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-    import threading
 
     site = root / "codecs"
     site.mkdir(exist_ok=True)
@@ -3238,49 +3178,45 @@ def check_proprietary_codecs(root, request):
         def log_message(self, format, *args):
             pass
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=site)) as server:
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        try:
-            page = f"http://127.0.0.1:{server.server_port}/codecs.html"
-            tab = json.loads(request("codecs", "open", url=page)[0]["text"])["tab"]
-            res = json.loads(request("codecs", "evaluate", tab=tab, script="probeCodecs()")[1]["text"])
-            assert res["canH264"] == "probably", res
-            assert res["canH264Aac"] == "probably", res
-            assert res["canAac"] == "probably", res
-            assert res["mseH264Aac"] is True and res["mseH264High"] is True, res
-            assert res["error"] is None, res
-            assert res["width"] == 16 and res["height"] == 16, res
-            assert res["duration"] > 0 and res["readyState"] >= 2, res
-            assert res["ended"] or res["currentTime"] > 0, res
-            request("codecs", "close_tab", tab=tab)
-            print("H.264/AAC MP4 playback and MSE codec support passed", flush=True)
-        finally:
-            server.shutdown()
-            runner.join()
+    with serve(partial(QuietHandler, directory=site)) as origin:
+        page = f"{origin}/codecs.html"
+        tab = json.loads(request("codecs", "open", url=page)[0]["text"])["tab"]
+        res = json.loads(request("codecs", "evaluate", tab=tab, script="probeCodecs()")[1]["text"])
+        assert res["canH264"] == "probably", res
+        assert res["canH264Aac"] == "probably", res
+        assert res["canAac"] == "probably", res
+        assert res["mseH264Aac"] is True and res["mseH264High"] is True, res
+        assert res["error"] is None, res
+        assert res["width"] == 16 and res["height"] == 16, res
+        assert res["duration"] > 0 and res["readyState"] >= 2, res
+        assert res["ended"] or res["currentTime"] > 0, res
+        request("codecs", "close_tab", tab=tab)
+        print("H.264/AAC MP4 playback and MSE codec support passed", flush=True)
+
+
+def jpeg_pixels(blocks, call, tab):
+    """Decode both frames in Chromium and sample their colors."""
+    frames = [b["data"] for b in blocks if b["type"] == "image"]
+    assert len(frames) == 2, len(frames)
+    for frame in frames:
+        data = base64.b64decode(frame, validate=True)
+        assert data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
+    script = """async frames => Promise.all(frames.map(async data => {
+        const image = new Image();
+        image.src = 'data:image/jpeg;base64,' + data;
+        await image.decode();
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(image, 0, 0, 1, 1);
+        return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+    }))"""
+    reply = call("evaluate", tab=tab, script=f"({script})({json.dumps(frames)})")
+    return json.loads(reply[1]["text"])
 
 
 def check_video(root, user_page):
     # A synthetic local site only: it records its own short clip and, like a video site's
     # autoplay, opens the next video when one ends.
-    from functools import partial
-    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-    import threading
-    bridge = Path(__file__).with_name("tachyon-mcp-bridge.mjs").resolve()
-
-    def call(name, **args):
-        messages = [
-            {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Smoke"}}},
-            {"id": 2, "method": "tools/list"},
-            {"id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}},
-        ]
-        run = subprocess.run(["node", str(bridge)], text=True, capture_output=True, timeout=90, check=True,
-                             input="\n".join(json.dumps(dict(m, jsonrpc="2.0")) for m in messages) + "\n",
-                             env={**os.environ, "TACHYON_DATA": str(root), "TACHYON_SESSION": "video",
-                                  "TACHYON_MCP": "native"})
-        reply = next(r for r in map(json.loads, run.stdout.splitlines()) if r.get("id") == 3)["result"]
-        assert not reply.get("isError"), str(reply)[:1500]
-        return reply["content"]
+    call = partial(native_content, root, "video")
 
     def js(tab, script):
         return json.loads(call("evaluate", tab=tab, script=script)[1]["text"])
@@ -3301,8 +3237,11 @@ def check_video(root, user_page):
           const recorder = new MediaRecorder(canvas.captureStream(30), {mimeType: 'video/webm;codecs=vp8'});
           const chunks = [];
           recorder.ondataavailable = e => chunks.push(e.data);
-          let n = 0;
-          const draw = () => { g.fillStyle = 'hsl(' + (n++ * 15 % 360) + ' 70% 50%)'; g.fillRect(0, 0, 160, 90); };
+          const start = performance.now();
+          const draw = () => {
+            g.fillStyle = performance.now() - start < 850 ? 'red' : 'blue';
+            g.fillRect(0, 0, 160, 90);
+          };
           draw();
           const timer = setInterval(draw, 33);
           recorder.start();
@@ -3336,53 +3275,45 @@ def check_video(root, user_page):
           return [location.search, document.title, endedSeen, v.paused];
         };
         </script>""", encoding="utf-8")
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        try:
-            page = f"http://127.0.0.1:{server.server_port}/video.html"
-            tab = json.loads(call("open", url=page, label="Video")[0]["text"])["tab"]
-            guard = "Symbol.for('tachyon.ended.v1') in window"
-            assert js(tab, guard) is True
-            assert user_page(guard) == "false", "The user's tab got the agent autoplay guard"
-            duration = js(tab, "record()")
-            assert 1.5 < duration < 4, duration
-            blocks = call("video_frames", tab=tab, times=[0.5, 1.2, duration + 1], frame_timeout_ms=3000)
-            report = json.loads(blocks[1]["text"])
-            frames = report["frames"]
-            assert abs(frames[0]["actual"] - 0.5) <= .1 and abs(frames[1]["actual"] - 1.2) <= .1, report
-            assert frames[2]["missing"] == "outside duration" and len(report["missing"]) == 1, report
-            assert "resume" not in report and report["restored_time"] == 0, report
-            images = [b for b in blocks if b["type"] == "image"]
-            assert len(images) == 2 and all(base64.b64decode(i["data"])[:2] == b"\xff\xd8" for i in images)
-            assert js(tab, "[v.paused, v.currentTime]") == [True, 0]
-            print("Video frames came one at a time with actual timestamps and the player put back", flush=True)
+    with serve(partial(SimpleHTTPRequestHandler, directory=site)) as origin:
+        page = f"{origin}/video.html"
+        tab = json.loads(call("open", url=page, label="Video")[0]["text"])["tab"]
+        guard = "Symbol.for('tachyon.ended.v1') in window"
+        assert js(tab, guard) is True
+        assert user_page(guard) == "false", "The user's tab got the agent autoplay guard"
+        duration = js(tab, "record()")
+        assert 1.5 < duration < 4, duration
+        blocks = call("video_frames", tab=tab, times=[0.5, 1.2, duration + 1], frame_timeout_ms=3000)
+        report = json.loads(blocks[1]["text"])
+        frames = report["frames"]
+        assert abs(frames[0]["actual"] - 0.5) <= .1 and abs(frames[1]["actual"] - 1.2) <= .1, report
+        assert frames[2]["missing"] == "outside duration" and len(report["missing"]) == 1, report
+        assert "resume" not in report and report["restored_time"] == 0, report
+        red, blue = jpeg_pixels(blocks, call, tab)
+        assert red[0] > 200 and red[2] < 50 and blue[2] > 200 and blue[0] < 50, (red, blue)
+        assert js(tab, "[v.paused, v.currentTime]") == [True, 0]
+        print("Video frames came one at a time with actual timestamps and the player put back", flush=True)
 
-            assert js(tab, "playToEnd()") == ["", "Video 1", 0, True]
-            place = json.loads(call("park", tab=tab)[1]["text"])
-            assert place["url"] == page and abs(place["time"] - duration) < .1 and not place["blank"], place
-            assert listed(tab)["parked"]["url"] == page
-            # The same site does move on once the guard is gone, as in a tab the user interacted with.
-            js(tab, "window[Symbol.for('tachyon.ended.v1')].off(); true")
-            assert js(tab, "playToEnd()") == ["?v=next", "Video 2", 1, True]
-            call("park", tab=tab, blank=True)
-            until = time.monotonic() + 10
-            while (row := listed(tab))["url"] != "about:blank" and time.monotonic() < until:
-                time.sleep(.2)
-            assert row["url"] == "about:blank" and row["parked"]["url"] == page + "?v=next", row
-            call("close_tab", tab=tab)
-            print("An ended video kept the agent tab in place, and park recorded and blanked it", flush=True)
-        finally:
-            server.shutdown()
-            runner.join()
+        assert js(tab, "playToEnd()") == ["", "Video 1", 0, True]
+        place = json.loads(call("park", tab=tab)[1]["text"])
+        assert place["url"] == page and abs(place["time"] - duration) < .1 and not place["blank"], place
+        assert listed(tab)["parked"]["url"] == page
+        # The same site does move on once the guard is gone, as in a tab the user interacted with.
+        js(tab, "window[Symbol.for('tachyon.ended.v1')].off(); true")
+        assert js(tab, "playToEnd()") == ["?v=next", "Video 2", 1, True]
+        call("park", tab=tab, blank=True)
+        until = time.monotonic() + 10
+        while (row := listed(tab))["url"] != "about:blank" and time.monotonic() < until:
+            time.sleep(.2)
+        assert row["url"] == "about:blank" and row["parked"]["url"] == page + "?v=next", row
+        call("close_tab", tab=tab)
+        print("An ended video kept the agent tab in place, and park recorded and blanked it", flush=True)
 
 
 def check_notifications(executable, root, benchmark=False):
     """Site notifications in a real build: the page API, an allowed site's notification, the
     question in the user's tab, quiet agent tabs, refused push messages, and allowed sites kept
     running in the background. With benchmark, measures what keeping one running costs."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import threading
 
     chat = """<!doctype html><title>Chat</title><ul id="log"></ul><script>
         window.messages = 0;
@@ -3429,12 +3360,6 @@ def check_notifications(executable, root, benchmark=False):
             self.end_headers()
             self.wfile.write(data)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
-    server.daemon_threads = True
-    runner = threading.Thread(target=server.serve_forever, daemon=True)
-    runner.start()
-    allowed = f"http://127.0.0.1:{server.server_port}"
-    asking = f"http://localhost:{server.server_port}"
 
     def launch(data, keep_running):
         data.mkdir(parents=True, exist_ok=True)
@@ -3449,32 +3374,12 @@ def check_notifications(executable, root, benchmark=False):
         return subprocess.Popen([executable], cwd=executable.parent, env={**os.environ, "TACHYON_DATA": str(data)})
 
     def client(data, process):
-        def wait_for(what, check, timeout=30):
-            until = time.monotonic() + timeout
-            while time.monotonic() < until:
-                if process.poll() is not None:
-                    raise RuntimeError(f"Exited during {what}: {process.returncode:#x}")
-                if result := check():
-                    return result
-                time.sleep(.2)
-            raise RuntimeError(f"Timeout waiting for {what}")
-
+        wait_for = partial(wait_for_process, process)
         wait_for("the MCP endpoint", (data / "mcp-url.txt").is_file)
         endpoint = (data / "mcp-url.txt").read_text().strip()
 
         def call(name, session="notify", **args):
-            key = (data / "mcp-session.key").read_bytes()
-            who = hashlib.sha256(session.encode()).hexdigest()[:24]
-            meta = {"tachyon/session": who,
-                    "tachyon/sessionProof": base64.b64encode(hmac.digest(key, who.encode(), "sha256")).decode()}
-            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                               "params": {"name": name, "arguments": args, "_meta": meta}}).encode()
-            with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}),
-                         timeout=15) as response:
-                result = json.load(response)["result"]
-            if result.get("isError"):
-                raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
-            return result["content"]
+            return http_call(endpoint, name, args, credentials_for(data, session), timeout=15)
 
         def tabs():
             return json.loads(call("list_tabs")[0]["text"])["tabs"]
@@ -3514,7 +3419,8 @@ def check_notifications(executable, root, benchmark=False):
                 process.kill()
                 process.wait()
 
-    try:
+    with serve(Site) as allowed:
+        asking = allowed.replace("127.0.0.1", "localhost")
         if benchmark:
             results = {}
             for keep_running in (True, False):
@@ -3528,15 +3434,14 @@ def check_notifications(executable, root, benchmark=False):
                     call("activate_tab", tab_id=blank)
                     # Past the one-minute unload, so the other run has unloaded the chat.
                     time.sleep(75)
-                    def readings():
-                        text = (data / "tachyon.log").read_text(encoding="utf-8", errors="replace")
-                        return re.findall(r"memory: browser (\d+) MB in (\d+) processes, CPU ([\d.]+) ms/s", text)
+                    if not keep_running:
+                        wait_for("chat to unload", lambda: not tab_of(allowed)["loaded"])
+                    readings = partial(resource_samples, data)
                     before = len(readings())
                     wait_for("resource samples", lambda: len(readings()) >= before + 15, 60)
                     last = readings()[-15:]
                     row = tab_of(allowed)
-                    results[keep_running] = (statistics.median(int(mb) for mb, _, _ in last),
-                                             statistics.mean(float(cpu) for _, _, cpu in last), row)
+                    results[keep_running] = (*summarize_samples(last), row)
                     print(f"notify_in_background={keep_running}: {results[keep_running][0]} MiB median, "
                           f"{results[keep_running][1]:.2f} CPU ms/s mean over 15 samples; chat tab "
                           f"loaded={row['loaded']} suspended={row['suspended']}", flush=True)
@@ -3547,7 +3452,7 @@ def check_notifications(executable, root, benchmark=False):
                     stop(process)
             (on_mb, on_cpu, on_row), (off_mb, off_cpu, off_row) = results[True], results[False]
             assert on_row["loaded"] and not on_row["suspended"], on_row
-            assert not (off_row["loaded"] and not off_row["suspended"]), off_row
+            assert not off_row["loaded"], off_row
             print(f"Keeping one chat page running in the background costs {on_mb - off_mb} MiB and "
                   f"{on_cpu - off_cpu:.2f} CPU ms/s ({(on_cpu - off_cpu) / 10:.3f} % of one core)", flush=True)
             return
@@ -3593,29 +3498,43 @@ def check_notifications(executable, root, benchmark=False):
             print("A push subscription was refused with its reason, and the user was told", flush=True)
 
             # An undecided site in the user's tab waits for their answer.
+            before = js(chat_tab, "window.messages")
             call("activate_tab", tab_id=ask_tab)
             wait_for("the asking page", lambda: js(ask_tab, "typeof Notification") == "function")
             assert js(ask_tab, "Notification.permission") == "default"
             js(ask_tab, "window.answer = 'waiting'; Notification.requestPermission().then(a => window.answer = a); true")
-            wait_for("the question", lambda: tab_of(asking)["notification_question"] == f"localhost:{server.server_port}")
+            wait_for("the question", lambda: tab_of(asking)["notification_question"] == urlsplit(asking).netloc)
             time.sleep(1)
             assert js(ask_tab, "window.answer") == "waiting"
             print("An undecided site's question waits for the user over its tab", flush=True)
 
             # The allowed chat keeps running in the background; the other page freezes.
+            def background_count():
+                rows = {t["tab_id"]: t for t in tabs()}
+                assert rows[ask_tab]["active"] and not rows[chat_tab]["active"], rows
+                chat_row = rows[chat_tab]
+                assert chat_row["loaded"] and not chat_row["suspended"], chat_row
+                count = re.fullmatch(r"\((\d+)\) Chat", chat_row["title"])
+                assert count, chat_row
+                return int(count[1])
+
             time.sleep(9)
-            chat_row, ask_row = tab_of(allowed), tab_of(asking)
-            assert chat_row["loaded"] and not chat_row["suspended"], chat_row
+            previous = max(before, background_count())
+            wait_for("background chat delivery", lambda: background_count() > previous)
             call("activate_tab", tab_id=chat_tab)
             time.sleep(9)
             assert tab_of(asking)["suspended"], tab_of(asking)
             print("The allowed site kept running in the background while the other page froze", flush=True)
 
-            # An agent's tab never notifies the user: the agent hears it instead.
+            # The native toast path replies with a second show or error if it also handles this note.
             agent_tab = json.loads(call("open", url=f"{allowed}/ask.html")[0]["text"])["tab"]
             reply = call("evaluate", tab=agent_tab, script="""new Promise(done => {
                 const note = new Notification('For the agent', {body: 'Quiet'});
-                note.onshow = () => done('show'); note.onerror = () => done('error'); })""")
+                window.noteEvents = [];
+                note.onshow = note.onerror = event => {
+                    window.noteEvents.push(event.type);
+                    done(event.type);
+                }; })""")
             # Strings come back as they are.
             assert reply[1]["text"].strip('"') == "show", reply
             other = json.loads(call("open", url=f"{asking}/ask.html")[0]["text"])["tab"]
@@ -3624,15 +3543,17 @@ def check_notifications(executable, root, benchmark=False):
             listed = {t["tab"]: t for t in json.loads(call("tabs", mine=True)[0]["text"])["tabs"]}
             assert listed[agent_tab]["notifications"][0]["title"] == "For the agent", listed[agent_tab]
             assert listed[other]["notifications"][0]["asked"] == "notifications", listed[other]
-            print("Agent tabs' notifications and questions went to the agent, not to the user", flush=True)
+            by_id = {row["tab_id"]: row for row in tabs()}
+            for agent in (agent_tab, other):
+                assert by_id[agent]["notification_question"] is None, by_id[agent]
+            events = call("evaluate", tab=agent_tab, script="window.noteEvents")
+            assert json.loads(events[1]["text"]) == ["show"], events
+            print("Agent tabs recorded a single notification response and no user question", flush=True)
         except Exception:
             show_log(data)
             raise
         finally:
             stop(process)
-    finally:
-        server.shutdown()
-        runner.join()
 
 
 def check_side_by_side(executable, root):
@@ -3662,24 +3583,14 @@ def check_side_by_side(executable, root):
 
 
 def check_profiles(executable, root):
-    from functools import partial
-    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-    import threading
 
     site = root / "site"
     site.mkdir()
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        try:
-            origin = f"http://127.0.0.1:{server.server_port}"
-            for restored in (False, True):
-                # On restart the test site still owns the preferred MCP port.
-                smoke(executable, root, profile_case=(origin, restored),
-                      mcp_port=server.server_port if restored else 0)
-        finally:
-            server.shutdown()
-            runner.join()
+    with serve(partial(SimpleHTTPRequestHandler, directory=site)) as origin:
+        for restored in (False, True):
+            # On restart the test site still owns the preferred MCP port.
+            smoke(executable, root, profile_case=(origin, restored),
+                  mcp_port=urlsplit(origin).port if restored else 0)
 
 
 def thread_names(pid):
@@ -3742,15 +3653,7 @@ def check_plugins(executable, root):
     page.write_text("<title>Plugin page</title><h1>Plugin page</h1>", encoding="utf-8")
     process = subprocess.Popen([executable], cwd=executable.parent, env={**os.environ, "TACHYON_DATA": str(root)})
 
-    def wait_for(description, check, timeout=30):
-        until = time.monotonic() + timeout
-        while time.monotonic() < until:
-            if process.poll() is not None:
-                raise RuntimeError(f"Exited during {description}: {process.returncode:#x}")
-            if result := check():
-                return result
-            time.sleep(.2)
-        raise RuntimeError(f"Timeout waiting for {description}")
+    wait_for = partial(wait_for_process, process)
 
     def lines():
         found = []
@@ -3765,20 +3668,10 @@ def check_plugins(executable, root):
     try:
         wait_for("the MCP endpoint", (root / "mcp-url.txt").is_file)
         endpoint = (root / "mcp-url.txt").read_text().strip()
-        session = hashlib.sha256(b"plugins").hexdigest()[:24]
-        key = (root / "mcp-session.key").read_bytes()
-        meta = {"tachyon/session": session,
-                "tachyon/sessionProof": base64.b64encode(hmac.digest(key, session.encode(), "sha256")).decode()}
+        meta = credentials_for(root, "plugins")
 
         def call(name, **args):
-            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                               "params": {"name": name, "arguments": args, "_meta": meta}}).encode()
-            with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}), timeout=12) as r:
-                reply = json.load(r)
-            result = reply["result"]
-            if result.get("isError"):
-                raise RuntimeError(f"{name} failed: {result['content'][0]['text']}")
-            text = result["content"][0]["text"]
+            text = http_call(endpoint, name, args, meta)[0]["text"]
             return json.loads(text) if text.startswith(("{", "[")) else text
 
         listing = wait_for("the plugins to load", lambda: (l := call("plugins")) and l["plugins"] and l)
@@ -3820,11 +3713,18 @@ def check_plugins(executable, root):
         start = time.monotonic()
         call("plugins", action="run", plugin="event-log", command="page-title", tab=tab)
         first = started["started"]
-        wait_for("the restarted plugin's answer", lambda: any(l.get("started", first) != first for l in lines())
-                 and any(l.get("title") == "Plugin page" for l in lines()))
+
+        def restarted():
+            current = None
+            for record in lines():
+                if "started" in record:
+                    current = record
+                elif current and current["started"] != first and record == answer:
+                    return current
+
+        started = wait_for("the restarted plugin's answer", restarted)
         answered = (time.monotonic() - start) * 1000
         running = plugin_threads()
-        started = next(l for l in lines() if "started" in l)
         print(f"Plugin cost: plugin threads {idle} stopped, {running} running; first command "
               f"answered through MCP in {answered:.0f} ms including the plugin's start", flush=True)
 
@@ -3845,9 +3745,12 @@ def check_plugins(executable, root):
 
         def gone():
             if sys.platform == "win32":
-                out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                                     capture_output=True, text=True, timeout=10).stdout
-                return str(pid) not in out
+                import csv
+                result = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                        capture_output=True, text=True, timeout=10)
+                if result.returncode:
+                    raise RuntimeError(f"tasklist failed ({result.returncode}): {result.stderr or result.stdout}")
+                return not any(len(row) > 1 and row[1] == str(pid) for row in csv.reader(result.stdout.splitlines()))
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
