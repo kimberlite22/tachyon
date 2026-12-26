@@ -91,11 +91,7 @@ fn escape(text: &str) -> String {
 
 /// A short stable name for `text`: Windows keeps a toast's tag and group under 64 characters.
 fn short(text: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
+    let hash = crate::storage::fnv1a(text, 0xcbf2_9ce4_8422_2325);
     format!("{hash:016x}")
 }
 
@@ -322,6 +318,11 @@ mod tests {
             sticky: false,
             icon: None,
         }
+    }
+
+    #[test]
+    fn keeps_existing_toast_group_names() {
+        assert_eq!(short("https://example.org"), "5fd6a1577f2a2c90");
     }
 
     #[test]

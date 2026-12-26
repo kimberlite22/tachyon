@@ -25,6 +25,10 @@ import "../assets/fonts/TachyonInter.ttf";
 
 export enum Page { web, new-tab, bookmarks, history, extensions, settings, import, passwords, desk }
 
+export enum SettingsSection {
+    general, appearance, performance, agents, plugins, developer, data, updates, chromium, privacy
+}
+
 // Where docked DevTools sit beside the page.
 export enum DockSide { bottom, left, right }
 
@@ -35,7 +39,6 @@ export struct TabData {
     url: string,
     loading: bool,
     discarded: bool,
-    suspended: bool,
     pinned: bool,
     favicon: image,
     private: bool,
@@ -116,7 +119,6 @@ export struct PasswordData {
     site: string,
     username: string,
     password: string,
-    note: string,
     revealed: bool,
     protected: bool,
     favicon: image,
@@ -1795,17 +1797,20 @@ component PageTop inherits Column {
     HorizontalLayout {
         alignment: start;
         spacing: 26px;
-        for p in [Page.bookmarks, Page.history, Page.passwords, Page.extensions, Page.import, Page.settings]: Choice {
-            text: p == Page.bookmarks ? "Bookmarks"
-                : p == Page.history ? "History"
-                : p == Page.passwords ? "Passwords"
-                : p == Page.extensions ? "Extensions"
-                : p == Page.import ? "Import" : "Settings";
+        for item in [
+            { page: Page.bookmarks, label: "Bookmarks" },
+            { page: Page.history, label: "History" },
+            { page: Page.passwords, label: "Passwords" },
+            { page: Page.extensions, label: "Extensions" },
+            { page: Page.import, label: "Import" },
+            { page: Page.settings, label: "Settings" }
+        ]: Choice {
+            text: item.label;
             font-size: 14px;
             height: 32px;
-            selected: p == root.current;
+            selected: item.page == root.current;
             clicked => {
-                root.go(p);
+                root.go(item.page);
             }
         }
     }
@@ -1997,7 +2002,6 @@ component MenuRow inherits Rectangle {
         : root.entry.icon == "print" ? Icons.print
         : root.entry.icon == "plugin" ? Icons.plugin : "";
 
-    height: 32px;
     border-radius: Theme.action-radius;
     background: !root.entry.enabled ? transparent : touch.pressed ? Theme.pressed : root.hot ? Theme.hover : transparent;
 
@@ -2433,7 +2437,6 @@ export component AppWindow inherits Window {
     changed show-horizon => { if !root.show-horizon { root.release-home-frame(); } }
     callback release-home-frame();
     pure callback home-frame(int, color, HorizonView) -> image;
-    in property <string> data-dir;
     in property <string> app-version;
     // Windows opens http/https links from other apps in Tachyon.
     in property <bool> default-browser;
@@ -2527,10 +2530,11 @@ export component AppWindow inherits Window {
     in-out property <float> devtools-fraction: 0.4;
 
     // The settings section on screen; kept while the window lives, so it is where it was left.
-    in-out property <int> settings-section: 0;
+    in-out property <SettingsSection> settings-section: SettingsSection.general;
     // The settings page's Chromium section: features with a switch, features Tachyon has no place
     // for, and features that stay off because they would send data to Google.
     in property <[ChromiumFeature]> chromium-switches;
+    in property <int> widevine-index: -1;
     in property <[ChromiumFeature]> chromium-missing;
     in property <[ChromiumFeature]> chromium-always-off;
     // A switch there changed since Tachyon started.
@@ -2767,13 +2771,7 @@ export component AppWindow inherits Window {
     }
 
     // The page names along the internal pages' top show the picked page in the same tab.
-    function open-internal(p: Page) {
-        root.open-url(p == Page.bookmarks ? "tachyon://bookmarks"
-            : p == Page.history ? "tachyon://history"
-            : p == Page.passwords ? "tachyon://passwords"
-            : p == Page.extensions ? "tachyon://extensions"
-            : p == Page.import ? "tachyon://import" : "tachyon://settings");
-    }
+    callback open-internal(Page);
 
     public function address-action(action: string) {
         if (action == "undo") {
@@ -5092,11 +5090,22 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     width: 168px;
                                     padding-bottom: 24px;
-                                    for name[i] in ["General", "Appearance", "Performance", "Agents", "Plugins", "Developer", "Data", "Updates", "Chromium", "Privacy"]: SideItem {
-                                        text: name;
-                                        selected: i == root.settings-section;
+                                    for item in [
+                                        { section: SettingsSection.general, label: "General" },
+                                        { section: SettingsSection.appearance, label: "Appearance" },
+                                        { section: SettingsSection.performance, label: "Performance" },
+                                        { section: SettingsSection.agents, label: "Agents" },
+                                        { section: SettingsSection.plugins, label: "Plugins" },
+                                        { section: SettingsSection.developer, label: "Developer" },
+                                        { section: SettingsSection.data, label: "Data" },
+                                        { section: SettingsSection.updates, label: "Updates" },
+                                        { section: SettingsSection.chromium, label: "Chromium" },
+                                        { section: SettingsSection.privacy, label: "Privacy" }
+                                    ]: SideItem {
+                                        text: item.label;
+                                        selected: item.section == root.settings-section;
                                         clicked => {
-                                            root.settings-section = i;
+                                            root.settings-section = item.section;
                                         }
                                     }
 
@@ -5174,7 +5183,7 @@ export component AppWindow inherits Window {
                                         padding-bottom: 24px;
 
                                         // ---- General ----
-                                        if root.settings-section == 0: VerticalLayout {
+                                        if root.settings-section == SettingsSection.general: VerticalLayout {
                                             SettingRow {
                                                 label: "Default browser";
                                                 if !root.default-browser: Button {
@@ -5241,7 +5250,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Appearance ----
-                                        if root.settings-section == 1: VerticalLayout {
+                                        if root.settings-section == SettingsSection.appearance: VerticalLayout {
                                             SettingRow {
                                                 label: "Bookmarks bar";
                                                 Toggle {
@@ -5327,7 +5336,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Performance ----
-                                        if root.settings-section == 2: VerticalLayout {
+                                        if root.settings-section == SettingsSection.performance: VerticalLayout {
                                             SettingRow {
                                                 label: "Live tabs";
                                                 Stepper {
@@ -5425,7 +5434,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Agents ----
-                                        if root.settings-section == 3: VerticalLayout {
+                                        if root.settings-section == SettingsSection.agents: VerticalLayout {
                                             if root.pc-access-available: VerticalLayout {
                                                 padding-bottom: 16px;
                                                 Heading { text: "Always allow on this PC"; }
@@ -5528,7 +5537,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Plugins ----
-                                        if root.settings-section == 4: VerticalLayout {
+                                        if root.settings-section == SettingsSection.plugins: VerticalLayout {
                                             padding-top: 12px;
                                             Text {
                                                 text: "Plugins are programs on this PC with the same control over Tachyon as an agent.";
@@ -5582,7 +5591,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Developer ----
-                                        if root.settings-section == 5: VerticalLayout {
+                                        if root.settings-section == SettingsSection.developer: VerticalLayout {
                                             SettingRow {
                                                 label: "DevTools dock";
                                                 HorizontalLayout {
@@ -5627,7 +5636,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Data ----
-                                        if root.settings-section == 6: VerticalLayout {
+                                        if root.settings-section == SettingsSection.data: VerticalLayout {
                                             SettingRow {
                                                 label: "Passwords";
                                                 Button {
@@ -5660,7 +5669,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Updates ----
-                                        if root.settings-section == 7: VerticalLayout {
+                                        if root.settings-section == SettingsSection.updates: VerticalLayout {
                                             SettingRow {
                                                 label: "Check for updates on startup";
                                                 Toggle {
@@ -5698,20 +5707,21 @@ export component AppWindow inherits Window {
                                             }
                                         }
 
-                                        if root.settings-section == 9: VerticalLayout {
+                                        if root.settings-section == SettingsSection.privacy: VerticalLayout {
                                             Heading { text: "Protected media"; }
-                                            for f in root.chromium-switches: VerticalLayout {
-                                                if f.key == "widevine": SettingRow {
-                                                    label: f.name;
-                                                    status: f.why;
+                                            if root.widevine-index >= 0: widevine := VerticalLayout {
+                                                property <ChromiumFeature> feature: root.chromium-switches[root.widevine-index];
+                                                SettingRow {
+                                                    label: widevine.feature.name;
+                                                    status: widevine.feature.why;
                                                     plain: true;
                                                     Toggle {
-                                                        checked: f.on;
-                                                        toggled => { root.set-chromium-feature(f.key, self.checked); }
+                                                        checked: widevine.feature.on;
+                                                        toggled => { root.set-chromium-feature(widevine.feature.key, self.checked); }
                                                     }
                                                 }
-                                                if f.key == "widevine" && f.pending: SettingRow {
-                                                    label: f.on ? "Widevine will turn on after restart" : "Widevine will turn off after restart";
+                                                if widevine.feature.pending: SettingRow {
+                                                    label: widevine.feature.on ? "Widevine will turn on after restart" : "Widevine will turn off after restart";
                                                     Button {
                                                         text: root.restarting ? "Restarting" : "Restart";
                                                         enabled: !root.restarting;
@@ -5794,7 +5804,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         // ---- Chromium ----
-                                        if root.settings-section == 8: VerticalLayout {
+                                        if root.settings-section == SettingsSection.chromium: VerticalLayout {
                                             if root.chromium-restart: SettingRow {
                                                 label: "Restart Tachyon to apply your changes";
                                                 Button {
@@ -6473,6 +6483,9 @@ export component BookmarkEditor inherits Window {
 // Windows 11 rounds its corners, draws its hairline border and drops its shadow (win.rs); Windows 10
 // gets the outline drawn here. A folder's lines open another of these beside it.
 export component MenuWindow inherits Window {
+    in property <length> list-padding;
+    in property <length> line-height;
+    in property <length> separator-height;
     in property <[MenuEntry]> entries;
     // The line under the pointer or the keyboard, or -1.
     in-out property <int> highlighted: -1;
@@ -6556,11 +6569,11 @@ export component MenuWindow inherits Window {
 
             lines := VerticalLayout {
                 width: list.width;
-                padding: 6px;
+                padding: root.list-padding;
 
                 for entry[i] in root.entries: VerticalLayout {
                     if entry.separator: Rectangle {
-                        height: 9px;
+                        height: root.separator-height;
                         Rectangle {
                             x: 10px;
                             y: 4px;
@@ -6570,6 +6583,7 @@ export component MenuWindow inherits Window {
                         }
                     }
                     if !entry.separator: MenuRow {
+                        height: root.line-height;
                         entry: entry;
                         icons: root.icons;
                         highlighted: i == root.highlighted || i == root.open-row;

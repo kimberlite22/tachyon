@@ -2079,7 +2079,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 print("CDP, CSS, PNG capture, and background agent tab verified", flush=True)
                 check_native_agent()
                 from smoke_pacing import check_pacing
-                check_pacing(endpoint, call, credentials, wait_for, ids[2], pages[1], root / "tachyon.log")
+                check_pacing(endpoint, call, credentials, wait_for, ids[2], root / "tachyon.log")
                 check_canvas(partial(call, session="display"), state, wait_for, process.pid)
                 activate(1)  # Two protected canvases can evict an idle page at the two-view limit.
                 # A script setting input.value is not a trusted edit. Send real input

@@ -213,12 +213,14 @@ impl App {
         self.saved("page zoom levels", result);
     }
 
-    pub(super) fn save_config(&mut self) {
+    pub(super) fn save_config(&mut self) -> bool {
         let result = self
             .cfg
             .save(&self.paths.config())
             .map_err(|e| e.to_string());
+        let written = result.is_ok();
         self.saved("settings", result);
+        written
     }
 
     /// The page in tab `idx` stopped and is being reloaded; `background` when that happened

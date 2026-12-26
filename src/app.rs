@@ -96,6 +96,10 @@ const INTERNAL_PAGES: [(Page, &str, &str); 7] = [
     (Page::Passwords, "tachyon://passwords", "Passwords"),
 ];
 
+fn internal_url(page: Page) -> Option<&'static str> {
+    INTERNAL_PAGES.iter().find(|p| p.0 == page).map(|p| p.1)
+}
+
 /// The config's dock side as the UI names it, and back.
 fn dock_side(dock: DevtoolsDock) -> DockSide {
     match dock {
@@ -118,24 +122,23 @@ fn whole(value: u64) -> i32 {
     value.min(i32::MAX as u64) as i32
 }
 
-// Section order follows the native settings sidebar. Recognize only exact
-// navigation targets, never arbitrary keys or values from a URL.
-const SETTINGS_SECTIONS: [&str; 10] = [
-    "general",
-    "appearance",
-    "performance",
-    "agents",
-    "plugins",
-    "developer",
-    "data",
-    "updates",
-    "chromium",
-    "privacy",
+// Only exact section names are navigation targets.
+const SETTINGS_SECTIONS: [(SettingsSection, &str); 10] = [
+    (SettingsSection::General, "general"),
+    (SettingsSection::Appearance, "appearance"),
+    (SettingsSection::Performance, "performance"),
+    (SettingsSection::Agents, "agents"),
+    (SettingsSection::Plugins, "plugins"),
+    (SettingsSection::Developer, "developer"),
+    (SettingsSection::Data, "data"),
+    (SettingsSection::Updates, "updates"),
+    (SettingsSection::Chromium, "chromium"),
+    (SettingsSection::Privacy, "privacy"),
 ];
 
-fn settings_section(url: &str) -> Option<usize> {
+fn settings_section(url: &str) -> Option<SettingsSection> {
     let name = url.strip_prefix("tachyon://settings/")?;
-    SETTINGS_SECTIONS.iter().position(|&s| s == name)
+    SETTINGS_SECTIONS.iter().find(|s| s.1 == name).map(|s| s.0)
 }
 
 /// What a tab with this URL shows.
@@ -829,6 +832,25 @@ fn theme_globals(config: &ThemeConfig, g: &Theme) {
     g.set_use_custom(true);
 }
 
+fn slot_fields(slot: agent_groups::Slot, label: impl FnOnce() -> SharedString) -> TabData {
+    TabData {
+        grouped: slot.grouped,
+        group_start: slot.group_start,
+        group_label: if slot.group_start {
+            label()
+        } else {
+            SharedString::new()
+        },
+        group_first: slot.group_first as i32,
+        group_last: slot.group_last as i32,
+        folded: slot.folded,
+        icons_before: slot.icons_before as i32,
+        lead: slot.lead,
+        chip_w: slot.chip_w,
+        ..Default::default()
+    }
+}
+
 /// How the strip's rows go from the tab ids `old` to `new` in one step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowChange {
@@ -912,6 +934,11 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
             shift,
             alt,
         })
+    });
+    ui.on_open_internal(move |page| {
+        if let Some(url) = internal_url(page) {
+            ui_post(UiEvent::OpenUrl(url.into()));
+        }
     });
     ui.on_open_url(move |url| ui_post(UiEvent::OpenUrl(url.into())));
     ui.on_open_url_new_tab(move |url, link| ui_post(UiEvent::OpenUrlNewTab(url.into(), link)));
@@ -1054,16 +1081,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
 // The MCP server runs on its own thread, but CEF may only be touched on the UI thread, so
 // every call hops across with `invoke_from_event_loop` and waits for the answer on a channel.
 
-#[derive(Clone)]
-pub(super) struct McpAnswer {
-    pub sender: std::sync::mpsc::Sender<Result<serde_json::Value, String>>,
-}
-
-impl McpAnswer {
-    pub fn send(&self, result: Result<serde_json::Value, String>) -> Result<(), ()> {
-        self.sender.send(result).map_err(|_| ())
-    }
-}
+pub(super) type McpAnswer = std::sync::mpsc::Sender<Result<serde_json::Value, String>>;
 
 fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     let timeout = match &call {
@@ -1079,18 +1097,10 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
         mcp::Call::Agent(mcp::agent::Command {
             op: mcp::agent::Op::Autofill(args),
             ..
-        }) => {
-            let max_secs = mcp::agent::MAX_WAIT_MS / 1000;
-            args.get("timeout_seconds")
-                .and_then(serde_json::Value::as_u64)
-                .filter(|&s| (1..=max_secs).contains(&s))
-                .unwrap_or(mcp::agent::APPROVAL_SECONDS)
-                + 15
-        }
+        }) => autofill_ui::approval_timeout(args).unwrap_or(mcp::agent::APPROVAL_SECONDS) + 15,
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let tx = McpAnswer { sender: tx };
     slint::invoke_from_event_loop(move || {
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
             Ok(mut app) => match app.as_mut() {
@@ -1131,7 +1141,7 @@ fn describe(event: &impl std::fmt::Debug, full: bool) -> String {
 struct Tab {
     id: TabId,
     // Apply the URL selection once. Switching away saves the user's selection.
-    pending_section: Option<u8>,
+    pending_section: Option<SettingsSection>,
     url: String,
     title: String,
     pinned: bool,
@@ -1221,7 +1231,7 @@ impl Tab {
     fn new(id: TabId, url: String, title: String) -> Self {
         Self {
             id,
-            pending_section: settings_section(&url).map(|i| i as u8),
+            pending_section: settings_section(&url),
             url,
             title,
             pinned: false,
@@ -1700,7 +1710,6 @@ impl App {
         };
         ui.set_bookmark_items(links(&models.bookmarks));
         ui.set_history_items(links(&models.history));
-        ui.set_data_dir(paths.root.display().to_string().into());
         ui.set_app_version(update::VERSION.into());
         ui.set_search_hint(url_input::search_hint(&cfg.search_url).into());
 
@@ -2145,7 +2154,6 @@ impl App {
         ui.set_bookmark_items(self.ui.get_bookmark_items());
         ui.set_history_items(self.ui.get_history_items());
         let from = &self.ui;
-        ui.set_data_dir(from.get_data_dir());
         ui.set_app_version(from.get_app_version());
         ui.set_search_hint(from.get_search_hint());
         ui.set_settings(from.get_settings());
@@ -3664,7 +3672,7 @@ impl App {
                 if page_of(&old.url) == Page::Settings
                     && self.current.ui.get_page() == Page::Settings
                 {
-                    old.pending_section = Some(self.current.ui.get_settings_section() as u8);
+                    old.pending_section = Some(self.current.ui.get_settings_section());
                 }
                 if std::mem::take(&mut old.opener_until_switch) {
                     old.strip_opener = None;
@@ -3703,7 +3711,7 @@ impl App {
         let desk_slot = desk::slot(&tab.url);
         if page == Page::Settings {
             if let Some(section) = tab.pending_section.take() {
-                self.ui.set_settings_section(i32::from(section));
+                self.ui.set_settings_section(section);
             }
         }
         if page != self.ui.get_page() || desk_slot.is_some_and(|n| n != self.ui.get_desk_slot()) {
@@ -3930,7 +3938,7 @@ impl App {
             tab.title = site.title;
         }
         tab.protocol_prompt = None;
-        tab.pending_section = settings_section(&url).map(|i| i as u8);
+        tab.pending_section = settings_section(&url);
         tab.url = url;
         self.session_dirty = true;
         if page != Page::Web {
@@ -4525,7 +4533,7 @@ impl App {
                 // The docked DevTools view is not a tab (id 0), but its keys still drive the
                 // browser — F12 there must close it.
                 EngineEvent::Shortcut(s) => self.run_shortcut(s),
-                EngineEvent::ProcessFailed { detail, .. } => {
+                EngineEvent::ProcessFailed(detail) => {
                     log!("view {id} (not a tab): CEF {detail}")
                 }
                 _ => {}
@@ -4803,10 +4811,7 @@ impl App {
                 log!("tab {id}: the page closed itself (window.close)");
                 self.close_tab(idx);
             }
-            EngineEvent::ProcessFailed {
-                detail,
-                mut frame_hosts,
-            } => {
+            EngineEvent::ProcessFailed(detail) => {
                 let tab = &self.tabs[idx];
                 if tab.exited_unresponsive {
                     log!(
@@ -4815,24 +4820,7 @@ impl App {
                     );
                     return;
                 }
-                let frames = if tab.private || frame_hosts.is_empty() {
-                    String::new()
-                } else {
-                    // A page with ten diagrams has ten frames from one host.
-                    frame_hosts.sort();
-                    let hosts: Vec<String> = frame_hosts
-                        .chunk_by(|a, b| a == b)
-                        .map(|same| {
-                            if same.len() > 1 {
-                                format!("{} ×{}", same[0], same.len())
-                            } else {
-                                same[0].clone()
-                            }
-                        })
-                        .collect();
-                    format!("; frames: {}", hosts.join(", "))
-                };
-                log!("tab {id} ({}): CEF {detail}{frames}", tab.site());
+                log!("tab {id} ({}): CEF {detail}", tab.site());
             }
             EngineEvent::RendererGone => {
                 let outcome = self.tabs[idx].on_renderer_gone(is_active);
@@ -5161,7 +5149,7 @@ impl App {
     /// Switches to the internal page's tab, opening one if there is none. A blank new tab is left
     /// as it is: the user opened it for something else.
     fn show_page(&mut self, page: Page) {
-        let Some(&(_, url, _)) = INTERNAL_PAGES.iter().find(|p| p.0 == page) else {
+        let Some(url) = internal_url(page) else {
             return;
         };
         let existing = self.tabs.iter().position(|t| {
@@ -5245,12 +5233,7 @@ impl App {
         let old = std::mem::replace(&mut self.cfg, cfg);
         webview::set_ask_where_to_save(self.cfg.ask_where_to_save);
         self.report_config(problems);
-        let saved = self
-            .cfg
-            .save(&self.paths.config())
-            .map_err(|e| e.to_string());
-        let written = saved.is_ok();
-        self.saved("settings", saved);
+        let written = self.save_config();
         let settings = self.settings_data();
         let hint = url_input::search_hint(&self.cfg.search_url);
         self.each_ui(|ui| {
@@ -5325,9 +5308,8 @@ impl App {
         if self.page() != Page::Extensions {
             return;
         }
-        webview::list_extensions(&self.paths.extensions_dir(), |result| {
-            post(Event::ExtensionsListed(result))
-        });
+        let result = webview::list_extensions(&self.paths.extensions_dir());
+        post(Event::ExtensionsListed(result));
     }
 
     fn on_extensions_listed(&mut self, result: Result<Vec<ExtensionInfo>, String>) {
@@ -5388,9 +5370,8 @@ impl App {
     }
 
     fn change_extension(&mut self, id: String, change: ExtensionChange) {
-        webview::change_extension(&self.paths.extensions_dir(), id, change, |result| {
-            post(Event::ExtensionChanged(result))
-        });
+        let result = webview::update_extension(&self.paths.extensions_dir(), id, change);
+        post(Event::ExtensionChanged(result));
     }
 
     // Updates
@@ -5733,35 +5714,22 @@ impl App {
                 url: t.url.clone().into(),
                 loading: t.loading && t.is_resident(),
                 discarded: t.residency() == Residency::Discarded && page_of(&t.url) == Page::Web,
-                suspended: t.suspended,
                 pinned: t.pinned,
                 favicon: t.favicon.clone(),
                 private: t.private,
                 agent: t.agent,
                 agent_summary: t.work.summary(t.agent, &self.task_of(t)).into(),
                 agent_detail: t.work.detail(t.muted).into(),
-                grouped: slot.grouped,
-                group_start: slot.group_start,
-                group_label: if slot.group_start {
-                    self.group_label(&t.group).into()
-                } else {
-                    SharedString::new()
-                },
                 group_id: if t.agent {
                     agent_groups::group_id(&t.group)
                 } else {
                     0
                 },
-                group_first: slot.group_first as i32,
-                group_last: slot.group_last as i32,
-                folded: slot.folded,
-                icons_before: slot.icons_before as i32,
-                lead: slot.lead,
-                chip_w: slot.chip_w,
                 audible: t.audible,
                 muted: t.muted,
                 crashed: t.crashed,
                 page: page_of(&t.url),
+                ..slot_fields(slot, || self.group_label(&t.group).into())
             })
             .collect();
         let any_loading = data.iter().any(|t| t.loading);

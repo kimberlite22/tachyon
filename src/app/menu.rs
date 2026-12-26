@@ -16,12 +16,12 @@ pub(super) const TOGGLE_GRACE: Duration = Duration::from_millis(800);
 /// How far below its button a menu hangs, in logical pixels.
 pub(super) const GAP: f32 = 4.0;
 /// How far a folder's menu reaches back over the menu it opens from, in logical pixels.
-const OVERLAP: f32 = 2.0;
+pub(super) const OVERLAP: f32 = 2.0;
 /// The space round the lines, and the height of a line and of the gap between groups: as
 /// MenuWindow and MenuRow lay them out, in logical pixels.
-const PAD: f32 = 6.0;
-const LINE: f32 = 32.0;
-const SEPARATOR: f32 = 9.0;
+pub(super) const PAD: f32 = 6.0;
+pub(super) const LINE: f32 = 32.0;
+pub(super) const SEPARATOR: f32 = 9.0;
 
 /// Defines a menu's actions: a line's id is the action's place in `ALL`.
 macro_rules! actions {
@@ -562,6 +562,27 @@ where
     to as i32
 }
 
+pub(super) fn bind_entries(window: &MenuWindow) -> Rc<VecModel<MenuEntry>> {
+    window.set_list_padding(PAD);
+    window.set_line_height(LINE);
+    window.set_separator_height(SEPARATOR);
+    let entries = Rc::new(VecModel::default());
+    window.set_entries(ModelRc::from(entries.clone()));
+    entries
+}
+
+pub(super) fn fill_entries(
+    window: &MenuWindow,
+    model: &VecModel<MenuEntry>,
+    entries: Vec<MenuEntry>,
+) {
+    let icons = entries
+        .iter()
+        .any(|e| !e.icon.is_empty() || e.image.size().width > 0);
+    model.set_vec(entries);
+    window.set_icons(icons);
+}
+
 /// Where line `row` starts from the top of its menu's list, in logical pixels.
 pub(super) fn row_top<'a>(entries: impl IntoIterator<Item = &'a MenuEntry>, row: usize) -> f32 {
     let height = |e: &MenuEntry| if e.separator { SEPARATOR } else { LINE };
@@ -884,8 +905,7 @@ impl Menu {
                     return false;
                 }
             };
-            let entries = Rc::new(VecModel::default());
-            window.set_entries(ModelRc::from(entries.clone()));
+            let entries = bind_entries(&window);
             let input = |input: MenuInput| post(Event::Ui(ANY_WINDOW, UiEvent::Menu(input)));
             window.on_picked(move |row, new_tab| {
                 input(MenuInput::Pick {
@@ -955,16 +975,12 @@ impl Menu {
             return false;
         }
         let entries: Vec<MenuEntry> = self.entries_at(level).cloned().collect();
-        let icons = entries
-            .iter()
-            .any(|e| !e.icon.is_empty() || e.image.size().width > 0);
         let scale = self.scale;
         let l = &self.levels[level];
         super::theme_globals(&self.theme, &l.window.global::<Theme>());
         #[cfg(windows)]
         win::set_menu_border(l.window.window(), self.border);
-        l.entries.set_vec(entries);
-        l.window.set_icons(icons);
+        fill_entries(&l.window, &l.entries, entries);
         l.window.set_highlighted(-1);
         l.window.set_open_row(-1);
         l.window.set_scroll(0.0);

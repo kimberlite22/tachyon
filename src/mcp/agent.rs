@@ -21,6 +21,14 @@ mod video;
 mod visitor;
 pub use catalog::{known, tools};
 
+fn mask_script(args: &Value) -> &'static str {
+    if args.get("mask").is_some() {
+        include_str!("agent/mask.js")
+    } else {
+        "null"
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
     pub session: String,
@@ -1061,9 +1069,10 @@ impl Job<'_> {
             "null"
         };
         format!(
-            "({})({},{},{},{},{},{})",
+            "({})({},{},{},{},{},{},{})",
             include_str!("agent/page.js"),
             input,
+            mask_script(args),
             search,
             view,
             report,

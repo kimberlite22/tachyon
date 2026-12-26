@@ -33,8 +33,9 @@ fn expression(args: &Value, capture: bool) -> Result<String, String> {
     } else {
         "null"
     };
+    let mask = super::mask_script(args);
     Ok(format!(
-        "({})({args},{capture},{search},globalThis=>{{'use strict';
+        "({})({args},{mask},{capture},{search},globalThis=>{{'use strict';
             ((DecompressionStream)=>{{\n{worker}\n
                 ({{prepareComponents, getBlockBufferOffset}} = globalThis.guard({{
                     DecodeStream, Lexer, TimeSlotManager, PartialEvaluator, Font, PDFImage,

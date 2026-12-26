@@ -175,10 +175,7 @@ pub enum EngineEvent {
     /// Why the page did not load; None when it did, or when the navigation was superseded.
     NavigationCompleted(Option<String>),
     /// A renderer or helper process for this tab terminated abnormally.
-    ProcessFailed {
-        detail: String,
-        frame_hosts: Vec<String>,
-    },
+    ProcessFailed(String),
     HistoryChanged {
         can_back: bool,
         can_forward: bool,
@@ -2094,13 +2091,7 @@ wrap_request_handler! {
             } else {
                 format!("renderer {reason} (code {error_code}, {extra})")
             };
-            post_engine(
-                self.tab,
-                EngineEvent::ProcessFailed {
-                    detail,
-                    frame_hosts: Vec::new(),
-                },
-            );
+            post_engine(self.tab, EngineEvent::ProcessFailed(detail));
             post_engine(self.tab, EngineEvent::RendererGone);
         }
     }
@@ -3606,11 +3597,8 @@ pub fn enabled_extension_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-pub fn list_extensions(
-    dir: &Path,
-    done: impl FnOnce(Result<Vec<ExtensionInfo>, String>) + 'static,
-) {
-    done(extension_folders(dir).map(|entries| {
+pub fn list_extensions(dir: &Path) -> Result<Vec<ExtensionInfo>, String> {
+    extension_folders(dir).map(|entries| {
         let mut list: Vec<_> = entries
             .into_iter()
             .map(|(id, path, enabled)| {
@@ -3620,19 +3608,10 @@ pub fn list_extensions(
             .collect();
         list.sort_by_cached_key(|a| a.name.to_lowercase());
         list
-    }));
+    })
 }
 
-pub fn change_extension(
-    dir: &Path,
-    id: String,
-    change: ExtensionChange,
-    done: impl FnOnce(Result<(), String>) + 'static,
-) {
-    done(update_extension(dir, id, change));
-}
-
-fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Result<(), String> {
+pub fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Result<(), String> {
     if !extension_folders(dir)?.iter().any(|entry| entry.0 == id) {
         return Err("Unknown extension folder".into());
     }
@@ -3826,11 +3805,9 @@ mod tests {
         std::fs::write(nested.join("manifest.json"), r#"{"name":"Sample"}"#).unwrap();
         assert_eq!(enabled_extension_paths(&root).unwrap(), [nested]);
         update_extension(&root, "example".into(), ExtensionChange::Enable(false)).unwrap();
-        list_extensions(&root, |result| {
-            let items = result.unwrap();
-            assert_eq!(items[0].id, "example");
-            assert!(!items[0].enabled);
-        });
+        let items = list_extensions(&root).unwrap();
+        assert_eq!(items[0].id, "example");
+        assert!(!items[0].enabled);
         assert!(enabled_extension_paths(&root).unwrap().is_empty());
         assert!(update_extension(&root, "../".into(), ExtensionChange::Remove).is_err());
     }

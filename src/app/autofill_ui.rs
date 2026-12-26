@@ -260,7 +260,7 @@ fn address_from(from: &Value, label: String, tier: Tier) -> AddressInput {
     }
 }
 
-fn approval_timeout(args: &Value) -> Result<u64, String> {
+pub(super) fn approval_timeout(args: &Value) -> Result<u64, String> {
     let max_secs = MAX_WAIT_MS / 1000;
     match args.get("timeout_seconds") {
         None | Some(Value::Null) => Ok(APPROVAL_SECONDS),
@@ -534,7 +534,6 @@ impl App {
                     site: p.display_site().into(),
                     username: p.username.as_str().into(),
                     password: password.into(),
-                    note: p.note.as_str().into(),
                     revealed,
                     protected: p.tier == Tier::Protected,
                     favicon: self.favicons.borrow_mut().get(&p.site).unwrap_or_default(),

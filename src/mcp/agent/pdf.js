@@ -1,5 +1,5 @@
 // Only evaluated in the disposable decoder's private renderer.
-async (a, capture, search, load, data) => {
+async (a, mask, capture, search, load, data) => {
   const key = Symbol.for('tachyon.pdf.v1');
   const controller = new AbortController();
   const {signal} = controller;
@@ -94,8 +94,7 @@ async (a, capture, search, load, data) => {
     if (a.mask) {
       // A partial email or URL at the hard boundary cannot be safely matched.
       if (cut) value = value.replace(/(^|\s)\S+$/, '$1[masked]');
-      value = value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
-        .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
+      value = mask(value);
     }
     const start = Math.min(offset,value.length);
     let end = Math.min(start + limit,value.length);

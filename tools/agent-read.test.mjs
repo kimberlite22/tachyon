@@ -5,7 +5,8 @@ import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
 const source = name => readFileSync(new URL('../src/mcp/agent/' + name, import.meta.url), 'utf8');
-const page = source('page.js');
+const reader = name => '(input, ...args) => (' + source(name) + ')(input,' + source('mask.js') + ',...args)';
+const page = reader('page.js');
 const search = source('find.js');
 const address = source('address.js');
 const ready = `args => (${source('ready.js')})(args, ${address})`;
@@ -1476,7 +1477,7 @@ function pdfFixture({silent=false, stall=false, stallDestroy=false, sizeOnly=fal
     setTimeout(fn,ms){timers.set(ms,fn);return ms;},clearTimeout(ms){timers.delete(ms);}
   };
   const block = runInNewContext('('+source('pdf-block.js')+')',context);
-  const run = runInNewContext('('+source('pdf.js')+')',context);
+  const run = runInNewContext('('+reader('pdf.js')+')',context);
   return {stats,window,timers,read:async args=>{
       const {bytes} = await block(0,0);
       return run(args,false,null,load,Buffer.from(bytes,'base64'));
@@ -1490,6 +1491,15 @@ function pdfFixture({silent=false, stall=false, stallDestroy=false, sizeOnly=fal
       assert.equal(Reflect.ownKeys(window).length,0);
     }};
 }
+
+test('PDF reads mask URLs and email and hide an incomplete final token', async () => {
+  const content = 'https://example.org/a?secret=1 user@example.org partial@example.org';
+  const f = pdfFixture({content});
+  const scan_limit = 'Page 1\n'.length + content.indexOf('partial') + 4;
+  const result = await f.read({mask:true,scan_limit});
+  assert.equal(result.text, 'Page 1\nhttps://example.org/a?[masked] [email] [masked]');
+  f.clean();
+});
 
 test('PDF size-only probes request the first range explicitly', async () => {
   const f = pdfFixture({sizeOnly:true});
