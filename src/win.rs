@@ -152,15 +152,16 @@ fn subtract_bounds(rect: Bounds, cover: Bounds, out: &mut Vec<Bounds>) {
     }
 }
 
-/// Whether `target` is completely covered by the union of `covers`.
+/// Whether `target` is completely covered by the union of `covers`. Takes no more covers than
+/// it needs to tell.
 #[cfg(any(windows, test))]
-fn is_rect_covered(target: Bounds, covers: &[Bounds]) -> bool {
+fn is_rect_covered(target: Bounds, covers: impl IntoIterator<Item = Bounds>) -> bool {
     if target.width() <= 0 || target.height() <= 0 {
         return false;
     }
     let mut uncovered = vec![target];
     let mut next = Vec::new();
-    for &cover in covers {
+    for cover in covers {
         if cover.width() <= 0 || cover.height() <= 0 {
             continue;
         }
@@ -208,7 +209,7 @@ pub fn page_background_click() -> bool {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::GetUpdateRect;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -216,17 +217,17 @@ mod imp {
         GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
         VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
     };
-    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
         LR_SHARED, MINMAXINFO, NCCALCSIZE_PARAMS, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WA_INACTIVE,
-        WM_ACTIVATE, WM_APPCOMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-        WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-        WM_MOUSEMOVE, WM_MOVE, WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_PARENTNOTIFY,
-        WM_RBUTTONDOWN, WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
-        WM_XBUTTONDOWN, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_MINIMIZE, WS_THICKFRAME,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WA_INACTIVE, WM_ACTIVATE,
+        WM_APPCOMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE,
+        WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
+        WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_XBUTTONDOWN,
+        WS_CLIPCHILDREN, WS_MAXIMIZE, WS_MINIMIZE, WS_THICKFRAME,
     };
 
     use crate::logging::{log, trace};
@@ -248,7 +249,8 @@ mod imp {
             const { Cell::new(None) };
         /// True when Slint fell back to its software renderer (which needs explicit full repaints).
         static SOFTWARE_RENDERER: Cell<bool> = const { Cell::new(false) };
-        /// Last power throttling state applied to this process, to avoid redundant syscalls.
+        /// Last power throttling state asked for, applied or not, so one Windows refuses is not
+        /// tried again until it changes.
         static POWER_THROTTLED: Cell<Option<bool>> = const { Cell::new(None) };
         /// WinEvent hook handles installed for event-driven occlusion detection.
         static OCCLUSION_HOOKS: RefCell<Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>> =
@@ -441,7 +443,8 @@ mod imp {
         use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
         let mut title = [0u16; 32];
         let len = unsafe { GetWindowTextW(hwnd, &mut title) };
-        usize::try_from(len).is_ok_and(|len| String::from_utf16_lossy(&title[..len]) == DESK_NOTICE)
+        usize::try_from(len)
+            .is_ok_and(|len| title[..len].iter().copied().eq(DESK_NOTICE.encode_utf16()))
     }
 
     /// Tachyon Desk's PC notice and where it is, while it shows.
@@ -577,35 +580,14 @@ mod imp {
     /// Where notices go, as Tachyon Desk puts its own: the primary monitor's work area, in screen
     /// pixels, and that monitor's scale. `_fallback` is the scale on systems that cannot tell.
     pub fn notice_area(_fallback: f32) -> (Bounds, f32) {
-        use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-        };
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
         use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
+        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
         let (mut dpi, mut dpi_y) = (96u32, 96u32);
-        unsafe {
-            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-            let _ = GetMonitorInfoW(monitor, &mut info);
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() {
-                dpi = 96;
-            }
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) }.is_err() {
+            dpi = 96;
         }
-        let RECT {
-            left,
-            top,
-            right,
-            bottom,
-        } = info.rcWork;
-        let area = Bounds {
-            left,
-            top,
-            right,
-            bottom,
-        };
-        (area, dpi.max(96) as f32 / 96.0)
+        (monitor_work_area(monitor), dpi.max(96) as f32 / 96.0)
     }
 
     /// Keeps a click from activating `hwnd`: a folder's menu beside the first one, which keeps the
@@ -665,21 +647,18 @@ mod imp {
     /// Whether Windows draws the frame `make_menu` asks for: Windows 11 and later.
     pub fn draws_menu_frame() -> bool {
         static WINDOWS_11: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *WINDOWS_11.get_or_init(|| crate::platform::os_build().is_some_and(|build| build >= 22000))
+        *WINDOWS_11
+            .get_or_init(|| crate::platform::os_build().is_some_and(crate::platform::is_windows_11))
     }
 
-    /// The part of the screen windows may use (the taskbar left out) on the monitor nearest `pt`.
-    pub fn work_area_at(pt: (i32, i32)) -> Bounds {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        };
+    /// The part of `monitor` windows may use (the taskbar left out).
+    fn monitor_work_area(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Bounds {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         unsafe {
-            let monitor = MonitorFromPoint(POINT { x: pt.0, y: pt.1 }, MONITOR_DEFAULTTONEAREST);
             let _ = GetMonitorInfoW(monitor, &mut info);
         }
         let RECT {
@@ -694,6 +673,14 @@ mod imp {
             right,
             bottom,
         }
+    }
+
+    /// The part of the screen windows may use on the monitor nearest `pt`.
+    pub fn work_area_at(pt: (i32, i32)) -> Bounds {
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+        monitor_work_area(unsafe {
+            MonitorFromPoint(POINT { x: pt.0, y: pt.1 }, MONITOR_DEFAULTTONEAREST)
+        })
     }
 
     /// Drops what this module remembers about a browser window that is closing.
@@ -1206,12 +1193,7 @@ mod imp {
             // focus would land in the address bar, so a tab's or bookmark's menu (right) or closing
             // a tab (middle) would leave the page unable to type into. Like Chrome, those keep the
             // focus where it is; the address bar's own menu takes it itself.
-            WM_LBUTTONDOWN => unsafe {
-                set_page_focus(hwnd, HWND::default());
-                if GetFocus() != hwnd {
-                    let _ = SetFocus(Some(hwnd));
-                }
-            },
+            WM_LBUTTONDOWN => focus_main_window(NativeWindow::from_hwnd(hwnd)),
             // A press in a web page lands on CEF's windows, which belong to another process; this
             // is the only word of it we get, and it comes while the button is still down.
             WM_PARENTNOTIFY => {
@@ -1378,20 +1360,31 @@ mod imp {
         fastest
     }
 
+    /// Why the window is cloaked (hidden while still "visible", as on another virtual desktop), or 0.
+    fn cloak_flags(hwnd: HWND) -> windows::core::Result<u32> {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        let mut cloaked = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                std::ptr::from_mut(&mut cloaked).cast(),
+                std::mem::size_of_val(&cloaked) as u32,
+            )?;
+        }
+        Ok(cloaked)
+    }
+
     /// What decides whether Windows lists the window (taskbar, Alt+Tab, Task Manager's Apps): shown,
     /// minimized, cloaked, owned, tool window, on a monitor. Logged when it changes, so a window that
     /// "disappears" leaves a trace.
     pub fn window_state(win: NativeWindow) -> WindowStateSnapshot {
-        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
         use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindow, GetWindowRect, IsIconic, IsZoomed, GWL_EXSTYLE, GW_OWNER,
         };
         let hwnd = win.as_hwnd();
         unsafe {
-            let mut cloaked = 0u32;
-            let _ =
-                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
             let mut rect = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rect);
             let owner = GetWindow(hwnd, GW_OWNER).map_or(0, |h| h.0 as usize);
@@ -1399,7 +1392,7 @@ mod imp {
                 visible: IsWindowVisible(hwnd).as_bool(),
                 minimized: IsIconic(hwnd).as_bool(),
                 maximized: IsZoomed(hwnd).as_bool(),
-                cloaked,
+                cloaked: cloak_flags(hwnd).unwrap_or(0),
                 on_monitor: !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid(),
                 owner,
                 style: GetWindowLongPtrW(hwnd, GWL_STYLE),
@@ -1412,9 +1405,7 @@ mod imp {
     /// Whether `win` is invisible, minimized, cloaked on another virtual desktop, or completely
     /// covered by opaque top-level windows above it on screen. Offscreen windows return `false`.
     pub fn is_window_occluded(win: NativeWindow) -> bool {
-        use windows::Win32::Graphics::Dwm::{
-            DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-        };
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
         use windows::Win32::Graphics::Gdi::{
             ClientToScreen, MonitorFromWindow, MONITOR_DEFAULTTONULL,
         };
@@ -1430,11 +1421,7 @@ mod imp {
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return true;
             }
-            let mut cloaked = 0u32;
-            if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
-                .is_ok()
-                && cloaked != 0
-            {
+            if cloak_flags(hwnd).is_ok_and(|flags| flags != 0) {
                 return true;
             }
             // Offscreen windows (used by headless/offscreen tests) are not treated as occluded.
@@ -1477,78 +1464,67 @@ mod imp {
                 return false;
             }
             let self_pid = std::process::id();
-            let mut covers = Vec::with_capacity(8);
             let mut cur = GetWindow(hwnd, GW_HWNDPREV);
-            while let Ok(other) = cur {
-                if other.is_invalid() {
-                    break;
-                }
-                cur = GetWindow(other, GW_HWNDPREV);
-                if !IsWindowVisible(other).as_bool() || IsIconic(other).as_bool() {
-                    continue;
-                }
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(other, Some(&mut pid));
-                if pid == self_pid {
-                    continue;
-                }
-                let exstyle = GetWindowLongPtrW(other, GWL_EXSTYLE) as u32;
-                if exstyle & WS_EX_TRANSPARENT.0 != 0 {
-                    continue;
-                }
-                if exstyle & WS_EX_LAYERED.0 != 0 {
-                    let mut alpha = 0u8;
-                    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-                    let ok =
-                        GetLayeredWindowAttributes(other, None, Some(&mut alpha), Some(&mut flags))
-                            .is_ok();
-                    // Skip translucent, color-keyed, or per-pixel-alpha layered overlays.
-                    if !ok
-                        || (flags.0 & LWA_COLORKEY.0) != 0
-                        || (flags.0 & LWA_ALPHA.0) == 0
-                        || alpha < 255
-                    {
+            // The opaque windows of other apps above this one, nearest first.
+            let covers = std::iter::from_fn(|| {
+                while let Ok(other) = cur {
+                    cur = GetWindow(other, GW_HWNDPREV);
+                    if !IsWindowVisible(other).as_bool() || IsIconic(other).as_bool() {
                         continue;
                     }
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(other, Some(&mut pid));
+                    if pid == self_pid {
+                        continue;
+                    }
+                    let exstyle = GetWindowLongPtrW(other, GWL_EXSTYLE) as u32;
+                    if exstyle & WS_EX_TRANSPARENT.0 != 0 {
+                        continue;
+                    }
+                    if exstyle & WS_EX_LAYERED.0 != 0 {
+                        let mut alpha = 0u8;
+                        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                        let ok = GetLayeredWindowAttributes(
+                            other,
+                            None,
+                            Some(&mut alpha),
+                            Some(&mut flags),
+                        )
+                        .is_ok();
+                        // Skip translucent, color-keyed, or per-pixel-alpha layered overlays.
+                        if !ok
+                            || (flags.0 & LWA_COLORKEY.0) != 0
+                            || (flags.0 & LWA_ALPHA.0) == 0
+                            || alpha < 255
+                        {
+                            continue;
+                        }
+                    }
+                    if cloak_flags(other).is_ok_and(|flags| flags != 0) {
+                        continue;
+                    }
+                    let mut rect = RECT::default();
+                    let got_rect = DwmGetWindowAttribute(
+                        other,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&mut rect as *mut RECT).cast(),
+                        std::mem::size_of::<RECT>() as u32,
+                    )
+                    .is_ok()
+                        || GetWindowRect(other, &mut rect).is_ok();
+                    if !got_rect || rect.right <= rect.left || rect.bottom <= rect.top {
+                        continue;
+                    }
+                    return Some(Bounds {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    });
                 }
-                let mut other_cloaked = 0u32;
-                if DwmGetWindowAttribute(
-                    other,
-                    DWMWA_CLOAKED,
-                    (&mut other_cloaked as *mut u32).cast(),
-                    4,
-                )
-                .is_ok()
-                    && other_cloaked != 0
-                {
-                    continue;
-                }
-                let mut rect = RECT::default();
-                let got_rect = DwmGetWindowAttribute(
-                    other,
-                    DWMWA_EXTENDED_FRAME_BOUNDS,
-                    (&mut rect as *mut RECT).cast(),
-                    std::mem::size_of::<RECT>() as u32,
-                )
-                .is_ok()
-                    || GetWindowRect(other, &mut rect).is_ok();
-                if !got_rect || rect.right <= rect.left || rect.bottom <= rect.top {
-                    continue;
-                }
-                covers.push(Bounds {
-                    left: rect.left,
-                    top: rect.top,
-                    right: rect.right,
-                    bottom: rect.bottom,
-                });
-                if super::is_rect_covered(target, &covers) {
-                    return true;
-                }
-                if covers.len() >= 16 {
-                    break;
-                }
-            }
-            false
+                None
+            });
+            super::is_rect_covered(target, covers.take(16))
         }
     }
 
@@ -1599,7 +1575,9 @@ mod imp {
                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                     )
                 };
-                if !hook.is_invalid() {
+                if hook.is_invalid() {
+                    log!("cannot watch desktop events {lo:#x} to {hi:#x} for covered windows");
+                } else {
                     hooks.push(hook);
                 }
             }
@@ -1636,13 +1614,21 @@ mod imp {
             ControlMask: mask,
             StateMask: if throttle { mask } else { 0 },
         };
-        unsafe {
-            let _ = SetProcessInformation(
+        let applied = unsafe {
+            SetProcessInformation(
                 GetCurrentProcess(),
                 ProcessPowerThrottling,
                 std::ptr::from_ref(&state).cast(),
                 std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-            );
+            )
+        };
+        if let Err(e) = applied {
+            let mode = if throttle {
+                "Efficiency Mode"
+            } else {
+                "full speed"
+            };
+            log!("cannot switch this process to {mode}: {e}");
         }
     }
 
@@ -1689,42 +1675,29 @@ mod imp {
         }
     }
 
-    /// The pointer, and the window's contents (inside its resize border), in screen pixels.
-    pub fn cursor_and_client_rect(win: NativeWindow) -> ((i32, i32), Bounds) {
+    /// The window's contents (inside its resize border), in screen pixels.
+    fn client_bounds(win: NativeWindow) -> Bounds {
         use windows::Win32::Graphics::Gdi::ClientToScreen;
-        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
-        let (mut pt, mut origin, mut rect) = (POINT::default(), POINT::default(), RECT::default());
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let hwnd = win.as_hwnd();
+        let (mut origin, mut rect) = (POINT::default(), RECT::default());
         unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let _ = ClientToScreen(win.as_hwnd(), &mut origin);
-            let _ = GetClientRect(win.as_hwnd(), &mut rect);
+            let _ = ClientToScreen(hwnd, &mut origin);
+            let _ = GetClientRect(hwnd, &mut rect);
         }
-        (
-            (pt.x, pt.y),
-            Bounds {
-                left: origin.x,
-                top: origin.y,
-                right: origin.x + rect.right,
-                bottom: origin.y + rect.bottom,
-            },
-        )
+        Bounds {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + rect.right,
+            bottom: origin.y + rect.bottom,
+        }
     }
 
-    pub fn try_shell_open(path: &std::path::Path) -> bool {
-        let target = HSTRING::from(path.as_os_str());
-        unsafe {
-            ShellExecuteW(
-                None,
-                &HSTRING::from("open"),
-                &target,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-            .0 as isize
-                > 32
-        }
+    /// The pointer, and the window's contents (inside its resize border), in screen pixels.
+    pub fn cursor_and_client_rect(win: NativeWindow) -> ((i32, i32), Bounds) {
+        (cursor_pos(), client_bounds(win))
     }
+
     /// The mouse pointer, in screen pixels.
     pub fn cursor_pos() -> (i32, i32) {
         use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -1751,15 +1724,8 @@ mod imp {
 
     /// The client area's top-left corner on screen and its width, in pixels.
     pub fn client_origin_and_width(win: NativeWindow) -> ((i32, i32), i32) {
-        use windows::Win32::Graphics::Gdi::ClientToScreen;
-        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-        let hwnd = win.as_hwnd();
-        let (mut origin, mut rect) = (POINT::default(), RECT::default());
-        unsafe {
-            let _ = ClientToScreen(hwnd, &mut origin);
-            let _ = GetClientRect(hwnd, &mut rect);
-        }
-        ((origin.x, origin.y), rect.right - rect.left)
+        let area = client_bounds(win);
+        ((area.left, area.top), area.width())
     }
 
     /// Keep the native move loop running but let the destination show through while its
@@ -1780,15 +1746,11 @@ mod imp {
     /// The window the user sees at `pt`, looking below `above` in the z-order: another
     /// app's window in between hides ours, and a minimized one is not there.
     pub fn window_below(pt: (i32, i32), above: NativeWindow) -> Option<NativeWindow> {
-        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindow, GetWindowRect, IsIconic, GW_HWNDNEXT,
         };
         let mut next = unsafe { GetWindow(above.as_hwnd(), GW_HWNDNEXT) };
         while let Ok(hwnd) = next {
-            if hwnd.is_invalid() {
-                break;
-            }
             unsafe {
                 let mut rect = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rect);
@@ -1796,17 +1758,12 @@ mod imp {
                     && pt.0 < rect.right
                     && pt.1 >= rect.top
                     && pt.1 < rect.bottom;
-                if inside && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-                    let mut cloaked = 0u32;
-                    let _ = DwmGetWindowAttribute(
-                        hwnd,
-                        DWMWA_CLOAKED,
-                        (&mut cloaked as *mut u32).cast(),
-                        4,
-                    );
-                    if cloaked == 0 {
-                        return Some(NativeWindow::from_hwnd(hwnd));
-                    }
+                if inside
+                    && IsWindowVisible(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+                    && cloak_flags(hwnd).unwrap_or(0) == 0
+                {
+                    return Some(NativeWindow::from_hwnd(hwnd));
                 }
                 next = GetWindow(hwnd, GW_HWNDNEXT);
             }
@@ -2294,14 +2251,6 @@ mod imp {
     pub fn restore_page_focus(_win: NativeWindow) {}
 
     pub fn set_enabled(_win: NativeWindow, _enabled: bool) {}
-
-    pub fn try_shell_open(path: &std::path::Path) -> bool {
-        #[cfg(target_os = "macos")]
-        let cmd = "open";
-        #[cfg(not(target_os = "macos"))]
-        let cmd = "xdg-open";
-        std::process::Command::new(cmd).arg(path).spawn().is_ok()
-    }
 }
 #[cfg(any(windows, target_os = "macos"))]
 pub use imp::destroy_browser_child;
@@ -2323,9 +2272,16 @@ pub use imp::{
     is_software_renderer, is_window_occluded, keep_below, make_menu, make_notice, make_unowned,
     notice_area, own_later_windows, position_child_window, prepare_main_window,
     primary_button_down, remove_occlusion_hooks, repaint_all, reparent_child, restore_page_focus,
-    select_backend, set_enabled, set_power_throttling, shape_notice, try_shell_open,
-    watch_desk_notice, window_of, window_state, work_area_at, WindowStateSnapshot,
+    select_backend, set_enabled, set_power_throttling, shape_notice, watch_desk_notice, window_of,
+    window_state, work_area_at, WindowStateSnapshot,
 };
+
+/// Opens a file or folder with its default app; false, with the reason logged, when that fails.
+pub fn try_shell_open(path: &std::path::Path) -> bool {
+    crate::platform::shell_launch(path.as_os_str())
+        .inspect_err(|e| crate::logging::log!("cannot open a file or folder: {e}"))
+        .is_ok()
+}
 
 pub fn shell_open(path: &std::path::Path) {
     let _ = try_shell_open(path);
@@ -2338,10 +2294,8 @@ pub fn show_in_folder(path: &std::path::Path) -> bool {
         .arg(path)
         .spawn();
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .spawn();
+    let result =
+        crate::platform::spawn_reaped(std::process::Command::new("open").arg("-R").arg(path));
     #[cfg(any(windows, target_os = "macos"))]
     return result.is_ok();
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -2364,17 +2318,17 @@ mod tests {
     #[test]
     fn rect_coverage_detects_single_and_tiled_occluders_only_when_complete() {
         let target = b(0, 0, 1920, 1080);
-        assert!(!is_rect_covered(target, &[]));
-        assert!(is_rect_covered(target, &[b(-8, -8, 1928, 1088)]));
-        assert!(!is_rect_covered(target, &[b(0, 0, 960, 1080)]));
+        assert!(!is_rect_covered(target, []));
+        assert!(is_rect_covered(target, [b(-8, -8, 1928, 1088)]));
+        assert!(!is_rect_covered(target, [b(0, 0, 960, 1080)]));
         assert!(is_rect_covered(
             target,
-            &[b(0, 0, 960, 1080), b(960, 0, 1920, 1080)]
+            [b(0, 0, 960, 1080), b(960, 0, 1920, 1080)]
         ));
         assert!(!is_rect_covered(
             target,
-            &[b(0, 0, 959, 1080), b(960, 0, 1920, 1080)]
+            [b(0, 0, 959, 1080), b(960, 0, 1920, 1080)]
         ));
-        assert!(!is_rect_covered(b(0, 0, 0, 0), &[target]));
+        assert!(!is_rect_covered(b(0, 0, 0, 0), [target]));
     }
 }
