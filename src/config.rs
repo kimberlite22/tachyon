@@ -598,9 +598,12 @@ impl Config {
         feature.off == Off::Switch && self.feature_on(feature.key)
     }
 
+    pub const RENDERER_PROCESS_LIMIT_RANGE: [usize; 2] = [2, 8];
+
     /// Effective `--renderer-process-limit` derived from `max_live_tabs` and whether clamping applied.
     pub fn renderer_process_limit(&self) -> (usize, bool) {
-        let cap = self.max_live_tabs.clamp(2, 8);
+        let [min, max] = Self::RENDERER_PROCESS_LIMIT_RANGE;
+        let cap = self.max_live_tabs.clamp(min, max);
         (cap, cap != self.max_live_tabs)
     }
 

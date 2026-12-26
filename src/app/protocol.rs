@@ -63,15 +63,6 @@ impl App {
                 .allows(origin, &validated.scheme)
             {
                 let tab_id = tab.id;
-                if self.tabs[idx].protocol_prompt.as_ref().is_some_and(|p| {
-                    p.origin.as_deref() == Some(origin.as_str()) && p.scheme == validated.scheme
-                }) {
-                    self.tabs[idx].protocol_prompt = None;
-                    if idx == self.active {
-                        self.refresh_protocol_prompt();
-                        self.layout_views();
-                    }
-                }
                 self.launch_external(tab_id, &validated.scheme, &validated.url);
                 return;
             }
@@ -134,20 +125,13 @@ impl App {
     }
 
     fn allow_protocol_always(&mut self, origin: &str, scheme: &str, private: bool) {
-        let store = if private {
-            &mut self.protocols_private
+        if private {
+            self.protocols_private.allow(origin, scheme);
         } else {
-            &mut self.protocols
-        };
-        store.allow(origin, scheme);
-        if let Err(e) = store.save_if_dirty() {
-            log!("cannot save external-protocols.json: {e}");
-            self.set_status("Could not save external app settings");
-            self.show_notice(
-                Topic::ExternalProtocol,
-                format!("Could not save external app settings: {e}"),
-                None,
-            );
+            self.protocols.allow(origin, scheme);
+            if !self.save_protocols() {
+                self.set_status("Could not save external app settings");
+            }
         }
         log!(
             "external protocol {} allowed{}",
@@ -176,6 +160,19 @@ impl App {
         }
     }
 
+    fn save_protocols(&mut self) -> bool {
+        if let Err(e) = self.protocols.save_if_dirty() {
+            log!("cannot save external-protocols.json: {e}");
+            self.show_notice(
+                Topic::ExternalProtocol,
+                format!("Could not save external app settings: {e}"),
+                None,
+            );
+            return false;
+        }
+        true
+    }
+
     fn launch_external(&mut self, tab_id: TabId, scheme: &str, url: &str) {
         match platform::open_external(url) {
             Ok(()) => log!("tab {tab_id}: opened external {scheme} link"),
@@ -194,14 +191,7 @@ impl App {
         if !self.protocols.remove(origin, scheme) {
             return;
         }
-        if let Err(e) = self.protocols.save_if_dirty() {
-            log!("cannot save external-protocols.json: {e}");
-            self.show_notice(
-                Topic::ExternalProtocol,
-                format!("Could not save external app settings: {e}"),
-                None,
-            );
-        }
+        self.save_protocols();
         log!("removed external protocol {scheme} allow rule");
         self.refresh_protocol_sites();
     }
@@ -210,14 +200,7 @@ impl App {
         if !self.protocols.clear_all() {
             return;
         }
-        if let Err(e) = self.protocols.save_if_dirty() {
-            log!("cannot save external-protocols.json: {e}");
-            self.show_notice(
-                Topic::ExternalProtocol,
-                format!("Could not save external app settings: {e}"),
-                None,
-            );
-        }
+        self.save_protocols();
         log!("cleared all external protocol allow rules");
         self.refresh_protocol_sites();
     }

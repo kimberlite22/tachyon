@@ -3,7 +3,7 @@
 //! technical text, and the log keeps it too.
 
 use super::notices::Topic;
-use super::App;
+use super::{App, Tab};
 use crate::logging::log;
 use crate::storage::Unreadable;
 use std::collections::BTreeMap;
@@ -142,8 +142,9 @@ impl Unsaved {
 
 /// The notice for a page whose process stopped. A private tab's site is not named: agents read
 /// the notices too.
-pub(super) fn crash_text(site: Option<&str>, background: bool) -> String {
-    let page = site.unwrap_or("A page");
+fn crash_text(tab: &Tab, background: bool) -> String {
+    let site = (!tab.private).then(|| tab.site());
+    let page = site.as_deref().unwrap_or("A page");
     if background {
         format!(
             "{page} stopped working while its tab was in the background, so Tachyon reloaded it."
@@ -223,9 +224,7 @@ impl App {
     /// The page in tab `idx` stopped and is being reloaded; `background` when that happened
     /// out of sight and the user just opened the tab.
     pub(super) fn say_crashed(&mut self, idx: usize, background: bool) {
-        let tab = &self.tabs[idx];
-        let site = (!tab.private).then(|| tab.site());
-        let text = crash_text(site.as_deref(), background);
+        let text = crash_text(&self.tabs[idx], background);
         self.show_notice(Topic::PageCrash, text, None);
     }
 
@@ -243,9 +242,16 @@ mod tests {
 
     #[test]
     fn a_private_page_that_crashed_is_not_named() {
-        assert!(crash_text(Some("youtube.com"), false).contains("youtube.com"));
-        let anonymous = crash_text(None, true);
-        assert!(!anonymous.contains("youtube.com"));
-        assert!(!anonymous.is_empty());
+        let mut tab = Tab::new(1, "https://example.test/secret".into(), String::new());
+        for background in [false, true] {
+            tab.private = false;
+            let public = crash_text(&tab, background);
+            assert!(public.starts_with("example.test "));
+            tab.private = true;
+            let private = crash_text(&tab, background);
+            assert_eq!(private, public.replacen("example.test", "A page", 1));
+            assert!(!private.contains("example.test"));
+            assert_eq!(private.contains("background"), background);
+        }
     }
 }

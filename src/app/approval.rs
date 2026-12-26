@@ -234,9 +234,13 @@ impl App {
         });
         place(&notice, self.approvals.spot.get());
         if let Err(e) = notice.show() {
-            let request = self.approvals.open.pop();
+            let reason = self
+                .approvals
+                .open
+                .pop()
+                .expect("the request just pushed")
+                .reason;
             self.show_approvals();
-            let reason = request.map(|r| r.reason.clone()).unwrap_or_default();
             return Err(self.could_not_ask(who, &reason, format!("Cannot show it: {e}")));
         }
         win::watch_desk_notice(true);

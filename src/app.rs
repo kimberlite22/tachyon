@@ -4067,7 +4067,7 @@ impl App {
         }
         if let Some(site) = tab.blocked.take() {
             tab.work.load_error = None;
-            tab.title = site.title().to_string();
+            tab.title = site.title;
         }
         tab.protocol_prompt = None;
         tab.pending_section = settings_section(&url).map(|i| i as u8);
@@ -4801,7 +4801,7 @@ impl App {
                 }
                 if let Some(site) = self.tabs[idx].blocked.take() {
                     let tab = &mut self.tabs[idx];
-                    tab.title = site.title().to_string();
+                    tab.title = site.title;
                     if let Some(url) = site.under {
                         tab.url = url;
                     }

@@ -231,24 +231,24 @@ impl Activity {
         }
         let owner = self.owner(agent);
         let activity = if self.busy() {
-            let action = match self.action.as_str() {
-                "read" | "snapshot" => "Reading",
-                "open" | "go" | "check" => "Loading",
-                "watch" => "Watching",
-                "canvas" => "Updating Canvas",
-                "listen" => "Listening",
-                "capture" | "canvas-capture" => "Taking a screenshot",
-                "fill" | "type_text" | "press" => "Typing",
-                "click" => "Clicking",
-                "wait" => "Waiting",
-                "diagnostics" => "Inspecting",
-                _ => "Working",
-            };
             let actor = self.actor.as_ref().map_or(owner, |a| &a.name);
             if actor != owner {
                 format!("{actor} is working in {owner}'s tab")
             } else {
-                format!("{owner} is {}", action.to_ascii_lowercase())
+                let action = match self.action.as_str() {
+                    "read" | "snapshot" => "reading",
+                    "open" | "go" | "check" => "loading",
+                    "watch" => "watching",
+                    "canvas" => "updating canvas",
+                    "listen" => "listening",
+                    "capture" | "canvas-capture" => "taking a screenshot",
+                    "fill" | "type_text" | "press" => "typing",
+                    "click" => "clicking",
+                    "wait" => "waiting",
+                    "diagnostics" => "inspecting",
+                    _ => "working",
+                };
+                format!("{owner} is {action}")
             }
         } else {
             format!("{owner} is idle")
@@ -286,10 +286,6 @@ impl Activity {
             "Right-click to keep"
         };
         format!("{volume}   {age}   {note}")
-    }
-
-    pub(super) fn push_boost_cancel(&mut self, cancel: crate::memory::RendererBoostCancel) {
-        self.boost_cancels.push(cancel);
     }
 
     pub(super) fn interrupt(&mut self) {
@@ -345,14 +341,7 @@ impl Activity {
                 "from_host": prev_host,
                 "to_host": new_host,
             });
-            if let Some(to_url) = mcp::agent::diagnostics::redact_url(new_url) {
-                if to_url != new_url {
-                    redirect["url_redacted"] = json!(true);
-                }
-                redirect["to_url"] = json!(to_url);
-            } else {
-                redirect["url_redacted"] = json!(true);
-            }
+            report_url(&mut redirect, "to_url", new_url);
             if let Some(reason) = mcp::agent::diagnostics::navigation_reason(new_url) {
                 redirect["reason"] = json!(reason);
             }
@@ -384,13 +373,8 @@ impl Activity {
     fn take_tab_notices(&mut self, current_url: &str, status: &mut Value) {
         if let Some(redirect) = self.pending_redirect.take() {
             // The adjacent status must not put a stripped token back into the same reply.
-            if let Some(url) = status["url"].as_str() {
-                if let Some(clean) = mcp::agent::diagnostics::redact_url(url) {
-                    if clean != url {
-                        status["url"] = json!(clean);
-                        status["url_redacted"] = json!(true);
-                    }
-                }
+            if let Some(Value::String(url)) = status.get_mut("url").map(Value::take) {
+                report_url(status, "url", &url);
             }
             status["cross_site_redirect"] = redirect;
         }
@@ -748,10 +732,7 @@ impl App {
                                 t.restart_scope(self.forget_session, self.cfg.restore_session)
                             );
                             if t.agent && !t.pinned {
-                                v["group_expanded"] = json!(self
-                                    .agent_groups
-                                    .get(&t.group)
-                                    .is_none_or(|g| !g.folded || g.label.is_empty()));
+                                v["group_expanded"] = json!(self.group_expanded(&t.group));
                             }
                             if let Some(slot) = desk::slot(&t.url) {
                                 let active = i == selected && ui.get_desk_slot() == slot;
@@ -928,7 +909,7 @@ impl App {
             && self.tabs[idx].work.mine(&who)
             && matches!(
                 &op,
-                Op::CanvasRead(_) | Op::CanvasShot | Op::Begin(_) | Op::BeginBatch(_) | Op::End
+                Op::CanvasRead(_) | Op::Begin(_) | Op::BeginBatch(_) | Op::End
             ) {
             let mut geometry = self.canvas_window();
             geometry["active"] = json!(self.active == idx);
@@ -1162,34 +1143,50 @@ impl App {
             if let Some((op_id, cancel)) = crate::memory::reserve_renderer_boost() {
                 status["background_renderer_client"] = json!(client);
                 status["background_renderer_op"] = json!(op_id);
-                t.work.push_boost_cancel(cancel);
+                t.work.boost_cancels.push(cancel);
             }
         }
         if let Some(geometry) = geometry {
             status["own_canvas"] = json!(true);
             status["window"] = geometry;
         }
-        let important: Vec<_> = self
-            .all_tabs()
-            .filter(|p| p.work.mine(&who) && p.work.important)
-            .map(|p| p.id)
-            .collect();
+        let (mut important, mut popups, mut idle_tabs) = (Vec::new(), Vec::new(), 0);
+        for p in self.all_tabs() {
+            if p.work.mine(&who) && p.work.important {
+                important.push(p.id);
+            }
+            if p.id != tab_id && p.agent && p.work.cleanup(&who) {
+                idle_tabs += 1;
+            }
+            if p.opener == Some(tab_id) {
+                popups.push(p.id);
+            }
+        }
         if !important.is_empty() {
             status["tabs_used_by_user"] = json!(important);
         }
-        let idle_tabs = self
-            .all_tabs()
-            .filter(|p| p.id != tab_id && p.agent && p.work.cleanup(&who))
-            .count();
         if idle_tabs > 0 {
             status["session_idle_tabs"] = json!(idle_tabs);
         }
-        status["popups"] = json!(self
-            .all_tabs()
-            .filter(|p| p.opener == Some(tab_id))
-            .map(|p| p.id)
-            .collect::<Vec<_>>());
+        status["popups"] = json!(popups);
         Ok(Some(status))
+    }
+}
+
+/// Puts `url` in `report[field]` as an agent may see it: secrets stripped, or left out when it
+/// cannot be checked, with `url_redacted` saying so either way.
+fn report_url(report: &mut Value, field: &str, url: &str) {
+    let clean = mcp::agent::diagnostics::redact_url(url);
+    if clean.as_deref() != Some(url) {
+        report["url_redacted"] = json!(true);
+    }
+    match clean {
+        Some(clean) => report[field] = Value::String(clean),
+        None => {
+            if let Some(fields) = report.as_object_mut() {
+                fields.remove(field);
+            }
+        }
     }
 }
 
@@ -1588,5 +1585,21 @@ mod tests {
         assert!(!serialized.contains("querysecret"));
         assert!(!serialized.contains("fragsecret"));
         assert!(!serialized.contains("pwsecret"));
+    }
+
+    #[test]
+    fn a_url_that_cannot_be_checked_is_left_out_of_a_redirect_reply() {
+        let url = "ftp://user:pwsecret@files.other.test/x";
+        let mut work = Activity::default();
+        work.note_requested_url("https://app.example.com/");
+        work.note_url_change(url);
+        let mut status = json!({ "url": url });
+        work.take_tab_notices(url, &mut status);
+        let redirect = &status["cross_site_redirect"];
+        assert_eq!(redirect["url_redacted"], true);
+        assert!(redirect.get("to_url").is_none());
+        assert!(status.get("url").is_none());
+        assert_eq!(status["url_redacted"], true);
+        assert!(!status.to_string().contains("pwsecret"));
     }
 }

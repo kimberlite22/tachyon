@@ -269,9 +269,72 @@ pub fn from_virtual_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
     builtin(vk, m).or_else(|| plugin_key(vk, m))
 }
 
+// The bindings shown in menus work in both directions. Keep direct dispatch on the
+// keyboard path, including for ordinary typing. Alternate keys stay in builtin.
+type Held = (bool, bool, bool);
+const PLAIN: Held = (false, false, false);
+const CTRL: Held = (true, false, false);
+const CTRL_SHIFT: Held = (true, true, false);
+const CTRL_ALT: Held = (true, false, true);
+
+macro_rules! menu_keys {
+    ($($held:ident { $($command:ident => $key:expr;)+ })+) => {
+        fn menu_key(vk: u32, held: Held) -> Option<Shortcut> {
+            match held {
+                $($held => {
+                    $(if vk == $key {
+                        return Some(Shortcut::$command);
+                    })+
+                    None
+                })+
+                _ => None,
+            }
+        }
+
+        impl Shortcut {
+            pub fn menu_chord(self) -> Option<Chord> {
+                let ((ctrl, shift, alt), key) = match self {
+                    $($(Self::$command => ($held, $key),)+)+
+                    _ => return None,
+                };
+                Some(Chord { key, ctrl, shift, alt })
+            }
+        }
+    };
+}
+
+menu_keys! {
+    PLAIN {
+        ToggleFullScreen => VK_F11;
+        ToggleDevtools => VK_F12;
+    }
+    CTRL {
+        NewTab => 'T' as u32;
+        NewWindow => 'N' as u32;
+        CloseTab => 'W' as u32;
+        Reload => 'R' as u32;
+        ShowHistory => 'H' as u32;
+        ShowDownloads => 'J' as u32;
+        Print => 'P' as u32;
+        Find => 'F' as u32;
+    }
+    CTRL_SHIFT {
+        NewPrivateTab => 'N' as u32;
+        ReopenClosedTab => 'T' as u32;
+        ShowBookmarks => 'O' as u32;
+        ToggleBookmarksBar => 'B' as u32;
+    }
+    CTRL_ALT {
+        ReloadTheme => 'R' as u32;
+    }
+}
+
 /// Tachyon's own command for a key.
 fn builtin(vk: u32, m: Modifiers) -> Option<Shortcut> {
     use Shortcut::*;
+    if let Some(command) = menu_key(vk, (m.ctrl, m.shift, m.alt)) {
+        return Some(command);
+    }
     let key = char::from_u32(vk).filter(|c| c.is_ascii_alphanumeric());
     // Ctrl with + or -, Shift or not: zoom, as Chrome does on every layout.
     if m.ctrl && !m.alt {
@@ -283,21 +346,14 @@ fn builtin(vk: u32, m: Modifiers) -> Option<Shortcut> {
     }
     match (m.ctrl, m.shift, m.alt) {
         (true, false, false) => match (vk, key) {
-            (_, Some('T')) => Some(NewTab),
-            (_, Some('N')) => Some(NewWindow),
-            (_, Some('W')) | (VK_F4, _) => Some(CloseTab),
+            (VK_F4, _) => Some(CloseTab),
             (_, Some('L')) => Some(FocusAddress),
             (_, Some('K')) | (_, Some('E')) => Some(FocusSearch),
-            (_, Some('R')) => Some(Reload),
             (VK_F5, _) => Some(HardReload),
             (_, Some('D')) => Some(ToggleBookmark),
-            (_, Some('H')) => Some(ShowHistory),
-            (_, Some('J')) => Some(ShowDownloads),
             (_, Some('O')) => Some(OpenFile),
             (_, Some('S')) => Some(SavePage),
-            (_, Some('P')) => Some(Print),
             (_, Some('U')) => Some(ViewSource),
-            (_, Some('F')) => Some(Find),
             (_, Some('G')) | (VK_F3, _) => Some(FindNext),
             (VK_TAB, _) | (VK_NEXT, _) => Some(NextTab),
             (VK_PRIOR, _) => Some(PrevTab),
@@ -307,11 +363,7 @@ fn builtin(vk: u32, m: Modifiers) -> Option<Shortcut> {
             _ => None,
         },
         (true, true, false) => match (vk, key) {
-            (_, Some('N')) => Some(NewPrivateTab),
-            (_, Some('T')) => Some(ReopenClosedTab),
             (_, Some('W')) => Some(CloseWindow),
-            (_, Some('O')) => Some(ShowBookmarks),
-            (_, Some('B')) => Some(ToggleBookmarksBar),
             (_, Some('R')) | (VK_F5, _) => Some(HardReload),
             (_, Some('I')) => Some(ToggleDevtools),
             (_, Some('J')) | (_, Some('C')) => Some(OpenDevtools),
@@ -322,7 +374,6 @@ fn builtin(vk: u32, m: Modifiers) -> Option<Shortcut> {
             (_, Some('G')) | (VK_F3, _) => Some(FindPrevious),
             _ => None,
         },
-        (true, false, true) if key == Some('R') => Some(ReloadTheme),
         (false, false, true) => match (vk, key) {
             (_, Some('D')) => Some(FocusAddress),
             (_, Some('F')) | (_, Some('E')) => Some(OpenMainMenu),
@@ -342,8 +393,6 @@ fn builtin(vk: u32, m: Modifiers) -> Option<Shortcut> {
             VK_F5 => Some(Reload),
             VK_F6 => Some(FocusAddress),
             VK_F10 => Some(OpenMainMenu),
-            VK_F11 => Some(ToggleFullScreen),
-            VK_F12 => Some(ToggleDevtools),
             _ => None,
         },
         _ => None,
@@ -451,25 +500,10 @@ pub fn zoom_step(factor: f64, zoom_in: bool) -> f64 {
 pub fn from_name(name: &str) -> Option<Shortcut> {
     Some(match name {
         "new-tab" => Shortcut::NewTab,
-        "new-private-tab" => Shortcut::NewPrivateTab,
-        "close-tab" => Shortcut::CloseTab,
-        "reopen-tab" => Shortcut::ReopenClosedTab,
-        "next-tab" => Shortcut::NextTab,
-        "prev-tab" => Shortcut::PrevTab,
-        "last-tab" => Shortcut::LastTab,
-        "focus-address" => Shortcut::FocusAddress,
         "bookmark" => Shortcut::ToggleBookmark,
-        "bookmarks" => Shortcut::ShowBookmarks,
-        "history" => Shortcut::ShowHistory,
         "downloads" => Shortcut::ShowDownloads,
-        "reload" => Shortcut::Reload,
-        "reload-theme" => Shortcut::ReloadTheme,
-        "fullscreen" => Shortcut::ToggleFullScreen,
         "exit-fullscreen" => Shortcut::ExitFullScreen,
-        _ => {
-            let n: usize = name.strip_prefix("tab-")?.parse().ok()?;
-            Shortcut::SelectTab(n.checked_sub(1)?)
-        }
+        _ => return None,
     })
 }
 
@@ -554,7 +588,6 @@ mod tests {
     #[test]
     fn full_screen() {
         assert_eq!(from_virtual_key(VK_F11, NONE), Some(ToggleFullScreen));
-        assert_eq!(from_name("fullscreen"), Some(ToggleFullScreen));
 
         // Esc goes to the page first, unless the browser is full screen.
         assert_eq!(from_virtual_key(VK_ESCAPE, NONE), Some(Escape));
@@ -689,8 +722,21 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(from_name("new-tab"), Some(NewTab));
-        assert_eq!(from_name("tab-1"), Some(SelectTab(0)));
-        assert_eq!(from_name("tab-0"), None);
+        assert_eq!(from_name("bookmark"), Some(ToggleBookmark));
+        assert_eq!(from_name("downloads"), Some(ShowDownloads));
+        assert_eq!(from_name("exit-fullscreen"), Some(ExitFullScreen));
         assert_eq!(from_name("nope"), None);
+    }
+
+    #[test]
+    fn menu_shortcuts_dispatch_to_the_displayed_command() {
+        for command in [Reload, ToggleDevtools, CloseTab, ReloadTheme, NewPrivateTab] {
+            let chord = Chord::parse(&command.menu_chord().unwrap().to_string()).unwrap();
+            assert_eq!(chord.taken(), Some(command), "{chord}");
+        }
+        assert_eq!(ToggleDevtools.menu_chord().unwrap().to_string(), "F12");
+        assert_eq!(Reload.menu_chord().unwrap().to_string(), "Ctrl+R");
+        assert_eq!(from_virtual_key(VK_F5, NONE), Some(Reload));
+        assert_eq!(from_virtual_key(VK_F4, CTRL), Some(CloseTab));
     }
 }

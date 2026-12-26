@@ -53,11 +53,6 @@ impl App {
         let (ordinary, private) = (self.notify.answers(), self.notify_private.answers());
         let length = ordinary.len() + private.len();
         webview::set_notify_answers(ordinary, private);
-        let shown = self
-            .notices
-            .iter()
-            .find(|n| n.topic == Topic::NotifyAnswers)
-            .map(|n| n.id);
         if length > notifications::LAUNCH_ANSWERS_LIMIT {
             self.show_notice(
                 Topic::NotifyAnswers,
@@ -66,9 +61,7 @@ impl App {
                  without a question. Removing sites under Notifications in Settings ends this.",
                 None,
             );
-        } else if let Some(id) = shown {
-            // It no longer holds.
-            self.notices.close(id);
+        } else if self.notices.close_topic(Topic::NotifyAnswers) {
             self.refresh_notices();
         }
     }
@@ -164,7 +157,7 @@ impl App {
                 // Once a run per reason: the next notification would only repeat it.
                 if self.toast_error.as_deref() != Some(e.as_str()) {
                     self.toast_error = Some(e.clone());
-                    let site = notifications::site_label(origin).to_string();
+                    let site = notifications::site_label(origin);
                     self.show_notice(
                         Topic::Notifications,
                         format!("Could not show a notification from {site}. {e}."),
@@ -176,7 +169,7 @@ impl App {
     }
 
     fn notify_push(&mut self, idx: usize, origin: &str) {
-        let site = notifications::site_label(origin).to_string();
+        let site = notifications::site_label(origin);
         let note = format!(
             "{site} tried to turn on push messages. Tachyon turns them off because they go \
              through Google's servers. The site can still notify while it is open in a tab."
