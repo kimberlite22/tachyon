@@ -311,31 +311,250 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     return lambda: user.PostMessageW(detached, 16, 0, 0)  # WM_CLOSE
 
 
-def confirm_save(pid):
+SAVE_WM_COMMAND = 0x0111
+SAVE_BM_CLICK = 0x00F5
+SAVE_IDOK = 1
+SAVE_RETRY_INTERVAL_S = 0.6
+
+
+class _Win32User:
+    """Thin typed wrapper over user32 for isolated Save As dialog handling."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user.IsWindowVisible.argtypes = [wintypes.HWND]
+        user.IsWindowVisible.restype = wintypes.BOOL
+        user.IsWindowEnabled.argtypes = [wintypes.HWND]
+        user.IsWindowEnabled.restype = wintypes.BOOL
+        user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user.GetClassNameW.restype = ctypes.c_int
+        user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user.GetWindowTextW.restype = ctypes.c_int
+        user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.GetDlgItem.restype = wintypes.HWND
+        user.GetDlgCtrlID.argtypes = [wintypes.HWND]
+        user.GetDlgCtrlID.restype = ctypes.c_int
+        user.GetParent.argtypes = [wintypes.HWND]
+        user.GetParent.restype = wintypes.HWND
+        user.GetForegroundWindow.argtypes = []
+        user.GetForegroundWindow.restype = wintypes.HWND
+        user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user.PostMessageW.restype = wintypes.BOOL
+        self._enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user.EnumWindows.argtypes = [self._enum_proc, wintypes.LPARAM]
+        user.EnumWindows.restype = wintypes.BOOL
+        user.EnumChildWindows.argtypes = [wintypes.HWND, self._enum_proc, wintypes.LPARAM]
+        user.EnumChildWindows.restype = wintypes.BOOL
+        self._user = user
+
+    def iter_windows(self):
+        found = []
+
+        @self._enum_proc
+        def collect(hwnd, _):
+            if hwnd:
+                found.append(int(hwnd))
+            return True
+
+        self._user.EnumWindows(collect, 0)
+        return found
+
+    def iter_children(self, hwnd):
+        found = []
+
+        @self._enum_proc
+        def collect(child, _):
+            if child:
+                found.append(int(child))
+            return True
+
+        self._user.EnumChildWindows(hwnd, collect, 0)
+        return found
+
+    def owner_pid(self, hwnd):
+        owner = self._wintypes.DWORD()
+        self._user.GetWindowThreadProcessId(hwnd, self._ctypes.byref(owner))
+        return int(owner.value)
+
+    def is_visible(self, hwnd):
+        return bool(self._user.IsWindowVisible(hwnd))
+
+    def is_enabled(self, hwnd):
+        return bool(self._user.IsWindowEnabled(hwnd))
+
+    def class_name(self, hwnd):
+        buf = self._ctypes.create_unicode_buffer(128)
+        self._user.GetClassNameW(hwnd, buf, 128)
+        return buf.value
+
+    def window_text(self, hwnd):
+        buf = self._ctypes.create_unicode_buffer(256)
+        self._user.GetWindowTextW(hwnd, buf, 256)
+        return buf.value
+
+    def dlg_item(self, hwnd, ctrl_id):
+        item = self._user.GetDlgItem(hwnd, ctrl_id)
+        return int(item) if item else None
+
+    def dlg_ctrl_id(self, hwnd):
+        return int(self._user.GetDlgCtrlID(hwnd))
+
+    def parent(self, hwnd):
+        parent = self._user.GetParent(hwnd)
+        return int(parent) if parent else None
+
+    def foreground_hwnd(self):
+        fg = self._user.GetForegroundWindow()
+        return int(fg) if fg else None
+
+    def post_message(self, hwnd, msg, wparam, lparam):
+        self._ctypes.set_last_error(0)
+        ok = bool(self._user.PostMessageW(hwnd, msg, wparam, lparam or 0))
+        return ok, (0 if ok else int(self._ctypes.get_last_error()))
+
+
+def _find_save_button(win, hwnd):
+    """Return the IDOK control handle for a Save As dialog, even if nested."""
+    button = win.dlg_item(hwnd, SAVE_IDOK)
+    if button:
+        return int(button)
+    matches = []
+    for child in win.iter_children(hwnd):
+        if win.dlg_ctrl_id(child) == SAVE_IDOK:
+            is_button = win.class_name(child).lower() == "button"
+            visible = win.is_visible(child)
+            enabled = win.is_enabled(child)
+            matches.append((is_button, visible, enabled, int(child)))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return matches[0][3]
+
+
+def _post_save_action(win, hwnd, button, action):
+    if action == "WM_COMMAND":
+        target = win.parent(button) or hwnd
+        return win.post_message(target, SAVE_WM_COMMAND, SAVE_IDOK, button)
+    return win.post_message(button, SAVE_BM_CLICK, 0, 0)
+
+
+def describe_save_dialogs(pid, win=None):
+    """Inspect visible windows, dialogs, and buttons owned strictly by pid."""
+    if win is None:
+        win = _Win32User()
+    fg = win.foreground_hwnd()
+    fg_same_pid = bool(fg and win.owner_pid(fg) == pid)
+    windows = []
+    for hwnd in win.iter_windows():
+        if win.owner_pid(hwnd) != pid or not win.is_visible(hwnd):
+            continue
+        cls = win.class_name(hwnd)
+        title = win.window_text(hwnd)
+        entry = {
+            "hwnd": hex(hwnd),
+            "class": cls,
+            "title": title,
+            "enabled": win.is_enabled(hwnd),
+            "foreground": fg_same_pid and hwnd == fg,
+        }
+        if cls == "#32770":
+            buttons = []
+            for child in win.iter_children(hwnd):
+                child_cls = win.class_name(child)
+                ctrl_id = win.dlg_ctrl_id(child)
+                if child_cls.lower() == "button" or ctrl_id == SAVE_IDOK:
+                    buttons.append({
+                        "hwnd": hex(child),
+                        "id": ctrl_id,
+                        "class": child_cls,
+                        "text": win.window_text(child),
+                        "enabled": win.is_enabled(child),
+                        "visible": win.is_visible(child),
+                        "parent": hex(win.parent(child) or 0),
+                    })
+            entry["buttons"] = buttons
+        windows.append(entry)
+    return {
+        "pid": pid,
+        "foreground_is_pid": fg_same_pid,
+        "foreground_hwnd": hex(fg) if fg_same_pid else None,
+        "windows": windows,
+    }
+
+
+def log_save_dialog_diagnostics(pid, win=None):
+    """Log visible windows, dialogs, and buttons owned strictly by pid."""
+    if sys.platform != "win32" and win is None:
+        return
+    try:
+        info = describe_save_dialogs(pid, win=win)
+        print("Save dialog diagnostics", json.dumps(info), flush=True)
+    except Exception as err:
+        print(f"Save dialog diagnostics failed for pid {pid}: {err}", flush=True)
+
+
+def confirm_save(pid, attempts=None, retry_interval=SAVE_RETRY_INTERVAL_S, win=None, now=None):
     """Accept Save As only in the isolated Windows runner's own browser."""
-    import ctypes
-    from ctypes import wintypes
-    user = ctypes.WinDLL("user32", use_last_error=True)
-    user.GetDlgItem.restype = wintypes.HWND
-    user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
-    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def find(hwnd, _):
-        owner = wintypes.DWORD()
-        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid and user.IsWindowVisible(hwnd):
-            name, title = ctypes.create_unicode_buffer(128), ctypes.create_unicode_buffer(128)
-            user.GetClassNameW(hwnd, name, 128)
-            user.GetWindowTextW(hwnd, title, 128)
-            if name.value == "#32770" and "save" in title.value.lower():
-                button = user.GetDlgItem(hwnd, 1)
-                if button and user.PostMessageW(button, 0x00F5, 0, 0):  # BM_CLICK
-                    print("Confirmed the Save As dialog", flush=True)
-                    return False
-        return True
-
-    user.EnumWindows(find, 0)
+    if win is None:
+        win = _Win32User()
+    current = time.monotonic() if now is None else now
+    confirmed = False
+    for hwnd in win.iter_windows():
+        if win.owner_pid(hwnd) != pid or not win.is_visible(hwnd):
+            continue
+        if win.class_name(hwnd) != "#32770":
+            continue
+        title = win.window_text(hwnd)
+        if "save" not in title.lower():
+            continue
+        state = attempts.setdefault(hwnd, {"count": 0, "last_time": None, "wait_note": None}) if attempts is not None else None
+        if not win.is_enabled(hwnd):
+            if state is not None and state["wait_note"] != "dialog-disabled":
+                state["wait_note"] = "dialog-disabled"
+                print(f"Save As dialog {hex(hwnd)} is disabled; waiting", flush=True)
+            continue
+        button = _find_save_button(win, hwnd)
+        if not button:
+            if state is not None and state["wait_note"] != "button-missing":
+                state["wait_note"] = "button-missing"
+                print(f"Save As dialog {hex(hwnd)} has no control ID {SAVE_IDOK}; waiting", flush=True)
+            continue
+        if not win.is_visible(button) or not win.is_enabled(button):
+            if state is not None and state["wait_note"] != "button-not-ready":
+                state["wait_note"] = "button-not-ready"
+                print(f"Save As dialog {hex(hwnd)} button {hex(button)} is not ready; waiting", flush=True)
+            continue
+        if state is not None and state["last_time"] is not None and current - state["last_time"] < retry_interval:
+            continue
+        count = 0 if state is None else state["count"]
+        # WM_COMMAND works without foreground focus on headless runners; alternate with BM_CLICK on retries.
+        primary = "WM_COMMAND" if count % 2 == 0 else "BM_CLICK"
+        fallback = "BM_CLICK" if primary == "WM_COMMAND" else "WM_COMMAND"
+        action = primary
+        ok, err = _post_save_action(win, hwnd, button, primary)
+        if not ok:
+            print(f"Failed to post {primary} to Save As dialog {hex(hwnd)} button {hex(button)} (error {err})", flush=True)
+            action = fallback
+            ok, err = _post_save_action(win, hwnd, button, fallback)
+            if not ok:
+                print(f"Failed to post {fallback} to Save As dialog {hex(hwnd)} button {hex(button)} (error {err})", flush=True)
+        if state is not None:
+            state["count"] = count + 1
+            state["last_time"] = current
+            state["wait_note"] = None
+        if ok:
+            verb = "Confirmed" if count == 0 else "Retried confirming"
+            print(f"{verb} the Save As dialog via {action} (attempt={count + 1}, hwnd={hex(hwnd)}, button={hex(button)})", flush=True)
+            confirmed = True
+            break
+    return confirmed
 
 
 def check_canvas(call, state, wait_for, pid):
@@ -432,6 +651,8 @@ def check_canvas(call, state, wait_for, pid):
             except RuntimeError as err:
                 assert "Download ID not in recent history" in str(err), err
 
+        save_attempts = {}
+
         def saved():
             downloads = json.loads(call("downloads", session="display", tab=tab)["text"])
             if downloads:
@@ -443,10 +664,14 @@ def check_canvas(call, state, wait_for, pid):
                 if latest["state"] == "Completed":
                     return latest
                 assert latest["state"] == "InProgress", latest
-            confirm_save(pid)
+            confirm_save(pid, attempts=save_attempts)
             return None
 
-        wait_for("Canvas HTML export", saved, 12)
+        try:
+            wait_for("Canvas HTML export", saved, 12)
+        except Exception:
+            log_save_dialog_diagnostics(pid)
+            raise
         download = saved()
         exported = Path(download["path"]).read_text(encoding="utf-8")
         assert 'sandbox="allow-scripts"' in exported and "allow-same-origin" not in exported
@@ -2468,10 +2693,15 @@ def check_takeover_download(pid, pages, call, wait_for, root):
         try:
             call("execute_js", session="transfer", tab_id=tab,
                  script=f"location.href='http://127.0.0.1:{server.server_port}/start'; true")
+            save_attempts = {}
             def started():
-                confirm_save(pid)
+                confirm_save(pid, attempts=save_attempts)
                 return next((d for d in owner("downloads") if d["received"] > 0), None)
-            transfer = wait_for("first download in progress", started, 15)
+            try:
+                transfer = wait_for("first download in progress", started, 15)
+            except Exception:
+                log_save_dialog_diagnostics(pid)
+                raise
             assert transfer["state"] == "InProgress" and not current()["important"]
             # Windows can leave keyboard focus on the shell after Save As.
             # Click the exact renderer directly, outside MCP's agent input guard.
@@ -2508,11 +2738,16 @@ def check_takeover_download(pid, pages, call, wait_for, root):
         link.href = URL.createObjectURL(new Blob(['personal file'], {type:'text/plain'}));
         link.click(); true
     """)
+    save_attempts = {}
     def saved():
-        confirm_save(pid)
+        confirm_save(pid, attempts=save_attempts)
         assert owner("downloads") == [before], "Personal download reached agent history"
         return personal.is_file()
-    wait_for("personal file saved", saved, 15)
+    try:
+        wait_for("personal file saved", saved, 15)
+    except Exception:
+        log_save_dialog_diagnostics(pid)
+        raise
     assert personal.read_bytes() == b"personal file"
     assert owner("downloads", tab=tab) == [before]
     from smoke_pacing import close_after_input
