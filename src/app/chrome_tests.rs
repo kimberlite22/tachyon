@@ -1843,6 +1843,162 @@ fn an_agent_tab_dragged_out_of_its_group_comes_back_out_of_it() {
 }
 
 #[test]
+fn web_huds_do_not_resize_the_page_and_zoom_buttons_work() {
+    let (screen, dump) = setup();
+    let (ui, browser) = screen.app_window();
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Example".into(),
+        page: Page::Web,
+        ..Default::default()
+    }])));
+    ui.set_page(Page::Web);
+    ui.set_address("https://example.org/".into());
+    let toggled = Rc::new(Cell::new(false));
+    ui.on_toggle_zoom({
+        let toggled = toggled.clone();
+        move || toggled.set(true)
+    });
+    ui.show().unwrap();
+    let size = (WIDTH, HEIGHT);
+    ui.set_zoom_percent(100);
+    draw(&browser, 1., size);
+    let viewport = || {
+        (
+            ui.get_web_view_x(),
+            ui.get_web_view_y(),
+            ui.get_web_view_width(),
+            ui.get_web_view_height(),
+        )
+    };
+    let original = viewport();
+    assert!(!ui.get_zoom_visible());
+    ui.set_zoom_percent(110);
+    draw(&browser, 1., size);
+    assert!(ui.get_zoom_visible());
+    let (x, y) = (ui.get_zoom_right(), ui.get_zoom_bottom());
+    press(&browser, x - 24., y - 14.);
+    assert!(toggled.get());
+    ui.set_zoom_open(true);
+    let shot = draw(&browser, 1., size);
+    shot.save(dump.as_deref(), "hud-toolbar");
+    assert_eq!(viewport(), original);
+    ui.set_zoom_percent(100);
+    assert!(ui.get_zoom_visible());
+    ui.set_zoom_open(false);
+    assert!(!ui.get_zoom_visible());
+    ui.set_zoom_percent(125);
+    ui.set_page(Page::Settings);
+    assert!(!ui.get_zoom_visible());
+    ui.hide().unwrap();
+
+    let popup = BrowserHud::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    popup.on_zoom({
+        let actions = actions.clone();
+        move |step| actions.borrow_mut().push(step)
+    });
+    popup.set_outline(true);
+    popup.set_available_width(380.);
+    popup.show().unwrap();
+    for (kind, message, name) in [
+        (HudKind::Zoom, "110%", "hud-zoom"),
+        (
+            HudKind::Link,
+            "https://example.org/articles/browser/viewport/links/with/a/long/path/and/more",
+            "hud-link",
+        ),
+        (
+            HudKind::Fullscreen,
+            "Press Esc to exit full screen",
+            "hud-page-fullscreen",
+        ),
+        (
+            HudKind::Fullscreen,
+            "Press F11 to exit full screen",
+            "hud-browser-fullscreen",
+        ),
+    ] {
+        popup.set_kind(kind);
+        popup.set_message(message.into());
+        let (w, h) = (
+            popup.get_natural_width().ceil(),
+            popup.get_natural_height().ceil(),
+        );
+        assert!(w > 100. && w <= 380.);
+        let shot = draw(&window, 1., (w, h));
+        assert!(shot.pixels.iter().any(|pixel| pixel.r > 150));
+        on_screen(&shot, &[[0., 0., w, h]], 0.).save(dump.as_deref(), name);
+        if kind == HudKind::Zoom {
+            for x in [23., w * 0.57, w - 36.] {
+                press(&window, x, h / 2.);
+            }
+            assert_eq!(actions.borrow().as_slice(), &[-1, 1, 0]);
+        } else if kind == HudKind::Link {
+            assert_eq!(w, 380.);
+        }
+    }
+    popup.hide().unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn source_change_keeps_fullscreen_hint_and_clears_link_and_zoom() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        Paths {
+            root: dir.path().into(),
+        },
+        None,
+        (
+            Config {
+                restore_session: false,
+                ..Config::default()
+            },
+            Vec::new(),
+        ),
+        Horizon::default(),
+        false,
+    );
+    let idx = app.push_tab("https://example.org/".into(), "Example".into());
+    app.active = idx;
+    let id = app.tabs[idx].id;
+
+    // A page calling history.pushState right after entering fullscreen must not dismiss the hint.
+    app.page_fullscreen = true;
+    app.huds.seed_transient(HudKind::Fullscreen);
+    app.huds.seed_link();
+    app.handle_engine(
+        id,
+        EngineEvent::SourceChanged("https://example.org/spoof".into()),
+    );
+    assert!(app.huds.has_transient(HudKind::Fullscreen));
+    assert!(app.huds.timer_running());
+    assert!(!app.huds.has_link());
+
+    // Exiting fullscreen dismisses the hint immediately.
+    app.page_fullscreen = false;
+    app.fullscreen_hint();
+    assert!(!app.huds.has_transient(HudKind::Fullscreen));
+    assert!(!app.huds.timer_running());
+
+    // A zoom popup is still dismissed on SourceChanged.
+    app.huds.seed_transient(HudKind::Zoom);
+    app.ui.set_zoom_open(true);
+    app.huds.seed_link();
+    app.handle_engine(
+        id,
+        EngineEvent::SourceChanged("https://example.org/other".into()),
+    );
+    assert!(!app.huds.has_transient(HudKind::Zoom));
+    assert!(!app.huds.timer_running());
+    assert!(!app.ui.get_zoom_open());
+    assert!(!app.huds.has_link());
+}
+
+#[test]
 fn address_completes_only_the_selected_suffix() {
     let (screen, _) = setup();
     let ui = AppWindow::new().unwrap();

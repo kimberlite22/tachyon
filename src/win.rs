@@ -556,6 +556,24 @@ mod imp {
         never_activate(win);
     }
 
+    /// Keep wheel and mouse input on the underlying Chromium child, even across threads.
+    /// Winit's hit-test setter replaces the extended styles added by quiet_notice.
+    pub fn pass_through(win: NativeWindow) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetLayeredWindowAttributes, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
+        let hwnd = win.as_hwnd();
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let transparent = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | transparent);
+            if let Err(e) = SetLayeredWindowAttributes(hwnd, Default::default(), 255, LWA_ALPHA) {
+                log!("Cannot make browser popup transparent to clicks: {e}");
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+            }
+        }
+    }
+
     /// Where notices go, as Tachyon Desk puts its own: the primary monitor's work area, in screen
     /// pixels, and that monitor's scale. `_fallback` is the scale on systems that cannot tell.
     pub fn notice_area(_fallback: f32) -> (Bounds, f32) {
@@ -1143,6 +1161,11 @@ mod imp {
             // CEF positions its own popups (<select> lists, context menus) relative to the
             // parent window, so it must hear about moves.
             WM_MOVE | WM_MOVING => {
+                if msg == WM_MOVE {
+                    crate::app::post(crate::app::Event::WindowMoved(NativeWindow::from_hwnd(
+                        hwnd,
+                    )));
+                }
                 if msg == WM_MOVING {
                     crate::app::tab_drag::moving(NativeWindow::from_hwnd(hwnd));
                 }
@@ -2094,6 +2117,10 @@ mod imp {
         });
         window.on_winit_window_event(move |_, event| {
             match event {
+                WindowEvent::Focused(false) => {
+                    crate::app::post(crate::app::Event::WindowDeactivated(win))
+                }
+                WindowEvent::Moved(_) => crate::app::post(crate::app::Event::WindowMoved(win)),
                 WindowEvent::Focused(true) => {
                     crate::app::post(crate::app::Event::WindowActivated(win))
                 }
@@ -2282,8 +2309,8 @@ pub use imp::set_menu_owner;
 pub use imp::ui_device;
 #[cfg(windows)]
 pub use imp::{
-    cloak_drag, cursor_and_client_rect, fastest_monitor_hz, never_activate, quiet_notice,
-    set_menu_border, window_below,
+    cloak_drag, cursor_and_client_rect, fastest_monitor_hz, never_activate, pass_through,
+    quiet_notice, set_menu_border, window_below,
 };
 #[cfg(unix)]
 pub use imp::{our_window_at, watch_window};

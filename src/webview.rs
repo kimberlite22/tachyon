@@ -113,6 +113,8 @@ impl CefEnvironment {
 }
 
 pub enum EngineEvent {
+    StatusMessage(String),
+    ScaleChanged,
     TitleChanged(String),
     SourceChanged(String),
     /// A new document starts loading in the main frame; `reload` when it is the same one again.
@@ -191,6 +193,15 @@ const RESIDENCY_SCRIPT: &str = r#"(() => {
   if (window !== window.top) return;
   if (window.__tachyonWatching) { window.__tachyonWatching(); return; }
   window.__tachyonWatching = report;
+  // Chromium changes the page scale itself on Ctrl+wheel. The host reads
+  // the actual zoom level, including when a monitor change also resizes us.
+  let ratio = devicePixelRatio;
+  addEventListener('resize', () => {
+    if (devicePixelRatio !== ratio) {
+      ratio = devicePixelRatio;
+      window.__tachyonInteraction?.('scale');
+    }
+  });
   let lastInput = -Infinity;
   for (const event of ['pointerdown','keydown','wheel','touchstart']) {
     addEventListener(event, e => {
@@ -933,6 +944,8 @@ struct CdpState {
     closing: bool,
     retrying: bool,
     pending_nav: Option<PendingNav>,
+    // None while the child is hidden. Keep only the current hover target.
+    status: Option<String>,
 }
 
 impl CdpState {
@@ -951,7 +964,17 @@ impl CdpState {
             closing: false,
             retrying: false,
             pending_nav: None,
+            status: None,
         }
+    }
+
+    fn status_changed(&mut self, value: String) -> Option<EngineEvent> {
+        let last = self.status.as_mut()?;
+        if *last == value {
+            return None;
+        }
+        last.clone_from(&value);
+        Some(EngineEvent::StatusMessage(value))
     }
 
     fn record_browse(
@@ -1129,6 +1152,7 @@ wrap_dev_tools_message_observer! {
                     let on = v.get("payload").and_then(|p| p.as_str()) == Some("1");
                     let tab = self.state.borrow().tab;
                     match v["name"].as_str() {
+                        Some("__tachyonInteraction") if v["payload"] == "scale" => post_engine(tab, EngineEvent::ScaleChanged),
                         Some("__tachyonInteraction") => post_engine(tab, EngineEvent::HumanInput),
                         Some("__tachyonCanvasStore") => {
                             if let Some(payload)=v["payload"].as_str(){
@@ -1410,6 +1434,15 @@ wrap_display_handler! {
     }
 
     impl DisplayHandler {
+        fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
+            let mut state = self.cdp.borrow_mut();
+            if state.status.is_some() {
+                if let Some(event) = state.status_changed(value.map(ToString::to_string).unwrap_or_default()) {
+                    post_engine(self.tab, event);
+                }
+            }
+        }
+
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = title.map(|t| t.to_string()).unwrap_or_default();
             post_engine(self.tab, EngineEvent::TitleChanged(title));
@@ -2621,8 +2654,15 @@ impl WebView {
         }
     }
 
+    pub fn clear_status(&self) {
+        if let Some(status) = &mut self.cdp.borrow_mut().status {
+            *status = String::new();
+        }
+    }
+
     pub fn set_visibility(&self, visibility: PageVisibility) {
         if self.visibility.replace(Some(visibility)) != Some(visibility) {
+            self.cdp.borrow_mut().status = (visibility == PageVisibility::Shown).then(String::new);
             if let Some(host) = self.browser.host() {
                 win::position_child_window(host.window_handle(), self.bounds.get(), visibility);
                 arm_pump(Instant::now());
@@ -3174,6 +3214,24 @@ fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_visible_changes_of_hover_target_reach_the_app() {
+        let window = NativeWindow(unsafe { std::mem::zeroed() });
+        let mut state = CdpState::new(1, window);
+        let link = "https://example.org/";
+        assert!(state.status_changed(link.into()).is_none());
+        state.status = Some(String::new());
+        assert!(
+            matches!(state.status_changed(link.into()),Some(EngineEvent::StatusMessage(url)) if url == link)
+        );
+        assert!(state.status_changed(link.into()).is_none());
+        assert!(
+            matches!(state.status_changed(String::new()),Some(EngineEvent::StatusMessage(url)) if url.is_empty())
+        );
+        assert!(state.status_changed(String::new()).is_none());
+        assert!(state.status_changed(link.into()).is_some());
+    }
 
     #[test]
     fn cef_frame_client_is_hex_and_is_not_an_os_pid() {

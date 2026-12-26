@@ -2455,6 +2455,14 @@ export component AppWindow inherits Window {
     in property <bool> can-go-forward;
     in property <bool> loading;
     in property <bool> bookmarked;
+    in property <int> zoom-percent;
+    in property <bool> zoom-open;
+    out property <bool> zoom-visible: root.page == Page.web && !root.fullscreen
+        && !root.suggestions-open && root.zoom-percent > 0
+        && (root.zoom-percent != 100 || root.zoom-open);
+    out property <length> zoom-right: zoom-anchor.absolute-position.x + zoom-anchor.width;
+    out property <length> zoom-bottom: omni-slot.absolute-position.y + omni-slot.height;
+    callback toggle-zoom();
     in property <bool> show-accounts;
     in property <bool> accounts-open;
     in property <[RobloxAccount]> account-rows;
@@ -6134,16 +6142,43 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.page == Page.web: VerticalLayout {
-                        alignment: center;
-                        padding-right: 3px;
-                        IconButton {
-                            size: 26px;
-                            icon-size: 16px;
-                            icon: Icons.star;
-                            highlighted: root.bookmarked;
-                            clicked => {
-                                root.command("bookmark");
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        zoom-anchor := Rectangle {
+                            width: root.zoom-visible ? 48px : 0px;
+                            if root.zoom-visible: Rectangle {
+                                height: 24px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 12px;
+                                background: zoom-touch.pressed ? Theme.pressed
+                                    : zoom-touch.has-hover || root.zoom-open ? Theme.hover : transparent;
+                                accessible-role: button;
+                                accessible-label: "Zoom " + root.zoom-percent + "%";
+                                accessible-action-default => { root.toggle-zoom(); }
+                                Text {
+                                    text: root.zoom-percent + "%";
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                zoom-touch := TouchArea {
+                                    clicked => { root.toggle-zoom(); }
+                                }
+                            }
+                        }
+
+                        if root.page == Page.web: VerticalLayout {
+                            alignment: center;
+                            padding-right: 3px;
+                            IconButton {
+                                size: 26px;
+                                icon-size: 16px;
+                                icon: Icons.star;
+                                highlighted: root.bookmarked;
+                                clicked => {
+                                    root.command("bookmark");
+                                }
                             }
                         }
                     }
@@ -6691,6 +6726,70 @@ component ApprovalRow inherits HorizontalLayout {
                 root.answer(false);
             }
         }
+    }
+}
+
+export enum HudKind { link, zoom, fullscreen }
+
+export component BrowserHud inherits Window {
+    in property <HudKind> kind;
+    in property <string> message;
+    in property <length> available-width;
+    in property <bool> outline;
+    callback zoom(int);
+    callback resized();
+    out property <length> natural-width: root.kind == HudKind.zoom ? 220px
+        : min(root.available-width, label.preferred-width + (root.kind == HudKind.link ? 18px : 36px));
+    out property <length> natural-height: root.kind == HudKind.zoom ? 46px
+        : root.kind == HudKind.link ? 26px : 40px;
+    changed natural-width => { root.resized(); }
+
+    title: "Tachyon";
+    no-frame: true;
+    width: root.natural-width;
+    height: root.natural-height;
+    default-font-family: Theme.font-family;
+    background: Theme.popup;
+
+    label := Text {
+        visible: root.kind != HudKind.zoom;
+        x: 9px;
+        width: max(0px, parent.width - 18px);
+        text: root.message;
+        color: Theme.text;
+        font-size: root.kind == HudKind.link ? 12px : 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.kind == HudKind.zoom: HorizontalLayout {
+        padding: 8px;
+        spacing: 5px;
+        StepButton {
+            glyph: Icons.minus;
+            clicked => { root.zoom(-1); }
+        }
+        Text {
+            text: root.message;
+            font-size: 14px;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        StepButton {
+            glyph: Icons.plus;
+            clicked => { root.zoom(1); }
+        }
+        Button {
+            text: "Reset";
+            clicked => { root.zoom(0); }
+        }
+    }
+
+    if root.outline: Rectangle {
+        border-width: 1px;
+        border-color: Theme.popup-border;
     }
 }
 
