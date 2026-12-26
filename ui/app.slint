@@ -187,6 +187,13 @@ export struct SiteData {
     allowed: bool,
 }
 
+// A saved external protocol permission: origin, display host, and scheme.
+export struct ProtocolSiteData {
+    origin: string,
+    site: string,
+    scheme: string,
+}
+
 export struct ExtensionData {
     id: string,
     name: string,
@@ -390,6 +397,7 @@ global Icons {
     out property <string> bell: "M 6 16.5 L 6 11 A 6 6 0 0 1 18 11 L 18 16.5 L 19.5 18 L 4.5 18 Z M 10 20.5 L 14 20.5";
     // A shield with a bar across it, for a site the ad blocker turned away.
     out property <string> blocked: "M 12 3 L 19.5 6 L 19.5 11.5 Q 19.5 17.8 12 21 Q 4.5 17.8 4.5 11.5 L 4.5 6 Z M 8.5 12 L 15.5 12";
+    out property <string> external-link: "M 14 4 L 20 4 L 20 10 M 10 14 L 20 4 M 18 14 L 18 18 A 2 2 0 0 1 16 20 L 6 20 A 2 2 0 0 1 4 18 L 4 8 A 2 2 0 0 1 6 6 L 10 6";
 }
 
 // Icon button: a grey glyph that turns white under the pointer, over a faint circle.
@@ -405,6 +413,7 @@ component IconButton inherits Rectangle {
     in property <length> size: 32px;
     in property <length> icon-size: 18px;
     in property <color> icon-color: Theme.icon;
+    callback pressed;
     callback clicked;
     callback right-clicked;
 
@@ -420,6 +429,9 @@ component IconButton inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.pressed();
+            }
             if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
                 root.right-clicked();
             }
@@ -1640,6 +1652,7 @@ component Button inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
     in property <bool> enabled: true;
+    callback pressed;
     callback clicked;
 
     height: 30px;
@@ -1656,6 +1669,11 @@ component Button inherits Rectangle {
 
     touch := TouchArea {
         enabled: root.enabled;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.pressed();
+            }
+        }
         clicked => {
             root.clicked();
         }
@@ -2516,12 +2534,20 @@ export component AppWindow inherits Window {
             root.answer-site-prompt(answer);
         }
     }
+    // Active tab's external protocol confirmation prompt, or "" when none is pending.
+    in property <string> protocol-prompt-text;
+    in property <string> protocol-prompt-id;
+    // The prompt the pointer went down on. Another can take its place before the release.
+    property <string> protocol-pressed-id;
+    in property <bool> protocol-prompt-can-allow;
     // Active tab's autofill save or update prompt, or "" when none is pending.
     in property <string> autofill-prompt-text;
     in property <string> autofill-prompt-action: "Save";
     in property <bool> autofill-prompt-has-never;
     // The sites the user answered about notifications, for Settings.
     in property <[SiteData]> notify-sites;
+    // Saved external protocol allow rules, for Settings.
+    in property <[ProtocolSiteData]> protocol-sites;
     // "Search Google or type a URL", or without the engine when it isn't a known one.
     in property <string> search-hint: "Search or type a URL";
     in property <SettingsData> settings;
@@ -2732,11 +2758,15 @@ export component AppWindow inherits Window {
     callback dismiss-notice(int);
     // The user's answer to site-prompt: 1 Allow, 2 Block, 0 its close button (the site may ask again).
     callback answer-site-prompt(int);
+    // User's answer to the protocol prompt with this ID: 1 Open, 2 Always allow, 0 Cancel.
+    callback answer-protocol-prompt(string, int);
     // User's answer to autofill-prompt: 1 Save/Update, 2 Never for this site, 0 dismiss.
     callback answer-autofill-prompt(int);
     // A site's switch in Settings, and its Remove (the site asks again next time).
     callback set-site-notifications(string, bool);
     callback forget-site-notifications(string);
+    callback remove-protocol-allow(string, string);
+    callback clear-protocol-allows();
     callback copy-notice-details(int);
     callback refresh-import();
     callback import-run(bool, bool);
@@ -3747,7 +3777,94 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.notices.length > 0 || root.autofill-prompt-text != "": Rectangle {
+                    if root.protocol-prompt-text != "" || root.autofill-prompt-text != "" || root.notices.length > 0: Rectangle {
+                        height: 1px;
+                        background: Theme.outline;
+                    }
+                }
+
+                // Active tab asks before launching an external app / custom protocol link.
+                if root.protocol-prompt-text != "" && root.page == Page.web: VerticalLayout {
+                    vertical-stretch: 0;
+                    Rectangle {
+                        vertical-stretch: 0;
+                        background: Theme.popup;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 8px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Path {
+                                    width: 16px;
+                                    height: 16px;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    commands: Icons.external-link;
+                                    stroke: Theme.text;
+                                    stroke-width: 1.7px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                }
+                            }
+
+                            Text {
+                                text: root.protocol-prompt-text;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                color: Theme.text;
+                            }
+
+                            if root.protocol-prompt-can-allow: VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Always allow";
+                                    pressed => {
+                                        root.protocol-pressed-id = root.protocol-prompt-id;
+                                    }
+                                    clicked => {
+                                        root.answer-protocol-prompt(root.protocol-pressed-id, 2);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Open";
+                                    primary: true;
+                                    pressed => {
+                                        root.protocol-pressed-id = root.protocol-prompt-id;
+                                    }
+                                    clicked => {
+                                        root.answer-protocol-prompt(root.protocol-pressed-id, 1);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    icon: Icons.close;
+                                    size: 28px;
+                                    icon-size: 16px;
+                                    pressed => {
+                                        root.protocol-pressed-id = root.protocol-prompt-id;
+                                    }
+                                    clicked => {
+                                        root.answer-protocol-prompt(root.protocol-pressed-id, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.autofill-prompt-text != "" || root.notices.length > 0: Rectangle {
                         height: 1px;
                         background: Theme.outline;
                     }
@@ -5818,6 +5935,36 @@ export component AppWindow inherits Window {
                                                         text: name;
                                                         selected: i == (site.allowed ? 1 : 2);
                                                         clicked => { root.set-microphone(site.origin, i); }
+                                                    }
+                                                }
+                                            }
+
+                                            if root.protocol-sites.length > 0: VerticalLayout {
+                                                padding-top: 24px;
+                                                HorizontalLayout {
+                                                    Heading {
+                                                        text: "External apps";
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                    }
+
+                                                    TextButton {
+                                                        text: "Clear all";
+                                                        danger: true;
+                                                        clicked => {
+                                                            root.clear-protocol-allows();
+                                                        }
+                                                    }
+                                                }
+
+                                                for entry in root.protocol-sites: SettingRow {
+                                                    label: entry.site + " (" + entry.scheme + ")";
+                                                    TextButton {
+                                                        text: "Remove";
+                                                        danger: true;
+                                                        clicked => {
+                                                            root.remove-protocol-allow(entry.origin, entry.scheme);
+                                                        }
                                                     }
                                                 }
                                             }

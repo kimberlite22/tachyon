@@ -5,6 +5,7 @@ mod config;
 mod crash;
 mod crx;
 mod devtools;
+mod external_protocol;
 mod favicon;
 mod horizon;
 mod import;

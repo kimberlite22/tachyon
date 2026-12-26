@@ -59,6 +59,10 @@ pub(super) enum Topic {
     NotifyAnswers,
     /// An allow line could not be written to or removed from blocklist.txt.
     Blocklist,
+    /// An external protocol link failed to open or its allowlist could not be saved.
+    ExternalProtocol,
+    /// A page's link to another app was refused.
+    ExternalProtocolRefused,
 }
 
 impl Topic {
@@ -97,6 +101,8 @@ impl Topic {
             Topic::Push => "push",
             Topic::NotifyAnswers => "notification_answers",
             Topic::Blocklist => "blocklist",
+            Topic::ExternalProtocol => "external_protocol",
+            Topic::ExternalProtocolRefused => "external_protocol_refused",
         }
     }
 }
