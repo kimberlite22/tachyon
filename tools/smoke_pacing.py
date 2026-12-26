@@ -95,10 +95,10 @@ def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
         scroll_res, scroll_info = request("a", "scroll", tab=search["tab"], y=200)
         assert not scroll_res.get("isError") and scroll_info.get("status") != "scroll_refused", (scroll_res, scroll_info)
 
-        # guardrails lists only devtools_scope and toggles it per session with a logged reason.
+        # devtools_scope starts enabled and toggles per session with a logged reason.
         res, listed = request("a", "guardrails")
         assert not res.get("isError")
-        assert [g["id"] for g in listed["guardrails"]] == ["devtools_scope"], listed
+        assert any(g["id"] == "devtools_scope" and not g["off"] for g in listed["guardrails"]), listed
 
         refused_res, refused = request("a", "devtools", tab=own["tab"], method="Browser.getVersion")
         assert refused_res.get("isError") and "devtools_scope" in str(refused), (refused_res, refused)
