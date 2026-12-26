@@ -862,7 +862,7 @@ def check_canvas(call, state, wait_for, pid):
         assert len(points) > 2 and abs(points[0][0] - 54) < 1 and abs(points[-1][1] - 45) < 1, points
     assert js("document.querySelectorAll('#agent circle').length") == "2"
     assert js("document.querySelector('#mine polyline').points.numberOfItems > 2") == "true"
-    def preview(filename, selectors):
+    def save_canvas_preview(filename, selectors):
         if sys.platform == "win32":
             js("for (const selector of " + json.dumps(selectors) + """) {
               const s = document.querySelector(selector).style;
@@ -871,7 +871,7 @@ def check_canvas(call, state, wait_for, pid):
             }""")
             (previews / filename).write_bytes(base64.b64decode(call("screenshot", tab_id=tab)["data"]))
 
-    preview("canvas-sketch.png", ["#pen", "#undo", "#ink"])
+    save_canvas_preview("canvas-sketch.png", ["#pen", "#undo", "#ink"])
     click("#pause")
     assert canvas(tab=tab, marks=[], patch={"board": "Next idea"})["pending"]
     assert js("document.querySelector('#agent').childElementCount") == "3"
@@ -965,7 +965,7 @@ def check_canvas(call, state, wait_for, pid):
     item, = canvas(recent=True)["recent"]
     assert item["title"] == "Cover review"
     assert not json.loads(call("canvas",session="other",recent=True)["text"])["recent"]
-    preview("canvas-review.png", ["#pick", "#keep", "#status", "#ink"])
+    save_canvas_preview("canvas-review.png", ["#pick", "#keep", "#status", "#ink"])
     # The old frame must still be usable after a failed replacement.
     js("window.goodFrame=document.querySelector('iframe');true")
     for broken, reason in [("<script>throw Error('Missing cover')</script>", "Missing cover"),
