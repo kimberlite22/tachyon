@@ -1789,6 +1789,7 @@ component Checkbox inherits Rectangle {
 component Field inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
+    in property <color> placeholder-color: Theme.inactive;
     in property <bool> enabled: true;
     in property <bool> read-only;
     in property <InputType> input-type;
@@ -1820,7 +1821,7 @@ component Field inherits Rectangle {
             height: 100%;
             text: root.placeholder;
             font-size: root.font-size;
-            color: Theme.inactive;
+            color: root.placeholder-color;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -2573,6 +2574,10 @@ export component AppWindow inherits Window {
     property <string> protocol-pressed-id;
     in property <bool> protocol-prompt-can-allow;
     // Active tab's autofill save or update prompt, or "" when none is pending.
+    in property <int> auth-id;
+    in property <string> auth-title;
+    in property <string> auth-realm;
+    callback answer-auth(int, bool, string, string);
     in property <string> autofill-prompt-text;
     in property <string> autofill-prompt-action: "Save";
     in property <bool> autofill-prompt-has-never;
@@ -3736,6 +3741,124 @@ export component AppWindow inherits Window {
                     right-clicked => {
                         root.bookmark-folder-context-menu(root.other-folder);
                     }
+                }
+            }
+
+            // Browser chrome, outside the page's native child window, even in full screen.
+            if root.auth-id != 0 && root.cert-error-host == "": VerticalLayout {
+                vertical-stretch: 0;
+                auth-bar := Rectangle {
+                    background: Theme.popup;
+                    vertical-stretch: 0;
+                    property <int> request: root.auth-id;
+                    property <int> editing-id;
+                    property <bool> reveal;
+                    init => { self.start-editing(); }
+                    changed request => { self.start-editing(); }
+                    function start-editing() {
+                        username.text = "";
+                        secret.text = "";
+                        self.reveal = false;
+                        self.editing-id = self.request;
+                        username.focus();
+                    }
+                    function answer(submit: bool) {
+                        root.answer-auth(self.editing-id, submit, username.text, secret.text);
+                        username.text = "";
+                        secret.text = "";
+                        self.reveal = false;
+                    }
+                    height: auth-content.preferred-height;
+                    FocusScope {
+                        width: 100%;
+                        height: 100%;
+                        capture-key-pressed(e) => {
+                            if (e.text == Key.Escape || e.text == Key.Return) {
+                                parent.answer(e.text == Key.Return);
+                                return accept;
+                            }
+                            reject
+                        }
+                        auth-content := VerticalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 9px;
+                            padding-bottom: 11px;
+                            spacing: 5px;
+                            HorizontalLayout {
+                                spacing: 9px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Path {
+                                        width: 18px;
+                                        height: 18px;
+                                        viewbox-width: 24;
+                                        viewbox-height: 24;
+                                        commands: Icons.key;
+                                        stroke: Theme.text;
+                                        stroke-width: 1.7px;
+                                        stroke-line-cap: round;
+                                        stroke-line-join: round;
+                                    }
+                                }
+                                Text {
+                                    text: root.auth-title;
+                                    color: Theme.text;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    wrap: char-wrap;
+                                }
+                                if root.auth-realm != "": Text {
+                                    text: "Realm: " + root.auth-realm;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                username := Field {
+                                    placeholder: "Username";
+                                    placeholder-color: Theme.icon;
+                                    horizontal-stretch: 1;
+                                    max-width: 234px;
+                                }
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    max-width: 264px;
+                                    secret := Field {
+                                        placeholder: "Password";
+                                        placeholder-color: Theme.icon;
+                                        input-type: auth-bar.reveal ? InputType.text : InputType.password;
+                                        horizontal-stretch: 1;
+                                    }
+                                    IconButton {
+                                        icon: auth-bar.reveal ? Icons.eye-off : Icons.eye;
+                                        size: 30px;
+                                        icon-size: 17px;
+                                        clicked => { auth-bar.reveal = !auth-bar.reveal; }
+                                    }
+                                }
+                                Button {
+                                    text: "Cancel";
+                                    clicked => { auth-bar.answer(false); }
+                                }
+                                Button {
+                                    text: "Sign in";
+                                    primary: true;
+                                    clicked => { auth-bar.answer(true); }
+                                }
+                                Rectangle { horizontal-stretch: 0; }
+                            }
+                        }
+                    }
+                }
+
+                if !root.fullscreen && ((root.show-page-prompts && (root.unresponsive-prompt != "" || root.microphone-prompt != "" || root.site-prompt != "" || root.protocol-prompt-text != "" || root.autofill-prompt-text != "")) || root.notices.length > 0): Rectangle {
+                    height: 1px;
+                    background: Theme.outline;
                 }
             }
 

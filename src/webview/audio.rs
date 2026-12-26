@@ -73,25 +73,25 @@ impl Tap {
 }
 
 wrap_audio_handler! {
-    pub(super) struct TabAudio { tap: Arc<Mutex<Tap>> }
+    pub(super) struct TabAudio { shared: Arc<SharedView> }
     impl AudioHandler {
         fn audio_parameters(&self, _browser:Option<&mut Browser>, params:Option<&mut AudioParameters>)->i32{
             let Some(params)=params else {return 0};
             // CEF asks when playback starts. Never redirect audible user tabs.
-            if !self.tap.lock().is_ok_and(|tap|tap.muted){return 0}
+            if !self.shared.audio.lock().is_ok_and(|tap|tap.muted){return 0}
             params.channel_layout=ChannelLayout::LAYOUT_MONO;
             params.sample_rate=RATE as i32;
             params.frames_per_buffer=512;
             1
         }
         fn on_audio_stream_started(&self, _browser:Option<&mut Browser>, params:Option<&AudioParameters>, channels:i32){
-            if let Ok(mut tap)=self.tap.lock(){
+            if let Ok(mut tap)=self.shared.audio.lock(){
                 tap.streaming=channels==1 && params.is_some_and(|p|p.sample_rate==RATE as i32);
             }
         }
         fn on_audio_stream_packet(&self, _browser:Option<&mut Browser>, data:*mut *const f32, frames:i32, _pts:i64){
             if data.is_null() || !(1..=65536).contains(&frames){return}
-            let Ok(mut tap)=self.tap.lock() else {return};
+            let Ok(mut tap)=self.shared.audio.lock() else {return};
             if !tap.streaming || tap.samples.is_none(){return}
             // SAFETY: CEF supplies one plane per channel, valid for this callback
             // only. We negotiated mono and verified it on stream start.
@@ -101,10 +101,10 @@ wrap_audio_handler! {
             }
         }
         fn on_audio_stream_stopped(&self, _browser:Option<&mut Browser>){
-            if let Ok(mut tap)=self.tap.lock(){tap.streaming=false;}
+            if let Ok(mut tap)=self.shared.audio.lock(){tap.streaming=false;}
         }
         fn on_audio_stream_error(&self, _browser:Option<&mut Browser>, message:Option<&CefString>){
-            if let Ok(mut tap)=self.tap.lock(){
+            if let Ok(mut tap)=self.shared.audio.lock(){
                 tap.streaming=false;
                 tap.error=Some(message.map(|s|s.to_string()).unwrap_or_else(||"CEF audio failure".into()));
             }

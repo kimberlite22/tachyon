@@ -2230,6 +2230,61 @@ fn a_blocked_site_says_why_and_page_info_lists_what_was_blocked() {
 }
 
 #[test]
+fn http_auth_uses_chrome_space_and_keeps_answers_with_the_challenge() {
+    let (screen, dump) = setup();
+    let (ui, window) = screen.app_window();
+    let url = "http://router.test:8080/";
+    ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+        title: "Router".into(),
+        url: url.into(),
+        page: Page::Web,
+        ..Default::default()
+    }])));
+    ui.set_page(Page::Web);
+    ui.set_address(url.into());
+    ui.set_page_url(url.into());
+    ui.set_display_address("router.test:8080".into());
+    ui.set_site_kind("insecure".into());
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    ui.on_answer_auth({
+        let answers = answers.clone();
+        move |id, submit, username, password| {
+            answers
+                .borrow_mut()
+                .push((id, submit, username.len(), password.len()));
+        }
+    });
+    ui.show().unwrap();
+    let render = || draw(&window, 1.0, (960., 400.));
+    render();
+    let top = ui.get_web_view_y();
+    ui.set_auth_title("Sign in to router.test:8080".into());
+    ui.set_auth_realm("Administration".into());
+    ui.set_auth_id(1);
+    let prompt = render();
+    prompt.save(dump.as_deref(), "http-auth");
+    assert!(ui.get_web_view_y() > top + 30.);
+    key(&window, "a");
+    key(&window, Key::Tab);
+    key(&window, "b");
+    key(&window, "c");
+    key(&window, Key::Return);
+    assert_eq!(answers.borrow().as_slice(), &[(1, true, 1, 2)]);
+
+    // Switching directly between two challenged tabs must forget unsubmitted input.
+    key(&window, "x");
+    ui.set_auth_title("Sign in to proxy proxy.test:3128".into());
+    ui.set_auth_realm("".into());
+    ui.set_auth_id(2);
+    draw(&window, 1.5, (520., 360.)).save(dump.as_deref(), "http-auth-proxy");
+    key(&window, Key::Escape);
+    assert_eq!(answers.borrow().last(), Some(&(2, false, 0, 0)));
+    ui.set_auth_id(0);
+    render();
+    assert_eq!(ui.get_web_view_y(), top);
+}
+
+#[test]
 fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     let (Headless { windows, .. }, dump) = setup();
     let ui = AppWindow::new().unwrap();

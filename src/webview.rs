@@ -27,6 +27,7 @@ use crate::win::{self, Bounds, NativeWindow, PageVisibility};
 use std::rc::Weak;
 
 mod audio;
+mod auth;
 mod cert_error;
 #[cfg(test)]
 pub(crate) use cert_error::info_from_cef;
@@ -156,6 +157,7 @@ impl FillFrames<'_> {
 pub enum EngineEvent {
     StatusMessage(String),
     ScaleChanged,
+    AuthChanged,
     TitleChanged(String),
     SourceChanged(String),
     /// A new document starts loading in the main frame; `reload` when it is the same one again.
@@ -1020,6 +1022,40 @@ impl<T> UnresponsiveState<T> {
     }
 }
 
+// CEF calls the audio and request handlers off the UI thread. Share one
+// allocation, keeping the locks independent and auth lazy until a challenge.
+#[derive(Default)]
+struct SharedView {
+    audio: Mutex<audio::Tap>,
+    auth: OnceLock<Option<Box<auth::Queue>>>,
+}
+
+impl SharedView {
+    fn auth(&self) -> Option<&auth::Queue> {
+        self.auth.get()?.as_deref()
+    }
+
+    fn begin_auth(&self) -> Option<&auth::Queue> {
+        self.auth
+            .get_or_init(|| Some(Box::new(auth::Queue::new())))
+            .as_deref()
+    }
+
+    fn cancel_auth(&self, tab: TabId) {
+        if self.auth().is_some_and(|q| q.cancel(false)) {
+            post_engine(tab, EngineEvent::AuthChanged);
+        }
+    }
+
+    fn close_auth(&self) {
+        // If a first challenge is racing with close, either drain it or
+        // leave this slot disabled before the IO thread gets to it.
+        if let Some(queue) = self.auth.get_or_init(|| None) {
+            queue.cancel(true);
+        }
+    }
+}
+
 struct CdpState {
     tab: TabId,
     parent: NativeWindow,
@@ -1032,7 +1068,7 @@ struct CdpState {
     /// The one outstanding request to this view's PDF frame: its callback key and CDP session.
     pdf_call: Option<(i32, Box<str>)>,
     dialog: Option<serde_json::Value>,
-    audio: Arc<Mutex<audio::Tap>>,
+    shared: Arc<SharedView>,
     // Per-view intent, independent of whether agent audio capture is enabled.
     speaker_muted: bool,
     page_log: bool,
@@ -1058,7 +1094,7 @@ impl CdpState {
             canceled_cert_url: None,
             pdf_call: None,
             dialog: None,
-            audio: Default::default(),
+            shared: Default::default(),
             speaker_muted: false,
             page_log: false,
             events: None,
@@ -1537,6 +1573,7 @@ wrap_life_span_handler! {
             BROWSERS.with_borrow_mut(|views| views.retain(|v| !Rc::ptr_eq(v, &self.cdp)));
             let mut state = self.cdp.borrow_mut();
             state.unresponsive.clear();
+            state.shared.close_auth();
             if !state.closing {
                 state.closing = true;
                 post_engine(self.tab, EngineEvent::CloseRequested);
@@ -1821,6 +1858,7 @@ wrap_resource_request_handler! {
 wrap_request_handler! {
     struct TachyonRequestHandler {
         tab: TabId,
+        shared: Arc<SharedView>,
         cdp: Rc<RefCell<CdpState>>,
         blocker: Option<ResourceRequestHandler>,
         blocklist: Option<Arc<Blocklist>>,
@@ -1828,6 +1866,31 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        fn auth_credentials(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            is_proxy: i32,
+            host: Option<&CefString>,
+            port: i32,
+            realm: Option<&CefString>,
+            _scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> i32 {
+            // IO thread. Never touch the UI-thread CdpState here. Returning 0
+            // cancels immediately for agent tabs and DevTools.
+            let (Some(auth), Some(host), Some(callback)) = (self.shared.begin_auth(), host, callback)
+                else { return 0 };
+            let host = host.to_string();
+            if host.is_empty() { return 0; }
+            let challenge = auth::Challenge::new(
+                is_proxy != 0, &host, port,
+                &origin_url.map(ToString::to_string).unwrap_or_default(),
+                &realm.map(ToString::to_string).unwrap_or_default(),
+            );
+            auth.request(self.tab, challenge, callback)
+        }
+
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
@@ -1844,6 +1907,7 @@ wrap_request_handler! {
             if crate::external_protocol::leaves_browser(&url) {
                 return 0;
             }
+            self.shared.cancel_auth(self.tab);
             let host = crate::url_input::host_of(&url);
             cert_error::cancel_nav(&self.cdp);
             if let (Some(list), Some(host)) = (&self.blocklist, &host) {
@@ -2013,6 +2077,7 @@ wrap_request_handler! {
         ) {
             microphone::cancel(&self.cdp);
             self.cdp.borrow_mut().unresponsive.clear();
+            self.shared.cancel_auth(self.tab);
             let reason = match status {
                 TerminationStatus::PROCESS_CRASHED => "crashed",
                 TerminationStatus::PROCESS_OOM => "out of memory",
@@ -2554,6 +2619,7 @@ impl Drop for WebView {
     fn drop(&mut self) {
         cert_error::cancel_nav(&self.cdp);
         microphone::cancel(&self.cdp);
+        self.cdp.borrow().shared.close_auth();
         self.close_pdf_decoder(None);
         self._cdp_reg = None;
         let mut state = self.cdp.borrow_mut();
@@ -2584,13 +2650,17 @@ pub fn create_view(
     done: impl FnOnce(Result<WebView, String>) + 'static,
 ) -> Result<(), String> {
     let cdp = Rc::new(RefCell::new(CdpState::new(tab, parent)));
-    {
+    let shared = {
         let mut state = cdp.borrow_mut();
         state.is_agent = is_agent;
         state.unresponsive.set_agent(is_agent);
         if !is_agent && tab != 0 && initial_url.starts_with("https://") {
             state.cert_nav_url = Some(initial_url.to_string());
         }
+        state.shared.clone()
+    };
+    if tab == 0 || is_agent {
+        shared.close_auth();
     }
     let on_created: CreatedCb = Rc::new(RefCell::new(Some(Box::new(done))));
 
@@ -2602,10 +2672,10 @@ pub fn create_view(
         TachyonLifeSpanHandler::new(tab, cdp.clone(), on_created),
         TachyonDisplayHandler::new(tab, cdp.clone()),
         TachyonLoadHandler::new(tab, cdp.clone()),
-        TachyonRequestHandler::new(tab, cdp.clone(), blocker, blocklist, blocks),
+        TachyonRequestHandler::new(tab, shared.clone(), cdp.clone(), blocker, blocklist, blocks),
         TachyonDownloadHandler::new(tab, Rc::default()),
         TachyonKeyboardHandler::new(tab),
-        audio::TabAudio::new(cdp.borrow().audio.clone()),
+        audio::TabAudio::new(shared),
         TachyonFindHandler::new(tab),
         (tab != 0 && matches!(profile, Profile::Default)).then(|| microphone::handler(cdp.clone())),
     );
@@ -2850,8 +2920,24 @@ impl WebView {
         (!url.is_empty()).then_some(url)
     }
 
+    pub(crate) fn auth_prompt(&self) -> Option<auth::Challenge> {
+        self.cdp.borrow().shared.auth()?.current()
+    }
+
+    pub(crate) fn answer_auth(&self, id: i32, credentials: Option<(String, String)>) {
+        if let Some(auth) = self.cdp.borrow().shared.auth() {
+            auth.answer(id, credentials);
+        }
+    }
+
+    fn cancel_auth(&self) {
+        let state = self.cdp.borrow();
+        state.shared.cancel_auth(state.tab);
+    }
+
     pub fn navigate(&self, url: &str) -> bool {
         cert_error::cancel_nav(&self.cdp);
+        self.cancel_auth();
         let (tab, event) = {
             let mut state = self.cdp.borrow_mut();
             state.invalidate_pending_nav();
@@ -2956,6 +3042,7 @@ impl WebView {
 
     pub fn stop(&self) {
         cert_error::cancel_nav(&self.cdp);
+        self.cancel_auth();
         self.cancel_retry();
         self.browser.stop_load();
         arm_pump(Instant::now());
@@ -3188,7 +3275,7 @@ impl WebView {
             host.send_dev_tools_message(Some(message.as_bytes()));
             arm_pump(Instant::now());
         }
-        if let Ok(mut tap) = self.cdp.borrow().audio.lock() {
+        if let Ok(mut tap) = self.cdp.borrow().shared.audio.lock() {
             tap.cancel();
         }
         self.execute_script("window[Symbol.for('tachyon.media.v1')]?.finish()", |_| {});
@@ -3196,7 +3283,11 @@ impl WebView {
 
     pub fn audio_clip(&self, max_seconds: Option<u64>) -> Result<serde_json::Value, String> {
         let cdp = self.cdp.borrow();
-        let mut tap = cdp.audio.lock().map_err(|_| "Audio capture unavailable")?;
+        let mut tap = cdp
+            .shared
+            .audio
+            .lock()
+            .map_err(|_| "Audio capture unavailable")?;
         if let Some(secs) = max_seconds {
             return tap.start(secs).map(|on| serde_json::json!(on));
         }
@@ -3222,6 +3313,7 @@ impl WebView {
         // A normal mute on a personal tab must not attach a loopback.
         let mut state = self.cdp.borrow_mut();
         state
+            .shared
             .audio
             .lock()
             .map_err(|_| "Audio capture unavailable")?
@@ -3351,12 +3443,22 @@ impl WebView {
     }
 
     pub fn set_agent(&self, agent: bool) {
-        let (tab, cleared) = {
+        let (tab, cleared, closed_auth) = {
             let mut state = self.cdp.borrow_mut();
-            (state.tab, state.unresponsive.set_agent(agent))
+            let closed_auth = if agent {
+                let had_auth = state.shared.auth().is_some();
+                state.shared.close_auth();
+                had_auth
+            } else {
+                false
+            };
+            (state.tab, state.unresponsive.set_agent(agent), closed_auth)
         };
         if cleared {
             post_engine(tab, EngineEvent::PageUnresponsive(false));
+        }
+        if closed_auth {
+            post_engine(tab, EngineEvent::AuthChanged);
         }
         cert_error::set_agent(&self.cdp, agent);
     }
