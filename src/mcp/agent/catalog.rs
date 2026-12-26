@@ -441,9 +441,7 @@ fn describe(tool: &Tool) -> Value {
             "details" => {
                 json!({"type":"boolean","default":false,"description":"Include window and tab state. Other agents' tabs show only their owner and basic status."})
             }
-            "seconds" => {
-                json!({"type":"integer","minimum":1,"maximum":super::media::MAX_OBSERVE_SECONDS,"default":5})
-            }
+            "seconds" => json!({"type":"integer","minimum":1,"maximum":30,"default":5}),
             "frames" => json!({"type":"integer","minimum":1,"maximum":12,"default":4}),
             "audio" => json!({"type":"boolean","default":true,"description":"Include WAV audio."}),
             "keys" => {
@@ -600,7 +598,7 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// Selectors and labels need some text, up to 512 bytes.
-pub(super) fn blank_or_long(v: &Value) -> bool {
+fn blank_or_long(v: &Value) -> bool {
     v.as_str()
         .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
 }

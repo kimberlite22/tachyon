@@ -31,7 +31,8 @@ fn page_might_be_error(status: &Value) -> bool {
     }
     status["title"].as_str().is_some_and(|raw| {
         let title = raw
-            .split_whitespace()
+            .split(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+            .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_lowercase();
@@ -330,6 +331,9 @@ mod tests {
             for title in [format!("{code}"), format!("HTTP  {code}: Unauthorized")] {
                 assert!(page_might_be_error(&json!({"title":title})), "{title}");
             }
+        }
+        for title in ["\u{FEFF}511", "HTTP\u{FEFF}451"] {
+            assert!(page_might_be_error(&json!({"title":title})), "{title:?}");
         }
     }
 }

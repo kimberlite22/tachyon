@@ -45,7 +45,10 @@ pub(super) fn check(name: &str, args: &Value) -> Result<(), String> {
         "tooltip",
         "tooltip_x",
     ] {
-        if args.get(key).is_some_and(super::catalog::blank_or_long) {
+        if args.get(key).is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
+        }) {
             return Err(format!("Invalid chart {key}"));
         }
     }

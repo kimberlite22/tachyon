@@ -1152,24 +1152,54 @@ fn batch_steps_say_which_options_only_work_outside_a_batch() {
             other => panic!("unexpected {other:?}"),
         }
     });
-    let ignored = |step: Value, snapshot: bool| {
-        let args = json!({"session":"s","tab":1,"actions":[step],"snapshot":snapshot});
+    let ignored_steps = |args: Value| {
         let r = call("perform", &args, &Value::Null, &dispatch).unwrap();
         assert_eq!(r["isError"], false, "{r}");
-        let entry: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(entry["step"], 1);
-        entry["ignored"].as_object().map_or(Vec::new(), |fields| {
-            fields.keys().cloned().collect::<Vec<_>>()
-        })
+        let count = args["actions"].as_array().unwrap().len();
+        let expected_blocks = count + 1 + usize::from(args["snapshot"] != false);
+        assert_eq!(
+            r["content"].as_array().unwrap().len(),
+            expected_blocks,
+            "{r}"
+        );
+        (0..count)
+            .map(|i| {
+                let entry: Value =
+                    serde_json::from_str(r["content"][i + 1]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(entry["step"], i + 1);
+                entry["ignored"].as_object().map_or(Vec::new(), |fields| {
+                    fields.keys().cloned().collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let ignored = |step: Value, snapshot: bool| {
+        ignored_steps(json!({"session":"s","tab":1,"actions":[step],"snapshot":snapshot}))
+            .pop()
+            .unwrap()
     };
     let press = |snapshot: bool| json!({"action":"press","key":"Tab","snapshot":snapshot});
     assert_eq!(ignored(press(true), false), ["snapshot"]);
     assert_eq!(ignored(press(false), true), ["snapshot"]);
-    assert!(ignored(press(false), false).is_empty());
+    assert_eq!(ignored(press(true), true), ["snapshot"]);
+    assert_eq!(ignored(press(false), false), ["snapshot"]);
     assert!(ignored(json!({"action":"press","key":"Tab"}), false).is_empty());
     assert_eq!(
         ignored(json!({"action":"read","structured":true}), false),
         ["structured"]
+    );
+    // An intermediate step asking for snapshot: true gets no intermediate snapshot even when the
+    // batch uses its default snapshot setting, so the ignored option must still be reported.
+    assert_eq!(
+        ignored_steps(json!({
+            "session": "s",
+            "tab": 1,
+            "actions": [
+                press(true),
+                {"action": "press", "key": "Enter"}
+            ]
+        })),
+        vec![vec!["snapshot".to_owned()], Vec::new()]
     );
 }
 

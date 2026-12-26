@@ -1,11 +1,10 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-/// The longest watch or listen call.
-pub(super) const MAX_OBSERVE_SECONDS: u64 = 30;
+const MAX_OBSERVE_SECONDS: u64 = 300;
 
 fn wav(pcm: &[u8], max_seconds: u64) -> ResultValue {
-    let max_bytes = (max_seconds as usize + 1) * 32000;
+    let max_bytes = (max_seconds.clamp(1, MAX_OBSERVE_SECONDS) as usize + 1) * 32000;
     if pcm.is_empty() || pcm.len() > max_bytes || !pcm.len().is_multiple_of(2) {
         return Err("Invalid or missing PCM audio".into());
     }
@@ -36,10 +35,8 @@ impl Job<'_> {
     ) -> Result<(), String> {
         let seconds = args["seconds"].as_u64().unwrap_or(5);
         let frames = args["frames"].as_u64().unwrap_or(4);
-        if !(1..=MAX_OBSERVE_SECONDS).contains(&seconds) || !(1..=12).contains(&frames) {
-            return Err(format!(
-                "Use 1-{MAX_OBSERVE_SECONDS} seconds and 1-12 frames"
-            ));
+        if !(1..=30).contains(&seconds) || !(1..=12).contains(&frames) {
+            return Err("Use 1-30 seconds and 1-12 frames".into());
         }
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();
@@ -212,9 +209,9 @@ mod tests {
         assert_eq!(&bytes[..4], b"RIFF");
         assert_eq!(&bytes[24..28], &16000u32.to_le_bytes());
         assert_eq!(&bytes[40..], &[4, 0, 0, 0, 1, 2, 3, 4]);
-        // A clip may run one second over what was asked for.
-        let longest = vec![0u8; (MAX_OBSERVE_SECONDS as usize + 1) * 32000];
-        assert!(wav(&longest, MAX_OBSERVE_SECONDS).is_ok());
-        assert!(wav(&longest, MAX_OBSERVE_SECONDS - 1).is_err());
+        // Longer clips scale above the old 31 s limit.
+        let long_pcm = vec![0u8; 40 * 32000];
+        assert!(wav(&long_pcm, 30).is_err());
+        assert!(wav(&long_pcm, 60).is_ok());
     }
 }

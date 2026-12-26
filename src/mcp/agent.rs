@@ -500,17 +500,13 @@ fn first_batch_action(args: &Value) -> Result<&str, String> {
     string(&steps[0], "action")
 }
 
-/// Options a step carries that only work on a standalone call or on the whole batch. Reported
-/// only where they ask for something the batch does not do.
-fn ignored_in_batch(batch: &Value, step: &Value) -> Option<Value> {
+/// Options a step carries that only work on a standalone call or on the whole batch.
+fn ignored_in_batch(step: &Value) -> Option<Value> {
     let mut ignored = serde_json::Map::new();
-    if step
-        .get("snapshot")
-        .is_some_and(|wanted| *wanted != (batch["snapshot"] != false))
-    {
+    if step.get("snapshot").is_some_and(|v| !v.is_null()) {
         ignored.insert(
             "snapshot".into(),
-            json!("One snapshot follows the whole batch. Set snapshot beside actions."),
+            json!("One snapshot follows the whole batch. Set snapshot beside actions, or add a snapshot step."),
         );
     }
     if step["structured"] == true {
@@ -609,10 +605,7 @@ pub(crate) fn call_as(
 ) -> ResultValue {
     catalog::validate(name, args)?;
     let extra_budget = if matches!(name, "watch" | "listen") {
-        args["seconds"]
-            .as_u64()
-            .unwrap_or(5)
-            .min(media::MAX_OBSERVE_SECONDS)
+        args["seconds"].as_u64().unwrap_or(5).min(300)
     } else {
         0
     };
@@ -1396,7 +1389,7 @@ impl Job<'_> {
                 } else {
                     let mut entry = json!({"step":i+1});
                     entry["result"] = v;
-                    if let Some(ignored) = ignored_in_batch(args, step) {
+                    if let Some(ignored) = ignored_in_batch(step) {
                         entry["ignored"] = ignored;
                     }
                     out.push(text(entry));
