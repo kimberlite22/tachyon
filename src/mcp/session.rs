@@ -42,7 +42,8 @@ fn verify<'a>(
         }
         let secret = decode(secret)?;
         let digest = Sha256::digest(secret);
-        let id = format!("http-{:x}", digest)[..37].to_string();
+        let mut id = format!("http-{digest:x}");
+        id.truncate(37);
         if meta.get("tachyon/session").is_some_and(|s| s != &id)
             || args.get("session").is_some_and(|s| s != &id)
         {

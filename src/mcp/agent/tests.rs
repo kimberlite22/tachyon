@@ -1,9 +1,32 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+/// The first JSON argument of an evaluation that calls `script`, or None for any other script.
+fn script_input(params: &Value, script: &str) -> Option<Value> {
+    let input = params["expression"]
+        .as_str()?
+        .strip_prefix('(')?
+        .strip_prefix(script)?
+        .strip_prefix(")(")?;
+    let mut values = serde_json::Deserializer::from_str(input).into_iter::<Value>();
+    values.next()?.ok()
+}
+
+/// The `op` and `args` of a page.js request, or null for any other script.
+fn page_request(params: &Value) -> Value {
+    script_input(params, include_str!("page.js")).unwrap_or_default()
+}
+
+/// The conditions of a readiness probe.
+fn ready_input(params: &Value) -> Option<Value> {
+    script_input(params, include_str!("ready.js"))
+}
+
 #[test]
 fn multi_step_history_uses_the_destination_entry_once_and_stays_on_the_same_tab() {
-    let dispatch: Dispatcher = Arc::new(|call| {
+    let jumps = Arc::new(Mutex::new(Vec::new()));
+    let seen = jumps.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(Command {
             op, tab: Some(9), ..
         }) = call
@@ -16,19 +39,24 @@ fn multi_step_history_uses_the_destination_entry_once_and_stays_on_the_same_tab(
                 json!({"currentIndex":2,"entries":[{"id":7,"url":"https://first.test/"},{},{},{},{"id":11,"url":"https://last.test/"}]}),
             ),
             Op::HistoryEntry { entry, url } => {
-                assert!(matches!(
-                    (entry, url.as_str()),
-                    (7, "https://first.test/") | (11, "https://last.test/")
-                ));
+                seen.lock().unwrap().push((entry, url));
                 Ok(json!({}))
             }
             other => panic!("Unexpected history step {other:?}"),
         }
     });
-    for forward in [true, false] {
+    for (forward, entry, url) in [
+        (true, 11, "https://last.test/"),
+        (false, 7, "https://first.test/"),
+    ] {
         let who = Identity::new("one", "agent", "");
         assert!(jump(who.clone(), 9, forward, 2, &dispatch).is_ok());
+        assert_eq!(
+            std::mem::take(&mut *jumps.lock().unwrap()),
+            [(entry, url.to_owned())]
+        );
         assert!(jump(who, 9, forward, 3, &dispatch).is_err());
+        assert!(jumps.lock().unwrap().is_empty());
     }
 }
 
@@ -76,7 +104,9 @@ fn key_sequences_validate_before_input_and_release_each_press() {
 
 #[test]
 fn explicit_page_navigation_only_reserves_the_main_frame() {
-    let dispatch: Dispatcher = Arc::new(|call| {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
             Op::Begin(_) | Op::End => Ok(json!({"generation":7})),
@@ -86,21 +116,30 @@ fn explicit_page_navigation_only_reserves_the_main_frame() {
                 ]}
             })),
             Op::Cdp(method, params) if method == "Page.navigate" => {
-                assert_eq!(params["frameId"], "root");
+                seen.lock()
+                    .unwrap()
+                    .push(("main", params["frameId"].clone()));
                 Ok(json!({}))
             }
             Op::ChildNavigate(params) => {
-                assert_eq!(params["frameId"], "nested");
+                seen.lock()
+                    .unwrap()
+                    .push(("child", params["frameId"].clone()));
                 Ok(json!({}))
             }
             other => panic!("unexpected operation: {other:?}"),
         }
     });
-    for frame in ["root", "nested", "missing"] {
+    for (frame, navigations) in [
+        ("root", vec![("main", json!("root"))]),
+        ("nested", vec![("child", json!("nested"))]),
+        ("missing", vec![]),
+    ] {
         let args = json!({"session":"a","tab":9,"method":"Page.navigate",
             "params":{"frameId":frame,"url":"https://example.org/"}});
         let result = call("devtools", &args, &Value::Null, &dispatch).unwrap();
         assert_eq!(result["isError"], frame == "missing", "{result}");
+        assert_eq!(std::mem::take(&mut *sent.lock().unwrap()), navigations);
     }
 }
 
@@ -190,11 +229,7 @@ fn scope_and_cleanup_args_are_unambiguous() {
 
 /// The page step a video call asked for, and its time.
 fn video_step(params: &Value) -> (String, Value) {
-    let expression = params["expression"].as_str().unwrap();
-    // The request follows "(" + page.js + ")(".
-    let start = include_str!("page.js").len() + 3;
-    let mut call = serde_json::Deserializer::from_str(&expression[start..]).into_iter::<Value>();
-    let args = call.next().unwrap().unwrap()["args"].clone();
+    let args = page_request(params)["args"].take();
     (args["phase"].as_str().unwrap().into(), args["time"].clone())
 }
 
@@ -304,20 +339,20 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
             _ => panic!("unexpected video command"),
         };
         let (phase, time) = video_step(&params);
-        seen.lock().unwrap().push((phase.clone(), time.clone()));
-        let value = match (phase.as_str(), time.as_f64()) {
-            ("prepare", _) => {
+        let reply = match (phase.as_str(), time.as_f64()) {
+            ("prepare", _) => Ok(
                 json!({"error_code":null,"support":{"vp9":"probably"},"start":2.5,
-                "expect":{"source":"abc:9","duration":20,"video_id":"sample00001"}})
-            }
-            ("frame", Some(3.0)) => json!({"missing":"frame timeout"}),
-            ("frame", Some(25.0)) => json!({"missing":"outside duration"}),
-            ("frame", Some(7.0)) => return Err(STOPPED.into()),
-            ("frame", Some(t)) => json!({"actual":t - 0.01,"jpeg":"YQ=="}),
-            ("restore", Some(2.5)) => json!({"restored":true}),
+                "expect":{"source":"abc:9","duration":20,"video_id":"sample00001"}}),
+            ),
+            ("frame", Some(3.0)) => Ok(json!({"missing":"frame timeout"})),
+            ("frame", Some(25.0)) => Ok(json!({"missing":"outside duration"})),
+            ("frame", Some(7.0)) => Err(STOPPED.to_owned()),
+            ("frame", Some(t)) => Ok(json!({"actual":t - 0.01,"jpeg":"YQ=="})),
+            ("restore", Some(2.5)) => Ok(json!({"restored":true})),
             other => panic!("unexpected step {other:?}"),
         };
-        Ok(json!({"result":{"value":value}}))
+        seen.lock().unwrap().push(phase);
+        Ok(json!({"result":{"value":reply?}}))
     });
     let args = json!({"tab":1,"session":"test","times":[1,3,25,4]});
     let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
@@ -335,7 +370,7 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
     assert_eq!(report["restored_time"], 2.5);
     assert_eq!(r["content"][2]["mimeType"], "image/jpeg");
     assert_eq!(r["content"].as_array().unwrap().len(), 4);
-    assert_eq!(steps.lock().unwrap().last().unwrap().0, "restore");
+    assert_eq!(steps.lock().unwrap().last().unwrap(), "restore");
 
     // The user takes over during the second frame: keep the first, stop, and leave the player alone.
     steps.lock().unwrap().clear();
@@ -347,26 +382,35 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
     assert_eq!(report["frames"][2]["missing"], STOPPED);
     assert_eq!(report["stopped"], STOPPED);
     assert!(report.get("resume").is_none() && report.get("restored_time").is_none());
-    let phases: Vec<_> = steps.lock().unwrap().iter().map(|s| s.0.clone()).collect();
-    assert_eq!(phases, ["prepare", "frame", "frame"]);
+    assert_eq!(*steps.lock().unwrap(), ["prepare", "frame", "frame"]);
 }
 
 #[test]
 fn a_refused_video_still_reports_its_error_and_playback_support() {
-    let dispatch: Dispatcher = Arc::new(|call| {
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
             Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
-            Op::PageEval(_, None) => Ok(json!({"result":{"value":{"error_code":4,
-                "error":"unsupported source","error_message":"MEDIA_ELEMENT_ERROR: Format error",
-                "support":{"avc":"unsupported"},"unavailable":"Video failed to load"}}})),
-            _ => panic!("a failed player must not be sought"),
+            Op::PageEval(params, None) => {
+                seen.lock().unwrap().push(video_step(&params).0);
+                Ok(json!({"result":{"value":{"error_code":4,
+                    "error":"unsupported source","error_message":"MEDIA_ELEMENT_ERROR: Format error",
+                    "support":{"avc":"unsupported"},"unavailable":"Video failed to load"}}}))
+            }
+            other => panic!("unexpected video command {other:?}"),
         }
     });
     let args = json!({"tab":1,"session":"test","times":[1,2]});
     let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(r["isError"], true);
     let report: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        *steps.lock().unwrap(),
+        ["prepare"],
+        "a failed player must not be sought"
+    );
     assert_eq!(report["error_code"], 4);
     assert_eq!(report["support"]["avc"], "unsupported");
     assert_eq!(report["missing"], json!([1, 2]));
@@ -416,8 +460,11 @@ fn private_checks_skip_personal_metadata_even_after_a_navigation() {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
             Op::Cdp(_, _) => Ok(json!({"result":{"value":{"handle_matches":true}}})),
-            Op::Begin(_) | Op::End => Ok(
-                json!({"tab":1,"private":true,"url":"https://x.test/private","title":"secret","task":"secret","session":"secret","generation":0}),
+            Op::Begin(_) => Ok(
+                json!({"tab":1,"private":true,"url":"https://x.test/secret-before","title":"secret before","task":"secret","session":"secret","generation":0}),
+            ),
+            Op::End => Ok(
+                json!({"tab":1,"private":true,"url":"https://x.test/secret-after","title":"secret after","task":"secret","session":"secret","generation":0}),
             ),
             _ => panic!("read woke extra services"),
         }
@@ -447,23 +494,35 @@ fn private_checks_skip_personal_metadata_even_after_a_navigation() {
 fn settled_page_status_keeps_readiness_details_private_and_does_not_scroll() {
     let args = json!({"tab":1,"session":"agent","ready":{"selector":"main","absent":"loading"},
         "checkbox_label":"Setting","sections":".section","timeout":5000});
-    let dispatch: Dispatcher = Arc::new(|c| {
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
         assert!(!cmd.include_notices);
         match cmd.op {
             Op::Cdp(_, params) => {
-                let expr = params["expression"].as_str().unwrap();
-                if expr.contains("checkbox_matches") {
+                if script_input(&params, include_str!("page-status.js")).is_some() {
+                    seen.lock().unwrap().push("markers".to_owned());
                     Ok(
                         json!({"result":{"value":{"checkbox_matches":1,"checkbox":{"checked":false},"sections":2}}}),
                     )
                 } else {
+                    // Exactly the requested conditions, so nothing scrolls the page.
+                    assert_eq!(
+                        ready_input(&params),
+                        Some(json!({"selector":"main","absent":"loading"}))
+                    );
+                    seen.lock().unwrap().push("ready".to_owned());
                     Ok(
                         json!({"result":{"value":{"matched":true,"title":"secret","url":"https://example.test/secret"}}}),
                     )
                 }
             }
-            Op::Begin(_) | Op::Status | Op::End => {
+            Op::Begin(action) => {
+                seen.lock().unwrap().push(action);
+                Ok(json!({"tab":1,"private":true,"title":"secret","loaded":true}))
+            }
+            Op::Status | Op::End => {
                 Ok(json!({"tab":1,"private":true,"title":"secret","loaded":true}))
             }
             _ => panic!(),
@@ -471,6 +530,10 @@ fn settled_page_status_keeps_readiness_details_private_and_does_not_scroll() {
     });
     let response = call("page_status", &args, &Value::Null, &dispatch).unwrap();
     assert_eq!(response["isError"], false);
+    assert_eq!(
+        *steps.lock().unwrap(),
+        ["page_status_ready", "ready", "markers"]
+    );
     assert!(!response.to_string().contains("secret"));
     let state: Value =
         serde_json::from_str(response["content"][1]["text"].as_str().unwrap()).unwrap();
@@ -489,15 +552,20 @@ fn report_read_waits_before_collecting_scoped_context() {
     let args = json!({"tab":1, "session":"agent", "view":"tables", "mask":true,
         "report":{"filters":".active","date_range":"#dates","currency":".money","region":"#region"},
         "ready":{"selected":"#advanced","absent":"Overview","selector":"#panel"}});
+    let report = args["report"].clone();
     let waited = Mutex::new(false);
     let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
         match cmd.op {
             Op::Cdp(_, params) => {
                 let expr = params["expression"].as_str().unwrap();
-                if expr.contains("currency_markers") {
+                let request = page_request(&params);
+                if request["op"] == "read" {
                     assert!(*waited.lock().unwrap());
-                    assert!(expr.contains("rowSelector"));
+                    assert_eq!(request["args"]["view"], "tables");
+                    assert_eq!(request["args"]["report"], report);
+                    assert!(expr.contains(include_str!("view.js")));
+                    assert!(expr.contains(include_str!("report.js")));
                     Ok(json!({"result":{"value":{"text":"rows","report":{"filters":["Shorts"]}}}}))
                 } else {
                     assert!(expr.contains("control not selected"));
@@ -641,13 +709,10 @@ fn failed_confirmation_keeps_input_delivery_and_batch_progress() {
         let Call::Agent(cmd) = c else { panic!() };
         match cmd.op {
             Op::Cdp(method, params) if method == "Runtime.evaluate" => {
-                let expr = params["expression"].as_str().unwrap();
-                if expr.contains(r#""op":"fill""#) {
-                    Ok(json!({"result":{"value":true}}))
-                } else if expr.contains(r#""op":"point""#) {
-                    Ok(json!({"result":{"value":{"x":2,"y":3}}}))
-                } else {
-                    Err("Observation failed".into())
+                match page_request(&params)["op"].as_str() {
+                    Some("fill") => Ok(json!({"result":{"value":true}})),
+                    Some("point") => Ok(json!({"result":{"value":{"x":2,"y":3}}})),
+                    _ => Err("Observation failed".into()),
                 }
             }
             Op::Cdp(method, params) if method == "Input.insertText" => {
@@ -697,12 +762,13 @@ fn failed_confirmation_keeps_input_delivery_and_batch_progress() {
 fn content_conditions_work_during_load_and_reject_invalid_batches() {
     let ready = json!({"selector":"main","min_chars":10,"absent":"Loading"});
     let args = json!({"tab":1,"session":"test","ready":ready});
-    let dispatch: Dispatcher = Arc::new(|c| {
+    let wanted = ready.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
         match cmd.op {
             Op::Cdp(method, params) => {
                 assert_eq!(method, "Runtime.evaluate");
-                assert!(params["expression"].as_str().unwrap().contains("min_chars"));
+                assert_eq!(ready_input(&params).as_ref(), Some(&wanted));
                 Ok(
                     json!({"result":{"value":{"matched":true,"title":"Loaded","url":"https://example.com"}}}),
                 )
@@ -791,13 +857,14 @@ fn request_summaries_do_not_include_headers_or_bodies() {
 
 #[test]
 fn evaluation_keeps_exact_types_and_takeover_notice() {
-    for (value, kind) in [
-        (Value::Null, "null"),
-        (json!("null"), "string"),
-        (json!(false), "boolean"),
-        (json!(42), "number"),
-        (json!([1]), "array"),
-        (json!({"n":1}), "object"),
+    for (value, kind, wire) in [
+        (Value::Null, "null", "null"),
+        (json!("null"), "string", "null"),
+        (json!("say \"hi\""), "string", "say \"hi\""),
+        (json!(false), "boolean", "false"),
+        (json!(42), "number", "42"),
+        (json!([1]), "array", "[1]"),
+        (json!({"n":1}), "object", r#"{"n":1}"#),
     ] {
         let answer = value.clone();
         let dispatch: Dispatcher = Arc::new(move |c| {
@@ -813,7 +880,7 @@ fn evaluation_keeps_exact_types_and_takeover_notice() {
         assert_eq!(r["structuredContent"]["type"], kind);
         assert_eq!(r["structuredContent"].get("result"), Some(&value));
         assert!(r["structuredContent"]["metadata"]["notice"].is_string());
-        assert_eq!(r["content"][1], text(value));
+        assert_eq!(r["content"][1], json!({"type":"text","text":wire}));
     }
 }
 
@@ -966,6 +1033,14 @@ fn check_reads_a_fresh_background_tab_once_and_closes_only_that_tab() {
     let info = &r["structuredContent"]["metadata"];
     assert_eq!(info, &json!({"tab":5,"mine":true,"closed":true}));
     let seen = seen.lock().unwrap();
+    let count = |wanted: fn(&Op) -> bool| seen.iter().filter(|op| wanted(op)).count();
+    assert_eq!(count(|op| matches!(op, Op::Open { .. })), 1);
+    assert_eq!(count(|op| matches!(op, Op::Close)), 1);
+    assert_eq!(
+        count(|op| matches!(op, Op::Cdp(_, params)
+            if script_input(params, include_str!("check.js")).is_some())),
+        1
+    );
     assert!(matches!(
         seen.first(),
         Some(Op::Open {
@@ -1020,6 +1095,115 @@ fn a_kept_check_returns_its_target_and_a_failed_check_still_closes() {
 }
 
 #[test]
+fn a_check_that_cannot_start_says_what_became_of_its_tab() {
+    for (close, outcome) in [
+        (Ok(json!({"closed":true})), "Tab 5 was closed."),
+        (Ok(json!({"closed":false})), "Tab 5 was not closed."),
+        (Err("UI gone".to_owned()), "closing it failed: UI gone"),
+    ] {
+        let dispatch: Dispatcher = Arc::new(move |c| {
+            let Call::Agent(cmd) = c else { panic!() };
+            match cmd.op {
+                Op::Open { .. } => Ok(json!({"tab":5})),
+                Op::Begin(_) => Err("Tab is in use".into()),
+                Op::Close => {
+                    assert_eq!(cmd.tab, Some(5));
+                    close.clone()
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        });
+        let args = json!({"session":"s","url":"https://a.test"});
+        let e = call("check", &args, &Value::Null, &dispatch).unwrap_err();
+        assert!(
+            e.starts_with("Tab is in use. Tab 5 ") && e.contains(outcome),
+            "{e}"
+        );
+        // A tab the caller keeps or already had is never closed.
+        let kept: Dispatcher = Arc::new(|c| match c {
+            Call::Agent(Command {
+                op: Op::Open { .. },
+                ..
+            }) => Ok(json!({"tab":5})),
+            Call::Agent(Command {
+                op: Op::Begin(_), ..
+            }) => Err("Tab is in use".into()),
+            other => panic!("unexpected {other:?}"),
+        });
+        for args in [
+            json!({"session":"s","tab":5}),
+            json!({"session":"s","url":"https://a.test","keep":true}),
+        ] {
+            let e = call("check", &args, &Value::Null, &kept).unwrap_err();
+            assert_eq!(e, "Tab is in use");
+        }
+    }
+}
+
+#[test]
+fn batch_steps_say_which_options_only_work_outside_a_batch() {
+    let dispatch: Dispatcher = Arc::new(|c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::Cdp(..) => Ok(json!({"result":{"value":{"text":"rows"}}})),
+            Op::BeginBatch(_) | Op::Status | Op::End => {
+                Ok(json!({"tab":1,"mine":true,"loaded":true}))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let ignored_steps = |args: Value| {
+        let r = call("perform", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(r["isError"], false, "{r}");
+        let count = args["actions"].as_array().unwrap().len();
+        let expected_blocks = count + 1 + usize::from(args["snapshot"] != false);
+        assert_eq!(
+            r["content"].as_array().unwrap().len(),
+            expected_blocks,
+            "{r}"
+        );
+        (0..count)
+            .map(|i| {
+                let entry: Value =
+                    serde_json::from_str(r["content"][i + 1]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(entry["step"], i + 1);
+                entry["ignored"].as_object().map_or(Vec::new(), |fields| {
+                    fields.keys().cloned().collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let ignored = |step: Value, snapshot: bool| {
+        ignored_steps(json!({"session":"s","tab":1,"actions":[step],"snapshot":snapshot}))
+            .pop()
+            .unwrap()
+    };
+    let press = |snapshot: bool| json!({"action":"press","key":"Tab","snapshot":snapshot});
+    assert_eq!(ignored(press(true), false), ["snapshot"]);
+    assert_eq!(ignored(press(false), true), ["snapshot"]);
+    assert_eq!(ignored(press(true), true), ["snapshot"]);
+    assert_eq!(ignored(press(false), false), ["snapshot"]);
+    assert!(ignored(json!({"action":"press","key":"Tab"}), false).is_empty());
+    assert_eq!(
+        ignored(json!({"action":"read","structured":true}), false),
+        ["structured"]
+    );
+    // An intermediate step asking for snapshot: true gets no intermediate snapshot even when the
+    // batch uses its default snapshot setting, so the ignored option must still be reported.
+    assert_eq!(
+        ignored_steps(json!({
+            "session": "s",
+            "tab": 1,
+            "actions": [
+                press(true),
+                {"action": "press", "key": "Enter"}
+            ]
+        })),
+        vec![vec!["snapshot".to_owned()], Vec::new()]
+    );
+}
+
+#[test]
 fn open_and_tabs_name_the_devtools_target_of_own_loaded_tabs_only() {
     let dispatch: Dispatcher = Arc::new(|c| {
         let Call::Agent(cmd) = c else { panic!() };
@@ -1052,21 +1236,6 @@ fn open_and_tabs_name_the_devtools_target_of_own_loaded_tabs_only() {
     assert_eq!(info["cdp_target"], "BEEF");
 }
 
-fn page_op(params: &Value) -> String {
-    let expr = params["expression"].as_str().unwrap_or_default();
-    [
-        "capture_prepare",
-        "capture_restore",
-        "images_start",
-        "images_step",
-        "images_finish",
-    ]
-    .into_iter()
-    .find(|op| expr.contains(&format!("\"op\":\"{op}\"")))
-    .unwrap_or("other")
-    .to_owned()
-}
-
 /// Splits a page evaluation into whether it was interruptible, its method and params.
 fn evaluation(op: Op) -> Option<(bool, String, Value)> {
     match op {
@@ -1090,15 +1259,18 @@ fn covered_element_capture_reports_the_layer_and_restores_hidden_popups() {
             *s.lock().unwrap() += 1;
             return Ok(json!({"data":"aW1hZ2U="}));
         }
-        match page_op(&params).as_str() {
-            "capture_prepare" => Ok(json!({"result":{"value":{
+        match page_request(&params)["op"].as_str() {
+            Some("capture_prepare") => Ok(json!({"result":{"value":{
                     "covered":{"element":"a-1","role":"dialog","label":"Cookie choices"},
                     "hidden":[{"element":"a-2","role":"listbox","label":"#tag"}]}}})),
-            "capture_restore" => {
+            Some("capture_restore") => {
                 *r.lock().unwrap() += 1;
                 Ok(json!({"result":{"value":{"restored":1}}}))
             }
-            _ => Ok(json!({"result":{"value":{"x":0,"y":0,"width":4,"height":4,"scale":1}}})),
+            Some("clip") => {
+                Ok(json!({"result":{"value":{"x":0,"y":0,"width":4,"height":4,"scale":1}}}))
+            }
+            other => panic!("unexpected page op {other:?}"),
         }
     });
     let mut args = json!({"tab":1,"session":"a","selector":"#photo","hide_popups":true});
@@ -1120,49 +1292,68 @@ fn covered_element_capture_reports_the_layer_and_restores_hidden_popups() {
 
 #[test]
 fn failed_pages_stop_element_captures_and_annotate_page_captures() {
-    let failing = Arc::new(Mutex::new(false));
+    // Whether the screenshot and the restoration of hidden popups fail.
+    let failing = Arc::new(Mutex::new((false, false)));
     let fail = failing.clone();
-    let restored = Arc::new(Mutex::new(false));
-    let back = restored.clone();
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
     let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
         let Some((_, method, params)) = evaluation(cmd.op) else {
             return Ok(json!({"generation":0,"loaded":true,"mine":true}));
         };
+        let (shot_fails, restore_fails) = *fail.lock().unwrap();
         if method != "Runtime.evaluate" {
-            return if *fail.lock().unwrap() {
+            assert_eq!(method, "Page.captureScreenshot");
+            seen.lock().unwrap().push("shot");
+            return if shot_fails {
                 Err("frame failed".into())
             } else {
                 Ok(json!({"data":"aW1hZ2U="}))
             };
         }
-        match page_op(&params).as_str() {
-            "capture_prepare" => Ok(json!({"result":{"value":{
+        match page_request(&params)["op"].as_str() {
+            Some("capture_prepare") => Ok(json!({"result":{"value":{
                 "page":{"failed":"http_status","http_status":404,"title":"Error Page"},
                 "hidden":[{"role":"menu"}]}}})),
-            "capture_restore" => {
-                *back.lock().unwrap() = true;
+            Some("capture_restore") => {
+                seen.lock().unwrap().push("restore");
+                if restore_fails {
+                    return Err("page gone".into());
+                }
                 Ok(json!({"result":{"value":{"restored":1}}}))
             }
-            other => panic!("unexpected page op {other}"),
+            other => panic!("unexpected page op {other:?}"),
         }
     });
+    let taken = || std::mem::take(&mut *steps.lock().unwrap());
     let element = json!({"tab":1,"session":"a","selector":"img","hide_popups":true});
     let stopped = call("capture", &element, &Value::Null, &dispatch).unwrap();
     assert_eq!(stopped["isError"], true);
     assert!(stopped.to_string().contains("404") && stopped.to_string().contains("Error Page"));
+    assert_eq!(taken(), ["restore"]);
     let page = json!({"tab":1,"session":"a","hide_popups":true});
     let shot = call("capture", &page, &Value::Null, &dispatch).unwrap();
     assert_eq!(shot["isError"], false);
     assert!(shot["content"][1]["text"].as_str().unwrap().contains("404"));
     assert_eq!(shot["content"][2]["type"], "image");
-    *restored.lock().unwrap() = false;
-    *failing.lock().unwrap() = true;
+    assert_eq!(taken(), ["shot", "restore"]);
+    *failing.lock().unwrap() = (true, false);
     let failed = call("capture", &page, &Value::Null, &dispatch).unwrap();
     assert_eq!(failed["isError"], true);
-    assert!(
-        *restored.lock().unwrap(),
+    assert!(!failed.to_string().contains("hidden popups"));
+    assert_eq!(
+        taken(),
+        ["shot", "restore"],
         "popups stayed hidden after a failed capture"
+    );
+    *failing.lock().unwrap() = (true, true);
+    let both = call("capture", &page, &Value::Null, &dispatch).unwrap();
+    assert_eq!(both["isError"], true);
+    let both = both.to_string();
+    assert!(
+        both.contains("frame failed") && both.contains("Could not restore hidden popups"),
+        "{both}"
     );
 }
 
@@ -1188,15 +1379,15 @@ fn image_pass_allows_prior_interaction_and_stops_scrolling_on_new_input() {
             if interruptible && used {
                 return Err(STOPPED.into());
             }
-            let expr = params["expression"].as_str().unwrap();
-            let flag = |key: &str| expr.contains(&format!("\"{key}\":true"));
-            match page_op(&params).as_str() {
-                "images_start" => {
-                    assert_eq!(flag("scroll"), interruptible, "{expr:.200}");
+            let request = page_request(&params);
+            let flag = |key: &str| request["args"][key] == true;
+            match request["op"].as_str() {
+                Some("images_start") => {
+                    assert_eq!(flag("scroll"), interruptible, "{request}");
                     assert!(flag("scroll"));
                     Ok(json!({"result":{"value":{"images":2}}}))
                 }
-                "images_step" => {
+                Some("images_step") => {
                     assert_eq!(flag("scroll"), interruptible);
                     if step_fails {
                         return Ok(
@@ -1206,14 +1397,14 @@ fn image_pass_allows_prior_interaction_and_stops_scrolling_on_new_input() {
                     seen.push(interruptible);
                     Ok(json!({"result":{"value":{"done":seen.len() == 2}}}))
                 }
-                "images_finish" => {
+                Some("images_finish") => {
                     assert_eq!(flag("restore"), interruptible);
                     *done.lock().unwrap() = Some(flag("restore"));
                     Ok(json!({"result":{"value":{"images":2,
                         "loaded":[{"i":0,"src":"https://example.test/a.jpg"}],
                         "missing":[{"i":1,"reason":"no source"}]}}}))
                 }
-                other => panic!("unexpected page op {other}"),
+                other => panic!("unexpected page op {other:?}"),
             }
         });
         let args = json!({"tab":3,"session":"a","selector":".card","timeout":20000});
@@ -1344,26 +1535,25 @@ fn a_hidden_fill_target_moves_to_its_visible_match_unless_stopped() {
                 // Stop between selecting a field and retrying cancels the edit.
                 Op::PageEval(_, None) if used => Err(STOPPED.into()),
                 Op::PageEval(params, None) => {
-                    let expr = params["expression"].as_str().unwrap();
-                    if expr.contains(r#""op":"verify_edit""#) {
-                        assert!(expr.contains(r#""element":"p-2""#));
-                        assert!(expr.contains(r#""expected":"alpha""#));
+                    let request = page_request(&params);
+                    let args = &request["args"];
+                    assert_eq!(args["element"], "p-2");
+                    if request["op"] == "verify_edit" {
+                        assert_eq!(args["expected"], "alpha");
                         assert_eq!(typed.lock().unwrap().len(), 1);
                         return Ok(json!({"result":{"value":"matched"}}));
                     }
-                    assert!(
-                        expr.contains(r#""element":"p-2""#) && expr.contains(r#""retry":false"#)
-                    );
+                    assert_eq!(request["op"], "fill");
+                    assert_eq!(args["retry"], false);
                     Ok(json!({"result":{"value":{"field":"p-2"}}}))
                 }
                 Op::Cdp(method, params) if method == "Runtime.evaluate" => {
-                    let expr = params["expression"].as_str().unwrap();
-                    let value = if expr.contains(r#""op":"fill""#) {
+                    let value = if page_request(&params)["op"] == "fill" {
                         json!({"focused":false,"retry":"p-2","match_count":1,
                             "target":{"element":"p-1","state":"hidden","label":"Search playlists"},
                             "matches":[{"element":"p-2","state":"visible","same_id":true}]})
                     } else {
-                        assert!(expr.contains(r#""count":".result""#), "{expr:.300}");
+                        assert_eq!(ready_input(&params).unwrap()["count"], ".result");
                         json!({"matched":true,"url":"https://a.test/","count":2})
                     };
                     Ok(json!({"result":{"value":value}}))
@@ -1452,6 +1642,7 @@ fn page_loads_name_their_reason_and_keep_no_queries() {
         page_load("1", "F", "https://www.example.de/start", Some(302)),
         page_load("3", "F", "http://127.0.0.2/next?secret", None),
     ]);
+    assert!(!events.to_string().contains("secret"));
     let chain = visitor::redirects(&events, "F");
     assert_eq!(
         json!(chain),
@@ -1463,7 +1654,6 @@ fn page_loads_name_their_reason_and_keep_no_queries() {
             {"url":"http://127.0.0.2/next","via":"page"},
         ])
     );
-    assert!(!json!(chain).to_string().contains("secret"));
     // A page load is not counted as a document response in a summary.
     let summary = diagnostics::report(json!({"events":events}), &json!({"summary":true}));
     assert_eq!(summary["documents"], json!([]));
@@ -1525,7 +1715,7 @@ fn visitor_browser(
             }
             Op::Events(Some(false), false) => {
                 log.push("stop".into());
-                Ok(json!({"events":events.clone(),"enabled":true}))
+                Ok(json!({"events":events,"enabled":true}))
             }
             Op::VisitorNavigate(_) if takeover => Err(STOPPED.into()),
             Op::VisitorNavigate(url) => {
@@ -1541,6 +1731,7 @@ fn visitor_browser(
             Op::Cdp(method, params) => match method.as_str() {
                 "Network.getCookies" => {
                     assert_eq!(params["urls"], json!([target]));
+                    log.push("cookies".into());
                     Ok(json!({"cookies":[]}))
                 }
                 "Page.getFrameTree" => Ok(json!({"frameTree":{"frame":{"id":"F",
@@ -1559,12 +1750,13 @@ fn visitor_browser(
                     } else if expr.contains("responseStatus") {
                         json!({"url":"https://site.test/consent?continue=secret#top","hash":"#top",
                             "title":"Before you continue","status":200})
-                    } else if expr.contains("stable_ms") {
+                    } else if let Some(ready) = ready_input(&params) {
                         // The default settle time also holds the section count still.
-                        assert!(
-                            expr.contains(r#""count":".shelf""#)
-                                && expr.contains(r#""stable_ms":1000"#)
-                        );
+                        assert_eq!(ready, json!({"count":".shelf","stable_ms":1000}));
+                        // Repeated polls count once.
+                        if log.last().is_none_or(|step| step != "settle") {
+                            log.push("settle".into());
+                        }
                         json!({"matched":true,"url":address,"count":3})
                     } else {
                         json!({"state":"complete","url":address})
@@ -1618,9 +1810,11 @@ fn a_visitor_check_records_every_page_load_in_a_closed_private_tab_without_queri
         *log.lock().unwrap(),
         [
             "open",
+            "cookies",
             "record",
             "Network.enable",
             "navigate",
+            "settle",
             "stop",
             "Network.disable",
             "markers",
@@ -1639,6 +1833,7 @@ fn a_visitor_check_records_every_page_load_in_a_closed_private_tab_without_queri
         *log.lock().unwrap(),
         [
             "open",
+            "cookies",
             "record",
             "Network.enable",
             "stop",
@@ -1830,11 +2025,12 @@ fn synchronous_page_reads_skip_await_promise_and_ready_waits_wake_frozen_tabs() 
             Op::Cdp(method, params) if method == "Runtime.evaluate" => {
                 let await_promise = params["awaitPromise"].as_bool();
                 let expr = params["expression"].as_str().unwrap_or("");
-                let tag = if expr.contains("readyState") && expr.contains("control not selected") {
+                let request = page_request(&params);
+                let tag = if ready_input(&params).is_some() {
                     "ready_js"
-                } else if expr.contains("\"op\":\"read\"") {
+                } else if request["op"] == "read" {
                     "read_js"
-                } else if expr.contains("\"op\":\"snapshot\"") {
+                } else if request["op"] == "snapshot" {
                     "snapshot_js"
                 } else if expr.contains("axis-labels") {
                     "chart_js"
@@ -1854,7 +2050,7 @@ fn synchronous_page_reads_skip_await_promise_and_ready_waits_wake_frozen_tabs() 
         }
     });
 
-    // Plain read, snapshot, and chart stay Inspect (no _ready wake) and use awaitPromise: false.
+    // Plain read, snapshot, and chart send no *_ready wake and use awaitPromise: false.
     assert_eq!(
         call(
             "read",
@@ -1896,7 +2092,7 @@ fn synchronous_page_reads_skip_await_promise_and_ready_waits_wake_frozen_tabs() 
         .unwrap()["isError"],
         false
     );
-    // read / page_status / chart with ready send *_ready so frozen background tabs wake to settle.
+    // read and chart with ready send *_ready so frozen background tabs wake to settle.
     assert_eq!(
         call(
             "read",
@@ -1976,7 +2172,8 @@ fn read_with_ready_preserves_timeout_reason_and_masks_private_errors() {
 }
 
 /// A loaded page that never shows the awaited text.
-fn unmet(cmd: Command) -> ResultValue {
+fn unmet(call: Call) -> ResultValue {
+    let Call::Agent(cmd) = call else { panic!() };
     match cmd.op {
         Op::Begin(_) | Op::End => Ok(json!({"tab":1,"mine":true,"session":"s","title":"Sign in",
             "url":"https://a.test/","loaded":true,"loading":true,"dialog":null,"error":null})),
@@ -1995,10 +2192,7 @@ fn unmet(cmd: Command) -> ResultValue {
 
 #[test]
 fn an_unmet_condition_leads_with_the_error_and_what_the_loaded_page_shows() {
-    let dispatch: Dispatcher = Arc::new(|c| {
-        let Call::Agent(cmd) = c else { panic!() };
-        unmet(cmd)
-    });
+    let dispatch: Dispatcher = Arc::new(unmet);
     for (args, reason) in [
         (json!({"ready":{"text":"Total"}}), "(text missing)"),
         (json!({"text":"Total"}), "(not met: text)"),
@@ -2068,85 +2262,65 @@ fn click_retries_briefly_while_a_closing_overlay_covers_the_target() {
     assert_eq!(*clicks.lock().unwrap(), 3);
 }
 
-#[test]
-fn open_surfaces_http_error_on_timeout_and_verification_challenges_when_detected() {
-    // 1. Timeout on a 404 page includes HTTP 404 in the error message.
-    let not_found: Dispatcher = Arc::new(|c| {
+/// Opens the page `status` describes, answering each evaluation with `evaluate`. Returns the
+/// reply and its status block.
+fn open_page(
+    status: Value,
+    options: Value,
+    evaluate: impl Fn(&str) -> Value + Send + Sync + 'static,
+) -> (Value, Value) {
+    let mut args = options;
+    args["session"] = json!("s");
+    args["url"] = status["url"].clone();
+    args["snapshot"] = json!(false);
+    let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
         assert_eq!(cmd.include_notices, matches!(cmd.op, Op::End));
         match cmd.op {
-            Op::Open { .. } => Ok(json!({"tab":10})),
-            Op::Begin(_) | Op::End => Ok(
-                json!({"tab":10,"mine":true,"http_status":404,"loaded":true,"loading":false,"url":"https://raw.test/missing"}),
-            ),
-            Op::Status => Ok(
-                json!({"loaded":true,"loading":false,"http_status":404,"url":"https://raw.test/missing"}),
-            ),
-            Op::Cdp(method, _) if method == "Runtime.evaluate" => Ok(
-                json!({"result":{"value":{"matched":false,"reason":"text too short","url":"https://raw.test/missing"}}}),
-            ),
-            Op::Target => Ok(json!("T10")),
-            _ => Ok(json!({})),
+            Op::Open { .. } => Ok(json!({"tab":status["tab"]})),
+            Op::Begin(_) | Op::Status | Op::End => Ok(status.clone()),
+            Op::Target => Ok(json!("T1")),
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let value = evaluate(params["expression"].as_str().unwrap());
+                Ok(json!({"result":{"value":value}}))
+            }
+            other => panic!("unexpected {other:?}"),
         }
     });
-    let reply = call(
-        "open",
-        &json!({"session":"s","url":"https://raw.test/missing","timeout":50,"snapshot":false,"ready":{"min_chars":200}}),
-        &Value::Null,
-        &not_found,
-    )
-    .unwrap();
+    let reply = call("open", &args, &Value::Null, &dispatch).unwrap();
+    let info = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    (reply, info)
+}
+
+#[test]
+fn open_surfaces_http_error_on_timeout_and_verification_challenges_when_detected() {
+    // 1. Timeout on a 404 page includes HTTP 404 in the error message.
+    let (reply, info) = open_page(
+        json!({"tab":10,"mine":true,"http_status":404,"loaded":true,"loading":false,"url":"https://raw.test/missing"}),
+        json!({"timeout":50,"ready":{"min_chars":200}}),
+        |_| json!({"matched":false,"reason":"text too short","url":"https://raw.test/missing"}),
+    );
     assert_eq!(reply["isError"], true);
-    let info: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    let error = info["tool_errors"][0].as_str().unwrap();
     assert!(
-        info["tool_errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("HTTP 404"),
+        error.contains("HTTP 404") && error.contains("The tab stays open"),
         "{info}"
     );
     assert_eq!(info["http_status"], 404);
-    assert!(info["tool_errors"][0]
-        .as_str()
-        .unwrap()
-        .contains("The tab stays open"));
 
     // 2. Successful open surfaces a detected verification challenge and HTTP status.
-    let challenged: Dispatcher = Arc::new(|c| {
-        let Call::Agent(cmd) = c else { panic!() };
-        match cmd.op {
-            Op::Open { .. } => Ok(json!({"tab":11})),
-            Op::Begin(_) | Op::End => Ok(
-                json!({"tab":11,"mine":true,"http_status":403,"loaded":true,"loading":false,"url":"https://gated.test/"}),
-            ),
-            Op::Status => Ok(
-                json!({"loaded":true,"loading":false,"http_status":403,"url":"https://gated.test/"}),
-            ),
-            Op::Target => Ok(json!("T11")),
-            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
-                let expr = params["expression"].as_str().unwrap();
-                if expr.contains("challenges.cloudflare.com") {
-                    Ok(
-                        json!({"result":{"value":{"detected":true,"kind":"cloudflare","signal":"Just a moment..."}}}),
-                    )
-                } else {
-                    Ok(
-                        json!({"result":{"value":{"state":"complete","url":"https://gated.test/","title":"Just a moment..."}}}),
-                    )
-                }
+    let (reply, info) = open_page(
+        json!({"tab":11,"mine":true,"http_status":403,"loaded":true,"loading":false,"url":"https://gated.test/"}),
+        json!({}),
+        |script| {
+            if script == include_str!("challenge.js") {
+                json!({"detected":true,"kind":"cloudflare","signal":"Just a moment..."})
+            } else {
+                json!({"state":"complete","url":"https://gated.test/","title":"Just a moment..."})
             }
-            _ => Ok(json!({})),
-        }
-    });
-    let reply = call(
-        "open",
-        &json!({"session":"s","url":"https://gated.test/","snapshot":false}),
-        &Value::Null,
-        &challenged,
-    )
-    .unwrap();
+        },
+    );
     assert_eq!(reply["isError"], false, "{reply}");
-    let info: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(info["http_status"], 403);
     assert_eq!(info["verification_challenge"]["kind"], "cloudflare");
 }
@@ -2158,18 +2332,14 @@ fn plain_viewport_capture_keeps_capture_beyond_viewport_false() {
     let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
         match cmd.op {
-            Op::Begin(_) | Op::End => {
+            Op::Begin(_) | Op::Status | Op::End => {
                 Ok(json!({"tab":1,"mine":true,"loaded":true,"loading":false}))
-            }
-            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
-                let _ = params;
-                Ok(json!({"result":{"value":{}}}))
             }
             Op::Cdp(method, params) if method == "Page.captureScreenshot" => {
                 *capture_flag.lock().unwrap() = params["captureBeyondViewport"].as_bool();
                 Ok(json!({"data":"iVBORw0KGgo="}))
             }
-            _ => Ok(json!({})),
+            other => panic!("unexpected {other:?}"),
         }
     });
     let reply = call(
@@ -2208,8 +2378,10 @@ fn a_blocking_dialog_on_open_does_not_run_the_challenge_probe() {
 
 #[test]
 fn open_returns_early_when_main_document_is_ready_despite_slow_subresources() {
-    // Subresources keep CEF loading=true, while the main document is already complete.
-    let dispatch: Dispatcher = Arc::new(|c| {
+    // Subresources keep CEF loading=true, while the main document completes on the second look.
+    let probes = Arc::new(Mutex::new(Vec::new()));
+    let seen = probes.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
         let Call::Agent(cmd) = c else { panic!() };
         match cmd.op {
             Op::Open { .. } => Ok(json!({"tab":7})),
@@ -2221,10 +2393,19 @@ fn open_returns_early_when_main_document_is_ready_despite_slow_subresources() {
             Op::Cdp(method, params) if method == "Runtime.evaluate" => {
                 let expr = params["expression"].as_str().unwrap_or("");
                 assert_eq!(params["awaitPromise"], json!(false));
-                let val = if expr.contains("document.readyState") {
-                    json!({"state":"complete","url":"https://inbox.test/","title":"Inbox","chars":42})
+                let mut seen = seen.lock().unwrap();
+                let val = if expr == include_str!("challenge.js") {
+                    seen.push("challenge");
+                    json!({"detected":false})
                 } else {
-                    json!({"view":"Inbox","next":null})
+                    assert!(expr.contains("state:document.readyState"), "{expr}");
+                    let state = if seen.is_empty() {
+                        "loading"
+                    } else {
+                        "complete"
+                    };
+                    seen.push(state);
+                    json!({"state":state,"url":"https://inbox.test/","title":"Inbox","chars":0})
                 };
                 Ok(json!({"result":{"value":val}}))
             }
@@ -2233,12 +2414,16 @@ fn open_returns_early_when_main_document_is_ready_despite_slow_subresources() {
     });
     let reply = call(
         "open",
-        &json!({"session":"s","url":"https://inbox.test/","timeout":500,"snapshot":false}),
+        &json!({"session":"s","url":"https://inbox.test/","timeout":5000,"snapshot":false}),
         &Value::Null,
         &dispatch,
     )
     .unwrap();
     assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(
+        *probes.lock().unwrap(),
+        ["loading", "complete", "challenge"]
+    );
 }
 
 #[test]
@@ -2311,6 +2496,12 @@ fn internal_background_renderer_metadata_is_stripped_before_replying() {
         &dispatch,
     )
     .unwrap();
+    assert_eq!(reply["isError"], true);
+    let info: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        info,
+        json!({"tab":1,"mine":true,"loaded":true,"tool_errors":["tab closed mid-call"]})
+    );
     let text = reply.to_string();
     assert!(!text.contains("background_renderer_client"));
     assert!(!text.contains("background_renderer_op"));

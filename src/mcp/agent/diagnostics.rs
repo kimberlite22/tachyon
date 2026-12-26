@@ -157,18 +157,18 @@ pub(super) fn report(mut result: Value, args: &Value) -> Value {
     let Some(events) = result["events"].as_array_mut() else {
         return result;
     };
-    let window = std::mem::take(events);
+    let mut window = std::mem::take(events);
+    let window_full = window.len() >= 150;
     let filter = args["host"].as_str();
     let summary = args["summary"] == true;
     let mut rows = Vec::new();
+    if !summary && filter.is_none() {
+        rows = std::mem::take(&mut window);
+    }
     let mut requests: BTreeMap<&str, (String, &Value)> = BTreeMap::new();
     let mut documents = Vec::new();
     let mut unmatched = 0;
     for event in &window {
-        if !summary && filter.is_none() {
-            rows.push(event.clone());
-            continue;
-        }
         let Some(id) = event["id"].as_str() else {
             continue;
         };
@@ -222,7 +222,7 @@ pub(super) fn report(mut result: Value, args: &Value) -> Value {
     let end = (start + count).min(total);
     result["total"] = json!(total);
     result["next"] = json!((end < total).then_some(end));
-    result["window_full"] = json!(window.len() >= 150);
+    result["window_full"] = json!(window_full);
     result[if summary { "requests" } else { "events" }] =
         Value::Array(rows.drain(start..end).collect());
     result

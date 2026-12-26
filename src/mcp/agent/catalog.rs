@@ -597,6 +597,12 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// Selectors and labels need some text, up to 512 bytes.
+fn blank_or_long(v: &Value) -> bool {
+    v.as_str()
+        .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
+}
+
 fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     let tool = TOOLS
         .iter()
@@ -644,10 +650,7 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     }
     if name == "page_status"
         && (args["ready"]["scroll"] == true
-            || args.get("checkbox_label").is_some_and(|v| {
-                v.as_str()
-                    .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
-            })
+            || args.get("checkbox_label").is_some_and(blank_or_long)
             || (args.get("timeout").is_some()
                 && args.get("ready").is_none()
                 && args.get("checkbox_label").is_none()))
@@ -669,7 +672,7 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         return Err("Use current_handle with an expected_handle beginning with @".into());
     }
     if name == "request_approval" {
-        super::approval_reason(args)?;
+        // The reason itself is checked where the request is built, before anything is sent.
         if args.get("timeout_seconds").is_some_and(|v| {
             v.as_u64()
                 .is_none_or(|n| n == 0 || n > super::MAX_WAIT_MS / 1000)
@@ -785,10 +788,7 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         if args.get("timeout").is_some() && args.get("stable_ms").is_none() {
             return Err("Use timeout with stable_ms".into());
         }
-        if args.get("hide").is_some_and(|v| {
-            v.as_str()
-                .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
-        }) {
+        if args.get("hide").is_some_and(blank_or_long) {
             return Err("Supply a nonempty hide selector up to 512 characters".into());
         }
         if let Some(region) = args.get("region").and_then(Value::as_object) {
@@ -807,10 +807,7 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
         if args.get("selector").is_some() == args.get("elements").is_some() {
             return Err("Supply either selector or elements".into());
         }
-        if args.get("selector").is_some_and(|v| {
-            v.as_str()
-                .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
-        }) {
+        if args.get("selector").is_some_and(blank_or_long) {
             return Err("Supply a nonempty selector up to 512 characters".into());
         }
         if args.get("elements").is_some_and(|v| {
@@ -859,10 +856,7 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
             );
         }
         for key in markers {
-            if args.get(key).is_some_and(|v| {
-                v.as_str()
-                    .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
-            }) {
+            if args.get(key).is_some_and(blank_or_long) {
                 return Err(format!(
                     "Supply a nonempty {key} selector up to 512 characters"
                 ));
@@ -885,7 +879,7 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     }
     // Arguments the page or key step would refuse, checked before a batch sends its first step.
     if name == "press" {
-        super::key_chord(args)?;
+        super::parse_chord(&super::key_chord(args)?)?;
         let repeat = args["repeat"].as_u64().unwrap_or(1);
         let duration = args["hold_ms"]
             .as_u64()
@@ -946,9 +940,7 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
                 if !matches!(
                     key.as_str(),
                     "filters" | "date_range" | "currency" | "region"
-                ) || selector
-                    .as_str()
-                    .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
+                ) || blank_or_long(selector)
                 {
                     return Err(
                         "Supply report selectors for filters, date_range, currency or region"

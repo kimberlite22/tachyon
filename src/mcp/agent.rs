@@ -299,15 +299,10 @@ impl Progress {
     }
 }
 
-fn eval_params(expression: &str) -> Value {
-    json!({"expression":expression, "returnByValue":true, "awaitPromise":true,
-        "userGesture":true, "timeout":10000})
-}
-
-/// Synchronous page helpers avoid Chromium's `awaitPromise` hook, which can stall on frozen
-/// background tabs when the frame's task queues are suspended.
-fn eval_params_sync(expression: &str) -> Value {
-    json!({"expression":expression, "returnByValue":true, "awaitPromise":false,
+/// Synchronous page helpers pass `await_promise` false. Chromium's `awaitPromise` hook can stall
+/// on frozen background tabs when the frame's task queues are suspended.
+fn eval_params(expression: &str, await_promise: bool) -> Value {
+    json!({"expression":expression, "returnByValue":true, "awaitPromise":await_promise,
         "userGesture":true, "timeout":10000})
 }
 
@@ -317,16 +312,23 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Provide {key} as a string"))
 }
 
+/// The text a value is shown as: a string as it is, anything else as JSON.
 fn text(v: Value) -> Value {
-    text_block(&v)
+    text_block(match v {
+        Value::String(s) => s,
+        v => v.to_string(),
+    })
 }
-fn text_block(v: &Value) -> Value {
-    json!({"type":"text","text":v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string())})
+/// Moves the text in, since json! would copy it.
+pub(super) fn text_block(text: String) -> Value {
+    let mut block = json!({"type":"text"});
+    block["text"] = Value::String(text);
+    block
 }
 /// The status block. serde_json sorts keys, so put what went wrong ahead of the tab's details.
 fn status_block(info: &Value) -> Value {
     if info.get("tool_errors").is_none() {
-        return text_block(info);
+        return text_block(info.to_string());
     }
     let mut rest = info.clone();
     let mut lead = Vec::new();
@@ -338,10 +340,16 @@ fn status_block(info: &Value) -> Value {
     let rest = rest.to_string();
     let rest = rest.trim_start_matches('{');
     let comma = if rest == "}" { "" } else { "," };
-    json!({"type":"text","text":format!("{{{}{comma}{rest}", lead.join(","))})
+    text_block(format!("{{{}{comma}{rest}", lead.join(",")))
+}
+/// A reply with one content block.
+pub(super) fn content(block: Value) -> Value {
+    let mut reply = json!({});
+    reply["content"] = Value::Array(vec![block]);
+    reply
 }
 fn result(v: Value) -> Value {
-    json!({"content":[text(v)]})
+    content(text(v))
 }
 fn blocks(v: Value) -> Vec<Value> {
     match v {
@@ -403,9 +411,9 @@ fn compact_status(name: &str, before: &Value, after: &mut Value) {
     }
 }
 
-/// Keep a chord in one representation for validation and dispatch.
+/// The requested key or keys as one chord. [`parse_chord`] says whether it can be pressed.
 fn key_chord(args: &Value) -> Result<String, String> {
-    let chord = match (args.get("key"), args.get("keys")) {
+    Ok(match (args.get("key"), args.get("keys")) {
         (Some(Value::String(key)), None) => key.clone(),
         (None, Some(Value::Array(keys))) if !keys.is_empty() => keys
             .iter()
@@ -417,9 +425,7 @@ fn key_chord(args: &Value) -> Result<String, String> {
             .collect::<Result<Vec<_>, _>>()?
             .join("+"),
         _ => return Err("Supply key or keys".into()),
-    };
-    parse_chord(&chord)?;
-    Ok(chord)
+    })
 }
 
 /// A key or chord like Enter, ArrowDown or Ctrl+A, as Chromium's key events take it.
@@ -433,7 +439,10 @@ struct Chord<'a> {
 /// Also run when a request is validated, so a batch with an unknown key sends nothing.
 fn parse_chord(chord: &str) -> Result<Chord<'_>, String> {
     let mut parts = chord.split('+');
-    let key = parts.next_back().ok_or("Missing key")?;
+    let key = parts.next_back().unwrap_or_default();
+    if key.is_empty() {
+        return Err("Missing key".into());
+    }
     let mut modifiers = 0;
     for modifier in parts {
         modifiers |= match modifier.to_lowercase().as_str() {
@@ -489,6 +498,24 @@ fn first_batch_action(args: &Value) -> Result<&str, String> {
         catalog::validate_step(action, step).map_err(|e| format!("Step {}: {e}", i + 1))?;
     }
     string(&steps[0], "action")
+}
+
+/// Options a step carries that only work on a standalone call or on the whole batch.
+fn ignored_in_batch(step: &Value) -> Option<Value> {
+    let mut ignored = serde_json::Map::new();
+    if step.get("snapshot").is_some_and(|v| !v.is_null()) {
+        ignored.insert(
+            "snapshot".into(),
+            json!("One snapshot follows the whole batch. Set snapshot beside actions, or add a snapshot step."),
+        );
+    }
+    if step["structured"] == true {
+        ignored.insert(
+            "structured".into(),
+            json!("Structured results need a standalone read."),
+        );
+    }
+    (!ignored.is_empty()).then_some(Value::Object(ignored))
 }
 
 /// Extracts the internal background renderer metadata from an `Op::Begin` reply
@@ -675,11 +702,10 @@ pub(crate) fn call_as(
     } else {
         Op::Begin(name.to_owned())
     };
-    let mut start = job.send(begin).inspect_err(|_| {
-        if close_after_check {
-            let _ = job.send(Op::Close);
-        }
-    })?;
+    let mut start = match job.send(begin) {
+        Err(e) if close_after_check => return Err(job.abandon(&e)),
+        reply => reply?,
+    };
     let _renderer_boost = take_renderer_boost(&mut start);
     job.generation = start["generation"].as_u64();
     let mut blocks = Vec::new();
@@ -812,7 +838,11 @@ pub(crate) fn call_as(
             Value::Object(_) => "object",
         };
         // Keep the text blocks for older clients, including the takeover notice.
-        blocks.push(text_block(&value));
+        blocks.push(text_block(
+            value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned),
+        ));
         let mut structured = json!({"metadata":info,"type":kind});
         structured["result"] = value;
         reply["structuredContent"] = structured;
@@ -822,8 +852,10 @@ pub(crate) fn call_as(
     // value on its own line and changes nothing for a client that parses a block.
     let last = blocks.len() - 1;
     for block in &mut blocks[..last] {
-        if let Some(line) = block["text"].as_str().filter(|s| !s.ends_with('\n')) {
-            block["text"] = json!(format!("{line}\n"));
+        if let Some(Value::String(line)) = block.get_mut("text") {
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
         }
     }
     reply["content"] = Value::Array(blocks);
@@ -849,6 +881,18 @@ impl Job<'_> {
             generation: self.generation,
             op,
         }))
+    }
+
+    /// Closes the temporary tab of a check that could not start. The user may hold it open,
+    /// so the error says what became of it.
+    fn abandon(&self, error: &str) -> String {
+        let tab = self.tab.unwrap_or_default();
+        let outcome = match self.send(Op::Close) {
+            Ok(reply) if reply["closed"] == true => "was closed.".to_owned(),
+            Ok(_) => "was not closed.".to_owned(),
+            Err(e) => format!("may still be open, closing it failed: {e}"),
+        };
+        format!("{}. Tab {tab} {outcome}", error.trim_end_matches('.'))
     }
 
     /// Only this session's loaded tabs get a DevTools target ID. Each costs one
@@ -888,12 +932,12 @@ impl Job<'_> {
             include_str!("agent/check.js"),
             json!({"selector": args["selector"]})
         );
-        self.inspect(&expression)
+        self.eval_sync(&expression)
     }
 
     /// A stopped job skips further edits and keeps any partial results.
     fn page_eval(&self, expression: &str) -> Result<Option<Value>, String> {
-        match self.send(Op::PageEval(eval_params(expression), None)) {
+        match self.send(Op::PageEval(eval_params(expression, true), None)) {
             Err(e) if e == STOPPED => Ok(None),
             reply => Self::eval_result(reply?).map(Some),
         }
@@ -936,18 +980,14 @@ impl Job<'_> {
     }
 
     fn eval(&self, expression: &str) -> ResultValue {
-        Self::eval_result(self.cdp("Runtime.evaluate", eval_params(expression))?)
+        Self::eval_result(self.cdp("Runtime.evaluate", eval_params(expression, true))?)
     }
 
     fn eval_sync(&self, expression: &str) -> ResultValue {
-        Self::eval_result(self.cdp("Runtime.evaluate", eval_params_sync(expression))?)
+        Self::eval_result(self.cdp("Runtime.evaluate", eval_params(expression, false))?)
     }
 
-    fn inspect(&self, expression: &str) -> ResultValue {
-        self.eval_sync(expression)
-    }
-
-    fn eval_result(response: Value) -> ResultValue {
+    fn eval_result(mut response: Value) -> ResultValue {
         if let Some(exc) = response.get("exceptionDetails") {
             let raw = exc["exception"]["description"]
                 .as_str()
@@ -962,14 +1002,16 @@ impl Job<'_> {
                 format!("{shown} [{more} more characters]")
             });
         }
-        Ok(response["result"]["value"].clone())
+        Ok(response
+            .get_mut("result")
+            .and_then(|result| result.get_mut("value"))
+            .map(Value::take)
+            .unwrap_or_default())
     }
 
     fn page(&self, action: &str, args: &Value) -> ResultValue {
         let expr = self.script(action, args);
-        let value = if matches!(action, "read" | "snapshot" | "wait") {
-            self.inspect(&expr)
-        } else if matches!(action, "media" | "video_frames") || action.starts_with("images_") {
+        let value = if matches!(action, "media" | "video_frames") || action.starts_with("images_") {
             self.eval(&expr)
         } else {
             self.eval_sync(&expr)
@@ -1053,6 +1095,15 @@ impl Job<'_> {
         }
     }
 
+    /// Whether the main frame has left the `previous` document. Once `done`, it stays so.
+    fn committed(&self, previous: Option<&str>, done: &mut bool) -> Result<bool, String> {
+        if !*done {
+            let tree = self.cdp("Page.getFrameTree", json!({}))?;
+            *done = tree["frameTree"]["frame"]["loaderId"].as_str() != previous;
+        }
+        Ok(*done)
+    }
+
     fn ready(&self, args: &Value) -> ResultValue {
         self.ready_after(args, None, false)
     }
@@ -1089,12 +1140,8 @@ impl Job<'_> {
             if loading && !allow_interactive {
                 return Ok(None);
             }
-            if !committed {
-                let tree = self.cdp("Page.getFrameTree", json!({}))?;
-                if tree["frameTree"]["frame"]["loaderId"].as_str() == previous {
-                    return Ok(None);
-                }
-                committed = true;
+            if !self.committed(previous, &mut committed)? {
+                return Ok(None);
             }
             let mut page = match self.eval_sync(&expr) {
                 Err(e)
@@ -1179,7 +1226,7 @@ impl Job<'_> {
         }
         let expression = format!("({})({args})", include_str!("agent/page-status.js"));
         let read = || {
-            self.inspect(&expression)
+            self.eval_sync(&expression)
                 .map_err(|_| "Could not read the requested page markers".to_string())
         };
         if args.get("checkbox_label").is_none() {
@@ -1223,14 +1270,10 @@ impl Job<'_> {
                 last = Value::Null;
                 return Ok(None);
             }
-            if !committed {
-                let tree = self.cdp("Page.getFrameTree", json!({}))?;
-                if tree["frameTree"]["frame"]["loaderId"].as_str() == previous {
-                    return Ok(None);
-                }
-                committed = true;
+            if !self.committed(previous, &mut committed)? {
+                return Ok(None);
             }
-            let mut view = match self.inspect(&expr) {
+            let mut view = match self.eval_sync(&expr) {
                 Err(e)
                     if e.contains("Execution context was destroyed")
                         || e.contains("Cannot find context") =>
@@ -1283,7 +1326,7 @@ impl Job<'_> {
     /// What an unmet condition left on screen, so a wrong guess about the page is told
     /// apart from a page that never loaded. Read once, after the wait has failed.
     fn shown_instead(&self) -> String {
-        match self.inspect(include_str!("agent/outline.js")) {
+        match self.eval_sync(include_str!("agent/outline.js")) {
             Ok(page) if page.is_object() => format!("The tab stays open and shows {page}"),
             _ => "No document could be read".into(),
         }
@@ -1344,7 +1387,12 @@ impl Job<'_> {
                 if action == "capture" {
                     out.extend(blocks(v));
                 } else {
-                    out.push(text(json!({"step":i+1,"result":v})));
+                    let mut entry = json!({"step":i+1});
+                    entry["result"] = v;
+                    if let Some(ignored) = ignored_in_batch(step) {
+                        entry["ignored"] = ignored;
+                    }
+                    out.push(text(entry));
                 }
             }
         } else {
@@ -1414,14 +1462,12 @@ impl Job<'_> {
                     self.send(Op::Unblock(unblock))?;
                 }
                 let tree = self.cdp("Page.getFrameTree", json!({}))?;
-                let previous = tree["frameTree"]["frame"]["loaderId"]
-                    .as_str()
-                    .map(str::to_owned);
+                let previous = tree["frameTree"]["frame"]["loaderId"].as_str();
                 let response = self.cdp("Page.navigate", json!({"url":url}))?;
                 if let Some(e) = response["errorText"].as_str() {
                     return Err(self.blocked_error(url).unwrap_or_else(|| e.into()));
                 }
-                let old = previous.as_deref().filter(|_| response["loaderId"].is_string());
+                let old = previous.filter(|_| response["loaderId"].is_string());
                 if args.get("ready").is_some() {
                     self.wait_for_view(args, old)
                 } else {
@@ -1507,7 +1553,8 @@ impl Job<'_> {
                 let text = string(args, "text")?;
                 progress.delivery = Some("unknown");
                 let typed = if name == "fill" && text.is_empty() {
-                    self.press("Backspace",Duration::ZERO)?
+                    self.press(&parse_chord("Backspace")?,Duration::ZERO)?;
+                    json!({"pressed":"Backspace"})
                 } else {
                     self.cdp("Input.insertText", json!({"text": text}))?
                 };
@@ -1530,6 +1577,7 @@ impl Job<'_> {
             }
             "press" => {
                 let key = key_chord(args)?;
+                let chord = parse_chord(&key)?;
                 let hold = Duration::from_millis(args["hold_ms"].as_u64().unwrap_or(0));
                 let gap = Duration::from_millis(args["interval_ms"].as_u64().unwrap_or(0));
                 let repeat = args["repeat"].as_u64().unwrap_or(1);
@@ -1539,7 +1587,7 @@ impl Job<'_> {
                         return Err(format!("Not enough time for another press. {i} of {repeat} completed."));
                     }
                     progress.delivery = Some("unknown");
-                    self.press(&key,hold).map_err(|e|format!("Press {} of {repeat}: {e}",i+1))?;
+                    self.press(&chord,hold).map_err(|e|format!("Press {} of {repeat}: {e}",i+1))?;
                     progress.sent();
                 }
                 Ok(json!({"pressed":key,"count":repeat}))
@@ -1603,8 +1651,6 @@ impl Job<'_> {
         let Some(next) = first["retry"].as_str() else {
             return Ok(first["field"].as_str().map(str::to_owned));
         };
-        let report = json!({"target":first["target"],"matches":first["matches"],
-            "match_count":first["match_count"],"omitted_matches":first["omitted_matches"]});
         let retry = json!({"element":next,"retry":false,"retry_from":first["target"]["element"],
             "verify":args["verify"]});
         match self.interruptible_page(name, &retry)? {
@@ -1613,9 +1659,13 @@ impl Job<'_> {
                     "reason":"The requested field was hidden"});
                 Ok(focused["field"].as_str().map(str::to_owned))
             }
-            None => Err(format!(
-                "Cannot focus element. The visible match {next} was not tried because the job stopped: {report}"
-            )),
+            None => {
+                let report = json!({"target":first["target"],"matches":first["matches"],
+                    "match_count":first["match_count"],"omitted_matches":first["omitted_matches"]});
+                Err(format!(
+                    "Cannot focus element. The visible match {next} was not tried because the job stopped: {report}"
+                ))
+            }
         }
     }
 
@@ -1631,13 +1681,13 @@ impl Job<'_> {
         }
     }
 
-    fn press(&self, chord: &str, hold: Duration) -> ResultValue {
+    fn press(&self, chord: &Chord, hold: Duration) -> Result<(), String> {
         let Chord {
             key,
             modifiers,
             code,
             text,
-        } = parse_chord(chord)?;
+        } = chord;
         for kind in ["keyDown", "keyUp"] {
             if kind == "keyUp" && !hold.is_zero() {
                 std::thread::sleep(
@@ -1650,7 +1700,7 @@ impl Job<'_> {
                 "text":if kind=="keyDown" && modifiers&7==0 {text}else{""}}),
             )?;
         }
-        Ok(json!({"pressed":chord}))
+        Ok(())
     }
 
     fn capture(&self, args: &Value) -> ResultValue {
@@ -1707,11 +1757,11 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
     let v: Value = serde_json::from_slice(params).ok()?;
     // What the event loses here is gone, so count it beside what is kept.
     let cut = std::cell::Cell::new(0);
-    let short = |v: &Value| {
-        let raw = v.as_str().unwrap_or_default();
+    let short = |raw: &str| {
         cut.set(cut.get() + raw.chars().count().saturating_sub(512));
         raw.chars().take(512).collect::<String>()
     };
+    let field = |v: &Value| short(v.as_str().unwrap_or_default());
     let mut place = None;
     let mut arguments = 0;
     let detail = match method {
@@ -1723,7 +1773,7 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
             // Page loads keep how and why they happened, for a visitor's redirect chain.
             if v["type"] == "Document" {
                 detail["document"] = json!(true);
-                detail["frame"] = json!(short(&v["frameId"]));
+                detail["frame"] = json!(field(&v["frameId"]));
                 if let Some(status) = v["redirectResponse"]["status"].as_u64() {
                     detail["redirect"] = json!(status);
                 }
@@ -1739,21 +1789,21 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
         "Network.responseReceived" => {
             diagnostics::response(&v["response"], v["type"] == "Document")
         }
-        "Network.loadingFailed" => json!(short(&v["errorText"])),
+        "Network.loadingFailed" => json!(field(&v["errorText"])),
         "Runtime.consoleAPICalled" => {
             let args = v["args"].as_array()?;
             arguments = args.len().saturating_sub(6);
             place = diagnostics::place(&v["stackTrace"]["callFrames"][0]);
-            json!({"level":v["type"],"values":args.iter().take(6).map(|a| short(&a.get("value").map(|v|json!(v.to_string())).unwrap_or_else(||a["description"].clone()))).collect::<Vec<_>>()})
+            json!({"level":v["type"],"values":args.iter().take(6).map(|a| a.get("value").map_or_else(|| field(&a["description"]), |v| short(&v.to_string()))).collect::<Vec<_>>()})
         }
         "Runtime.exceptionThrown" => {
             let exception = &v["exceptionDetails"];
             place = diagnostics::place(&exception["stackTrace"]["callFrames"][0])
                 .or_else(|| diagnostics::place(exception));
-            json!(short(&v["exceptionDetails"]["exception"]["description"]))
+            json!(field(&v["exceptionDetails"]["exception"]["description"]))
         }
-        "Log.entryAdded" => json!(short(&v["entry"]["text"])),
-        _ => json!(short(&v["message"])),
+        "Log.entryAdded" => json!(field(&v["entry"]["text"])),
+        _ => json!(field(&v["message"])),
     };
     let mut event = json!({"event":method,"id":v["requestId"],"detail":detail});
     if let Some(place) = place {

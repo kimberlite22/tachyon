@@ -192,14 +192,9 @@ fn span(
     size: &str,
     pixels: u32,
 ) -> Result<(f64, f64), String> {
-    let number = |n: &Value| n.as_f64().ok_or("Missing viewport geometry");
-    let extent = number(&view[size])?;
-    let scale = f64::from(pixels) / extent;
-    let start = (number(&clip[pos])? - number(&view[pos])?) * scale;
-    let end = start + number(&clip[size])? * scale;
-    if extent <= 0.0 || start < -0.01 || end <= start || end > f64::from(pixels) + 0.01 {
-        return Err("Preview target is outside the drawn Canvas".into());
-    }
+    let (start, end) = capture::project(view, clip, pos, size, pixels)?
+        .filter(|(start, end)| *start >= -0.01 && *end <= f64::from(pixels) + 0.01)
+        .ok_or("Preview target is outside the drawn Canvas")?;
     Ok((start.max(0.0), end.min(f64::from(pixels))))
 }
 
@@ -228,21 +223,8 @@ fn weights(start: f64, end: f64, count: usize, pixels: u32) -> Vec<(usize, Vec<f
 
 /// Crop and scale streaming rows, keeping only a few output rows in flight.
 fn render(bytes: &[u8], view: &Value, clip: &Value, plan: &Plan) -> Result<Vec<u8>, String> {
-    let mut reader = png::Decoder::new(bytes)
-        .read_info()
-        .map_err(|e| e.to_string())?;
+    let (mut reader, channels) = capture::open_viewport(bytes)?;
     let info = reader.info();
-    let channels = match info.color_type {
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        _ => return Err("Unsupported viewport color format".into()),
-    };
-    if info.bit_depth != png::BitDepth::Eight
-        || info.interlaced
-        || u64::from(info.width) * u64::from(info.height) > 32_000_000
-    {
-        return Err("Unsupported viewport or over 32 megapixels".into());
-    }
     let (x0, x1) = span(view, clip, "x", "width", info.width)?;
     let (y0, y1) = span(view, clip, "y", "height", info.height)?;
     let (w, h) = plan.screen();
