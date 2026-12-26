@@ -1,8 +1,6 @@
 // Optional read projections. Never expand a control or navigate the page.
-(root, options, visible, labelOf, shadowText, walk, notes = {}) => {
-  const clean = s => (s || '').replace(/\s+/g,' ').trim();
-  const hasVisibleText = el =>
-    (el?.innerText ?? el?.textContent ?? '').replace(/[\s\u200b-\u200d\u2060\ufeff\u00ad]+/g, '').length > 0;
+(root, options, visible, labelOf, shadowText, walk, notes, {normalize: clean, blank, tables}) => {
+  const hasVisibleText = el => !blank(el?.innerText ?? el?.textContent ?? '');
   const lines = [];
   if (options.view === 'links') {
     const links = new Map();
@@ -17,29 +15,23 @@
     return lines.join('\n');
   }
   if (options.view === 'tables') {
-    const rowSelector = 'tr,[role=row]';
-    const tableSelector = 'table,[role=table],[role=grid],[role=treegrid]';
-    const cellSelector = 'th,td,[role=cell],[role=gridcell],[role=rowheader],[role=columnheader]';
     const trackHeadings = !!(options.report || options.find);
     const headings = trackHeadings && new Map();
-    const headingSelector = 'h1,h2,h3,h4,h5,h6,[role=heading]';
     const headers = new Map();
-    const scope = el => el.closest('section,article,[role=tabpanel],[role=region]') ?? root;
-    for (const row of root.querySelectorAll(trackHeadings ? rowSelector + ',' + headingSelector : rowSelector)) {
-      if (trackHeadings && row.matches(headingSelector)) {
-        if (visible(row)) headings.set(scope(row), clean(row.innerText));
+    for (const row of root.querySelectorAll(trackHeadings ? tables.rows + ',' + tables.headings : tables.rows)) {
+      if (trackHeadings && row.matches(tables.headings)) {
+        if (visible(row)) headings.set(tables.scope(row), clean(row.innerText));
         continue;
       }
       const hidden = !visible(row);
       if (hidden && !options.collapsed) continue;
-      const table = row.closest(tableSelector);
-      const caption = table?.querySelector('caption') ?? row.closest('details')?.querySelector('summary');
-      const name = table?.getAttribute('aria-label') || clean(caption?.textContent);
+      const table = row.closest(tables.all);
+      const name = tables.name(table, row);
       const cells = [];
       let header = true;
-      for (const cell of row.querySelectorAll(cellSelector)) {
-        if (cell.closest(rowSelector) !== row) continue;
-        header &&= cell.localName === 'th' || cell.getAttribute('role') === 'columnheader';
+      for (const cell of row.querySelectorAll(tables.cells)) {
+        if (cell.closest(tables.rows) !== row) continue;
+        header &&= tables.header(cell);
         const index = Number(cell.getAttribute('aria-colindex'));
         if (Number.isInteger(index) && index > cells.length + 1 && index <= 512) {
           while (cells.length < index - 1) cells.push(null);
@@ -47,7 +39,7 @@
         if (!visible(cell) && !options.collapsed) cells.push(null);
         else cells.push(clean(cell.innerText || cell.textContent));
       }
-      const activeHeading = trackHeadings ? headings.get(scope(row)) || null : null;
+      const activeHeading = trackHeadings ? headings.get(tables.scope(row)) || null : null;
       const heading = options.report ? activeHeading : undefined;
       // A search returns clipped excerpts, so remember column titles, heading and full row cells.
       if (options.find && cells.length) {
@@ -136,7 +128,7 @@
   let link = '';
   // Keep the text between blocks too. Prices and conditions are often plain
   // text inside a div or span, with no paragraph tag to select.
-  const headings = 'h1,h2,h3,h4,h5,h6,[role=heading]';
+  const {headings} = tables;
   const blocks = 'p,li,pre,blockquote';
   let represented;
   for (const node of walk(main)) {

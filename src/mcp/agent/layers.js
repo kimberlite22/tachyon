@@ -1,13 +1,9 @@
 // Evaluated only for screenshots. Reports a failed page and a layer above the
 // target, and on request makes popups transparent for this one capture.
 // Opacity leaves focus, field values, layout and hit testing unchanged.
-({op, a, target, id, fullLabel}) => {
+({op, a, target, id, visible, fullLabel, cut, inside, deepActive, deepHit}) => {
   const key = Symbol.for('tachyon.capture.v1');
   const up = n => n.parentElement ?? n.parentNode?.host ?? null;
-  const inside = (outer, node) => {
-    for (let n = node; n; n = n.parentNode ?? n.host) if (n === outer) return true;
-    return false;
-  };
   const restore = token => {
     const held = window[key];
     if (!held || (token != null && held.token !== token)) return 0;
@@ -43,16 +39,13 @@
   const failed = location.protocol === 'chrome-error:' ? 'network' : status >= 400 ? 'http_status' :
     /^(?:error|error page|error response|access denied|forbidden|not found|page not found|bad request|internal server error|bad gateway|service unavailable|gateway timeout|too many requests|something went wrong)$|^(?:http )?[45]\d\d(?:$|\s*[-:|]?\s*(?:error|not found|forbidden|unauthorized|bad request|internal server error|bad gateway|service unavailable|gateway timeout|too many requests)\b)/i
       .test(title) ? 'error_title' : null;
-  const cut = (key, text, max) => text.length <= max ? {[key]: text} :
-    {[key]: text.slice(0, max), [key + '_truncated']: true};
   if (failed) result.page = {failed, http_status: status || null, ...cut('title', title, 200)};
   if ((a.element != null || a.selector != null) && !target?.isConnected) {
     result.missing = true;
     return result;
   }
 
-  let focus = document.activeElement;
-  while (focus?.shadowRoot?.activeElement) focus = focus.shadowRoot.activeElement;
+  let focus = deepActive();
   if (focus === document.body || focus === document.documentElement) focus = null;
   const holds = el => target && inside(el, target);
   // A suggestion box floats near its field. Hide the positioned box around
@@ -84,7 +77,7 @@
       }
     }
     for (const el of found) {
-      if (!el.checkVisibility({visibilityProperty: true}) || !el.getClientRects().length) continue;
+      if (!visible(el)) continue;
       const box = popup(el);
       if (box) hide.add(box);
     }
@@ -113,12 +106,7 @@
 
   const dialogs = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]';
   const layerAt = (x, y) => {
-    let hit = document.elementsFromPoint(x, y).find(el => ![...made].some(h => inside(h, el)));
-    while (hit?.shadowRoot) {
-      const inner = hit.shadowRoot.elementFromPoint(x, y);
-      if (!inner || inner === hit) break;
-      hit = inner;
-    }
+    const hit = deepHit(document.elementsFromPoint(x, y).find(el => ![...made].some(h => inside(h, el))), x, y);
     if (!hit || (target && inside(target, hit))) return null;
     let layer = null;
     for (let n = hit; n && n !== document.body && n !== document.documentElement; n = up(n)) {

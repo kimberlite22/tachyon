@@ -172,25 +172,30 @@ test('keyboard comparison restores on focus loss and standalone copies do not se
 });
 
 test('choices are picked by ID first, then by exact label, and never post feedback',async ()=>{
-  const posted = [];
+  const posted = [], listeners = {};
   let receive;
   const radio = (label,id,checked=false,disabled=false) => {
-    const node = {localName:'input',type:'radio',name:'branch',value:label,checked,disabled,dataset:{},
+    const node = {localName:'input',type:'radio',name:'branch',value:label,checked,disabled,dataset:{send:'branch'},
       labels:[{textContent:' '+label+' ',dataset:id ? {canvasId:id} : {}}],
       matches:s=>s.includes('input[type=radio]'),closest:()=>null,getAttribute:()=>null,
-      click(){ for (const n of radios) n.checked = n===node; node.clicks = (node.clicks ?? 0)+1; }};
+      click(){
+        for (const n of radios) n.checked = n===node;
+        node.clicks = (node.clicks ?? 0)+1;
+        // As a browser does for a scripted click: the page's handlers run, untrusted.
+        for (const type of ['click','change'])
+          for (const fn of listeners[type] ?? []) fn({type,isTrusted:false,composedPath:()=>[node]});
+      }};
     return node;
   };
   const radios = [radio('Branch 1','b1',true),radio('Branch 2','b2'),radio('Same'),radio('Same'),
     radio('Locked',null,false,true),radio('b2','other')];
   class Channel { port1 = {postMessage:event=>posted.push(event),set onmessage(fn) { receive = fn; }}; }
   const content = runInNewContext('('+source('canvas-content.js')+')',{
-    MessageChannel:Channel,addEventListener(){},
+    MessageChannel:Channel,addEventListener:(type,fn)=>(listeners[type]??=[]).push(fn),
     document:{hidden:false,querySelectorAll:s=>s==='*' ? [] : radios}
   });
   content({},true,null);
   const ask = async choose => {
-    posted.length = 0;
     await receive({data:{id:1,choose}});
     return JSON.parse(JSON.stringify(posted.at(-1)));
   };
@@ -237,7 +242,7 @@ function playerFixture() {
   };
   const fn = runInNewContext('('+source('video.js')+')',{
     HTMLMediaElement:Video,HTMLVideoElement:Video,URL,location:{href:'https://www.youtube.com/watch?v=sample00001'},
-    document:{createElement:()=>canvas,querySelector:()=>el,querySelectorAll:()=>[el]},setTimeout,clearTimeout,
+    document:{createElement:()=>canvas,querySelector:()=>null,querySelectorAll:()=>[el]},setTimeout,clearTimeout,
   });
   return {el,player,draws,labels,steps,canvas,read:options=>fn(el,options),park:()=>fn(null,{phase:'park'})};
 }
@@ -256,6 +261,7 @@ test('media reports the exact error with URLs removed together with playback sup
   assert.equal(status.support.avc,'unsupported');
   assert.equal(status.support.vp9,'probably');
   assert.equal(status.mse_support,null);
+  assert.deepEqual(plain(status.description),{loaded:false,length:null,source:null,collapsed:null});
   assert.doesNotMatch(JSON.stringify(status),/secret|token/);
   el.error = {code:3,message:'CHUNK_DEMUXER_ERROR_APPEND_FAILED: (https://v16.tiktokcdn.com/a1b2/v.mp4?x-signature=SIGNED) ' +
     'blob:https://www.youtube.com/0f9e key ' + 'k7'.repeat(20)};
@@ -419,15 +425,19 @@ function tree(tag, attrs = {}, ...kids) {
   return el;
 }
 const descendants = el => (el.childNodes ?? []).flatMap(n => [n, ...descendants(n)]);
-function runTree(op, args, body) {
+// The globals page.js needs over such a tree. Reuse one to keep the page's state.
+function treeContext(body, extra) {
   const document = {body, createTreeWalker:root => {
     const nodes = descendants(root);
     let i = 0;
     return {nextNode:() => nodes[i++]};
   }};
+  return {document, window:{}, crypto:webcrypto, location:{href:'https://docs.test/page'},
+    getComputedStyle:el => ({display:el.display}), ...extra};
+}
+function runTree(op, args, body, extra) {
   const code = `(${page})(${JSON.stringify({op,args})},${args.find ? search : 'null'},${args.view ? view : 'null'})`;
-  return plain(runInNewContext(code, {document, window:{}, crypto:webcrypto, location:{href:'https://docs.test/page'},
-    getComputedStyle:el => ({display:el.display})}));
+  return plain(runInNewContext(code, treeContext(body, extra)));
 }
 const rowsOf = result => result.view.replace(/^\[[^\]]+\] /gm, '').split('\n');
 
@@ -1258,7 +1268,6 @@ test('popups turn transparent for one capture and come back without touching foc
   assert.equal(list.getAttribute('style'), 'color: red;');
   assert.equal(hint.getAttribute('style'), null, 'no empty style attribute is left behind');
   assert.equal(tip.getAttribute('style'), 'opacity: 0.5;', 'a value the site set meanwhile is kept');
-  tip.style.removeProperty('opacity');
   await run('capture_prepare', {hide: '#tip-missing', token: 'two'});
   assert.equal(list.getAttribute('style'), 'color: red;');
   document.querySelectorAll = () => { throw Error('not a selector'); };
@@ -1327,6 +1336,8 @@ test('an image pass loads lazy images in place and scrolls only when allowed, th
   const withdrawn = await runPass(imageFixture(), true, {restore: false});
   assert.equal(withdrawn.report.scrolled_and_restored, undefined);
   assert.equal(withdrawn.report.scroll_status, 'left_in_place');
+  assert.equal(withdrawn.report.interrupted_by, 'tab_changed');
+  assert.doesNotMatch(withdrawn.report.left_scrolled, /input/i);
   assert.deepEqual(withdrawn.moves, []);
 });
 
@@ -1335,11 +1346,13 @@ test('image, player and capture details say when something was cut', async () =>
     picture({currentSrc: 'https://x.test/' + 'a'.repeat(3000), naturalWidth: 9, naturalHeight: 9}),
     picture({currentSrc: 'data:image/png;base64,' + 'A'.repeat(5000), naturalWidth: 9, naturalHeight: 9}),
     picture({currentSrc: 'https://x.test/b.jpg', alt: 'w'.repeat(130)}),
-    picture({currentSrc: 'https://x.test/c.jpg', naturalWidth: 9, naturalHeight: 9})], false);
+    picture({currentSrc: 'https://x.test/c.jpg', naturalWidth: 9, naturalHeight: 9}),
+    picture({currentSrc: 'https://x.test/d.jpg', alt: 'w'.repeat(119) + '\u{1F600}'})], false);
   assert.deepEqual([...report.loaded].map(r => [r.src.length, r.src_truncated, r.src_length]),
     [[2048, true, 3015], [2048, true, 5022], [20, undefined, undefined]]);
   assert.equal(report.missing[0].alt.length, 120);
   assert.equal(report.missing[0].alt_truncated, true);
+  assert.equal(report.missing[1].alt, 'w'.repeat(119));
 
   const {el, read} = playerFixture();
   el.error = {code:3, message:'decoder failed '.repeat(30)};
@@ -1704,20 +1717,7 @@ test('snapshot stops cleanly within its time budget and returns a partial view',
   const items = Array.from({length: 140}, (_, i) => tree('p', {}, `Item ${i}`));
   const body = tree('body', {}, ...items);
   let now = 0;
-  const document = {
-    body,
-    createTreeWalker: root => {
-      const nodes = descendants(root);
-      let i = 0;
-      return {nextNode: () => nodes[i++]};
-    },
-  };
-  const code = `(${page})(${JSON.stringify({op:'snapshot', args:{}})},null,null)`;
-  const result = plain(runInNewContext(code, {
-    document, window:{}, crypto:webcrypto, location:{href:'https://heavy.test/'},
-    getComputedStyle: el => ({display: el.display}),
-    performance: {now: () => (now += 3000)},
-  }));
+  const result = runTree('snapshot', {}, body, {performance: {now: () => (now += 3000)}});
   assert.equal(result.partial, true);
   assert.equal(result.stopped_reason, 'time_budget');
   assert.equal(result.budget_ms, 5000);
@@ -1729,14 +1729,8 @@ test('snapshot stops cleanly within its time budget and returns a partial view',
 test('a partial dialog traversal cannot remove unseen rows from a cached snapshot', () => {
   const body = tree('body', {}, tree('dialog', {}, ...Array.from({length: 100}, (_, i) =>
     tree('button', {}, 'Option ' + i))));
-  const document = {body, createTreeWalker: root => {
-    const nodes = descendants(root);
-    let i = 0;
-    return {nextNode: () => nodes[i++]};
-  }};
   let now = 0, tick = 0;
-  const context = {document, window:{}, crypto:webcrypto, location:{href:'https://heavy.test/'},
-    getComputedStyle: el => ({display:el.display}), performance:{now: () => (now += tick)}};
+  const context = treeContext(body, {performance:{now: () => (now += tick)}});
   const take = () => plain(runInNewContext('(' + page + ')({op:"snapshot",args:{changes:true,mask:true}})', context));
   assert.ok(take().view.includes('Option 99'));
   tick = 6000;

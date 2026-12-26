@@ -62,15 +62,12 @@ async (el, options) => {
   if (message?.length > 300) report.error_message_truncated = true;
   if (phase === 'report') {
     if (!initial.page_id) return report;
-    const pick = typeof document !== 'undefined' && typeof document.querySelector === 'function'
-      ? s => document.querySelector(s) : () => null;
-    const rawExpander = pick('#description-inline-expander, ytd-text-inline-expander, #description');
-    const expander = rawExpander && !(rawExpander instanceof HTMLMediaElement) ? rawExpander : null;
-    const expanded = expander?.querySelector?.('#expanded, .ytd-text-inline-expander[slot="expanded-content"]');
-    const collapsedNode = expander?.querySelector?.('#snippet, #attributed-snippet-text');
+    const expander = document.querySelector('#description-inline-expander, ytd-text-inline-expander, #description');
+    const expanded = expander?.querySelector('#expanded, .ytd-text-inline-expander[slot="expanded-content"]');
+    const collapsedNode = expander?.querySelector('#snippet, #attributed-snippet-text');
     const fullText = (expanded?.textContent || expander?.textContent || '').trim();
-    const metaDesc = (pick('meta[name="description"]')?.getAttribute?.('content') || '').trim();
-    const collapsed = expander && typeof expander.hasAttribute === 'function'
+    const metaDesc = (document.querySelector('meta[name="description"]')?.getAttribute('content') || '').trim();
+    const collapsed = expander
       ? Boolean(expander.hasAttribute('is-collapsed') || (collapsedNode && !expander.hasAttribute('is-expanded')))
       : null;
     report.description = {
@@ -161,8 +158,10 @@ async (el, options) => {
   g.fillText(sample.actual.toFixed(3)+'s',5,height+16,width-10);
   try {
     const url = canvas.toDataURL('image/jpeg',0.85);
-    if (!url.startsWith('data:image/jpeg;base64,') || !url.split(',')[1]) throw Error('Missing image');
-    return {...sample,jpeg:url.split(',')[1]};
+    const prefix = 'data:image/jpeg;base64,';
+    const jpeg = url.startsWith(prefix) ? url.slice(prefix.length) : '';
+    if (!jpeg) throw Error('Missing image');
+    return {...sample,jpeg};
   } catch {
     return {missing:'player does not permit frame export',stop:true};
   }

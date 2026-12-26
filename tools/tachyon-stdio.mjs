@@ -6,13 +6,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
+// The name an agent is recorded under. An explicit TACHYON_AGENT wins over the client's own.
+export const agentName = (env, name) => env.TACHYON_AGENT || name || 'Agent';
+
 export function identity(env, name, directory) {
   const thread = env.TACHYON_SESSION || env.T3CODE_THREAD_ID || env.CODEX_THREAD_ID ||
     env.CLAUDE_CODE_SESSION_ID || env.GEMINI_SESSION_ID || env.OPENCODE_SESSION_ID || randomUUID();
   const digest = createHash('sha256').update(thread).digest();
   const who = {
     'tachyon/session': digest.toString('hex').slice(0, 24),
-    'tachyon/agent': env.TACHYON_AGENT || name || 'Agent',
+    'tachyon/agent': agentName(env, name),
   };
   let signedFor, proof;
   return {who, sign(endpoint) {
@@ -33,8 +36,7 @@ export function identity(env, name, directory) {
   }};
 }
 
-// Older integrations can still use the full Chrome DevTools server by selecting
-// TACHYON_MCP=devtools. Keep the two common lifecycle calls for existing instructions.
+// Public tool names mapped to the browser's own.
 const aliases = { new_page: 'open', close_all_pages: 'cleanup', list_pages: 'tabs' };
 const legacy = new Set(['new_tab', 'close_agent_tabs', 'list_tabs', 'get_page_text',
   'get_page_html', 'execute_js', 'screenshot', 'navigate']);
@@ -193,7 +195,7 @@ export function connection(directory, readEndpoint, initial, output) {
     // the endpoint in case a filesystem event was lost.
     const warn = e => process.stderr.write('Tachyon tool refresh unavailable: ' + e.message + '\n');
     try {
-      if (!fs.existsSync(directory)) fs.mkdirSync(directory,{recursive:true});
+      fs.mkdirSync(directory,{recursive:true});
       watcher = fs.watch(directory, {persistent:false}, (_, name) => {
         if (!name || name.toLowerCase() === 'mcp-url.txt') read();
       });
@@ -254,7 +256,7 @@ export function callTimeout(request) {
   return Number.isSafeInteger(wait) && wait > 0 && wait <= 2147483647 - 125000 ? 125000 + wait : 125000;
 }
 
-async function post(endpoint, message, timeout = 125000, lifetime) {
+export async function post(endpoint, message, timeout = 125000, lifetime) {
   const timeoutSignal = AbortSignal.timeout(timeout);
   const response = await fetch(endpoint.origin + '/mcp/' + endpoint.token, {
     method:'POST', headers:{'content-type':'application/json'},
@@ -263,6 +265,19 @@ async function post(endpoint, message, timeout = 125000, lifetime) {
   if (!response.ok) throw Error('Tachyon MCP returned HTTP ' + response.status);
   return response.json();
 }
+
+// Requests after which the client can hear about a changed endpoint.
+export const watchingMethods = ['notifications/initialized','tools/list','tools/call'];
+
+// The bridge sends list changes and notices itself, whatever the server declares.
+export function declareNotifications(capabilities) {
+  capabilities.tools.listChanged = true;
+  capabilities.logging ??= {};
+}
+
+// The connection status shows a name as the browser records it (Identity::new).
+const recordedName = name => Array.from(name.split(/\p{White_Space}+/u).filter(Boolean).join(' ')
+  .replace(/\p{Cc}/gu,'')).slice(0,64).join('');
 
 // Keep only signatures for this client. The shared disk cache may have
 // already been replaced by another agent when this one next calls a tool.
@@ -312,12 +327,14 @@ function reportChanges(content, fields) {
   content.push({type:'text',text:JSON.stringify(fields)});
 }
 
+const resetCodes = ['ECONNRESET','UND_ERR_SOCKET','EPIPE','ERR_SOCKET_CLOSED'];
+const timeoutCodes = ['TimeoutError','AbortError','ETIMEDOUT'];
+
 export function classifyTransportError(error) {
   const code = error?.cause?.code ?? error?.code ?? error?.name ?? null;
   const text = String(error?.cause?.message ?? error?.message ?? '');
-  if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET' || code === 'EPIPE' ||
-      code === 'ERR_SOCKET_CLOSED' || /reset|socket|other side closed/i.test(text)) {
-    return {state:'connection_reset',code:['ECONNRESET','UND_ERR_SOCKET','EPIPE','ERR_SOCKET_CLOSED'].includes(code) ? code : 'ECONNRESET',
+  if (resetCodes.includes(code) || /reset|socket|other side closed/i.test(text)) {
+    return {state:'connection_reset',code:resetCodes.includes(code) ? code : 'ECONNRESET',
       reason:'The published agent server reset the connection.',
       recovery:'Tachyon may be restarting or rotating to a new port. Wait a moment and call connection_status again before retrying.'};
   }
@@ -326,8 +343,8 @@ export function classifyTransportError(error) {
       reason:'Nothing accepted connections on the published agent port.',
       recovery:'The endpoint file may be stale from an exited Tachyon instance. Check whether Tachyon is running, then call connection_status.'};
   }
-  if (code === 'TimeoutError' || code === 'AbortError' || code === 'ETIMEDOUT' || /timed out/i.test(text)) {
-    return {state:'timeout',code:['TimeoutError','AbortError','ETIMEDOUT'].includes(code) ? code : 'ETIMEDOUT',
+  if (timeoutCodes.includes(code) || /timed out/i.test(text)) {
+    return {state:'timeout',code:timeoutCodes.includes(code) ? code : 'ETIMEDOUT',
       reason:'The published agent server did not reply in time.',
       recovery:'Tachyon may be busy or stuck. Call connection_status again before retrying.'};
   }
@@ -343,10 +360,17 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
   // Track which endpoint this session actually ran browser work on, so a brand-new
   // session that never held tabs does not get a stale browser_restart notice on its first call.
   let usedEndpoint = priorEndpoint;
+  // Old servers ignore proofs, even if a newer install left a key on disk.
+  // Say so once per browser, or again whenever the caller asks for the status.
+  function isolationNotice(always = false) {
+    if (!always && warnedGeneration === link.generation) return;
+    warnedGeneration = link.generation;
+    return 'unavailable, update Tachyon';
+  }
   function status(state, verified, explicit = false) {
     const info = {state, integration:'native', bridge:'tachyon-stdio',
       generation:link.generation, last_success:lastSuccess,
-      session:who['tachyon/session'], client:who['tachyon/agent'].replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,64)};
+      session:who['tachyon/session'], client:recordedName(who['tachyon/agent'])};
     if (last?.catalog && sameEndpoint(last.endpoint, link.read())) {
       info.catalog = last.catalog;
       if (last.browser) info.browser = last.browser;
@@ -354,10 +378,8 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     if (state === 'connected' && verified === false) {
       info.state = 'session_error';
       info.message = "Tachyon could not verify this session. Ask the user to restart this session's browser MCP server (or start a new session), then call tabs to recover your pages. Restarting Tachyon alone does not update the bridge.";
-    } else if (state === 'connected' && verified !== true && (explicit || warnedGeneration !== link.generation)) {
-      // Old servers ignore proofs, even if a newer install left a key on disk.
-      info.isolation = 'unavailable, update Tachyon';
-      warnedGeneration = link.generation;
+    } else if (state === 'connected' && verified !== true) {
+      info.isolation = isolationNotice(explicit);
     }
     return info;
   }
@@ -494,12 +516,12 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
   }
 
   async function handle(message) {
-    if (['notifications/initialized','tools/list','tools/call'].includes(message.method)) link.watch();
+    if (watchingMethods.includes(message.method)) link.watch();
     if (message.method === 'notifications/cancelled') return link.cancel(message.params?.requestId);
     if (message.id === undefined) return;
     if (message.method === 'logging/setLevel') return link.setLevel(message);
     if (message.method === 'initialize') {
-      who['tachyon/agent'] = process.env.TACHYON_AGENT || message.params?.clientInfo?.name || 'Agent';
+      who['tachyon/agent'] = agentName(process.env, message.params?.clientInfo?.name);
     }
     const call = message.method === 'tools/call';
     const local = [toolInfo.name,connectionInfo.name].includes(message.params?.name);
@@ -525,14 +547,9 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
           canvas_feedback.push(events?{...hint,revision,selection,events,untrusted:true}:hint);
           unread.delete(tab);
         }
-        // An older Tachyon ignores proofs. Say so on the first result from
-        // each browser, not only in tabs and connection_status.
-        let isolation;
-        if (!local && !sessionError && !result.isError && last?.verified === undefined &&
-            sameEndpoint(last?.endpoint,endpoint) && warnedGeneration !== link.generation) {
-          isolation = 'unavailable, update Tachyon';
-          warnedGeneration = link.generation;
-        }
+        // Also on the first result from each browser, not only in tabs and connection_status.
+        const isolation = !local && !sessionError && !result.isError && last?.verified === undefined &&
+          sameEndpoint(last?.endpoint,endpoint) ? isolationNotice() : undefined;
         if (browser_restart || tool_changes || canvas_feedback || isolation) {
           reportChanges(result.content,{browser_restart,tool_changes,canvas_feedback,isolation});
         }
@@ -628,8 +645,7 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
       throw error;
     }
     if (message.method === 'initialize' && reply.result?.capabilities?.tools) {
-      reply.result.capabilities.tools.listChanged = true;
-      reply.result.capabilities.logging = {};
+      declareNotifications(reply.result.capabilities);
     }
     if (reply.error) return output(reply);
     if (sameEndpoint(endpoint,link.read())) lastSuccess = new Date().toISOString();

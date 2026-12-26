@@ -494,7 +494,7 @@ function mount(url, toolbar, colors, content, token) {
       const targets = Object.keys(doc.patch).length, bytes = patchBytes(doc);
       if (targets > PATCH_TARGETS || bytes > PATCH_BYTES) {
         throw Error('Patches would total ' + bytes + ' bytes in ' + targets + ' targets. ' +
-          'Send fresh html after 128 distinct patch targets or 512 KiB of patches');
+          'Send fresh html after ' + PATCH_TARGETS + ' distinct patch targets or ' + PATCH_BYTES / 1024 + ' KiB of patches');
       }
       if (paused) {
         pending = {doc, replace: Boolean(html || pending?.replace),
@@ -523,8 +523,8 @@ function mount(url, toolbar, colors, content, token) {
   };
 
   // Measure a capture without scrolling, resizing or recording anything. The
-  // same answer before and after the screenshot shows the frame held this
-  // Canvas, unchanged, while it was taken.
+  // same answer before and after the screenshot shows the same revision, frame
+  // load and geometry. Pixels or text changing inside a fixed box go unnoticed.
   window.__tachyonCanvasShot = async spec => {
     await restored;
     if (busy || !shown) throw Error('Canvas is updating. Retry the capture.');
