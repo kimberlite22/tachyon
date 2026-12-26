@@ -878,7 +878,8 @@ mod imp {
         None
     }
 
-    /// Starts `command` and waits for it off this thread, so it leaves no zombie behind.
+    /// Starts `command` and waits for it off this thread, so it leaves no zombie behind and its
+    /// failure is logged.
     pub(crate) fn spawn_reaped(command: &mut std::process::Command) -> io::Result<()> {
         use std::process::Stdio;
         let mut child = command
@@ -886,8 +887,11 @@ mod imp {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
+        let program = command.get_program().to_string_lossy().into_owned();
+        std::thread::spawn(move || match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => crate::logging::log!("{program} failed: {status}"),
+            Err(e) => crate::logging::log!("cannot wait for {program}: {e}"),
         });
         Ok(())
     }

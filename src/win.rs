@@ -249,9 +249,12 @@ mod imp {
             const { Cell::new(None) };
         /// True when Slint fell back to its software renderer (which needs explicit full repaints).
         static SOFTWARE_RENDERER: Cell<bool> = const { Cell::new(false) };
-        /// Last power throttling state asked for, applied or not, so one Windows refuses is not
-        /// tried again until it changes.
+        /// Last power throttling state applied to this process, to avoid redundant syscalls.
         static POWER_THROTTLED: Cell<Option<bool>> = const { Cell::new(None) };
+        /// The power throttling failure last logged. Each request tries again, but only a new
+        /// failure is worth another line.
+        static POWER_FAILURE: Cell<Option<(bool, windows::core::HRESULT)>> =
+            const { Cell::new(None) };
         /// WinEvent hook handles installed for event-driven occlusion detection.
         static OCCLUSION_HOOKS: RefCell<Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>> =
             const { RefCell::new(Vec::new()) };
@@ -1601,7 +1604,6 @@ mod imp {
         if POWER_THROTTLED.get() == Some(throttle) {
             return;
         }
-        POWER_THROTTLED.set(Some(throttle));
         use windows::Win32::System::Threading::{
             GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
             PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -1623,12 +1625,19 @@ mod imp {
             )
         };
         if let Err(e) = applied {
+            let failure = Some((throttle, e.code()));
+            if POWER_FAILURE.replace(failure) == failure {
+                return;
+            }
             let mode = if throttle {
                 "Efficiency Mode"
             } else {
                 "full speed"
             };
             log!("cannot switch this process to {mode}: {e}");
+        } else {
+            POWER_THROTTLED.set(Some(throttle));
+            POWER_FAILURE.set(None);
         }
     }
 
