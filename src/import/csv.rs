@@ -31,16 +31,15 @@ pub fn parse(text: &str) -> Result<Vec<ImportedLogin>, String> {
 
     let mut out = Vec::new();
     for row in rows {
-        let get = |i: usize| row.get(i).map(String::as_str).unwrap_or("").to_string();
-        let origin = get(url_i);
-        let password = get(pass_i);
-        if origin.trim().is_empty() || password.is_empty() {
+        let origin = row.get(url_i).map(|s| s.trim()).unwrap_or("");
+        let password = row.get(pass_i).map(String::as_str).unwrap_or("");
+        if origin.is_empty() || password.is_empty() {
             continue;
         }
         out.push(ImportedLogin {
-            origin: origin.trim().to_string(),
-            username: get(user_i),
-            password,
+            origin: origin.to_string(),
+            username: row.get(user_i).cloned().unwrap_or_default(),
+            password: password.to_string(),
         });
     }
     Ok(out)
