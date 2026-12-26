@@ -143,12 +143,13 @@ sealed class PcCard : IDisposable
         DrawIcon(g, size.Height);
         void Button(string caption, Rectangle rect)
         {
-            using var pill = new GraphicsPath();
-            pill.AddRoundedRectangle(rect, new Size(rect.Height, rect.Height));
+            using var shape = new GraphicsPath();
+            const int diameter = 2 * 6; // Match Theme.action-radius in the browser.
+            shape.AddRoundedRectangle(rect, new Size(diameter, diameter));
             bool hover = hovered == rect;
             int shade = hover ? down ? 189 : 219 : 255;
             using var fill = new SolidBrush(Color.FromArgb(shade, shade, shade));
-            g.FillPath(fill, pill);
+            g.FillPath(fill, shape);
             using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             g.DrawString(caption, primary, Brushes.Black, rect, center);
         }

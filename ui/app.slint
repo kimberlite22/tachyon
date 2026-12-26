@@ -6,8 +6,8 @@
 //
 // The look follows Automatoes: a black canvas, greys for what is quiet and white for what is chosen
 // or on (a switch, a page loading, a bookmarked star). Color only where it means something: purple
-// for agent tabs, amber to look at, red for danger. Shapes are soft, as in Chrome: tabs with
-// rounded tops, a pill address bar and buttons, round hovers, and no separator lines. Labels say
+// for agent tabs, amber to look at, red for danger. Tabs have rounded tops, the address bar is
+// pill-shaped, and text actions have subtly rounded corners. Icon hovers are round. Labels say
 // what a thing is and leave it there: no grey explanations under them. Text is in Inter.
 //
 // Minimal chrome, live-customizable via theme.toml (Ctrl+Alt+R).
@@ -272,6 +272,7 @@ export global Theme {
     in-out property <color> agent-badge-fg: #f5f3ff;
     in-out property <length> tab-height: 36px;
     in-out property <length> toolbar-height: 42px;
+    out property <length> action-radius: 6px;
     // The bundled Inter, imported at the top of this file. Every window sets it as its default.
     out property <string> font-family: "Tachyon Inter";
 
@@ -966,7 +967,7 @@ component AgentGroup inherits Rectangle {
         y: (parent.height - self.height) / 2 - 1px;
         width: root.chip-w - 11px;
         height: 20px;
-        border-radius: 10px;
+        border-radius: Theme.action-radius;
         background: touch.pressed ? Theme.agent-badge-bg.darker(0.15)
             : touch.has-hover ? Theme.agent-badge-bg.brighter(0.12) : Theme.agent-badge-bg;
 
@@ -1576,7 +1577,7 @@ component BarChip inherits Rectangle {
     // Ctrl as of the left press: TouchArea emits `clicked` before the release's pointer event.
     property <bool> ctrl-press;
 
-    border-radius: self.height / 2;
+    border-radius: root.named ? Theme.action-radius : self.height / 2;
     background: root.dragging ? Theme.hover : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
     opacity: root.dragging ? 0.5 : 1;
     max-width: 180px;
@@ -1635,7 +1636,7 @@ component BarChip inherits Rectangle {
     }
 }
 
-// A pill button: solid white with black text for the main action, a quiet 1px outline for the rest.
+// The primary action uses the accent fill. Other actions have a quiet outline.
 component Button inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
@@ -1644,10 +1645,10 @@ component Button inherits Rectangle {
 
     height: 30px;
     horizontal-stretch: 0;
-    preferred-width: label.preferred-width + 32px;
+    preferred-width: label.preferred-width + 28px;
     min-width: self.preferred-width;
     max-width: self.preferred-width;
-    border-radius: self.height / 2;
+    border-radius: Theme.action-radius;
     border-width: root.primary ? 0px : 1px;
     border-color: root.enabled && touch.has-hover ? Theme.inactive : Theme.outline;
     background: root.primary
@@ -2204,7 +2205,7 @@ component MenuSwitch inherits Rectangle {
 }
 
 // A line of a menu: its glyph or site icon, its name, and its shortcut, switch or submenu chevron,
-// over a soft pill while the pointer or the keyboard is on it.
+// highlighted while the pointer or the keyboard is on it.
 component MenuRow inherits Rectangle {
     in property <MenuEntry> entry;
     in property <bool> highlighted;
@@ -2241,7 +2242,7 @@ component MenuRow inherits Rectangle {
         : root.entry.icon == "plugin" ? Icons.plugin : "";
 
     height: 32px;
-    border-radius: 6px;
+    border-radius: Theme.action-radius;
     background: !root.entry.enabled ? transparent : touch.pressed ? Theme.pressed : root.hot ? Theme.hover : transparent;
 
     touch := TouchArea {
