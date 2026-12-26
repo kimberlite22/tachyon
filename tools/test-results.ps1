@@ -736,6 +736,7 @@ function Get-NoRunnerJobs {
         $notes = Invoke-Native gh @('api', "repos/$Repo/check-runs/$checkId/annotations")
         if ($LASTEXITCODE -ne 0) {
             Write-Host "Could not read why $($job.name) got no runner: $script:NativeStderr" -ForegroundColor Yellow
+            if (Test-GitHubRateLimit $script:NativeStderr) { break }
             continue
         }
         if (@($notes | ConvertFrom-Json | Where-Object { $_.message -match 'not acquired by Runner' }).Count) { $job }
@@ -861,6 +862,7 @@ function Watch-CloudRuns {
             Completed = $false
             Conclusion = ''
             Incomplete = $false
+            NoRunnerUnchecked = $false
             Url = ''
         }
     }
@@ -902,6 +904,11 @@ function Watch-CloudRuns {
                 $entry.Conclusion = "$($run.conclusion)"
                 if ($run.conclusion -eq 'success') {
                     $entry.State = 'success'
+                } elseif ($NoWait) {
+                    $entry.NoRunnerUnchecked = @($jobs | Where-Object {
+                        $_ -and $_.conclusion -in 'cancelled', 'failure' -and -not $_.runner_name -and -not @($_.steps).Count
+                    }).Count -gt 0
+                    $entry.State = "$($run.conclusion)"
                 } else {
                     $missed = @(Get-NoRunnerJobs -Repo $Repo -Jobs $jobs)
                     $incomplete = $missed.Count -gt 0 -and @(Get-BrokenJobs -Jobs $jobs -NoRunner $missed).Count -eq 0
@@ -916,13 +923,27 @@ function Watch-CloudRuns {
         }
         if ($hitRateLimit) {
             $rateLimitHits++
+            if ($NoWait) {
+                $isSecondary = $rateErr -match '(?i)secondary rate limit|abuse detection|Too Many Requests|\bHTTP 429\b'
+                $retryAfter = Get-GitHubRetryAfterSeconds -Text $rateErr
+                $info = [pscustomobject]@{
+                    IsSecondary = [bool]$isSecondary
+                    Remaining = $null
+                    Limit = $null
+                    ResetUtc = $null
+                    RetryAfterSeconds = $retryAfter
+                }
+                $msg = Format-RateLimitMessage -Info $info -Action 'watching runs' -WaitSeconds 0
+                if ($retryAfter) { $msg += " (retry after $(Format-Duration $retryAfter))" }
+                Write-Host $msg -ForegroundColor Yellow
+                break
+            }
             $info = Get-GitHubRateLimitStatus -Stderr $rateErr
             $wait = Get-RateLimitWaitSeconds -Info $info -Attempt $rateLimitHits -MaxWaitSeconds $MaxRateLimitWaitSeconds -NoJitter:($PollSeconds -le 0)
             if ($null -eq $wait) {
                 throw (Format-RateLimitMessage -Info $info -Action 'watching runs' -WaitSeconds 0)
             }
             Write-Host (Format-RateLimitMessage -Info $info -Action 'watching runs' -WaitSeconds $wait) -ForegroundColor Yellow
-            if ($NoWait) { break }
             if ($PollSeconds -gt 0) { Start-Sleep -Seconds $wait }
             continue
         }
@@ -947,6 +968,8 @@ function Watch-CloudRuns {
     foreach ($entry in ($failedRuns + $incompleteRuns)) {
         if ($entry.Incomplete) {
             Write-Host "No runner for $($entry.Id) ($($entry.Url)). Rerun with: tools\test.ps1 -CheckRun $($entry.Id) -Rerun" -ForegroundColor Yellow
+        } elseif ($entry.NoRunnerUnchecked) {
+            Write-Host "Failed run $($entry.Id) ($($entry.Url)) (no-runner annotations not checked with -NoWait). Inspect with: tools\test.ps1 -CheckRun $($entry.Id)" -ForegroundColor Red
         } else {
             Write-Host "Failed run $($entry.Id) ($($entry.Url)). Inspect with: tools\test.ps1 -CheckRun $($entry.Id)" -ForegroundColor Red
         }

@@ -398,8 +398,72 @@ function Invoke-Native($Exe, $Arguments) {
     $global:LASTEXITCODE = 0
     return '["not acquired by Runner"]' -replace '^\["', '[{"message":"' -replace '"]$', '"}]'
 }
-$watchNoRunner = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -NoWait -PollSeconds 0 6>$null
+$watchNoRunner = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -PollSeconds 0 6>$null
 if ($watchNoRunner -ne 3) { throw "Expected exit 3 on multi-run no-runner outcome, got $watchNoRunner" }
+
+# -NoWait must not issue serial annotation queries or rate-limit lookups across multiple runs.
+$script:annotationCalls = 0
+$script:rateLimitCalls = 0
+function Get-CloudRunState($Repo, $RunId) {
+    $script:LastCloudRateLimit = $false
+    $script:LastCloudError = ''
+    if ($RunId -eq '201') {
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; html_url = 'https://example/201'; run_attempt = 1; jobs = @([pscustomobject]@{ name = 'lint'; status = 'completed'; conclusion = 'success' }) }
+    }
+    return [pscustomobject]@{
+        status = 'completed'; conclusion = 'cancelled'; html_url = "https://example/$RunId"; run_attempt = 1
+        jobs = @(
+            [pscustomobject]@{ name = 'desktop (macos-latest)'; status = 'completed'; conclusion = 'cancelled'; databaseId = 77; steps = @() },
+            [pscustomobject]@{ name = 'test'; status = 'completed'; conclusion = 'failure'; databaseId = 78; steps = @() }
+        )
+    }
+}
+function Invoke-Native($Exe, $Arguments) {
+    $joined = $Arguments -join ' '
+    if ($joined -match 'check-runs/.*/annotations') {
+        $script:annotationCalls++
+        throw "Unexpected annotation query during -NoWait: $joined"
+    }
+    if ($joined -match 'rate_limit') {
+        $script:rateLimitCalls++
+        throw "Unexpected rate_limit lookup during -NoWait: $joined"
+    }
+    throw "Unexpected native call during -NoWait: $Exe $joined"
+}
+$noWaitCode = $null
+$noWaitOut = (& { $script:noWaitCode = Watch-CloudRuns -Repo org/repo -RunIds @('201', '202', '203') -NoWait -PollSeconds 0 } 6>&1) -join "`n"
+if ($script:noWaitCode -ne 1) { throw "Expected exit 1 on cancelled runs with -NoWait, got $($script:noWaitCode)" }
+if ($script:annotationCalls -ne 0) { throw "Expected 0 annotation calls during -NoWait, got $($script:annotationCalls)" }
+if ($script:rateLimitCalls -ne 0) { throw "Expected 0 rate_limit calls during -NoWait, got $($script:rateLimitCalls)" }
+if ($noWaitOut -notmatch 'no-runner annotations not checked with -NoWait') { throw "Expected -NoWait output to note skipped annotation check: $noWaitOut" }
+
+$script:stateCalls = 0
+function Get-CloudRunState($Repo, $RunId) {
+    $script:stateCalls++
+    $script:LastCloudRateLimit = $true
+    $script:LastCloudError = 'HTTP 403: API rate limit exceeded; Retry-After: 120'
+    return $null
+}
+$rateLimitOut = (& { $script:noWaitCode = Watch-CloudRuns -Repo org/repo -RunIds @('201', '202') -NoWait -PollSeconds 0 -MaxRateLimitWaitSeconds 1 } 6>&1) -join "`n"
+if ($script:noWaitCode -ne 2) { throw "Expected exit 2 on rate-limited -NoWait, got $($script:noWaitCode)" }
+if ($script:stateCalls -ne 1) { throw "Expected Watch-CloudRuns to stop on first rate limit, got $($script:stateCalls) state calls" }
+if ($script:rateLimitCalls -ne 0) { throw "Expected 0 rate_limit lookups on rate-limited -NoWait, got $($script:rateLimitCalls)" }
+if ($rateLimitOut -notmatch 'rate limit' -or $rateLimitOut -notmatch '2m') { throw "Expected rate limit message with retry-after duration: $rateLimitOut" }
+
+# Get-NoRunnerJobs stops after the first rate-limited annotation query instead of querying the rest.
+$script:annotationCalls = 0
+function Invoke-Native($Exe, $Arguments) {
+    $script:annotationCalls++
+    $global:LASTEXITCODE = 1
+    $script:NativeStderr = 'HTTP 403: secondary rate limit'
+    return ''
+}
+$rlJobs = @(
+    [pscustomobject]@{ name = 'job1'; conclusion = 'cancelled'; databaseId = 1; steps = @() },
+    [pscustomobject]@{ name = 'job2'; conclusion = 'cancelled'; databaseId = 2; steps = @() }
+)
+$null = @(Get-NoRunnerJobs -Repo org/repo -Jobs $rlJobs 6>$null)
+if ($script:annotationCalls -ne 1) { throw "Expected Get-NoRunnerJobs to stop on rate limit, got $($script:annotationCalls) calls" }
 
 # A successful draft workflow may have skipped every suite. Missing runs must not hang.
 function Get-CloudRunState($Repo, $RunId) {
