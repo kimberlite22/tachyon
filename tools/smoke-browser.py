@@ -3042,6 +3042,8 @@ def check_fill_and_visitor(root):
                 self.reply(200, json.dumps(["Popular", "Recent", "Playlists"]), [], "application/json")
             elif path == "/search":
                 self.reply(200, search)
+            elif path == "/blank":
+                self.reply(200, "<!doctype html><title>Blank</title><body></body>")
             else:
                 self.reply(404, "<title>Missing</title>")
 
@@ -3091,6 +3093,15 @@ def check_fill_and_visitor(root):
             assert refusal.get("isError") and refusal["content"][0]["text"] == "Use a tab opened by this session", refusal
             assert values(tab) == ["", "alpha"], values(tab)
             ok("close_tab", tab=tab)
+            # The password form script, against real forms in frames of a page.
+            source, checks = (Path(__file__).parent.joinpath(name).read_text(encoding="utf-8")
+                              for name in ["../src/autofill/page.js", "smoke-autofill.js"])
+            checks = re.sub(r"^//.*\n", "", checks, flags=re.M).strip()
+            tab = json.loads(ok("open", url=f"{origin}/blank")[0]["text"])["tab"]
+            wrong = json.loads(ok("evaluate", tab=tab, script=f"({checks})({json.dumps(source)}, '/blank')")[1]["text"])
+            assert wrong == [], "\n".join(wrong)
+            ok("close_tab", tab=tab)
+            print("Password forms were captured, filled and left alone as expected", flush=True)
             print("Fill used the visible field behind a hidden copy and counted the settled results", flush=True)
 
             # The default profile has accepted cookies. A visitor still reaches consent.

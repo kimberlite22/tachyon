@@ -102,6 +102,11 @@ pub(super) enum MenuKind {
     Address,
     /// The address bar's page info button: what the ad blocker stopped on this tab's page.
     PageInfo(TabId),
+    /// The address bar's key button: the logins (their entry ids) it opened with for this tab.
+    Passwords {
+        tab: TabId,
+        logins: Vec<String>,
+    },
     /// A bookmarks-bar folder (its path) or the » list ("»"): its lines' ids are bookmark indexes.
     Bookmarks(String),
 }

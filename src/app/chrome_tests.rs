@@ -2356,17 +2356,83 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     ui.set_page_url("https://github.com/login".into());
     ui.set_display_address("github.com".into());
     let plain_web = draw(&window, 1.0, size);
-    ui.set_autofill_prompt_text("Save password for alice@example.com on github.com?".into());
+    ui.set_autofill_prompt_text("Save password for github.com?".into());
     ui.set_autofill_prompt_action("Save".into());
     ui.set_autofill_prompt_has_never(true);
+    ui.set_autofill_prompt_login(true);
+    ui.set_autofill_prompt_username("alice@example.com".into());
+    ui.set_autofill_prompt_password("mR7-kq2Wzt9.HcVx4eJ!".into());
     let prompt_shot = draw(&window, 1.0, size);
     prompt_shot.save(dump.as_deref(), "autofill-prompt");
     assert!(plain_web.pixels != prompt_shot.pixels);
+    ui.set_autofill_prompt_revealed(true);
+    let revealed = draw(&window, 1.0, size);
+    revealed.save(dump.as_deref(), "autofill-prompt-revealed");
+    assert!(prompt_shot.pixels != revealed.pixels);
+    draw(&window, 1.0, (760.0, HEIGHT)).save(dump.as_deref(), "autofill-prompt-narrow");
+
+    // The key button, left of the star, opens the site's passwords below it.
+    ui.set_autofill_prompt_text("".into());
+    let at = Rc::new(Cell::new(None));
+    ui.on_passwords_menu({
+        let at = at.clone();
+        move |x, y, w, h| at.set(Some([x, y, w, h]))
+    });
+    let without = draw(&window, 1.0, size);
+    ui.set_show_passwords_key(true);
+    let with_key = draw(&window, 1.0, size);
+    with_key.save(dump.as_deref(), "autofill-key");
+    let left = (0..WIDTH as usize)
+        .find(|&x| (45..85).any(|y| without.at(x, y) != with_key.at(x, y)))
+        .expect("the key button shows");
+    let y = (45..85)
+        .find(|&y| (left..left + 16).any(|x| without.at(x, y) != with_key.at(x, y)))
+        .unwrap();
+    press(&window, left as f32 + 8.0, y as f32 + 3.0);
+    let [_, _, w, h] = at.get().expect("a click on the key asks for the menu");
+    assert_eq!((w, h), (26.0, 26.0));
+
+    let login = |id: &str, name: &str, site: &str| crate::autofill::Suggestion {
+        id: id.into(),
+        kind: crate::autofill::EntryKind::Password,
+        title: name.into(),
+        subtitle: site.into(),
+    };
+    let one = [login("pw_1", "alice@example.com", "github.com")];
+    let two = [
+        one[0].clone(),
+        login("pw_2", "work@example.com", "github.com"),
+    ];
+    let unsaved = crate::autofill::SavePrompt::NewPassword {
+        site: "https://github.com/".into(),
+        username: "bob@example.com".into(),
+        password: "secret".into(),
+    };
+    for (name, logins, unsaved) in [
+        ("autofill-menu", &two[..], Some(&unsaved)),
+        ("autofill-menu-one", &one[..], None),
+        ("autofill-menu-none", &[][..], None),
+    ] {
+        let entries: Vec<_> =
+            super::autofill_ui::passwords_menu_lines("github.com", logins, unsaved)
+                .into_iter()
+                .map(|l| l.entry)
+                .collect();
+        assert!(entries.iter().all(|e| !e.label.contains("secret")));
+        open(&windows, entries)
+            .draw(1.0)
+            .save(dump.as_deref(), name);
+    }
 
     // Non-focus-stealing dropdown popup.
     let popup = AutofillPopup::new().unwrap();
     let popup_win = windows.borrow().last().unwrap().clone();
     popup.set_items(ModelRc::new(VecModel::from(vec![
+        AutofillSuggestion {
+            id: "generate".into(),
+            title: "Suggest strong password".into(),
+            subtitle: "".into(),
+        },
         AutofillSuggestion {
             id: "pw_1".into(),
             title: "alice@example.com".into(),
@@ -2784,4 +2850,99 @@ fn downloads_keep_their_audience_and_save_preference() {
     assert!(!app.ui.get_downloads_visible());
     assert_eq!(app.download_history.len(), 1);
     app.ui.hide().unwrap();
+}
+
+#[test]
+fn save_bar_username_is_redacted_even_with_trace_details() {
+    let input = "typed-login@example.test";
+    let event = UiEvent::AutofillPromptUsername(input.into());
+    for details in [false, true] {
+        let text = App::ui_event_text(&event, details);
+        assert!(!text.is_empty());
+        assert!(!text.contains(input));
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_captured_login_waits_for_its_answer_on_its_own_site() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        Paths {
+            root: dir.path().into(),
+        },
+        None,
+        (Config::default(), Vec::new()),
+        Horizon::default(),
+        false,
+    );
+    let tab = app.tabs[app.active].id;
+    let went = |app: &mut App, url: &str| {
+        app.handle_engine(tab, EngineEvent::SourceChanged(url.into()));
+    };
+    let heard = |app: &mut App, tab: TabId, message: serde_json::Value| {
+        app.handle_engine(
+            tab,
+            EngineEvent::AutofillEvent {
+                frame_id: String::new(),
+                payload: message.to_string(),
+            },
+        );
+    };
+    let capture = |username: &str, password: &str| {
+        serde_json::json!({"type":"capture_password", "origin":"https://login.shop.test",
+            "username":username, "password":password})
+    };
+    went(&mut app, "https://login.shop.test/");
+    app.ui.set_page(Page::Web);
+    app.refresh_toolbar();
+    assert!(!app.ui.get_show_passwords_key());
+    heard(&mut app, tab, serde_json::json!({"type":"login_fields"}));
+    assert!(app.ui.get_show_passwords_key(), "a login page has the key");
+
+    // The offer stays through the site's own redirects, with what the user typed into it.
+    heard(&mut app, tab, capture("", "first"));
+    assert_eq!(app.ui.get_autofill_prompt_password(), "first");
+    app.ui.set_autofill_prompt_username("ann".into());
+    app.edit_autofill_prompt_username("ann");
+    went(&mut app, "https://www.shop.test/home");
+    assert_ne!(app.ui.get_autofill_prompt_text(), "");
+    assert_eq!(app.ui.get_autofill_prompt_username(), "ann");
+
+    // Closed without an answer it stays behind the key, until the tab leaves the site.
+    app.answer_autofill_prompt(0);
+    assert_eq!(app.ui.get_autofill_prompt_text(), "");
+    assert_eq!(app.ui.get_autofill_prompt_password(), "");
+    assert!(app.ui.get_show_passwords_key());
+    went(&mut app, "https://news.test/");
+    assert!(!app.ui.get_show_passwords_key());
+    went(&mut app, "https://login.shop.test/");
+    assert!(!app.ui.get_show_passwords_key());
+
+    // Saved under the corrected name, and the next password of that login is an update.
+    heard(&mut app, tab, capture("wrong", "second"));
+    app.edit_autofill_prompt_username("ann");
+    app.answer_autofill_prompt(1);
+    let store = app.autofill.store.as_ref().unwrap();
+    assert_eq!(store.passwords().len(), 1);
+    assert_eq!(store.passwords()[0].username, "ann");
+    assert!(app.ui.get_show_passwords_key(), "a saved login has the key");
+    heard(&mut app, tab, capture("ann", "typo"));
+    assert_eq!(app.ui.get_autofill_prompt_action(), "Update");
+    heard(&mut app, tab, capture("ann", "second"));
+    assert_eq!(
+        app.ui.get_autofill_prompt_text(),
+        "",
+        "the saved password worked, so the typo is not offered"
+    );
+
+    // An agent's tab never asks the user, whatever its page reports.
+    app.tabs[app.active].agent = true;
+    heard(&mut app, tab, capture("bob", "agent"));
+    app.refresh_toolbar();
+    assert!(app.tabs[app.active].autofill.shown().is_none());
+    assert_eq!(app.ui.get_autofill_prompt_text(), "");
+    assert!(!app.ui.get_show_passwords_key());
 }
