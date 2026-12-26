@@ -207,8 +207,10 @@
     // What a view left out or knows about its rows, reported beside the text.
     const notes = {};
     // How a table is read, for the tables view and the plain search below.
+    // tests.rs finds a tables read by the name rowSelector.
+    const rowSelector = 'tr,[role=row]';
     const tables = {
-      rows:'tr,[role=row]',
+      rows:rowSelector,
       all:'table,[role=table],[role=grid],[role=treegrid]',
       cells:'th,td,[role=cell],[role=gridcell],[role=rowheader],[role=columnheader]',
       headings:'h1,h2,h3,h4,h5,h6,[role=heading]',
