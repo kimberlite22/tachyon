@@ -26,6 +26,8 @@ pub use imp::{create_singleton_window, destroy_singleton_window};
 
 pub use imp::open_file_dialog;
 
+#[cfg(windows)]
+pub(crate) use imp::set_reg_string;
 pub(crate) use imp::shell_launch;
 #[cfg(target_os = "macos")]
 pub(crate) use imp::spawn_reaped;
@@ -208,7 +210,8 @@ mod imp {
     ];
     const CLIENT_KEY: &str = r"Software\Clients\StartMenuInternet\Tachyon";
 
-    fn set_reg_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
+    /// Writes a string under HKCU; an empty `name` is the key's default value.
+    pub(crate) fn set_reg_string(subkey: &str, name: &str, value: &str) -> Result<(), String> {
         use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
         let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
         let name = (!name.is_empty()).then(|| HSTRING::from(name));
