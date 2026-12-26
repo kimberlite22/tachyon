@@ -2,15 +2,15 @@
 // image waiting for the site's own loader is scrolled into view only when the
 // caller may scroll, and every moved scroll position is put back at the end.
 // Input from the user stops the scrolling at once and keeps their view as it is.
-async ({op, a, id, visible, resolve}) => {
+async ({op, a, id, visible, resolve, cut}) => {
   const key = Symbol.for('tachyon.images.v1');
   const sleep = ms => new Promise(done => setTimeout(done, Math.max(0, ms)));
   // A page without frames must not stall the pass.
-  const frame = () => new Promise(done => { requestAnimationFrame(() => done()); setTimeout(done, 100); });
+  const frame = () => new Promise(done => {
+    const timer = setTimeout(done, 100);
+    requestAnimationFrame(() => { clearTimeout(timer); done(); });
+  });
   const source = img => img.currentSrc || img.getAttribute('src') || '';
-  // Keep the existing source budget and say what a cut field lost.
-  const cut = (key, text, max) => text.length <= max ? {[key]: text} :
-    {[key]: text.slice(0, max), [key + '_truncated']: true, [key + '_length']: text.length};
   const status = img => {
     if (!img.isConnected) return 'removed';
     const src = source(img);
@@ -34,12 +34,12 @@ async ({op, a, id, visible, resolve}) => {
       const row = {i};
       if (img.isConnected) row.element = id(img);
       if (state === 'loaded') {
-        loaded.push({...row, ...cut('src', source(img), 2048), width: img.naturalWidth, height: img.naturalHeight});
+        loaded.push({...row, ...cut('src', source(img), 2048, true), width: img.naturalWidth, height: img.naturalHeight});
         continue;
       }
       row.reason = state;
       if (img.isConnected && !visible(img)) row.hidden = true;
-      if (img.alt) Object.assign(row, cut('alt', img.alt, 120));
+      if (img.alt) Object.assign(row, cut('alt', img.alt, 120, true));
       missing.push(row);
     }
     const report = {images: held.items.length, loaded, missing};
@@ -52,12 +52,15 @@ async ({op, a, id, visible, resolve}) => {
       for (const [box, [x, y]] of held.saved) box.scrollTo({left: x, top: y, behavior: 'instant'});
       report.scrolled_and_restored = true;
     } else if (held.saved.size) {
-      report.left_scrolled = 'User input interrupted the pass, so the scroll position stays as it is';
+      // The request also withholds the restore without the page having seen any input.
+      report.left_scrolled = (held.touched ? 'User input interrupted the pass' : 'The pass was stopped or the tab changed') +
+        ', so the scroll position stays as it is';
     }
     if (missing.some(m => m.reason === 'no source')) {
       if (!held.requested) report.not_scrolled = 'Scrolling disabled by scroll=false';
       else if (!held.scroll) report.not_scrolled = 'Scrolling was interrupted before the pass started';
-      else if (held.stopped) report.not_scrolled = 'Scrolling stopped on user input';
+      else if (held.stopped) report.not_scrolled = held.touched ? 'Scrolling stopped on user input' :
+        'Scrolling stopped because the pass was stopped or the tab changed';
     }
     return report;
   };

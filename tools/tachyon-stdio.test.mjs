@@ -7,7 +7,34 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { callTimeout, catalog, classifyTransportError, connection, nativeHandler, parseTasklistRunning, translate } from './tachyon-stdio.mjs';
+import { callTimeout, catalog, classifyTransportError, connection, identity, nativeHandler, parseTasklistRunning, translate } from './tachyon-stdio.mjs';
+
+// A fake Tachyon MCP server and one bridge connected to it, both closed after the test.
+// reply gets each parsed request and returns its result, or ends the response itself.
+// Set endpoint on the returned object to rotate, drop or publish the browser.
+async function fakeTachyon(t, reply, {token = 'first', published = true, onMessage, running, caller} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-test-'));
+  const server = createServer(async (req,res) => {
+    let input = '';
+    for await (const chunk of req) input += chunk;
+    const request = JSON.parse(input);
+    const result = await reply(request,res);
+    if (!res.writableEnded) res.end(JSON.stringify({id:request.id,result}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const fake = {dir, messages:[], origin:'http://127.0.0.1:'+server.address().port};
+  fake.endpoint = published ? {origin:fake.origin,token} : null;
+  const output = message => { fake.messages.push(message); onMessage?.(message); };
+  const link = connection(dir,()=>fake.endpoint,fake.endpoint,output);
+  fake.handle = nativeHandler(link,path.join(dir,'cache'),output,caller,running);
+  t.after(()=>{
+    link.close();
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  });
+  return fake;
+}
 
 test('parseTasklistRunning ignores exited zero-memory zombie rows and detects live tachyon.exe', () => {
   assert.equal(parseTasklistRunning('INFO: No tasks are running which match the specified criteria.'), false);
@@ -28,36 +55,18 @@ test('classifyTransportError distinguishes resets, refusals and timeouts from ge
 });
 
 test('a fresh session that never used the previous browser gets no stale browser_restart notice', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-fresh-restart-'));
-  const messages = [];
-  const server = createServer(async (req,res) => {
-    let input = '';
-    for await (const chunk of req) input += chunk;
-    const request = JSON.parse(input);
-    const result = request.method === 'tools/list'
-      ? {tools:[tool('open')], _meta:{'tachyon/version':'0.1.0.400','tachyon/commit':'a'.repeat(40),'tachyon/cef':'158.1.1','tachyon/catalogHash':'deadbeef01234567','tachyon/catalogCount':48}}
-      : {content:[{type:'text',text:'{"tab":1}'}]};
-    res.end(JSON.stringify({id:request.id,result}));
-  });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  let endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'first'};
-  const output = message=>messages.push(message);
-  const link = connection(dir,()=>endpoint,endpoint,output);
-  const handle = nativeHandler(link,path.join(dir,'cache'),output,undefined,()=>true);
-  t.after(()=>{
-    link.close();
-    server.closeAllConnections();
-    server.close();
-    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
-  });
+  const fake = await fakeTachyon(t, request => request.method === 'tools/list'
+    ? {tools:[tool('open')], _meta:{'tachyon/version':'0.1.0.400','tachyon/commit':'a'.repeat(40),'tachyon/cef':'158.1.1','tachyon/catalogHash':'deadbeef01234567','tachyon/catalogCount':48}}
+    : {content:[{type:'text',text:'{"tab":1}'}]}, {running:()=>true});
+  const {handle,messages} = fake;
   // Session initializes and lists tools, then Tachyon restarts before its first tab call.
   await handle({id:1,method:'tools/list'});
-  endpoint = {...endpoint,token:'second'};
+  fake.endpoint = {...fake.endpoint,token:'second'};
   await handle({id:2,method:'tools/call',params:{name:'new_page',arguments:{url:'https://example.com'}}});
   const firstOpen = JSON.parse(messages.at(-1).result.content[0].text);
   assert.equal(firstOpen.browser_restart, undefined);
   // After this session has used the browser, a subsequent restart IS reported.
-  endpoint = {...endpoint,token:'third'};
+  fake.endpoint = {...fake.endpoint,token:'third'};
   await handle({id:3,method:'tools/call',params:{name:'new_page',arguments:{url:'https://example.org'}}});
   const afterUse = JSON.parse(messages.at(-1).result.content[0].text);
   assert.match(afterUse.browser_restart, /Tachyon restarted/);
@@ -106,9 +115,11 @@ test('only the bridge can supply session metadata, including for aliases and old
   const who = {'tachyon/session':'mine','tachyon/sessionProof':'issued'};
   const stale = tool('tabs');
   stale.inputSchema.properties.session = {type:'string'};
-  const closer = tool('close_tab');
+  const closer = tool('close_page');
   closer.inputSchema.properties.session = {type:'string'};
-  assert.ok(catalog([stale,closer]).every(t=>!t.inputSchema.properties.session));
+  const listed = catalog([stale,closer]);
+  assert.deepEqual(listed.map(t=>t.name),['list_pages','close_page','tool_info','connection_status']);
+  assert.ok(listed.every(t=>!t.inputSchema.properties.session));
   for (const name of ['tabs','read','close_tab','close_page','close_all_pages','new_page']) {
     const message = {method:'tools/call',params:{name,arguments:{tab:5,session:'other'},
       _meta:{'tachyon/session':'other','tachyon/sessionProof':'fake'}}};
@@ -160,29 +171,14 @@ test('only a browser with close_page advertises a single close action', () => {
 });
 
 test('a new bridge refuses both closes on an older browser and sends them to a current one', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-close-'));
   let tools = ['tabs','cleanup','close_tab'];
-  const calls = [], messages = [];
-  const server = createServer(async (req,res) => {
-    let input = '';
-    for await (const chunk of req) input += chunk;
-    const request = JSON.parse(input);
+  const calls = [];
+  const fake = await fakeTachyon(t, request => {
     if (request.method === 'tools/call') calls.push(request.params);
-    const result = request.method === 'tools/list' ? {tools:tools.map(tool)} :
+    return request.method === 'tools/list' ? {tools:tools.map(tool)} :
       {content:[{type:'text',text:'{"closed":3}'}]};
-    res.end(JSON.stringify({id:request.id,result}));
-  });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  let endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'old-browser'};
-  const output = message=>messages.push(message);
-  const link = connection(dir,()=>endpoint,endpoint,output);
-  const handle = nativeHandler(link,path.join(dir,'cache'),output,undefined,()=>true);
-  t.after(()=>{
-    link.close();
-    server.closeAllConnections();
-    server.close();
-    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
-  });
+  }, {token:'old-browser', running:()=>true});
+  const {handle,messages} = fake;
   const listed = async () => {
     await handle({id:1,method:'tools/list'});
     return messages.at(-1).result.tools.map(t => t.name);
@@ -202,7 +198,7 @@ test('a new bridge refuses both closes on an older browser and sends them to a c
   assert.deepEqual(calls,[]);
 
   tools = ['open','tabs','cleanup','close_page','close_tab','plugins','canvas'];
-  endpoint = {...endpoint,token:'current-browser'};
+  fake.endpoint = {...fake.endpoint,token:'current-browser'};
   const current = await listed();
   assert.ok(current.includes('close_page') && !current.includes('close_tab'));
   assert.ok(!current.includes('canvas'));
@@ -222,36 +218,20 @@ test('a new bridge refuses both closes on an older browser and sends them to a c
 });
 
 test('an agent hears about a restart once, from Tachyon itself when it names the tabs that came back', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-restored-'));
   let notice = null, plain = false;
-  const messages = [];
-  const server = createServer(async (req,res) => {
-    let input = '';
-    for await (const chunk of req) input += chunk;
-    const request = JSON.parse(input);
+  const fake = await fakeTachyon(t, request => {
     const status = notice ? {tab:7,browser_restarted:notice} : {tab:7};
     const content = plain ? [{type:'text',text:'page'},{type:'text',text:JSON.stringify({browser_restarted:notice})}] :
       [{type:'text',text:JSON.stringify(status)}];
-    const result = request.method === 'tools/list' ? {tools:[tool('read')]} : {content};
-    res.end(JSON.stringify({id:request.id,result}));
-  });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  let endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'first'};
-  const output = message=>messages.push(message);
-  const link = connection(dir,()=>endpoint,endpoint,output);
-  const handle = nativeHandler(link,path.join(dir,'cache'),output,undefined,()=>true);
-  t.after(()=>{
-    link.close();
-    server.closeAllConnections();
-    server.close();
-    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
-  });
+    return request.method === 'tools/list' ? {tools:[tool('read')]} : {content};
+  }, {running:()=>true});
+  const {handle,messages} = fake;
   const read = async () => {
     await handle({id:1,method:'tools/call',params:{name:'read',arguments:{tab:7}}});
     return messages.at(-1).result.content;
   };
   assert.equal(JSON.parse((await read())[0].text).browser_restart,undefined);
-  endpoint = {...endpoint,token:'second'};
+  fake.endpoint = {...fake.endpoint,token:'second'};
   notice = {message:'Tachyon restarted just now.',tabs:[{previous_tab:3,tab:7}]};
   const named = JSON.parse((await read())[0].text);
   assert.deepEqual(named.browser_restarted,notice);
@@ -259,7 +239,7 @@ test('an agent hears about a restart once, from Tachyon itself when it names the
   notice = null;
   assert.equal(JSON.parse((await read())[0].text).browser_restart,undefined,'the restart was told');
   // The notice can follow plain page text in a block of its own.
-  endpoint = {...endpoint,token:'third'};
+  fake.endpoint = {...fake.endpoint,token:'third'};
   notice = {message:'Tachyon restarted just now.',tabs:[]};
   plain = true;
   const blocks = await read();
@@ -268,20 +248,16 @@ test('an agent hears about a restart once, from Tachyon itself when it names the
   // An agent with no tabs that came back still hears it from its bridge.
   notice = null;
   plain = false;
-  endpoint = {...endpoint,token:'fourth'};
+  fake.endpoint = {...fake.endpoint,token:'fourth'};
   assert.match(JSON.parse((await read())[0].text).browser_restart,/Tachyon restarted/);
 });
 
 test('connection diagnostics handle absent, stale and rotated endpoints without replaying calls', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-status-'));
-  let endpoint = null, reachable = false, running = true;
+  let reachable = false, running = true;
   let checksProof = false;
-  const messages = [], actions = [];
-  const server = createServer(async (req,res) => {
-    if (!reachable) return res.writeHead(503).end();
-    let input = '';
-    for await (const chunk of req) input += chunk;
-    const request = JSON.parse(input);
+  const actions = [];
+  const fake = await fakeTachyon(t, (request,res) => {
+    if (!reachable) return void res.writeHead(503).end();
     if (request.method === 'tools/call') actions.push(request.params.name);
     const result = request.method === 'tools/list' ? {tools:[tool('tabs')]} :
       {content:[{type:'text',text:'{"tabs":[]}'}]};
@@ -293,18 +269,9 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
         result.content[0].text = 'This Tachyon MCP bridge is outdated.';
       }
     }
-    res.end(JSON.stringify({id:request.id,result}));
-  });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  const output = message=>messages.push(message);
-  const link = connection(dir,()=>endpoint,endpoint,output);
-  const handle = nativeHandler(link,path.join(dir,'cache'),output,undefined,()=>running);
-  t.after(()=>{
-    link.close();
-    server.closeAllConnections();
-    server.close();
-    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
-  });
+    return result;
+  }, {published:false, running:()=>running});
+  const {handle,messages,dir,origin} = fake;
   const call = async (name='connection_status') => {
     await handle({id:1,method:'tools/call',params:{name,arguments:{}}});
     const text = messages.at(-1).result.content[0].text;
@@ -318,7 +285,7 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   assert.equal(missing.process_running,true);
   running = false;
   assert.equal((await call()).process_running,false);
-  endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'test-token'};
+  fake.endpoint = {origin,token:'test-token'};
   await handle({id:2,method:'initialize',params:{clientInfo:{name:'Fixture'}}});
   assert.equal(messages.at(-1).result.serverInfo.version,'offline');
   await handle({id:3,method:'tools/list'});
@@ -336,19 +303,19 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   assert.deepEqual(empty.tabs,[]);
   assert.equal(empty.connection.session,online.session);
   assert.equal(empty.connection.generation,1);
-  endpoint = null;
+  fake.endpoint = null;
   assert.equal((await call()).last_success,empty.connection.last_success);
-  endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'test-token2'};
+  fake.endpoint = {origin,token:'test-token2'};
   const second = await call('tabs');
   assert.equal(second.connection.generation,2);
   assert.equal(second.connection.isolation,'unavailable, update Tachyon');
   assert.equal((await call('tabs')).connection.isolation,undefined);
   // Agents that never call tabs still learn once per browser that isolation is off.
-  endpoint = {...endpoint,token:'test-token2b'};
+  fake.endpoint = {...fake.endpoint,token:'test-token2b'};
   assert.equal((await call('cleanup')).isolation,'unavailable, update Tachyon');
   assert.equal((await call('cleanup')).isolation,undefined);
   checksProof = true;
-  endpoint = {...endpoint,token:'test-token3'};
+  fake.endpoint = {...fake.endpoint,token:'test-token3'};
   await handle({id:4,method:'tools/call',params:{name:'tabs',arguments:{}}});
   const refused = messages.at(-1).result;
   assert.ok(refused.isError);
@@ -357,12 +324,24 @@ test('connection diagnostics handle absent, stale and rotated endpoints without 
   assert.equal(failure.browser_restart,undefined);
   assert.equal((await call()).state,'session_error');
   fs.writeFileSync(path.join(dir,'mcp-session.key'),Buffer.alloc(32,7));
-  endpoint = {...endpoint,token:'test-token4'};
+  fake.endpoint = {...fake.endpoint,token:'test-token4'};
   const recovered = await call();
   assert.equal(recovered.state,'connected');
   assert.equal(recovered.isolation,undefined);
   assert.equal((await call('tabs')).connection.isolation,undefined);
   assert.deepEqual(actions,['tabs','tabs','tabs','cleanup','cleanup','tabs','tabs']);
+});
+
+test('connection status shows the agent name as the browser records it', async t => {
+  // Identity::new collapses whitespace, drops control characters and keeps 64 characters.
+  const name = ' two\twords\n\u0007' + '\u{1F600}'.repeat(70);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-name-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:3}));
+  const {handle,messages} = await fakeTachyon(t, () => ({}),
+    {published:false, running:()=>false, caller:identity({},name,dir)});
+  await handle({id:1,method:'tools/call',params:{name:'connection_status',arguments:{}}});
+  assert.equal(JSON.parse(messages.at(-1).result.content[0].text).client,
+    'two words ' + '\u{1F600}'.repeat(54));
 });
 
 test('each live bridge waits through the gap and recognizes a changed port only once', async t => {
@@ -397,38 +376,22 @@ test('each live bridge waits through the gap and recognizes a changed port only 
 
 test('Canvas wakes once per unread gesture without replaying writes or publishing page data',
   {timeout:10000}, async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-ink-'));
-  const messages = [], reads = [], writes = [];
+  const reads = [], writes = [];
   let release, ready, notify;
   const waiting = new Promise(resolve=>ready=resolve);
   const notified = new Promise(resolve=>notify=resolve);
-  const server = createServer(async (req,res)=>{
-    let body = '';
-    for await (const chunk of req) body+=chunk;
-    const {id,params} = JSON.parse(body);
-    const args = params.arguments;
-    const send = state => res.end(JSON.stringify({id,jsonrpc:'2.0',
-      result:{content:[{type:'text',text:JSON.stringify(state)}]}}));
-    if (args.wait_ms) {
+  const content = state => ({content:[{type:'text',text:JSON.stringify(state)}]});
+  const {handle,messages} = await fakeTachyon(t, ({params}) => {
+    if (params.arguments.wait_ms) {
       reads.push(params);
-      release = () => send({tab:5,cursor:4,events:[{name:'pick',value:'private value'}]});
-      ready();
-    } else {
-      writes.push(params);
-      send(params.name==='canvas' ? {tab:5,viewport:[800,600],cursor:3} : {tab:9});
+      return new Promise(resolve => {
+        release = () => resolve(content({tab:5,cursor:4,events:[{name:'pick',value:'private value'}]}));
+        ready();
+      });
     }
-  });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  const endpoint = {origin:'http://127.0.0.1:'+server.address().port,token:'one'};
-  const output = message=>{ messages.push(message); if (message.method) notify(message); };
-  const link = connection(dir,()=>endpoint,endpoint,output);
-  t.after(()=>{
-    link.close();
-    server.closeAllConnections();
-    server.close();
-    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
-  });
-  const handle = nativeHandler(link,path.join(dir,'cache'),output);
+    writes.push(params);
+    return content(params.name==='canvas' ? {tab:5,viewport:[800,600],cursor:3} : {tab:9});
+  }, {onMessage: message => { if (message.method) notify(message); }});
   const call = (id,name,args)=>handle({id,method:'tools/call',params:{name,arguments:args}});
   await call(1,'canvas',{title:'Idea'});
   await waiting;
@@ -452,14 +415,10 @@ test('Canvas wakes once per unread gesture without replaying writes or publishin
 
 test('successive canvas selections reach only the originating session, even with no log output',
   {timeout:10000}, async t=>{
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tachyon-selection-'));
-  const messages=[], waits=[];
+  const waits=[];
   let finish;
   const received=new Promise(resolve=>finish=resolve);
-  const server=createServer(async (req,res)=>{
-    let body='';
-    for await (const chunk of req) body+=chunk;
-    const {params,id}=JSON.parse(body);
+  const {handle,messages}=await fakeTachyon(t, ({params}) => {
     const args=params.arguments;
     assert.equal(args.follow,undefined);
     let state={tab:7};
@@ -469,26 +428,15 @@ test('successive canvas selections reach only the originating session, even with
         waits.push(args.after);
         if (waits.length===3) {
           finish();
-          return res.end(JSON.stringify({id,result:{isError:true}}));
+          return {isError:true};
         }
         const cursor=args.after+1;
         state={...state,cursor,selection:{revision:3,target:{id:'draft'+cursor}},
           events:[{id:cursor,name:'selection',revision:3}]};
       }
     }
-    res.end(JSON.stringify({id,result:{content:[{type:'text',text:JSON.stringify(state)}]}}));
+    return {content:[{type:'text',text:JSON.stringify(state)}]};
   });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  const endpoint={origin:'http://127.0.0.1:'+server.address().port,token:'one'};
-  const output=m=>messages.push(m);
-  const link=connection(dir,()=>endpoint,endpoint,output);
-  t.after(()=>{
-    link.close();
-    server.closeAllConnections();
-    server.close();
-    fs.rmSync(dir,{recursive:true,force:true,maxRetries:3});
-  });
-  const handle=nativeHandler(link,path.join(dir,'cache'),output);
   await handle({id:1,method:'logging/setLevel',params:{level:'error'}});
   await handle({id:2,method:'tools/call',params:{name:'canvas',arguments:{title:'Review',follow:true}}});
   await received;
@@ -506,6 +454,42 @@ test('successive canvas selections reach only the originating session, even with
   assert.deepEqual(detail.events.map(e=>e.id),[1,2]);
   assert.equal(detail.untrusted,true);
   assert.equal(await read(5),undefined);
+});
+
+for (const [title, exe, reached] of [
+  ['a portable Tachyon named by TACHYON_EXE is reached through its own data folder',
+    app => path.join(app,'tachyon.exe'), true],
+  ['a bare TACHYON_EXE name never takes a data folder from the working directory',
+    () => 'tachyon.exe', false],
+]) test(title, {timeout:20000}, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tachyon-portable-'));
+  const data = path.join(root,'app','data');
+  fs.mkdirSync(data,{recursive:true});
+  const server = createServer(async (req,res) => {
+    if (req.url === '/health') return res.end('{"browser":"tachyon","agent_mcp":1}');
+    let input = '';
+    for await (const chunk of req) input += chunk;
+    res.end(JSON.stringify({jsonrpc:'2.0',id:JSON.parse(input).id,result:{tools:[tool('portable')]}}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  fs.writeFileSync(path.join(data,'mcp-url.txt'),'http://127.0.0.1:'+server.address().port+'/mcp/portable');
+  // Every installed data folder points into the empty test folder too.
+  const app = path.join(root,'app');
+  const env = {...process.env, TACHYON_EXE:exe(app), TACHYON_MCP:'native',
+    LOCALAPPDATA:root, XDG_DATA_HOME:root, HOME:root, USERPROFILE:root};
+  delete env.TACHYON_DATA;
+  const child = spawn(process.execPath,[bridge],{cwd:app,windowsHide:true,stdio:['pipe','pipe','inherit'],env});
+  t.after(async ()=>{
+    // The folder cannot be removed while it is the child's working directory.
+    if (child.exitCode === null && child.kill()) await new Promise(resolve=>child.once('exit',resolve));
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
+  });
+  const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n');
+  const {tools} = JSON.parse((await lines.next()).value).result;
+  assert.equal(tools.some(t=>t.name==='portable'),reached);
 });
 
 for (const mode of ['native', 'offline', 'legacy']) {

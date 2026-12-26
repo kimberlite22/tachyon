@@ -61,13 +61,19 @@
     return node;
   };
   const normalize = s => (s ?? '').replace(/\s+/g,' ').trim();
-  const fullLabel = el => normalize(el.getAttribute('aria-label') ||
+  // The names an author gave an element, before falling back to what it shows.
+  const explicitLabel = el => el.getAttribute('aria-label') ||
     el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => (el.getRootNode?.() ?? document).getElementById(key)?.textContent).join(' ') ||
-    el.labels?.[0]?.innerText || el.placeholder || el.innerText || el.alt || el.title ||
+    el.labels?.[0]?.innerText || el.placeholder;
+  const fullLabel = el => normalize(explicitLabel(el) || el.innerText || el.alt || el.title ||
     el.querySelector('img')?.alt);
   const labelOf = el => {
     const label = fullLabel(el);
     return label.length > 240 ? label.slice(0,239) + '…' : label;
+  };
+  const blockerName = hit => {
+    const blocker = hit.closest('dialog,[role=dialog],[role=alertdialog],button,a[href],[role]') ?? hit;
+    return (blocker.getAttribute('role') || blocker.localName) + ' ' + JSON.stringify(labelOf(blocker));
   };
   const boundary = a.within != null ? resolve(a.within) : null;
   if (a.within != null && !boundary) throw Error('Nested scope stale. Request a fresh parent snapshot.');
@@ -93,22 +99,36 @@
     const actual = target.isContentEditable ? target.innerText : target.value;
     return actual === a.expected ? 'matched' : 'changed';
   }
-  if (extra) return extra({op, a, target, id, visible, fullLabel, resolve});
+  // Whether node is outer or sits below it, also across shadow roots.
+  const inside = (outer, node) => {
+    for (; node; node = node.parentNode ?? node.host) if (node === outer) return true;
+    return false;
+  };
+  const deepActive = () => {
+    let el = document.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  };
+  const deepHit = (hit, x, y, done) => {
+    while (hit?.shadowRoot && !done?.(hit)) {
+      const deeper = hit.shadowRoot.elementFromPoint(x,y);
+      if (!deeper || hit === deeper) break;
+      hit = deeper;
+    }
+    return hit;
+  };
+  // A bounded field which says it was cut and never ends inside a surrogate pair.
+  const cut = (key, text, max, withLength) => {
+    if (text.length <= max) return {[key]: text};
+    const end = /[\uD800-\uDBFF]/.test(text[max-1]) ? max - 1 : max;
+    return {[key]: text.slice(0,end), [key + '_truncated']: true,
+      ...(withLength && {[key + '_length']: text.length})};
+  };
+  if (extra) return extra({op, a, target, id, visible, fullLabel, resolve, cut, inside, deepActive, deepHit});
   const hasWaitText = (el, needle) => {
     if (!el) return false;
-    if (el.textContent != null && needle) {
-      const raw = el.textContent;
-      if (!raw) return false;
-      if (!raw.includes(needle)) {
-        const tokens = needle.trim().split(/\s+/);
-        if (tokens.length === 1) {
-          if (!raw.toLowerCase().includes(tokens[0].toLowerCase())) return false;
-        } else if (!tokens.every(t => raw.includes(t))) {
-          const lower = raw.toLowerCase();
-          if (!tokens.every(t => lower.includes(t.toLowerCase()))) return false;
-        }
-      }
-    }
+    const raw = needle ? el.textContent : null;
+    if (raw != null && !address.mayContain(raw, needle)) return false;
     return !!el.innerText?.includes(needle);
   };
   if (op === 'wait') {
@@ -175,12 +195,32 @@
   };
   const offset = a.offset ?? 0;
   const limit = Math.min(50000, Math.max(1, a.limit ?? 12000));
+  // Where a slice of up to size units ends, keeping a surrogate pair whole.
+  const sliceEnd = (text, start, size) => {
+    let end = Math.min(text.length, start + size);
+    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end-1])) end += end === start + 1 ? 1 : -1;
+    return end;
+  };
   const mask = value => value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
     .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
   if (op === 'read') {
     // What a view left out or knows about its rows, reported beside the text.
     const notes = {};
-    let value = view ? view(root, a, visible, fullLabel, shadowText, walk, notes) :
+    // How a table is read, for the tables view and the plain search below.
+    // tests.rs finds a tables read by the name rowSelector.
+    const rowSelector = 'tr,[role=row]';
+    const tables = {
+      rows:rowSelector,
+      all:'table,[role=table],[role=grid],[role=treegrid]',
+      cells:'th,td,[role=cell],[role=gridcell],[role=rowheader],[role=columnheader]',
+      headings:'h1,h2,h3,h4,h5,h6,[role=heading]',
+      scope: el => el.closest('section,article,[role=tabpanel],[role=region]') ?? root,
+      header: cell => cell.localName === 'th' || cell.getAttribute('role') === 'columnheader',
+      name: (table, row) => table?.getAttribute('aria-label') ||
+        normalize((table?.querySelector('caption') ?? row.closest('details')?.querySelector('summary'))?.textContent)
+    };
+    const blank = text => !text.replace(/[\s\u200b-\u200d\u2060\ufeff\u00ad]+/g, '').length;
+    let value = view ? view(root, a, visible, fullLabel, shadowText, walk, notes, {normalize, blank, tables}) :
       shadow ? shadowText() : root.innerText ?? root.textContent;
     if (a.mask) value = mask(value);
     // Fingerprint the actual masked projection, not the surrounding page. These
@@ -204,8 +244,7 @@
     if (checked != null && checked !== a.revision)
       return {changed:true,restart:0,revision:checked,next:null,total:value.length};
     const start = Math.min(offset, value.length);
-    let end = Math.min(start + limit, value.length);
-    if (end < value.length && /[\uD800-\uDBFF]/.test(value[end-1])) end += end === start + 1 ? 1 : -1;
+    const end = sliceEnd(value, start, limit);
     const result = search ? search(value, a.find, a.context ?? 100, offset, limit, a.max_matches) :
       {text: value.slice(start, end), start, end, total: value.length,
         next: end < value.length ? end : null};
@@ -213,16 +252,17 @@
     if (result.next != null) result.continue_with = {offset:result.next,revision:result.revision};
     if (checked != null) result.changed = false;
     if (notes.excluded) result.excluded = notes.excluded;
+    const ROW_BUDGET = 2000;
     const boundRow = cells => {
       const out = [];
       let used = 0, truncated = false;
       for (const raw of cells) {
         if (out.length) used++;
-        if (used > 2000) { truncated = true; break; }
+        if (used > ROW_BUDGET) { truncated = true; break; }
         if (raw == null) { out.push(null); continue; }
         const text = a.mask ? mask(raw) : raw;
-        if (used + text.length > 2000) {
-          const room = Math.max(0, 2000 - used);
+        if (used + text.length > ROW_BUDGET) {
+          const room = Math.max(0, ROW_BUDGET - used);
           if (room > 0) out.push(text.slice(0, room) + '…');
           truncated = true;
           break;
@@ -241,23 +281,24 @@
         match.row = bounded.cells;
         if (bounded.truncated) {
           match.row_truncated = true;
-          match.row_budget = 2000;
+          match.row_budget = ROW_BUDGET;
         }
       }
     };
     if (search && (notes.columns || notes.headings || notes.rows)) {
+      // Offsets only grow, so each newline is counted once. Masking never adds or
+      // removes a line, so the row number still fits.
+      let line = 0, newline = value.indexOf('\n');
       for (const match of result.matches) {
-        // Masking never adds or removes a line, so the row number still fits.
-        const line = value.slice(0, match.offset).split('\n').length - 1;
+        while (newline !== -1 && newline < match.offset) {
+          line++;
+          newline = value.indexOf('\n', newline + 1);
+        }
         const row = notes.rows?.[line];
         attachRow(match, notes.headings?.[line], notes.columns?.[line], row?.cells, row?.table);
       }
     } else if (search && !a.view && result.matches.some(m => m.cut) &&
-        root.querySelector?.('table,[role=table],[role=grid],[role=treegrid]')) {
-      const rowSelector = 'tr,[role=row]';
-      const tableSelector = 'table,[role=table],[role=grid],[role=treegrid]';
-      const cellSelector = 'th,td,[role=cell],[role=gridcell],[role=rowheader],[role=columnheader]';
-      const headingSelector = 'h1,h2,h3,h4,h5,h6,[role=heading]';
+        root.querySelector?.(tables.all)) {
       const headings = new Map(), headers = new Map(), tableRows = new Map();
       const lines = new Map();
       for (const match of result.matches) {
@@ -268,27 +309,25 @@
         if (line) lines.set(match, line);
       }
       const wanted = new Set(lines.values());
-      const scopeOf = el => el.closest('section,article,[role=tabpanel],[role=region]') ?? root;
-      for (const el of root.querySelectorAll(rowSelector + ',' + headingSelector)) {
-        if (el.matches(headingSelector)) {
-          if (visible(el)) headings.set(scopeOf(el), normalize(el.innerText));
+      for (const el of root.querySelectorAll(tables.rows + ',' + tables.headings)) {
+        if (el.matches(tables.headings)) {
+          if (visible(el)) headings.set(tables.scope(el), normalize(el.innerText));
           continue;
         }
         if (!visible(el)) continue;
-        const table = el.closest(tableSelector);
+        const table = el.closest(tables.all);
         if (!table) continue;
         const cells = [];
         let header = true;
-        for (const cell of el.querySelectorAll(cellSelector)) {
-          if (cell.closest(rowSelector) !== el || !visible(cell)) continue;
-          header &&= cell.localName === 'th' || cell.getAttribute('role') === 'columnheader';
+        for (const cell of el.querySelectorAll(tables.cells)) {
+          if (cell.closest(tables.rows) !== el || !visible(cell)) continue;
+          header &&= tables.header(cell);
           cells.push(normalize(cell.innerText || cell.textContent));
         }
         if (!cells.length) continue;
         if (header && cells.length > 1) headers.set(table, cells);
-        const caption = table.querySelector('caption') ?? el.closest('details')?.querySelector('summary');
-        const name = table.getAttribute('aria-label') || normalize(caption?.textContent);
-        const heading = headings.get(scopeOf(el)) || name || null;
+        const name = tables.name(table, el);
+        const heading = headings.get(tables.scope(el)) || name || null;
         // A price alone can occur in several plans. Attach only a unique full-line match.
         const row = {heading, table: name || undefined, columns: header ? null : headers.get(table) ?? null, cells};
         const joined = cells.join(' ');
@@ -303,7 +342,7 @@
         else if (hit === null) match.row_ambiguous = true;
       }
     }
-    if (!search && !value.replace(/[\s\u200b-\u200d\u2060\ufeff\u00ad]+/g, '').length && root.querySelectorAll) {
+    if (!search && blank(value) && root.querySelectorAll) {
       let frames = 0, shadowRoots = 0;
       for (const el of root.querySelectorAll('*')) {
         if (el.localName === 'iframe' && visible(el)) frames++;
@@ -360,10 +399,7 @@
     const append = text => {
       const line = a.mask ? mask(text) : text;
       for (let start = 0; start < line.length;) {
-        let end = Math.min(line.length, start + limit);
-        if (end < line.length && /[\uD800-\uDBFF]/.test(line[end-1])) {
-          end += end === start + 1 ? 1 : -1;
-        }
+        const end = sliceEnd(line, start, limit);
         if (index++ >= offset) {
           const length = end - start + (rows.length ? 1 : 0);
           if (rows.length && size + length > limit) {
@@ -398,9 +434,7 @@
         label = normalize(el.getAttribute('aria-label') ||
           el.getAttribute('aria-labelledby') && fullLabel(el) || el.title);
       } else {
-        const explicit = normalize(el.getAttribute('aria-label') ||
-          el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => (el.getRootNode?.() ?? document).getElementById(key)?.textContent).join(' ') ||
-          el.labels?.[0]?.innerText || el.placeholder);
+        const explicit = normalize(explicitLabel(el));
         if (explicit) {
           label = explicit;
         } else {
@@ -521,7 +555,7 @@
     } else if (!timedOut && next == null) {
       for (const el of root.querySelectorAll(elements)) {
         if (overBudget()) break;
-        if (!first.has(el)) add(el);
+        add(el);
         if (next != null) break;
       }
     }
@@ -571,7 +605,7 @@
       if (a.changes) meta.full_view_reason = 'time_budget';
       return {view:rows.join('\n'),...meta};
     }
-    const hadOtherScope = !old && state.snapshots.size > 0;
+    const hadSnapshots = state.snapshots.size > 0;
     state.snapshots.delete(scope);
     if (state.snapshots.size >= 12) state.snapshots.delete(state.snapshots.keys().next().value);
     state.snapshots.set(scope,{rows, revision});
@@ -582,15 +616,14 @@
       return {fromRow:start, remove:old.length-start-end, insert:rows.slice(start, rows.length-end).join('\n'),
         base:previous.revision, ...meta};
     }
-    if (a.changes && !old) {
-      meta.full_view_reason = hadOtherScope ? 'scope_changed' : 'no_previous_snapshot';
-    }
+    // No baseline for this scope. Another one means the scope changed.
+    if (a.changes) meta.full_view_reason = hadSnapshots ? 'scope_changed' : 'no_previous_snapshot';
     return {view:rows.join('\n'),...meta};
   }
   if (op === 'point') {
     if (!target && a.x != null && a.y != null) return {x:a.x,y:a.y};
     if (!target) throw Error('Specify an element, selector or x and y');
-    if (op === 'point' && target.matches(':disabled')) throw Error('Element disabled');
+    if (target.matches(':disabled')) throw Error('Element disabled');
     target.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
     const probe = rect => {
       if (!rect || ![rect.left,rect.right,rect.top,rect.bottom].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return null;
@@ -598,12 +631,8 @@
       const top = Math.max(0,rect.top), bottom = Math.min(innerHeight,rect.bottom);
       if (right <= left || bottom <= top) return null;
       const x = (left+right)/2, y = (top+bottom)/2;
-      let hit = document.elementFromPoint(x,y);
-      while (hit?.shadowRoot && !target.contains(hit)) {
-        const deeper = hit.shadowRoot.elementFromPoint(x,y);
-        if (!deeper || hit === deeper) break;
-        hit = deeper;
-      }
+      // Stop at the target, so its own shadow tree still counts as a hit on it.
+      const hit = deepHit(document.elementFromPoint(x,y), x, y, el => target.contains(el));
       return {x,y,hit};
     };
     const r = target.getBoundingClientRect();
@@ -618,9 +647,7 @@
       if (!fallback?.hit && attempt.hit) fallback = attempt;
     }
     if (!fallback?.hit || r.width <= 0 || r.height <= 0) throw Error('Element hidden or outside the viewport');
-    const blocker = fallback.hit.closest('dialog,[role=dialog],[role=alertdialog],button,a[href],[role]') ?? fallback.hit;
-    const role = blocker.getAttribute('role') || blocker.localName;
-    throw Error('Element covered by ' + role + ' ' + JSON.stringify(labelOf(blocker)));
+    throw Error('Element covered by ' + blockerName(fallback.hit));
   }
   if (op === 'clip' || op === 'measure') {
     const r = target?.getBoundingClientRect();
@@ -670,9 +697,7 @@
   }
   function replacement(original) {
     // Report where the target and every field with its ID or label are, never their values.
-    const name = el => normalize(el.getAttribute('aria-label') ||
-      el.getAttribute('aria-labelledby')?.split(/\s+/).map(key => el.getRootNode().getElementById(key)?.textContent).join(' ') ||
-      el.labels?.[0]?.innerText || el.placeholder || el.getAttribute('aria-placeholder') || el.title);
+    const name = el => normalize(explicitLabel(el) || el.getAttribute('aria-placeholder') || el.title);
     const where = el => {
       const r = el.getBoundingClientRect();
       if (!visible(el) || r.width <= 0 || r.height <= 0) return {state:'hidden'};
@@ -680,8 +705,7 @@
       const x = (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2, y = (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
       const scope = el.getRootNode(), hit = (scope.elementFromPoint ? scope : document).elementFromPoint(x,y);
       if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return {state:'visible'};
-      const blocker = hit.closest('dialog,[role=dialog],[role=alertdialog],button,a[href],[role]') ?? hit;
-      return {state:'covered', covered_by:(blocker.getAttribute('role') || blocker.localName) + ' ' + JSON.stringify(labelOf(blocker))};
+      return {state:'covered', covered_by:blockerName(hit)};
     };
     const describe = el => ({element:id(el), ...where(el),
       disabled:!!el.disabled || el.getAttribute('aria-disabled') === 'true', read_only:!!el.readOnly});
@@ -727,15 +751,9 @@
     if (choice !== target) throw Error('Field changed before focus ' + JSON.stringify(report));
   }
   target.focus();
-  const active = () => {
-    let el = document.activeElement;
-    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
-    return el;
-  };
-  const field = active();
+  const field = deepActive();
   // A host that delegates focus hands it to the field inside its shadow root.
-  const within = node => { for (; node; node = node.parentNode ?? node.host) if (node === target) return true; return false; };
-  if (field !== target && !(target.shadowRoot?.delegatesFocus && within(field))) {
+  if (field !== target && !(target.shadowRoot?.delegatesFocus && inside(target, field))) {
     const {choice,report} = replacement(target);
     if (choice && a.retry !== false) return {focused:false, retry:id(choice), ...report};
     throw Error('Cannot focus element ' + JSON.stringify(report));
@@ -745,7 +763,7 @@
     else if (field.select && !field.readOnly) field.select();
     else throw Error('Not an editable field');
   }
-  if (active() !== field || !target.isConnected) throw Error('Field changed while preparing input.');
+  if (deepActive() !== field || !target.isConnected) throw Error('Field changed while preparing input.');
   if (op === 'fill' && a.verify) return {field:comparable(field) ? id(field) : null};
   return true;
 }

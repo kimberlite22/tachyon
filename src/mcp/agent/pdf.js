@@ -4,7 +4,9 @@ async (a, capture, search, load, data) => {
   const controller = new AbortController();
   const {signal} = controller;
   const abort = reason => controller.abort(Error(reason));
-  const deadline = performance.now() + 8000;
+  // Each budget needs a clock check and a timer: decoding can occupy the event loop.
+  const REQUEST_MS = 8000, PAGE_MS = 3000;
+  const deadline = performance.now() + REQUEST_MS;
   let pageDeadline = Infinity, pageTimer, channel, worker, task, reader, rendering, canvas;
   function checkTime() {
     const now = performance.now();
@@ -15,8 +17,8 @@ async (a, capture, search, load, data) => {
   async function getPage(pdf, n) {
     checkTime();
     clearTimeout(pageTimer);
-    pageDeadline = performance.now() + 3000;
-    pageTimer = setTimeout(() => abort('PDF page ' + n + ' timed out'), 3000);
+    pageDeadline = performance.now() + PAGE_MS;
+    pageTimer = setTimeout(() => abort('PDF page ' + n + ' timed out'), PAGE_MS);
     return pdf.getPage(n);
   }
   async function image(pdf, first) {
@@ -378,7 +380,7 @@ async (a, capture, search, load, data) => {
   const interrupted = new Promise((_,reject) =>
     signal.addEventListener('abort', () => reject(signal.reason), {once:true}));
   window[key] = () => abort('PDF request cancelled');
-  const timer = setTimeout(() => abort('PDF request timed out'), 8000);
+  const timer = setTimeout(() => abort('PDF request timed out'), REQUEST_MS);
   try {
     return await Promise.race([run(),interrupted]);
   } finally {

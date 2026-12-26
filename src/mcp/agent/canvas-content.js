@@ -38,7 +38,7 @@ function content(replay, live, saved, editors) {
   }
   const nodes = all => all('[data-send]')
     .filter(n => n.matches(allowed) && !n.isContentEditable && !n.closest('[data-compare]'));
-  const value = (n,max=512) => n.type === 'checkbox' ? n.checked :
+  const value = (n,max) => n.type === 'checkbox' ? n.checked :
     short(n.value || (n.matches(choices) ? '' : n.textContent),max);
   // Name the fields that lost their end, so two equal beginnings are not taken for one text.
   const cut = fields => {
@@ -51,9 +51,11 @@ function content(replay, live, saved, editors) {
   };
   const label = n => short(n.getAttribute('aria-label') || n.labels?.[0]?.textContent ||
     n.alt || n.title || (n.matches('button,[role=button]') && n.textContent) || n.id || n.dataset.send);
+  // Read the first of these which a control has. Restore writes back all it has.
+  const selectionAttributes = ['aria-pressed','aria-selected','aria-checked','data-selected'];
   function selected(n) {
     if (n.matches('input[type=radio],input[type=checkbox]')) return n.checked;
-    for (const attr of ['aria-pressed','aria-selected','aria-checked','data-selected']) {
+    for (const attr of selectionAttributes) {
       if (n.hasAttribute(attr)) return n.getAttribute(attr) !== 'false';
     }
     if (n.classList.contains('selected') || n.classList.contains('active')) return true;
@@ -104,13 +106,9 @@ function content(replay, live, saved, editors) {
   function inspect() {
     const {elements,all} = scopes();
     const buttons = nodes(all);
-    const controls = buttons.slice(0,64).map(n => {
-      const b = n.getBoundingClientRect();
-      return {...cut({name:[n.dataset.send,100],value:[value(n,Infinity),512]}),label:label(n),type:n.type || n.localName,
-        selected:selected(n),disabled:n.disabled || undefined,
-        rect:n.checkVisibility({opacityProperty:true,visibilityProperty:true}) && b.width && b.height ?
-          [b.x,b.y,b.width,b.height].map(Math.round) : null};
-    });
+    const controls = buttons.slice(0,64).map(n =>
+      ({...cut({name:[n.dataset.send,100],value:[value(n,Infinity),512]}),label:label(n),type:n.type || n.localName,
+        selected:selected(n),disabled:n.disabled || undefined,rect:shownRect(n)}));
     const images = all('img');
     const broken = images.filter(i=>i.complete && !i.naturalWidth);
     const pending = images.filter(i=>!i.complete).length;
@@ -295,7 +293,7 @@ function content(replay, live, saved, editors) {
       if (!s || s.name!==n.dataset.send || s.type!==n.type) return;
       if (n.matches('select,input[type=range]')) n.value=s.value;
       if (n.matches('input[type=checkbox],input[type=radio]')) n.checked=s.selected;
-      for (const attr of ['aria-pressed','aria-selected','aria-checked','data-selected']) {
+      for (const attr of selectionAttributes) {
         if (n.hasAttribute(attr) && typeof s.selected==='boolean') n.setAttribute(attr,String(s.selected));
       }
     });

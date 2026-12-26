@@ -17,8 +17,7 @@ a => {
     dialog_sign_in:no.some(n=>!outside(n)),
   };
   if (a.sections) result.sections = find(a.sections).length;
-  if (a.confirmation) result.confirmation = find(a.confirmation).length > 0;
-  for (const key of ['consent','verification']) if (a[key]) result[key] = find(a[key]).length > 0;
+  for (const key of ['confirmation','consent','verification']) if (a[key]) result[key] = find(a[key]).length > 0;
   if (a.checkbox_label) {
     const normalize = s => (s || '').trim().replace(/\s+/g,' ');
     const expected = normalize(a.checkbox_label);

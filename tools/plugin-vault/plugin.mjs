@@ -54,9 +54,9 @@ async function tool(name, args = {}) {
 function parseList(output) {
   const entries = [];
   for (const raw of output.split(/\r?\n/)) {
-    const m = raw.match(/^(\S+)\s+\[(Agent|Protected)\]\s+(.*?)\s+saved\s+(\S+)\s*$/);
+    const m = raw.match(/^(\S+)\s+\[(Agent|Protected)\]\s+(.*?)\s+saved\s+\S+\s*$/);
     if (!m) continue;
-    entries.push({ name: m[1], tier: m[2], note: m[3].trim(), saved: m[4] });
+    entries.push({ name: m[1], tier: m[2], note: m[3].trim() });
   }
   return entries;
 }
@@ -84,6 +84,7 @@ async function syncAgentEntries() {
   let synced = 0;
   let skippedProtected = 0;
   let skippedNoSite = 0;
+  let skippedEmpty = 0;
   const dir = mkdtempSync(join(tmpdir(), 'tachyon-vault-'));
   try {
     for (const entry of list) {
@@ -98,10 +99,19 @@ async function syncAgentEntries() {
       }
       const outFile = join(dir, 'secret.txt');
       try {
-        runVault(script, ['get', entry.name, '-OutFile', outFile]);
-        const value = readFileSync(outFile, 'utf8').trim();
-        rmSync(outFile, { force: true });
-        if (!value) continue;
+        let value;
+        try {
+          runVault(script, ['get', entry.name, '-OutFile', outFile]);
+          value = readFileSync(outFile, 'utf8').trim();
+        } finally {
+          // The plaintext leaves the disk before anything is awaited.
+          rmSync(outFile, { force: true });
+        }
+        if (!value) {
+          skippedEmpty++;
+          log({ command: 'sync-agent-entries', entry: entry.name, error: 'The vault returned an empty value' });
+          continue;
+        }
         const prev = byNoteTag.get(entry.name);
         await tool('autofill', {
           action: 'save',
@@ -115,14 +125,13 @@ async function syncAgentEntries() {
         });
         synced++;
       } catch (err) {
-        rmSync(outFile, { force: true });
         log({ command: 'sync-agent-entries', entry: entry.name, error: err.message });
       }
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  return { synced, skippedProtected, skippedNoSite };
+  return { synced, skippedProtected, skippedNoSite, skippedEmpty };
 }
 
 const log = value => console.log(JSON.stringify(value));

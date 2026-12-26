@@ -38,7 +38,7 @@
     text += node.data + ' ';
   }
   text = text.trim();
-  if (text.length > 0 && text.length < 2500) {
+  if (text) {
     const match = /\b(verify you are human|checking your browser|are you a robot|human verification|confirm you are human|press\s*&\s*hold)\b/i.exec(
       title + '\n' + text
     );

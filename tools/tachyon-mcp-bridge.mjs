@@ -1,10 +1,12 @@
-// MCP stdio launcher for Tachyon: bridges chrome-devtools-mcp to Tachyon's native CEF CDP
-// port while routing new_page and close_all_pages through Tachyon's local HTTP API so every
-// agent-opened tab appears visibly in the background. Each bridge is one agent session: its tabs
-// share one purple tab group in Tachyon, named by the label the agent gives new_page.
+// MCP stdio launcher for Tachyon. It serves Tachyon's native MCP tools (tachyon-stdio.mjs).
+// With TACHYON_MCP=devtools, or for a running Tachyon without agent tools, it instead bridges
+// chrome-devtools-mcp to Tachyon's CEF CDP port. That path sends new_page and close_all_pages
+// through Tachyon's local HTTP API, so agent tabs open in the background in one tab group per
+// session, named by the label the agent gives new_page.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { connection, identity, nativeHandler, nativeServer } from './tachyon-stdio.mjs';
+import { agentName, connection, declareNotifications, identity, nativeHandler, nativeServer,
+  post, watchingMethods } from './tachyon-stdio.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +16,16 @@ const defaultData = process.platform === 'win32'
   : process.platform === 'darwin'
     ? path.join(os.homedir(), 'Library', 'Application Support', 'Tachyon')
     : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'tachyon');
-const TACHYON_DATA = process.env.TACHYON_DATA || defaultData;
+// A portable Tachyon keeps its data beside the executable, as in src/paths.rs. A bare or
+// relative name says nothing about where that is, and must not pick up the working folder.
+function portableData(exe) {
+  if (!exe || !path.isAbsolute(exe)) return;
+  const folder = path.dirname(exe), data = path.join(folder, 'data');
+  if (fs.existsSync(path.join(folder, 'portable.txt')) || fs.statSync(data, { throwIfNoEntry: false })?.isDirectory()) {
+    return data;
+  }
+}
+const TACHYON_DATA = process.env.TACHYON_DATA || portableData(process.env.TACHYON_EXE) || defaultData;
 const TACHYON_EXE = process.env.TACHYON_EXE || (process.platform === 'win32'
   ? path.join(TACHYON_DATA, 'bin', 'tachyon.exe')
   : process.platform === 'darwin' ? '/Applications/Tachyon.app/Contents/MacOS/Tachyon' : 'tachyon');
@@ -77,14 +88,13 @@ function readCdpPort() {
   return 9222;
 }
 
-async function tachyonHealth(origin) {
-  try {
-    const r = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(1000) });
-    return r.ok && (await r.json()).browser === 'tachyon';
-  } catch {
-    return false;
-  }
+async function healthOf(ep) {
+  if (!ep) return null;
+  return fetch(ep.origin + '/health', { signal: AbortSignal.timeout(1500), redirect: 'error' })
+    .then(r => r.ok ? r.json() : null).catch(() => null);
 }
+
+const isTachyon = async ep => (await healthOf(ep))?.browser === 'tachyon';
 
 async function cdpReady(port) {
   try {
@@ -137,7 +147,7 @@ function launchTachyon() {
 
 async function ensureTachyon() {
   let ep = readTachyonEndpoint();
-  if (!ep || !(await tachyonHealth(ep.origin))) {
+  if (!(await isTachyon(ep))) {
     if (path.isAbsolute(TACHYON_EXE) && !fs.existsSync(TACHYON_EXE)) {
       throw new Error("Tachyon executable not found at " + TACHYON_EXE);
     }
@@ -171,7 +181,7 @@ async function openAgentTab(url, background, sign) {
   const r = await fetch(`${origin}/api/${token}/open`, {
     method: 'POST', redirect: 'error',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ url: url || 'about:blank', activate: background === false,
+    body: JSON.stringify({ url, activate: background === false,
       group: GROUP, label: groupLabel, _meta: sign(ep) }),
     signal: AbortSignal.timeout(15_000),
   });
@@ -188,7 +198,7 @@ async function openAgentTab(url, background, sign) {
       if (lr.ok) {
         const targets = await lr.json();
         const pages = targets.filter((t) => t.type === 'page');
-        if (pages.some((p) => !url || p.url === url || p.url.startsWith(url.replace(/\/$/, '')))) {
+        if (pages.some((p) => p.url === url || p.url.startsWith(url.replace(/\/$/, '')))) {
           break;
         }
       }
@@ -202,24 +212,16 @@ async function openAgentTab(url, background, sign) {
 // never starts Tachyon just to close tabs: if Tachyon is not running, they are already gone.
 async function closeAgentTabs(sign, force) {
   const ep = readTachyonEndpoint();
-  if (!ownTabs.size || !ep || !(await tachyonHealth(ep.origin))) {
+  if (!ownTabs.size || !(await isTachyon(ep))) {
     ownTabs.clear();
     return { content: [{ type: 'text', text: 'You had no open tabs in Tachyon.' }] };
   }
   let closed = 0;
   const kept = [];
   for (const tab_id of [...ownTabs]) {
-    const r = await fetch(`${ep.origin}/mcp/${ep.token}`, {
-      method: 'POST', redirect: 'error',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: { name: 'close_tab', arguments: { tab_id, force }, _meta: sign(ep) } }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const body = await r.json();
-    if (!r.ok || body.error) {
-      throw new Error(body.error?.message || `status ${r.status}`);
-    }
+    const body = await post(ep, { jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'close_tab', arguments: { tab_id, force }, _meta: sign(ep) } }, 15_000);
+    if (body.error) throw new Error(body.error.message || 'Could not close the tab');
     // Keep skipped IDs available for a retry with force=true.
     // Never report any other refusal as success.
     const text = body.result?.content?.[0]?.text ?? '';
@@ -242,12 +244,6 @@ async function closeAgentTabs(sign, force) {
 const endpoint = readTachyonEndpoint();
 const cache = path.join(TACHYON_DATA, 'mcp-tools.json');
 const automatic = process.env.TACHYON_MCP !== 'devtools';
-async function healthOf(ep) {
-  if (!ep) return null;
-  return fetch(ep.origin + '/health', {
-    signal: AbortSignal.timeout(1500), redirect: 'error'
-  }).then(r => r.json()).catch(() => null);
-}
 const health = automatic && await healthOf(endpoint);
 if (automatic && (health?.agent_mcp >= 1 ||
     (!health && (fs.existsSync(cache) || process.env.TACHYON_MCP === 'native' || !fs.existsSync(MCP_BIN))))) {
@@ -273,6 +269,10 @@ const listIds = new Set();
 
 function toClient(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
+}
+
+function toolError(id, e) {
+  toClient({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: e.message }], isError: true } });
 }
 
 function lines(stream, onLine) {
@@ -325,8 +325,7 @@ function startChild(port) {
       return;
     }
     if (automatic && msg.id === initialize?.id && msg.result?.capabilities?.tools) {
-      msg.result.capabilities.tools.listChanged = true;
-      msg.result.capabilities.logging ??= {};
+      declareNotifications(msg.result.capabilities);
     }
     if (msg.id !== undefined && listIds.has(msg.id)) {
       listIds.delete(msg.id);
@@ -374,7 +373,7 @@ async function fromClient(line) {
     return;
   }
   if (link && msg.method === 'logging/setLevel' && msg.id !== undefined) return link.setLevel(msg);
-  if (link && ['notifications/initialized','tools/list','tools/call'].includes(msg.method)) link.watch();
+  if (link && watchingMethods.includes(msg.method)) link.watch();
   if (automatic && msg.method === 'tools/list' && msg.id !== undefined) {
     // Switch only when the client asks for fresh tools. A client ignoring
     // notifications can keep using its existing page IDs and DevTools schema.
@@ -391,7 +390,7 @@ async function fromClient(line) {
   }
   if (msg.method === 'initialize') {
     initialize = msg;
-    who['tachyon/agent'] = process.env.TACHYON_AGENT || msg.params?.clientInfo?.name || 'Agent';
+    who['tachyon/agent'] = agentName(process.env, msg.params?.clientInfo?.name);
   }
   if (msg.method === 'notifications/initialized') initialized = msg;
   if (msg.method === 'tools/list' && msg.id !== undefined) listIds.add(msg.id);
@@ -401,7 +400,7 @@ async function fromClient(line) {
     if (name === CLOSE_TOOL.name) {
       closeAgentTabs(sign, msg.params.arguments?.force === true)
         .then((result) => toClient({ jsonrpc: '2.0', id: msg.id, result }))
-        .catch((e) => toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } }));
+        .catch((e) => toolError(msg.id, e));
       return;
     }
     if (name === 'new_page') {
@@ -425,7 +424,7 @@ async function fromClient(line) {
           },
         });
       } catch (e) {
-        toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } });
+        toolError(msg.id, e);
       }
       return;
     }
@@ -433,7 +432,7 @@ async function fromClient(line) {
       const info = await ensureTachyon();
       if (info.cdpPort !== childPort) startChild(info.cdpPort);
     } catch (e) {
-      toClient({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: e.message }], isError: true } });
+      toolError(msg.id, e);
       return;
     }
   }

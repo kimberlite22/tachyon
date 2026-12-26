@@ -85,10 +85,10 @@
     if (!explicit && !dot && (path.length < 3 || path.every(p => p.x === path[0].x) ||
         path.every(p => p.y === path[0].y))) continue;
     totalPoints += pathTotal;
-    if (count === limit) { result.truncated = true; continue; }
+    if (count === limit) continue;
     const key = name?.value ?? (dot ? group ?? plot : el);
     for (const {x:px,y:py} of path) {
-      if (count === limit) { result.truncated = true; break; }
+      if (count === limit) break;
       const point = new DOMPoint(px,py).matrixTransform(matrix);
       const dx = vx ?? x.estimate(point.x), dy = vy ?? y.estimate(point.y);
       if (!explicit && (!dx || !dy)) continue;
@@ -104,7 +104,6 @@
       groups.get(key).points.push(row);
       count++;
     }
-    if (pathTotal > limit) result.truncated = true;
   }
   if (totalPoints > count) {
     result.truncated = true;
