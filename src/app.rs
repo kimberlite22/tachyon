@@ -4571,7 +4571,7 @@ impl App {
             }
             EngineEvent::SourceChanged(url) => {
                 if is_active {
-                    self.dismiss_huds();
+                    self.dismiss_on_source_change();
                 }
                 if let Some(site) = self.tabs[idx].blocked.as_mut() {
                     site.under = Some(url);

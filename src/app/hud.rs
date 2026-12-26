@@ -202,9 +202,26 @@ impl App {
 
     pub(super) fn dismiss_huds(&mut self) {
         self.dismiss_transient();
+        self.dismiss_link();
+    }
+
+    pub(super) fn dismiss_link(&mut self) {
         if self.huds.link.take().is_some() {
             self.with_active_view(WebView::clear_status);
         }
+    }
+
+    pub(super) fn dismiss_on_source_change(&mut self) {
+        // Keep the fullscreen exit hint for its full timer so pushState cannot hide it.
+        let fullscreen = self
+            .huds
+            .transient
+            .as_ref()
+            .is_some_and(|p| p.0.get_kind() == HudKind::Fullscreen);
+        if !fullscreen {
+            self.dismiss_transient();
+        }
+        self.dismiss_link();
     }
 
     pub(super) fn hover_url(&mut self, url: String) {
@@ -262,6 +279,39 @@ impl App {
                 self.show_zoom();
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+impl Huds {
+    pub(super) fn has_transient(&self, kind: HudKind) -> bool {
+        self.transient
+            .as_ref()
+            .is_some_and(|p| p.0.get_kind() == kind)
+    }
+
+    pub(super) fn has_link(&self) -> bool {
+        self.link.is_some()
+    }
+
+    pub(super) fn timer_running(&self) -> bool {
+        self.timeout.running()
+    }
+
+    pub(super) fn seed_transient(&mut self, kind: HudKind) {
+        let popup = BrowserHud::new().unwrap();
+        popup.set_kind(kind);
+        popup.show().unwrap();
+        self.transient = Some(Popup(popup));
+        self.timeout
+            .start(slint::TimerMode::SingleShot, Duration::from_secs(3), || {});
+    }
+
+    pub(super) fn seed_link(&mut self) {
+        let popup = BrowserHud::new().unwrap();
+        popup.set_kind(HudKind::Link);
+        popup.show().unwrap();
+        self.link = Some(Popup(popup));
     }
 }
 

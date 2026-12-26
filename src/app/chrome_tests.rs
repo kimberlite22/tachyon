@@ -1895,6 +1895,63 @@ fn web_huds_do_not_resize_the_page_and_zoom_buttons_work() {
 }
 
 #[test]
+#[cfg(windows)]
+fn source_change_keeps_fullscreen_hint_and_clears_link_and_zoom() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(
+        AppWindow::new().unwrap(),
+        Paths {
+            root: dir.path().into(),
+        },
+        None,
+        (
+            Config {
+                restore_session: false,
+                ..Config::default()
+            },
+            Vec::new(),
+        ),
+        Horizon::default(),
+        false,
+    );
+    let idx = app.push_tab("https://example.org/".into(), "Example".into());
+    app.active = idx;
+    let id = app.tabs[idx].id;
+
+    // A page calling history.pushState right after entering fullscreen must not dismiss the hint.
+    app.page_fullscreen = true;
+    app.huds.seed_transient(HudKind::Fullscreen);
+    app.huds.seed_link();
+    app.handle_engine(
+        id,
+        EngineEvent::SourceChanged("https://example.org/spoof".into()),
+    );
+    assert!(app.huds.has_transient(HudKind::Fullscreen));
+    assert!(app.huds.timer_running());
+    assert!(!app.huds.has_link());
+
+    // Exiting fullscreen dismisses the hint immediately.
+    app.page_fullscreen = false;
+    app.fullscreen_hint();
+    assert!(!app.huds.has_transient(HudKind::Fullscreen));
+    assert!(!app.huds.timer_running());
+
+    // A zoom popup is still dismissed on SourceChanged.
+    app.huds.seed_transient(HudKind::Zoom);
+    app.ui.set_zoom_open(true);
+    app.huds.seed_link();
+    app.handle_engine(
+        id,
+        EngineEvent::SourceChanged("https://example.org/other".into()),
+    );
+    assert!(!app.huds.has_transient(HudKind::Zoom));
+    assert!(!app.huds.timer_running());
+    assert!(!app.ui.get_zoom_open());
+    assert!(!app.huds.has_link());
+}
+
+#[test]
 fn address_completes_only_the_selected_suffix() {
     let (screen, _) = setup();
     let ui = AppWindow::new().unwrap();
