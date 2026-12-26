@@ -20,20 +20,49 @@ mod tests {
     }
 
     #[test]
-    fn orders_saved_logins_by_displayed_site_then_username() {
-        let mut entries = [
-            ("https://www.zeta.com/", "zed"),
-            ("https://github.com/", "bob"),
-            ("https://github.com/", "alice"),
+    fn autofill_store_orders_imported_logins_by_displayed_site_then_username() {
+        let dir = super::super::test_dir("site-of-order");
+        let identity = |b: &[u8]| Some(b.to_vec());
+        let mut store = crate::autofill::AutofillStore::open_with(
+            &dir.join("autofill.json"),
+            &dir.join("autofill.key"),
+            &identity,
+            &identity,
+        )
+        .unwrap();
+        let logins = vec![
+            crate::import::ImportedLogin {
+                origin: "https://www.zeta.com/login".into(),
+                username: "zed".into(),
+                password: "z-pw".into(),
+            },
+            crate::import::ImportedLogin {
+                origin: "https://github.com/login".into(),
+                username: "bob".into(),
+                password: "b-pw".into(),
+            },
+            crate::import::ImportedLogin {
+                origin: "https://github.com/login".into(),
+                username: "alice".into(),
+                password: "a-pw".into(),
+            },
+            crate::import::ImportedLogin {
+                origin: "https://www.alpha.com/login".into(),
+                username: "ann".into(),
+                password: "an-pw".into(),
+            },
         ];
-        entries.sort_by(|a, b| (site_of(a.0), a.1).cmp(&(site_of(b.0), b.1)));
-        let listed: Vec<(&str, &str)> = entries
+        let (added, skipped) = store.import_csv_logins(&logins);
+        assert_eq!((added, skipped), (4, 0));
+        let listed: Vec<(&str, &str)> = store
+            .passwords()
             .iter()
-            .map(|(realm, user)| (site_of(realm), *user))
+            .map(|p| (p.display_site(), p.username.as_str()))
             .collect();
         assert_eq!(
             listed,
             vec![
+                ("alpha.com", "ann"),
                 ("github.com", "alice"),
                 ("github.com", "bob"),
                 ("zeta.com", "zed"),

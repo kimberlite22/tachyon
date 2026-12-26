@@ -280,13 +280,23 @@ pub(crate) fn copy_db(src: &Path, scratch: &Path, name: &str) -> Result<PathBuf,
                 ));
             }
         }
-        if side.is_file() {
-            std::fs::copy(&side, &side_dst).map_err(|e| {
-                format!(
-                    "Could not read {} (close that browser first): {e}",
+        match std::fs::metadata(&side) {
+            Ok(meta) if meta.is_file() => {
+                std::fs::copy(&side, &side_dst).map_err(|e| {
+                    format!(
+                        "Could not read {} (close that browser first): {e}",
+                        side.display()
+                    )
+                })?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Could not inspect {} (close that browser first): {e}",
                     side.display()
-                )
-            })?;
+                ));
+            }
         }
     }
     Ok(dst)

@@ -95,7 +95,11 @@ mod tests {
         // Fewer than 12-byte nonce + 16-byte tag after the prefix.
         assert_eq!(decrypt_v10(&[3u8; 32], &V10[..3 + 12 + 15]), None);
         assert_eq!(decrypt_v10(&[5u8; 32], b"v11"), None);
-        assert_eq!(decrypt_v10(&[3u8; 32], b"v12"), None);
+
+        // Full-length blob with unsupported prefix fails prefix check independently of length.
+        let mut wrong_prefix = V10.to_vec();
+        wrong_prefix[..3].copy_from_slice(b"v12");
+        assert_eq!(decrypt_v10(&[3u8; 32], &wrong_prefix), None);
     }
 
     #[test]
