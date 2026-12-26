@@ -234,7 +234,6 @@ impl Tab {
             url: self.url.clone(),
             title: self.title.clone(),
             pinned: self.pinned,
-            roblox_profile: self.roblox_profile,
             agent,
         })
     }
@@ -426,7 +425,6 @@ impl App {
             let i = self.insert_unsettled(self.tabs.len(), t.url, t.title, None);
             let tab = &mut self.tabs[i];
             tab.pinned = t.pinned;
-            tab.roblox_profile = t.roblox_profile;
             let Some(agent) = t.agent else {
                 continue;
             };
@@ -641,12 +639,8 @@ mod tests {
         tab.group = owner.session.clone();
         tab.opener = Some(11);
         tab.muted = true;
-        tab.roblox_profile = 7;
         let saved = tab.saved().unwrap();
-        assert_eq!(
-            (saved.url.as_str(), saved.roblox_profile),
-            (tab.url.as_str(), 7)
-        );
+        assert_eq!(saved.url, tab.url);
         let agent = saved.agent.unwrap();
         assert_eq!((agent.id, agent.opener, agent.muted), (12, Some(11), true));
         assert_eq!(agent.owner, owner);

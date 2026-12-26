@@ -640,8 +640,6 @@ pub struct SessionTab {
     pub title: String,
     #[serde(default)]
     pub pinned: bool,
-    #[serde(default, skip_serializing_if = "is_default_profile")]
-    pub roblox_profile: u64,
     /// Set on an agent's tab, so it comes back to the same agent and group.
     #[serde(
         default,
@@ -649,10 +647,6 @@ pub struct SessionTab {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent: Option<AgentTab>,
-}
-
-fn is_default_profile(id: &u64) -> bool {
-    *id == 0
 }
 
 /// A damaged record about agents loses only that, never the user's own tabs with the whole session.
@@ -1189,7 +1183,6 @@ mod tests {
                     SessionTab {
                         url: "https://b.com".into(),
                         title: "B".into(),
-                        roblox_profile: 123,
                         ..SessionTab::default()
                     },
                     SessionTab {
@@ -1216,6 +1209,32 @@ mod tests {
             Session::load(&dir.join("missing.json"), &mut Vec::new()),
             Session::default()
         );
+    }
+
+    #[test]
+    fn legacy_account_tabs_restore_as_ordinary_tabs() {
+        let path = temp_dir("session-legacy-profile").join("session.json");
+        std::fs::write(
+            &path,
+            r#"{"tabs":[{"url":"https://example.test/","title":"A","pinned":true,"roblox_profile":123}],"active":0}"#,
+        )
+        .unwrap();
+        let mut problems = Vec::new();
+        let session = Session::load(&path, &mut problems);
+        assert!(problems.is_empty());
+        assert_eq!(
+            session.tabs,
+            [SessionTab {
+                url: "https://example.test/".into(),
+                title: "A".into(),
+                pinned: true,
+                agent: None,
+            }]
+        );
+        session.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(path)
+            .unwrap()
+            .contains("roblox_profile"));
     }
 
     #[test]

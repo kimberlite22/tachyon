@@ -629,7 +629,7 @@ fn notices_stack_each_with_its_own_buttons() {
     });
     notices.push(NoticeData {
         id: 3,
-        text: "Could not open Roblox profile. The profile folder is in use.".into(),
+        text: "Tachyon could not open a page. The browser is shutting down.".into(),
         ..Default::default()
     });
     let three = draw(&window, 1., size);
@@ -2411,6 +2411,7 @@ fn microphone_prompt_and_privacy_settings() {
     show("Meeting", origin, Page::Web);
     ui.show().unwrap();
     let plain = draw(&window, 1., size);
+    plain.save(dump.as_deref(), "web-toolbar");
     ui.set_microphone_prompt(origin.into());
     let prompt = draw(&window, 1., size);
     assert!(prompt.pixels != plain.pixels);

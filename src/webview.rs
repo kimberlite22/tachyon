@@ -30,7 +30,7 @@ mod microphone;
 mod page_process;
 mod pdf;
 mod profiles;
-pub use profiles::{purge_removed_profiles, Profile};
+pub use profiles::Profile;
 
 const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
 const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
@@ -845,7 +845,7 @@ pub fn create_environment(
 }
 
 /// Cleanly shuts down CEF after all tabs have been closed.
-pub fn shutdown_engine(root: &Path) {
+pub fn shutdown_engine() {
     PUMP_KEEP_ALIVE.store(false, Ordering::Relaxed);
     PUMP_ARMED_UNTIL_MS.store(0, Ordering::Release);
     PUMP_TIMER.with(|cell| {
@@ -869,8 +869,6 @@ pub fn shutdown_engine(root: &Path) {
             std::thread::sleep(Duration::from_millis(1));
         }
         shutdown();
-        // What fails here is tried again, and reported, at the next start.
-        purge_removed_profiles(root);
         EARLY_ARGS.with(|cell| cell.borrow_mut().take());
     }
 }
