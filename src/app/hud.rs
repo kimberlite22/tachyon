@@ -247,7 +247,7 @@ impl App {
         let zoom = self
             .tabs
             .get(self.active)
-            .filter(|t| t.blocked.is_none())
+            .filter(|t| t.blocked.is_none() && t.cert_error.is_none())
             .and_then(|t| t.view.as_ref())
             .map_or(0, |v| percent(v.zoom()));
         if zoom == self.ui.get_zoom_percent() {

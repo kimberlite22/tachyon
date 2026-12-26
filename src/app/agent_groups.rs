@@ -245,12 +245,19 @@ impl App {
         if let Some(view) = &self.tabs[idx].view {
             view.set_agent(true);
         }
+        let cleared_cert = self.tabs[idx].cert_error.take().is_some();
         self.tabs[idx].group = key.to_string();
         self.settle_tabs();
+        let at = self.index_of(id).unwrap_or(idx);
         if had_unresponsive {
             self.refresh_unresponsive_prompt();
         }
-        self.index_of(id).unwrap_or(idx)
+        if cleared_cert && at == self.active {
+            self.sync_address();
+            self.refresh_toolbar();
+            self.layout_views();
+        }
+        at
     }
 
     /// The group's label; empty while its agent has given none or cleared it.

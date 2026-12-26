@@ -9,7 +9,7 @@
 //! event first brings in the window it concerns (`App::enter`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -53,6 +53,7 @@ mod approval;
 mod autofill_ui;
 mod blocked;
 mod canvas;
+mod cert_error;
 #[cfg(test)]
 mod chrome_tests;
 mod chromium;
@@ -75,6 +76,7 @@ mod tab_order;
 
 use agent_groups::{AgentGroup, Lane};
 use blocked::BlockedSite;
+use cert_error::CertErrorState;
 use menu::{
     Anchor, BookmarkAction, FolderAction, GroupAction, Line, MainAction, Menu, MenuKind, Outcome,
     TabAction,
@@ -321,6 +323,9 @@ pub enum UiEvent {
     /// The blocked page's Open once and Always allow.
     OpenBlockedOnce,
     AlwaysAllowBlocked,
+    /// Invalid TLS certificate warning actions.
+    CertErrorGoBack,
+    CertErrorProceed,
     /// The address bar's page info button, at (x, y, width, height) in logical pixels.
     PageInfo([f32; 4]),
     EditTheme,
@@ -982,6 +987,8 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_set_chromium_feature(move |key, on| ui_post(UiEvent::SetChromiumFeature(key.into(), on)));
     ui.on_open_blocked_once(move || ui_post(UiEvent::OpenBlockedOnce));
     ui.on_always_allow_blocked(move || ui_post(UiEvent::AlwaysAllowBlocked));
+    ui.on_cert_error_go_back(move || ui_post(UiEvent::CertErrorGoBack));
+    ui.on_cert_error_proceed(move || ui_post(UiEvent::CertErrorProceed));
     ui.on_page_info(move |x, y, w, h| ui_post(UiEvent::PageInfo([x, y, w, h])));
     ui.on_edit_theme(move || ui_post(UiEvent::EditTheme));
     ui.on_edit_user_css(move || ui_post(UiEvent::EditUserCss));
@@ -1215,6 +1222,10 @@ struct Tab {
     http_status: Option<i32>,
     /// The site the ad blocker kept this tab from opening, shown until the tab moves on.
     blocked: Option<BlockedSite>,
+    /// Pending invalid/self-signed HTTPS certificate warning for this tab.
+    cert_error: Option<CertErrorState>,
+    /// Each private view owns its own in-memory request context.
+    private_cert_hosts: BTreeSet<String>,
 }
 
 impl Tab {
@@ -1264,6 +1275,8 @@ impl Tab {
             blocks: Arc::default(),
             http_status: None,
             blocked: None,
+            cert_error: None,
+            private_cert_hosts: BTreeSet::new(),
         }
     }
 
@@ -1291,6 +1304,8 @@ impl Tab {
         self.sound_stopped_ms = None;
         self.find_count = -1;
         self.unresponsive = false;
+        self.cert_error = None;
+        self.private_cert_hosts.clear();
     }
 
     /// Whether `ensure_view` may create a WebView for this tab right now.
@@ -1542,6 +1557,8 @@ struct App {
     /// distinguish an already-closed tab from a stale pre-restart or unknown ID.
     closed_tabs: std::collections::VecDeque<(TabId, String)>,
     roblox: roblox::Accounts,
+    /// Session-only warning indicators shared by windows using the same profile.
+    bypassed_cert_hosts: HashMap<u64, BTreeSet<String>>,
     bookmarks: Bookmarks,
     history: History,
     zoom: ZoomLevels,
@@ -1744,6 +1761,7 @@ impl App {
             crate::external_protocol::Allowlist::load(&paths.root.join("external-protocols.json"));
         let mut app = Self {
             roblox: roblox::Accounts::load(paths.root.join("roblox-accounts.json")),
+            bypassed_cert_hosts: HashMap::new(),
             blocklist: Arc::new(Blocklist::load(&paths.blocklist())),
             bookmarks: Bookmarks::load(&paths.bookmarks(), &mut unreadable),
             history: History::load(&paths.history(), &mut unreadable),
@@ -3101,6 +3119,8 @@ impl App {
             UiEvent::SetChromiumFeature(key, on) => self.set_chromium_feature(&key, on),
             UiEvent::OpenBlockedOnce => self.open_blocked_once(),
             UiEvent::AlwaysAllowBlocked => self.always_allow_blocked(),
+            UiEvent::CertErrorGoBack => self.cert_error_go_back(),
+            UiEvent::CertErrorProceed => self.cert_error_proceed(),
             UiEvent::PageInfo(at) => self.page_info_menu(at),
             UiEvent::EditTheme => {
                 if !self.paths.theme().exists() {
@@ -3573,8 +3593,13 @@ impl App {
 
     fn reload_tab(&mut self, idx: usize, bypass_cache: bool) {
         self.tabs[idx].clear_exited_unresponsive();
-        // The blocked site is what the tab shows, so that is what loads again.
-        if let Some(url) = self.tabs[idx].blocked.as_ref().map(|s| s.url.clone()) {
+        // The blocked site or certificate warning is what the tab shows, so reload it.
+        if let Some(url) = self.tabs[idx]
+            .cert_error
+            .as_ref()
+            .map(|c| c.info.url.clone())
+            .or_else(|| self.tabs[idx].blocked.as_ref().map(|s| s.url.clone()))
+        {
             self.load(idx, url);
             return;
         }
@@ -3599,9 +3624,9 @@ impl App {
         }
     }
 
-    /// Back leaves a blocked page for the one the tab stayed on before it goes back in history.
+    /// Back leaves a certificate warning or blocked page before going back in history.
     fn go_back(&mut self) {
-        if !self.leave_blocked() {
+        if !self.leave_cert_error() && !self.leave_blocked() {
             self.with_active_view(WebView::go_back);
         }
     }
@@ -4033,6 +4058,13 @@ impl App {
         if page_of(&tab.url) != Page::Web {
             tab.title.clear();
         }
+        if let Some(state) = tab.cert_error.take() {
+            if let Some(view) = &tab.view {
+                view.cancel_cert_error();
+            }
+            tab.work.load_error = None;
+            tab.title = state.title().to_string();
+        }
         if let Some(site) = tab.blocked.take() {
             tab.work.load_error = None;
             tab.title = site.title().to_string();
@@ -4104,6 +4136,7 @@ impl App {
             bounds,
             profile,
             id,
+            self.tabs[idx].agent,
             blocklist,
             self.tabs[idx].blocks.clone(),
             move |result| {
@@ -4212,7 +4245,7 @@ impl App {
             && self
                 .tabs
                 .get(self.active)
-                .is_some_and(|t| t.blocked.is_none())
+                .is_some_and(|t| t.blocked.is_none() && t.cert_error.is_none())
             && !self.suggestions_open
             && !self.ui.get_accounts_open()
             && !self.minimized
@@ -4655,6 +4688,10 @@ impl App {
                 if is_active {
                     self.dismiss_on_source_change();
                 }
+                if let Some(state) = self.tabs[idx].cert_error.as_mut() {
+                    state.under = Some(url);
+                    return;
+                }
                 if let Some(site) = self.tabs[idx].blocked.as_mut() {
                     site.under = Some(url);
                     return;
@@ -4750,6 +4787,18 @@ impl App {
                 self.tabs[idx].work.load_error = None;
                 self.tabs[idx].http_status = None;
                 // The page underneath moved on by itself: it is what the tab shows now.
+                if let Some(state) = self.tabs[idx].cert_error.take() {
+                    let tab = &mut self.tabs[idx];
+                    tab.title = state.title().to_string();
+                    if let Some(url) = state.under {
+                        tab.url = url;
+                    }
+                    if is_active {
+                        self.sync_address();
+                        self.refresh_toolbar();
+                        self.layout_views();
+                    }
+                }
                 if let Some(site) = self.tabs[idx].blocked.take() {
                     let tab = &mut self.tabs[idx];
                     tab.title = site.title().to_string();
@@ -5023,10 +5072,18 @@ impl App {
                 tab.audible = playing;
                 self.refresh_tabs();
             }
-            EngineEvent::Blocked { url, host, rule } => self.on_blocked(idx, url, host, rule),
+            EngineEvent::Blocked { url, host, rule } => {
+                if self.tabs[idx].cert_error.take().is_some() {
+                    if let Some(view) = &self.tabs[idx].view {
+                        view.cancel_cert_error();
+                    }
+                }
+                self.on_blocked(idx, url, host, rule);
+            }
             EngineEvent::ExternalProtocol { url, origin } => {
                 self.on_external_protocol(idx, url, origin)
             }
+            EngineEvent::CertError(info) => self.on_cert_error(idx, info),
             EngineEvent::FullScreen(on) => {
                 debug!("tab {id}: page full screen {on}");
                 // A background tab's video must not take over the window.
@@ -5198,12 +5255,12 @@ impl App {
             return; // don't overwrite what the user is typing
         }
         self.address_edited = false;
-        let url = self
-            .tabs
-            .get(self.active)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
-        let kind = if url.starts_with("https://") {
+        let active = self.tabs.get(self.active);
+        let url = active.map(|t| t.url.clone()).unwrap_or_default();
+        let kind = if active.is_some_and(|t| t.cert_error.is_some() || self.bypassed_certificate(t))
+        {
+            "cert-error"
+        } else if url.starts_with("https://") {
             "secure"
         } else if url.starts_with("http://") {
             "insecure"
@@ -5866,7 +5923,9 @@ impl App {
         let web = self.page() == Page::Web;
         self.refresh_zoom();
         self.ui.set_can_go_back(
-            web && (tab.blocked.is_some() || (tab.view.is_some() && tab.can_back)),
+            web && (tab.cert_error.is_some()
+                || tab.blocked.is_some()
+                || (tab.view.is_some() && tab.can_back)),
         );
         self.ui
             .set_can_go_forward(web && tab.view.is_some() && tab.can_forward);
@@ -5885,6 +5944,7 @@ impl App {
         self.refresh_protocol_prompt();
         self.refresh_autofill_prompt();
         self.refresh_blocked();
+        self.refresh_cert_error();
     }
 
     fn refresh_unresponsive_prompt(&self) {
@@ -7190,6 +7250,7 @@ impl App {
                 self.devtools_bounds(),
                 webview::Profile::Default,
                 0,
+                false,
                 None,
                 Arc::default(),
                 move |result| post(Event::DevtoolsViewCreated(win, generation, result)),
