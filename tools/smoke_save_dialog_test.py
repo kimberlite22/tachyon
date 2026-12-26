@@ -108,10 +108,11 @@ class SaveDialogTests(unittest.TestCase):
         attempts = {}
 
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertTrue(smoke.confirm_save(42, attempts=attempts, retry_interval=0.6, win=win, now=10.0))
-            self.assertFalse(smoke.confirm_save(42, attempts=attempts, retry_interval=0.6, win=win, now=10.2))
-            self.assertTrue(smoke.confirm_save(42, attempts=attempts, retry_interval=0.6, win=win, now=10.6))
-            self.assertTrue(smoke.confirm_save(42, attempts=attempts, retry_interval=0.6, win=win, now=11.3))
+            # Use exact binary floats to test the interval boundary cleanly.
+            self.assertTrue(smoke.confirm_save(42, attempts=attempts, retry_interval=0.5, win=win, now=10.0))
+            self.assertFalse(smoke.confirm_save(42, attempts=attempts, retry_interval=0.5, win=win, now=10.25))
+            self.assertTrue(smoke.confirm_save(42, attempts=attempts, retry_interval=0.5, win=win, now=10.5))
+            self.assertTrue(smoke.confirm_save(42, attempts=attempts, retry_interval=0.5, win=win, now=11.0))
 
         self.assertEqual(
             win.posted,
