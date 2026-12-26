@@ -2594,7 +2594,7 @@ fn downloads_popup_actions_follow_the_file() {
     let popup = DownloadsPopup::new().unwrap();
     let window = screen.windows.borrow().last().unwrap().clone();
     theme_globals(&ThemeConfig::default(), &popup.global::<Theme>());
-    let make = |id, name: &str, state, received| {
+    let make = |id, name: &str, state, received, paused| {
         downloads::row(&webview::DownloadUpdate {
             id,
             state,
@@ -2605,40 +2605,62 @@ fn downloads_popup_actions_follow_the_file() {
             tab: 1,
             received,
             total: 8192,
-            cancel: None,
+            callback: None,
+            paused,
         })
     };
     let items = Rc::new(VecModel::from(vec![
-        make(1, "Project archive.zip", DownloadState::InProgress, 4096),
-        make(2, "Meeting notes.pdf", DownloadState::Completed, 8192),
-        make(3, "Photo.jpg", DownloadState::Canceled, 2048),
-        make(4, "Budget.xlsx", DownloadState::Interrupted, 1024),
+        make(
+            1,
+            "Project archive.zip",
+            DownloadState::InProgress,
+            4096,
+            false,
+        ),
+        make(
+            5,
+            "Reference images.zip",
+            DownloadState::InProgress,
+            4096,
+            true,
+        ),
+        make(
+            2,
+            "Meeting notes.pdf",
+            DownloadState::Completed,
+            8192,
+            false,
+        ),
+        make(3, "Photo.jpg", DownloadState::Canceled, 2048, false),
+        make(4, "Budget.xlsx", DownloadState::Interrupted, 1024, false),
     ]));
     popup.set_items(ModelRc::from(items.clone()));
-    popup.set_can_clear(true);
     popup.set_outline(true);
     let events = Rc::new(RefCell::new(Vec::new()));
     let record = |kind| {
         let events = events.clone();
         move |id: SharedString| events.borrow_mut().push((kind, id.to_string()))
     };
+    popup.on_pause(record("pause"));
+    popup.on_resume(record("resume"));
     popup.on_cancel(record("cancel"));
     popup.on_open_file(record("open"));
     popup.on_show_in_folder(record("reveal"));
-    let button = |kind| {
-        let emit = record(kind);
-        move || emit("".into())
-    };
-    popup.on_clear(button("clear"));
-    popup.on_open_folder(button("folder"));
-    popup.on_dismiss(button("close"));
+    let close = record("close");
+    popup.on_dismiss(move || close("".into()));
     popup.show().unwrap();
     let (w, h) = (popup.get_natural_width(), popup.get_natural_height());
     let shot = draw(&window, 1., (w, h));
     shot.save(dump.as_deref(), "downloads-popup");
     items.set_row_data(
         0,
-        make(1, "Project archive.zip", DownloadState::InProgress, 6144),
+        make(
+            1,
+            "Project archive.zip",
+            DownloadState::InProgress,
+            6144,
+            false,
+        ),
     );
     let progress = draw(&window, 1., (w, h));
     // The fill starts at the left edge and advances from half to three quarters.
@@ -2651,22 +2673,24 @@ fn downloads_popup_actions_follow_the_file() {
             && progress.at(20, y) == start
             && progress.at(244, y) == end
     }));
-    press(&window, w - 50., 74.);
-    press(&window, 80., 134.);
+    press(&window, w - 60., 74.);
+    press(&window, w - 60., 134.);
     press(&window, w - 28., 134.);
+    press(&window, w - 28., 74.);
     press(&window, 80., 194.);
+    press(&window, w - 28., 194.);
     press(&window, 80., 254.);
-    press(&window, 80., h - 26.);
-    press(&window, w - 48., h - 26.);
+    press(&window, 80., 314.);
     key(&window, Key::Escape);
     assert_eq!(
         *events.borrow(),
         vec![
+            ("pause", "1".into()),
+            ("resume", "5".into()),
+            ("cancel", "5".into()),
             ("cancel", "1".into()),
             ("open", "2".into()),
             ("reveal", "2".into()),
-            ("folder", "".into()),
-            ("clear", "".into()),
             ("close", "".into()),
         ]
     );
@@ -2704,7 +2728,8 @@ fn downloads_keep_their_audience_and_save_preference() {
         path: "report.txt".into(),
         received: 10,
         total: 20,
-        cancel: None,
+        callback: None,
+        paused: false,
     };
     let before = screen.windows.borrow().len();
     app.on_download(update(1, DownloadState::InProgress));
@@ -2712,6 +2737,8 @@ fn downloads_keep_their_audience_and_save_preference() {
     app.on_download(update(1, DownloadState::Completed));
     assert_eq!(app.download_history.len(), 1);
     assert!(!app.ui.get_downloads_visible());
+    app.ui.show().unwrap();
+    let empty = draw(&window, 1., (WIDTH, HEIGHT));
     app.on_download(update(2, DownloadState::InProgress));
     assert!(app.ui.get_downloading());
     assert!(app.ui.get_downloads_visible());
@@ -2720,7 +2747,6 @@ fn downloads_keep_their_audience_and_save_preference() {
     assert!(app.ui.get_download_done());
     assert_eq!(app.download_history.len(), 1);
     assert_eq!(screen.windows.borrow().len(), before);
-    app.ui.show().unwrap();
     let shot = draw(&window, 1., (WIDTH, HEIGHT));
     shot.save(dump.as_deref(), "downloads-toolbar");
     let clicked = Rc::new(Cell::new(false));
@@ -2728,7 +2754,11 @@ fn downloads_keep_their_audience_and_save_preference() {
         let clicked = clicked.clone();
         move || clicked.set(true)
     });
+    // Before the first download the address field extends into the button's slot.
     let half = app.ui.get_download_size() / 2.;
+    let x = app.ui.get_download_x() as usize;
+    let y = (app.ui.get_download_y() + half) as usize;
+    assert_ne!(empty.at(x, y), shot.at(x, y));
     press(
         &window,
         app.ui.get_download_x() + half,

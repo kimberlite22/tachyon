@@ -1853,7 +1853,7 @@ pub fn default_downloads_dir() -> PathBuf {
             FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
         };
 
-        // Follow a moved Downloads folder, including for the popup's folder action.
+        // Follow a moved Downloads folder for direct saves and Ctrl+J.
         unsafe {
             if let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
                 let folder = std::ffi::OsString::from_wide(path.as_wide());
@@ -1905,7 +1905,8 @@ pub struct DownloadUpdate {
     pub tab: TabId,
     pub received: i64,
     pub total: i64,
-    pub cancel: Option<DownloadItemCallback>,
+    pub paused: bool,
+    pub callback: Option<DownloadItemCallback>,
 }
 
 wrap_download_handler! {
@@ -1958,7 +1959,8 @@ wrap_download_handler! {
             debug!("download {id} starting: {target_str}");
             post(Event::Download(DownloadUpdate {
                 id,
-                cancel: None,
+                paused: item.is_paused() != 0,
+                callback: None,
                 state: DownloadState::InProgress,
                 path: target_str.clone(),
                 tab: self.tab, received: 0, total: item.total_bytes(),
@@ -1996,10 +1998,11 @@ wrap_download_handler! {
                 }
             }
             let path = CefString::from(&item.full_path()).to_string();
-            let cancel = callback.filter(|_| state == DownloadState::InProgress).cloned();
+            let active = state == DownloadState::InProgress;
             post(Event::Download(DownloadUpdate {
                 id, state, path, tab: self.tab, received: item.received_bytes(),
-                total: item.total_bytes(), cancel,
+                total: item.total_bytes(), paused: active && item.is_paused() != 0,
+                callback: callback.filter(|_| active).cloned(),
             }));
         }
     }

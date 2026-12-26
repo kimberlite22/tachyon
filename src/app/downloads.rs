@@ -5,7 +5,10 @@ use webview::DownloadUpdate;
 
 #[derive(Clone, Copy)]
 pub(super) enum Audience {
-    User { private: bool, cancel_pending: bool },
+    User {
+        private: bool,
+        pending: Option<Control>,
+    },
     Agent,
     Unlisted,
 }
@@ -14,11 +17,26 @@ pub(super) enum Audience {
 pub enum Action {
     Toggle,
     Dismiss(Option<(i32, i32)>),
-    Cancel(u64),
+    Control(u64, Control),
     Open(u64),
     Reveal(u64),
-    Folder,
-    Clear,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Control {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl Control {
+    fn apply(self, callback: &cef::DownloadItemCallback) {
+        match self {
+            Self::Pause => callback.pause(),
+            Self::Resume => callback.resume(),
+            Self::Cancel => callback.cancel(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -66,7 +84,8 @@ fn name(item: &DownloadUpdate) -> &str {
 
 pub(super) fn row(item: &DownloadUpdate) -> DownloadRow {
     let received = size(item.received);
-    let status = match item.state {
+    let paused = item.state == DownloadState::InProgress && item.paused;
+    let mut status = match item.state {
         DownloadState::InProgress if item.total > 0 => {
             format!("{received} of {}", size(item.total))
         }
@@ -75,7 +94,11 @@ pub(super) fn row(item: &DownloadUpdate) -> DownloadRow {
         DownloadState::Canceled => format!("Canceled, {received}"),
         DownloadState::Interrupted => format!("Interrupted, {received}"),
     };
+    if paused {
+        status.insert_str(0, "Paused, ");
+    }
     DownloadRow {
+        paused,
         id: item.id.to_string().into(),
         name: name(item).into(),
         status: status.into(),
@@ -117,8 +140,8 @@ impl History {
                 item.path = std::mem::take(&mut previous.path);
             }
             if active {
-                if item.cancel.is_none() {
-                    item.cancel = previous.cancel.take();
+                if item.callback.is_none() {
+                    item.callback = previous.callback.take();
                 }
                 *previous = item;
                 if let Some(p) = popup {
@@ -138,14 +161,7 @@ impl History {
         self.entries.insert(index, item);
         if let Some(p) = popup {
             p.rows.insert(index, row(&self.entries[index]));
-            p.window.set_can_clear(self.entries.len() > self.running());
         }
-    }
-
-    fn clear(&mut self) {
-        self.entries.truncate(self.running());
-        self.entries.shrink_to_fit();
-        self.unseen = false;
     }
 }
 
@@ -240,10 +256,9 @@ impl App {
             self.plugin_download(id, state, &item.path, tab);
             audience
         } else if let Some(audience) = self.downloads_running.get_mut(&id) {
-            if let Audience::User { cancel_pending, .. } = audience {
-                if let Some(cb) = item.cancel.as_ref().filter(|_| *cancel_pending) {
-                    cb.cancel();
-                    *cancel_pending = false;
+            if let (Audience::User { pending, .. }, Some(cb)) = (&mut *audience, &item.callback) {
+                if let Some(control) = pending.take() {
+                    control.apply(cb);
                 }
             }
             *audience
@@ -255,7 +270,7 @@ impl App {
                     .find(|t| t.id == tab && (!t.agent || t.work.important))
                     .map_or(Audience::Unlisted, |t| Audience::User {
                         private: t.private,
-                        cancel_pending: false,
+                        pending: None,
                     })
             };
             self.downloads_running.insert(id, audience);
@@ -366,15 +381,17 @@ impl App {
             history.entries.iter().map(row).collect::<Vec<_>>(),
         ));
         popup.set_items(ModelRc::from(rows.clone()));
-        popup.set_can_clear(history.running() < history.entries.len());
         let win = self.win;
         let send = move |action| post(Event::Ui(win, UiEvent::Downloads(action)));
         popup.on_dismiss(move || send(Action::Dismiss(None)));
-        popup.on_cancel(move |id| {
+        let control = move |id: SharedString, action| {
             if let Ok(id) = id.parse() {
-                send(Action::Cancel(id));
+                send(Action::Control(id, action));
             }
-        });
+        };
+        popup.on_pause(move |id| control(id, Control::Pause));
+        popup.on_resume(move |id| control(id, Control::Resume));
+        popup.on_cancel(move |id| control(id, Control::Cancel));
         popup.on_open_file(move |id| {
             if let Ok(id) = id.parse() {
                 send(Action::Open(id));
@@ -385,8 +402,6 @@ impl App {
                 send(Action::Reveal(id));
             }
         });
-        popup.on_clear(move || send(Action::Clear));
-        popup.on_open_folder(move || send(Action::Folder));
         popup.window().on_close_requested(move || {
             send(Action::Dismiss(None));
             slint::CloseRequestResponse::KeepWindowShown
@@ -488,19 +503,24 @@ impl App {
                     press.map(|point| (Instant::now(), self.win, point));
                 self.close_downloads();
             }
-            Action::Cancel(id) => {
-                if let Some(cb) = history
+            Action::Control(id, control) => {
+                let Some(item) = history
                     .entries
                     .iter()
+                    .take_while(|d| d.state == DownloadState::InProgress)
                     .find(|d| d.id == id)
-                    .and_then(|d| d.cancel.as_ref())
-                {
-                    cb.cancel();
-                } else if let Some(Audience::User { cancel_pending, .. }) =
+                else {
+                    return;
+                };
+                if let Some(cb) = &item.callback {
+                    control.apply(cb);
+                } else if let Some(Audience::User { pending, .. }) =
                     self.downloads_running.get_mut(&id)
                 {
-                    // OnBeforeDownload precedes the first cancellable OnDownloadUpdated.
-                    *cancel_pending = true;
+                    // OnBeforeDownload precedes the first controllable OnDownloadUpdated.
+                    if !matches!(pending, Some(Control::Cancel)) {
+                        *pending = Some(control);
+                    }
                 }
             }
             Action::Open(id) | Action::Reveal(id) => {
@@ -525,21 +545,6 @@ impl App {
                     self.download_error("Could not open the downloaded file.".into());
                 }
             }
-            Action::Folder => {
-                self.close_downloads();
-                self.open_downloads_folder();
-            }
-            Action::Clear => {
-                history.clear();
-                if history.entries.is_empty() {
-                    self.close_downloads();
-                } else {
-                    p.rows
-                        .set_vec(history.entries.iter().map(row).collect::<Vec<_>>());
-                    p.window.set_can_clear(false);
-                }
-                self.update_buttons();
-            }
         }
     }
 }
@@ -549,7 +554,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn progress_preserves_names_and_clear_keeps_running_transfers() {
+    fn progress_and_pause_follow_the_transfer_until_it_finishes() {
         let mut history = History::default();
         let item = |id, state, path: &str, received, total| DownloadUpdate {
             id,
@@ -558,28 +563,39 @@ mod tests {
             tab: 1,
             received,
             total,
-            cancel: None,
+            callback: None,
+            paused: false,
         };
         use DownloadState::*;
         history.update(item(1, InProgress, "one.zip", 0, -1), None);
         history.update(item(2, InProgress, "two.zip", 0, 100), None);
-        history.update(item(1, InProgress, "", 42, -1), None);
+        let mut paused = item(1, InProgress, "", 42, -1);
+        paused.paused = true;
+        history.update(paused, None);
         assert_eq!(history.entries.len(), 2);
         let first = row(&history.entries[1]);
         assert_eq!(first.name, "one.zip");
         assert!(first.progress < 0.);
+        assert!(first.running && first.paused);
+        assert!(!row(&history.entries[0]).paused);
         history.update(item(2, InProgress, "saved.zip", 50, 100), None);
         assert_eq!(row(&history.entries[0]).progress, 0.5);
         history.update(item(2, Interrupted, "", 50, 100), None);
         assert_eq!(history.running(), 1);
         assert!(history.unseen);
         assert_eq!(name(&history.entries[1]), "saved.zip");
-        history.clear();
-        assert_eq!(history.entries.len(), 1);
-        assert_eq!(history.entries[0].id, 1);
+        history.update(item(1, InProgress, "", 43, -1), None);
+        let resumed = row(&history.entries[0]);
+        assert!(!resumed.paused && resumed.running);
+        assert_eq!(resumed.name, first.name);
+        assert_ne!(resumed.status, first.status);
         history.update(item(1, Canceled, "", 42, -1), None);
         assert_eq!(history.running(), 0);
-        history.clear();
-        assert!(history.entries.is_empty());
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[0].id, 1);
+        assert!(history
+            .entries
+            .iter()
+            .all(|d| !row(d).running && !row(d).paused));
     }
 }
