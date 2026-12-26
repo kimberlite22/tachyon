@@ -2185,3 +2185,58 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
     popup_shot.save(dump.as_deref(), "autofill-popup");
     popup.hide().unwrap();
 }
+
+#[test]
+fn microphone_prompt_and_privacy_settings() {
+    let (screen, dump) = setup();
+    let (ui, window) = screen.app_window();
+    let origin = "https://meet.example.org";
+    let size = (WIDTH, HEIGHT);
+    let show = |title: &str, url: &str, page| {
+        ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
+            title: title.into(),
+            url: url.into(),
+            page,
+            ..Default::default()
+        }])));
+        ui.set_active_tab(0);
+        ui.set_page(page);
+        ui.set_address(url.into());
+        ui.set_page_url(url.into());
+        ui.set_display_address(url.trim_start_matches("https://").into());
+    };
+    show("Meeting", origin, Page::Web);
+    ui.show().unwrap();
+    let plain = draw(&window, 1., size);
+    ui.set_microphone_prompt(origin.into());
+    let prompt = draw(&window, 1., size);
+    assert!(prompt.pixels != plain.pixels);
+    prompt.save(dump.as_deref(), "microphone-prompt");
+    ui.set_microphone_prompt("".into());
+    show("Settings", "tachyon://settings/privacy", Page::Settings);
+    ui.set_settings_section(settings_section("tachyon://settings/privacy").unwrap() as i32);
+    let mut cfg = Config::default();
+    let rows = chromium::rows(&cfg, None);
+    ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches)));
+    ui.set_microphone_sites(ModelRc::new(VecModel::from(vec![
+        SiteData {
+            origin: origin.into(),
+            allowed: true,
+            ..Default::default()
+        },
+        SiteData {
+            origin: "https://video.example.org".into(),
+            allowed: false,
+            ..Default::default()
+        },
+    ])));
+    let settings = draw(&window, 1., size);
+    settings.save(dump.as_deref(), "privacy-settings");
+    let started = cfg.chromium.clone();
+    cfg.chromium.insert("widevine".into(), true);
+    let pending = chromium::rows(&cfg, Some(&started));
+    ui.set_chromium_switches(ModelRc::new(VecModel::from(pending.switches)));
+    let enabled = draw(&window, 1., size);
+    enabled.save(dump.as_deref(), "privacy-restart");
+    assert!(settings.pixels != enabled.pixels);
+}

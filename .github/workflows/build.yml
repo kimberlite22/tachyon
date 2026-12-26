@@ -14,6 +14,7 @@ on:
       - .github/workflows/build.yml
       - tools/cef-codecs.json
       - tools/fetch_cef.py
+      - tools/fetch_crlset.py
       - tools/smoke*
       - tools/weight_budget*.py
       - tools/weight-budget.json
@@ -97,6 +98,9 @@ jobs:
         env:
           CEF_PATH: ${{ runner.temp }}\cef-cache
         run: python tools/fetch_cef.py
+
+      - name: Verify and bundle current Chromium certificate revocations
+        run: python tools/fetch_crlset.py
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -293,6 +297,9 @@ jobs:
         env:
           CEF_PATH: ${{ runner.temp }}/cef-cache
         run: python tools/fetch_cef.py
+
+      - name: Verify and bundle current Chromium certificate revocations
+        run: python tools/fetch_crlset.py
       - uses: Swatinem/rust-cache@v2
         with:
           # Native Rust dependencies built on a newer Ubuntu can require a newer glibc.

@@ -60,6 +60,7 @@ mod desk;
 #[cfg(test)]
 mod horizon_tests;
 mod menu;
+mod microphone;
 mod notices;
 mod plugin_host;
 mod problems;
@@ -113,7 +114,7 @@ fn whole(value: u64) -> i32 {
 
 // Section order follows the native settings sidebar. Recognize only exact
 // navigation targets, never arbitrary keys or values from a URL.
-const SETTINGS_SECTIONS: [&str; 9] = [
+const SETTINGS_SECTIONS: [&str; 10] = [
     "general",
     "appearance",
     "performance",
@@ -123,6 +124,7 @@ const SETTINGS_SECTIONS: [&str; 9] = [
     "data",
     "updates",
     "chromium",
+    "privacy",
 ];
 
 fn settings_section(url: &str) -> Option<usize> {
@@ -339,6 +341,8 @@ pub enum UiEvent {
     CopyNoticeDetails(i32),
     /// The user answered the active tab's notification question: 1 Allow, 2 Block, 0 neither.
     SitePrompt(i32),
+    MicrophonePrompt(String, i32),
+    SetMicrophone(String, i32),
     /// A site's row in Settings: allow or block its notifications, or `None` to ask again.
     SiteNotifications(String, Option<bool>),
     GeometryChanged,
@@ -975,6 +979,12 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     ui.on_save_settings(move |s| ui_post(UiEvent::SaveSettings(s)));
     ui.on_dismiss_notice(move |id| ui_post(UiEvent::DismissNotice(id)));
     ui.on_answer_site_prompt(move |answer| ui_post(UiEvent::SitePrompt(answer)));
+    ui.on_answer_microphone(move |origin, answer| {
+        ui_post(UiEvent::MicrophonePrompt(origin.into(), answer))
+    });
+    ui.on_set_microphone(move |origin, answer| {
+        ui_post(UiEvent::SetMicrophone(origin.into(), answer))
+    });
     ui.on_answer_autofill_prompt(move |answer| ui_post(UiEvent::AutofillPrompt(answer)));
     ui.on_set_site_notifications(move |origin, allowed| {
         ui_post(UiEvent::SiteNotifications(origin.into(), Some(allowed)))
@@ -1767,7 +1777,6 @@ impl App {
         }
         // Before any page opens, so each finds its site's answer.
         app.publish_notify_answers();
-        webview::set_microphone_origins(&app.cfg.microphone_origins);
         app.refresh_notify_sites();
         app.init_autofill();
         log!(
@@ -3031,6 +3040,10 @@ impl App {
             }
             UiEvent::CopyNoticeDetails(id) => self.copy_notice_details(id),
             UiEvent::SitePrompt(answer) => self.answer_site_prompt(answer),
+            UiEvent::MicrophonePrompt(origin, answer) => {
+                self.answer_microphone_prompt(&origin, answer)
+            }
+            UiEvent::SetMicrophone(origin, answer) => self.set_microphone(&origin, answer),
             UiEvent::SiteNotifications(origin, allowed) => {
                 let decision = allowed.map(|on| {
                     if on {
@@ -3727,6 +3740,7 @@ impl App {
                     let settings = self.settings_data();
                     self.each_ui(|ui| ui.set_settings(settings.clone()));
                     self.refresh_chromium();
+                    self.refresh_microphone_sites();
                     self.ui.set_default_browser(platform::is_default_browser());
                 }
                 Page::Import => {
@@ -4538,6 +4552,7 @@ impl App {
                 }
             }
             EngineEvent::CanvasStore(message) => self.keep_canvas(idx, message),
+            EngineEvent::MicrophoneRequested => self.microphone_requested(idx),
             EngineEvent::Notify(payload) => self.on_notify_call(idx, &payload),
             EngineEvent::AutofillEvent { frame_id, payload } => {
                 self.on_autofill_event(idx, frame_id, &payload)
@@ -5691,6 +5706,7 @@ impl App {
         self.ui.set_find_count(tab.find_count);
         self.ui.set_find_active(tab.find_active);
         self.refresh_site_prompt();
+        self.refresh_microphone_prompt();
         self.refresh_autofill_prompt();
         self.refresh_blocked();
     }

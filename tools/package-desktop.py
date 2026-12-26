@@ -63,6 +63,7 @@ def app_bundle(parent, name, suffix=""):
     if suffix:
         info["LSUIElement"] = True
     else:
+        info["NSMicrophoneUsageDescription"] = "Let sites you allow use your microphone."
         info["CFBundleIconFile"] = "Tachyon.icns"
         mac_icon(contents / "Resources")
     with (contents / "Info.plist").open("wb") as file:
