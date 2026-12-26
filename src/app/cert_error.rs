@@ -35,7 +35,7 @@ impl App {
     }
 
     pub(super) fn remember_cert_bypass(&mut self, mut host: String) {
-        let tab = &mut self.tabs[self.active];
+        let tab = &mut self.current.tabs[self.current.active];
         host.make_ascii_lowercase();
         if tab.private {
             tab.private_cert_hosts.insert(host);

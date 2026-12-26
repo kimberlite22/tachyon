@@ -260,7 +260,7 @@ impl App {
     fn switch_roblox(&mut self, profile: u64, url: &str) {
         // Keep the slot and its pin, but retire the old event target. Queued callbacks,
         // back history and popups from the old login cannot follow a switch.
-        let tab = &mut self.tabs[self.active];
+        let tab = &mut self.current.tabs[self.current.active];
         self.devtools_tabs.remove(&tab.id);
         let mut next = Tab::new(self.next_id, url.into(), "Roblox".into());
         self.next_id += 1;

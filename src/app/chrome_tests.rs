@@ -253,6 +253,47 @@ fn test_app(root: &Path, cfg: Config, live_restart: bool) -> App {
     )
 }
 
+#[cfg(windows)]
+#[test]
+fn switching_windows_keeps_tab_models_suggestions_and_prompts_local() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path(), Config::default(), false);
+    let first = app.ui.clone_strong();
+    let idx = app.push_tab("https://first.test/".into(), "First".into());
+    app.active = idx;
+    app.tabs[idx].unresponsive = true;
+    app.refresh_tabs();
+    app.refresh_unresponsive_prompt();
+    app.on_address_edited("first query".into());
+    let suggestion = first.get_suggestions().row_data(0).unwrap().url;
+    assert!(!first.get_unresponsive_prompt().is_empty());
+
+    let other = AppWindow::new().unwrap();
+    app.init_window_ui(&other);
+    app.parked.push(WindowSlot::new(2, other.clone_strong()));
+    assert!(app.enter(2));
+    assert!(app.tabs.is_empty());
+    assert!(!app.address_edited);
+    assert_eq!(other.get_suggestions().row_count(), 0);
+    app.push_tab("https://second.test/".into(), "Second".into());
+    app.refresh_tabs();
+    app.refresh_unresponsive_prompt();
+    app.on_address_edited("second query".into());
+    assert!(other.get_unresponsive_prompt().is_empty());
+    assert_ne!(other.get_suggestions().row_data(0).unwrap().url, suggestion);
+
+    assert!(app.enter(FIRST_WINDOW));
+    assert_eq!(app.active, idx);
+    assert!(app.tabs[idx].unresponsive);
+    assert_eq!(app.ui.get_tabs().row_data(idx).unwrap().title, "First");
+    assert_eq!(
+        app.ui.get_suggestions().row_data(0).unwrap().url,
+        suggestion
+    );
+    assert_eq!(other.get_tabs().row_data(0).unwrap().title, "Second");
+}
+
 /// Shows one tab, opened at `url`.
 fn show_tab(ui: &AppWindow, title: &str, url: &str, page: Page) {
     ui.set_tabs(ModelRc::new(VecModel::from(vec![TabData {
@@ -3194,7 +3235,7 @@ fn a_captured_login_waits_for_its_answer_on_its_own_site() {
     );
 
     // An agent's tab never asks the user, whatever its page reports.
-    app.tabs[app.active].agent = true;
+    app.current.tabs[app.current.active].agent = true;
     heard(&mut app, tab, capture("bob", "agent"));
     app.refresh_toolbar();
     assert!(app.tabs[app.active].autofill.shown().is_none());
