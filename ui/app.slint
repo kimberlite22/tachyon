@@ -4169,8 +4169,10 @@ export component AppWindow inherits Window {
                         height: ntp.height;
                         gpu-sky: root.gpu-sky;
                         center-y: ntp.minimal ? self.height * 0.4 : ntp.top + ntp.space / 2;
-                        // The software renderer repaints all of the disk on every frame.
-                        radius: min(ntp.space * (ntp.minimal ? 0.2 : 0.37), self.width * 0.13, root.gpu-sky ? self.width : 150px);
+                        property <length> fits: min(ntp.space * (ntp.minimal ? 0.2 : 0.37), self.width * 0.13);
+                        // Without a GPU every pixel of the disk costs the processor time on every
+                        // frame, and each new size has to be worked out first.
+                        radius: root.gpu-sky ? self.fits : min(110px, Math.floor(self.fits / 10px) * 10px);
                         calm: ntp.minimal ? self.height : ntp.top + ntp.space;
                         lettering: ntp.minimal;
                         ink: Theme.text;

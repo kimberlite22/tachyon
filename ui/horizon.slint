@@ -33,6 +33,7 @@ export component Horizon inherits Rectangle {
     in-out property <float> clock;
     pure callback render-frame(color, HorizonView) -> image;
 
+    property <int> pixels: Math.round(root.radius / 1phx);
     property <int> period: 480000;
     property <int> opening: 1400;
     // Milliseconds since this tab opened. It is below zero while a click dims the scene.
@@ -73,7 +74,7 @@ export component Horizon inherits Rectangle {
         source: root.render-frame(root.sky, {
             width: Math.round(root.width / 1phx),
             height: Math.round(root.height / 1phx),
-            radius: Math.round(root.radius / 1phx),
+            radius: root.pixels,
             center-y: Math.round(root.center-y / 1phx),
             density: 1px / 1phx,
             calm: Math.round(root.calm / 1phx),
@@ -84,8 +85,8 @@ export component Horizon inherits Rectangle {
             look-y: root.look-y,
         });
         // Without a GPU the image is only as large as the disk, see software.rs.
-        width: root.gpu-sky ? parent.width : Math.round(6.4 * root.radius / 1phx) * 1phx;
-        height: root.gpu-sky ? parent.height : Math.round(4.4 * root.radius / 1phx) * 1phx;
+        width: root.gpu-sky ? parent.width : Math.round(6.4 * root.pixels) * 1phx;
+        height: root.gpu-sky ? parent.height : Math.round(4.4 * root.pixels) * 1phx;
         x: root.gpu-sky ? 0px : Math.round((parent.width - self.width) / 2 / 1phx) * 1phx;
         y: root.gpu-sky ? 0px : Math.round((root.center-y - self.height / 2) / 1phx) * 1phx;
         image-fit: fill;

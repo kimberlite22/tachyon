@@ -124,11 +124,14 @@ impl Horizon {
         let software = self.software.clone();
         ui.on_home_frame(move |page, view| {
             let mut scene = software.frame();
-            if scene.as_ref().is_some_and(|s| s.page != page) {
+            if scene
+                .as_ref()
+                .is_some_and(|s| s.page != page || s.radius != view.radius)
+            {
                 *scene = None;
             }
             scene
-                .get_or_insert_with(|| software::Scene::new(page))
+                .get_or_insert_with(|| software::Scene::new(page, view.radius))
                 .draw(view.phase, view.lit)
         });
     }

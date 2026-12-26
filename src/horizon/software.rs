@@ -9,11 +9,9 @@ use super::{
 use slint::{Color, Image, Rgb8Pixel, SharedPixelBuffer};
 use std::f32::consts::{PI, TAU};
 
-/// The ring of light's apparent radius in the image, which horizon.slint shows 6.4 of them wide
-/// and 4.4 high.
-const RADIUS: f32 = 110.;
-const WIDTH: usize = 704;
-const HEIGHT: usize = 484;
+/// The most pixels from the middle of the hole to the ring of light. Larger scenes are drawn at a
+/// half or a third of their size and scaled up, because every pixel costs time on every frame.
+const LARGEST: usize = 165;
 /// The gas is followed this far out. The image fades to the page before it ends.
 const FAR: f32 = 25.;
 /// The finest lanes are thinner than a pixel here. Each row of the map of threads is one of the
@@ -44,8 +42,50 @@ struct Gas {
     hole: u8,
 }
 
+/// The image, whose shape horizon.slint knows too.
+#[derive(Clone, Copy)]
+struct Canvas {
+    width: usize,
+    height: usize,
+    /// Of the ring of light.
+    radius: f32,
+}
+
+impl Canvas {
+    fn new(radius: usize) -> Self {
+        let radius = radius.max(1) as f32 / radius.div_ceil(LARGEST).max(1) as f32;
+        let side = |share: f32| (share * radius).round() as usize;
+        Self {
+            width: side(6.4),
+            height: side(4.4),
+            radius,
+        }
+    }
+
+    /// One value for every pixel, filled in on a few threads, a band of rows each.
+    fn fill<T: Send>(self, fill: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let band = self.width * self.height.div_ceil(8);
+        let (all, fill) = (self.width * self.height, &fill);
+        std::thread::scope(|scope| {
+            let bands: Vec<_> = (0..all)
+                .step_by(band)
+                .map(|from| {
+                    let band = from..(from + band).min(all);
+                    scope.spawn(move || band.map(fill).collect::<Vec<_>>())
+                })
+                .collect();
+            let bands = bands.into_iter();
+            bands
+                .flat_map(|band| band.join().expect("shading"))
+                .collect()
+        })
+    }
+}
+
 pub(super) struct Scene {
     pub(super) page: Color,
+    /// The radius of the ring of light on the page, in physical pixels.
+    pub(super) radius: i32,
     /// Everything but the gas.
     backdrop: SharedPixelBuffer<Rgb8Pixel>,
     gas: Vec<Gas>,
@@ -110,25 +150,11 @@ fn distance(rays: &[f32], psi: f32, bent: f32) -> f32 {
     1. / (row(y) * (1. - t) + row(y + 1) * t).max(1e-3)
 }
 
-/// Fill an image-sized list on a few threads, a band of rows each.
-fn in_bands<T: Send>(all: &mut [T], fill: impl Fn(usize, &mut T) + Sync) {
-    let band = WIDTH * HEIGHT.div_ceil(8);
-    let fill = &fill;
-    std::thread::scope(|scope| {
-        for (n, items) in all.chunks_mut(band).enumerate() {
-            scope.spawn(move || {
-                for (i, item) in items.iter_mut().enumerate() {
-                    fill(n * band + i, item);
-                }
-            });
-        }
-    });
-}
-
 /// Averages each pixel with its neighbors this far along one axis, twice.
-fn blur(light: &mut [[f32; 3]], reach: usize) {
+fn blur(light: &mut [[f32; 3]], canvas: Canvas, reach: usize) {
+    let Canvas { width, height, .. } = canvas;
     let mut line = Vec::new();
-    for (lines, length, across, along) in [(HEIGHT, WIDTH, WIDTH, 1), (WIDTH, HEIGHT, 1, WIDTH)] {
+    for (lines, length, across, along) in [(height, width, width, 1), (width, height, 1, width)] {
         for start in (0..lines).map(|i| i * across) {
             for _ in 0..2 {
                 line.clear();
@@ -270,36 +296,41 @@ fn paths() -> Vec<Path> {
 }
 
 impl Scene {
-    pub(super) fn new(page: Color) -> Self {
+    pub(super) fn new(page: Color, radius: i32) -> Self {
+        let canvas = Canvas::new(radius.max(1) as usize);
+        let Canvas {
+            width,
+            height: rows,
+            ..
+        } = canvas;
         let rays = super::rays();
         let Camera { height, roll, .. } = Camera::at(5. / 480., [0.; 2]);
         let ((up, level), (lean, straight)) = (height.sin_cos(), roll.sin_cos());
-        let px = ring().tan() / RADIUS;
-        let mut hits = vec![Hit::default(); WIDTH * HEIGHT];
-        in_bands(&mut hits, |i, hit| {
-            let x = ((i % WIDTH) as f32 + 0.5 - WIDTH as f32 / 2.) * px;
-            let y = ((i / WIDTH) as f32 + 0.5 - HEIGHT as f32 / 2.) * px;
+        let px = ring().tan() / canvas.radius;
+        let hits = canvas.fill(|i| {
+            let x = ((i % width) as f32 + 0.5 - width as f32 / 2.) * px;
+            let y = ((i / width) as f32 + 0.5 - rows as f32 / 2.) * px;
             let (x, y) = (x * straight - y * lean, -x * lean - y * straight);
             let off = x.hypot(y).max(1e-5);
             let (psi, phi) = (off.atan(), up.atan2(-level * y / off));
             let (sin, cos) = phi.sin_cos();
-            *hit = Hit {
+            Hit {
                 psi,
                 x,
                 y,
                 gas: [sin * x / off, cos * level - sin * y / off * up],
                 r: [phi, phi + PI].map(|phi| distance(&rays, psi, phi)),
-            };
+            }
         });
         // Keep the brighter of the two hits.
-        let mut found: Vec<Option<Glow>> = (0..WIDTH * HEIGHT).map(|_| None).collect();
-        in_bands(&mut found, |i, found| {
+        let found = canvas.fill(|i| {
+            let mut found: Option<Glow> = None;
             let hit = &hits[i];
             let near = |j: usize| hits.get(i + j).unwrap_or(hit);
             for order in 0..2 {
                 let r = hit.r[order];
                 let step = |j: usize| (near(j).r[order] - r).abs();
-                let foot = (step(1) + step(WIDTH)).clamp(0.02, 3.);
+                let foot = (step(1) + step(width)).clamp(0.02, 3.);
                 let side = 1. - 2. * order as f32;
                 let Some(mut glow) = glow(r, foot, hit.gas.map(|v| v * side), up) else {
                     continue;
@@ -313,23 +344,21 @@ impl Scene {
                     glow.pulse *= seen;
                 }
                 if found.as_ref().is_none_or(|old| glow.mean() > old.mean()) {
-                    *found = Some(glow);
+                    found = Some(glow);
                 }
             }
+            found
         });
 
         // Bright light spills into the dark around it.
-        let mut light = vec![[0.; 3]; WIDTH * HEIGHT];
-        in_bands(&mut light, |i, light| {
-            *light = lines(&hits[i], up, px);
-            if let Some(glow) = &found[i] {
-                let gas = heat(glow.mean());
-                *light = std::array::from_fn(|c| light[c] + gas[c]);
-            }
+        let mut light = canvas.fill(|i| {
+            let lines = lines(&hits[i], up, px);
+            let gas = found[i].as_ref().map_or([0.; 3], |glow| heat(glow.mean()));
+            std::array::from_fn(|c| lines[c] + gas[c])
         });
-        let mut spill = vec![[0.; 3]; WIDTH * HEIGHT];
-        for (reach, share) in [(5, 0.10), (14, 0.10), (30, 0.09)] {
-            blur(&mut light, reach);
+        let mut spill = vec![[0.; 3]; light.len()];
+        for (reach, share) in [(0.045, 0.10), (0.13, 0.10), (0.27, 0.09)] {
+            blur(&mut light, canvas, (reach * canvas.radius).ceil() as usize);
             for (spill, light) in spill.iter_mut().zip(&light) {
                 for (c, tint) in [0.75, 0.70, 1.15].into_iter().enumerate() {
                     spill[c] += share * tint * light[c];
@@ -337,7 +366,7 @@ impl Scene {
             }
         }
 
-        let mut backdrop = SharedPixelBuffer::<Rgb8Pixel>::new(WIDTH as u32, HEIGHT as u32);
+        let mut backdrop = SharedPixelBuffer::<Rgb8Pixel>::new(width as u32, rows as u32);
         let page_color = Rgb8Pixel::new(page.red(), page.green(), page.blue());
         let mut gas = Vec::new();
         let fixed = |v: f32| (v * STEPS).min(65535.) as u16;
@@ -347,7 +376,7 @@ impl Scene {
             let edge = |at: usize, size: usize| {
                 1. - smooth(0.6, 1., (2. * (at as f32 + 0.5) / size as f32 - 1.).abs())
             };
-            let left = edge(i % WIDTH, WIDTH) * edge(i / WIDTH, HEIGHT);
+            let left = edge(i % width, width) * edge(i / width, rows);
             let lines = lines(hit, up, px);
             let over = expose(std::array::from_fn(|c| left * (lines[c] + spill[i][c])));
             let hole = (1. - smooth(ring() - px, ring(), hit.psi))
@@ -383,6 +412,7 @@ impl Scene {
         let total: f32 = WEIGHTS.iter().sum();
         Self {
             page,
+            radius,
             backdrop,
             gas,
             heat: (0..5 * STEPS as usize)
