@@ -59,6 +59,7 @@ mod chromium;
 mod desk;
 #[cfg(test)]
 mod horizon_tests;
+mod hud;
 mod menu;
 mod microphone;
 mod notices;
@@ -169,6 +170,7 @@ pub enum Event {
     WindowNative(WinId),
     /// Windows made this window the active one.
     WindowActivated(NativeWindow),
+    WindowMoved(NativeWindow),
     /// Windows deactivated this window.
     WindowDeactivated(NativeWindow),
     /// Another top-level window started moving or resizing: reveal occluded views immediately.
@@ -245,6 +247,9 @@ pub enum UpdateStep {
 #[derive(Debug)]
 pub enum UiEvent {
     Command(Shortcut),
+    ToggleZoom,
+    PlaceHuds,
+    HudTimeout,
     SelectTab(usize),
     /// A tab was dragged from one slot to another.
     MoveTab(usize, usize),
@@ -884,6 +889,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
         }
         true
     });
+    ui.on_toggle_zoom(move || ui_post(UiEvent::ToggleZoom));
     ui.on_select_tab(move |i| ui_post(UiEvent::SelectTab(i.max(0) as usize)));
     ui.on_move_tab(move |from, to| {
         ui_post(UiEvent::MoveTab(from.max(0) as usize, to.max(0) as usize))
@@ -1364,6 +1370,7 @@ struct WindowSlot {
     hidden_since_ms: Option<u64>,
     page_fullscreen: bool,
     user_fullscreen: bool,
+    huds: hud::Huds,
     window_state: Option<WindowState>,
     last_web_bounds: Option<Bounds>,
     logged_window_state: Option<win::WindowStateSnapshot>,
@@ -1398,6 +1405,7 @@ impl WindowSlot {
             hidden_since_ms: None,
             page_fullscreen: false,
             user_fullscreen: false,
+            huds: hud::Huds::default(),
             window_state: None,
             last_web_bounds: None,
             logged_window_state: None,
@@ -1505,6 +1513,7 @@ struct App {
     page_fullscreen: bool,
     /// Per window: the user pressed F11.
     user_fullscreen: bool,
+    huds: hud::Huds,
     /// Set when the browser is quitting because its last tab was closed: the next start is blank.
     forget_session: bool,
     /// A store download is in flight; the install button stays disabled until it lands.
@@ -1716,6 +1725,7 @@ impl App {
             hidden_since_ms: None,
             page_fullscreen: false,
             user_fullscreen: false,
+            huds: hud::Huds::default(),
             forget_session: false,
             extension_installing: false,
             status_message: String::new(),
@@ -1872,7 +1882,10 @@ impl App {
         for view in self.all_tabs().filter_map(|t| t.view.as_ref()) {
             view.apply_page_hooks(Some(script));
         }
-        self.for_each_window(Self::layout_views);
+        self.for_each_window(|app| {
+            app.dismiss_huds();
+            app.layout_views();
+        });
         self.set_status("Theme and user.css reloaded");
     }
 
@@ -1904,6 +1917,7 @@ impl App {
             | Event::DevtoolsViewCreated(win, ..) => Some(*win),
             Event::RepaintAll(hwnd)
             | Event::HomePaused(hwnd, _)
+            | Event::WindowMoved(hwnd)
             | Event::WindowActivated(hwnd)
             | Event::WindowDeactivated(hwnd)
             | Event::WindowShortcut(hwnd, _)
@@ -1930,7 +1944,9 @@ impl App {
                 self.ui.set_home_paused(false);
                 self.update_power_throttling();
             }
+            Event::WindowMoved(_) => self.place_huds(),
             Event::WindowDeactivated(_) => {
+                self.dismiss_huds();
                 #[cfg(windows)]
                 if self.page() == Page::NewTab {
                     let landed = self
@@ -2093,6 +2109,7 @@ impl App {
         swap(&mut self.hidden_since_ms, &mut slot.hidden_since_ms);
         swap(&mut self.page_fullscreen, &mut slot.page_fullscreen);
         swap(&mut self.user_fullscreen, &mut slot.user_fullscreen);
+        swap(&mut self.huds, &mut slot.huds);
         swap(&mut self.window_state, &mut slot.window_state);
         swap(&mut self.last_web_bounds, &mut slot.last_web_bounds);
         swap(&mut self.logged_window_state, &mut slot.logged_window_state);
@@ -2422,6 +2439,7 @@ impl App {
         else {
             return;
         };
+        self.dismiss_huds();
         let closing = self.win;
         self.release_page_list();
         if let Some(hwnd) = self.hwnd {
@@ -2811,6 +2829,15 @@ impl App {
         }
         match event {
             UiEvent::Command(s) => self.run_shortcut(s),
+            UiEvent::ToggleZoom => {
+                if self.ui.get_zoom_open() {
+                    self.dismiss_transient();
+                } else {
+                    self.show_zoom();
+                }
+            }
+            UiEvent::PlaceHuds => self.place_huds(),
+            UiEvent::HudTimeout => self.hud_timeout(),
             UiEvent::Roblox(action) => self.roblox_action(action),
             UiEvent::SelectTab(i) => self.select_by_user(i),
             UiEvent::MoveTab(from, to) => {
@@ -2919,6 +2946,9 @@ impl App {
             UiEvent::FindStep(forward) => self.find_step(forward),
             UiEvent::CloseFind => self.close_find(),
             UiEvent::AddressFocus(focused) => {
+                if focused && self.ui.get_zoom_open() {
+                    self.dismiss_transient();
+                }
                 self.address_focused = focused;
                 // No SetFocus here: clicks on the bar already take focus (win.rs), and when the
                 // window is re-activated Slint re-focuses the bar on its own, so taking focus
@@ -3128,6 +3158,10 @@ impl App {
     }
 
     fn run_shortcut(&mut self, shortcut: Shortcut) {
+        if shortcut == Shortcut::Escape && self.ui.get_zoom_open() {
+            self.dismiss_transient();
+            return;
+        }
         let count = self.tabs.len();
         match shortcut {
             // Switching tabs counts in activate_for, and Home in open_url.
@@ -3224,7 +3258,6 @@ impl App {
                 }
             }
             Shortcut::ToggleDevtools => self.toggle_devtools(),
-            Shortcut::ResetZoom => self.set_site_zoom(self.active, 1.0),
             Shortcut::ReloadTheme => self.reload_theme(),
             Shortcut::NewWindow => self.open_window(String::new(), false),
             Shortcut::CloseWindow => self.close_window("Ctrl+Shift+W"),
@@ -3282,10 +3315,15 @@ impl App {
                     self.activate(idx);
                 }
             }
-            Shortcut::ZoomIn | Shortcut::ZoomOut => {
+            Shortcut::ZoomIn | Shortcut::ZoomOut | Shortcut::ResetZoom => {
                 if let Some(view) = &self.tabs[self.active].view {
-                    let factor = shortcuts::zoom_step(view.zoom(), shortcut == Shortcut::ZoomIn);
+                    let factor = if shortcut == Shortcut::ResetZoom {
+                        1.0
+                    } else {
+                        shortcuts::zoom_step(view.zoom(), shortcut == Shortcut::ZoomIn)
+                    };
                     self.set_site_zoom(self.active, factor);
+                    self.show_zoom();
                 }
             }
             Shortcut::OpenDevtools => {
@@ -3657,6 +3695,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
+        self.dismiss_huds();
         if matches!(cause, ResumeCause::UserInput) && !self.tabs[idx].agent {
             self.user_touch(idx);
         }
@@ -4115,6 +4154,11 @@ impl App {
     /// suggestion list needs that space), hides the others, and positions the DevTools view.
     fn layout_views(&mut self) {
         let show = self.web_shown();
+        if !show && !self.user_fullscreen {
+            self.dismiss_huds();
+        } else {
+            self.place_huds();
+        }
         let visibility = if show {
             PageVisibility::Shown
         } else if self.minimized {
@@ -4161,7 +4205,11 @@ impl App {
     /// Hides every piece of chrome and gives the page the whole window, or puts it all back.
     fn apply_fullscreen(&mut self) {
         let on = self.page_fullscreen || self.user_fullscreen;
+        // Esc is only taken from the page while *we* are the ones holding full screen; a page's
+        // own full screen leaves on Esc by itself.
+        webview::set_browser_fullscreen(self.user_fullscreen && !self.page_fullscreen);
         if on == self.ui.get_fullscreen() {
+            self.fullscreen_hint();
             return;
         }
         self.ui.set_fullscreen(on);
@@ -4170,9 +4218,7 @@ impl App {
         if on {
             self.ui.invoke_focus_shortcuts();
         }
-        // Esc is only taken from the page while *we* are the ones holding full screen; a page's
-        // own full screen leaves on Esc by itself.
-        webview::set_browser_fullscreen(self.user_fullscreen);
+        self.fullscreen_hint();
         // The chrome is gone, so `web-slot` has grown. Slint reports that through
         // `content-geometry-changed`, but move the native views now so there is no blank frame.
         self.layout_views();
@@ -4289,9 +4335,7 @@ impl App {
         }
     }
 
-    /// Ctrl+mouse wheel zooms a page inside the engine, which says nothing about it. Before the
-    /// page moves on within its site or goes into the background, the zoom it ended with becomes
-    /// its site's, so it sticks and the site's other tabs follow, as in Chrome.
+    /// Capture engine zoom even if the page scale event has not arrived before leaving.
     fn remember_zoom(&mut self, idx: usize) {
         let Some(tab) = self.tabs.get(idx) else {
             return;
@@ -4325,6 +4369,9 @@ impl App {
                     && url_input::host_of(&self.tabs[i].url).as_deref() == Some(host.as_str())
                 {
                     self.apply_zoom(i);
+                    if i == self.active {
+                        self.refresh_zoom();
+                    }
                 }
             }
         }
@@ -4499,6 +4546,16 @@ impl App {
         };
         let is_active = idx == self.active;
         match event {
+            EngineEvent::StatusMessage(message) => {
+                if is_active {
+                    self.hover_url(message);
+                }
+            }
+            EngineEvent::ScaleChanged => {
+                if is_active {
+                    self.scale_changed();
+                }
+            }
             EngineEvent::TitleChanged(title) => {
                 trace!("tab {id}: title changed");
                 let tab = &mut self.tabs[idx];
@@ -4513,6 +4570,9 @@ impl App {
                 }
             }
             EngineEvent::SourceChanged(url) => {
+                if is_active {
+                    self.dismiss_huds();
+                }
                 if let Some(site) = self.tabs[idx].blocked.as_mut() {
                     site.under = Some(url);
                     return;
@@ -4566,6 +4626,9 @@ impl App {
             EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(idx, n, error, kept),
             EngineEvent::HumanInput => {
                 if is_active && self.focused == self.win && !self.tabs[idx].work.injecting() {
+                    if self.ui.get_zoom_open() {
+                        self.dismiss_transient();
+                    }
                     self.user_touch(idx);
                 }
             }
@@ -4593,6 +4656,9 @@ impl App {
                 }
             }
             EngineEvent::NavigationStarting { reload } => {
+                if is_active {
+                    self.dismiss_huds();
+                }
                 self.tabs[idx].work.load_error = None;
                 self.tabs[idx].http_status = None;
                 // The page underneath moved on by itself: it is what the tab shows now.
@@ -5505,6 +5571,7 @@ impl App {
         let hidden = self.minimized || self.occluded;
         self.ui.set_window_hidden(hidden);
         if hidden {
+            self.dismiss_huds();
             if self.hidden_since_ms.is_none() {
                 self.hidden_since_ms = Some(self.now_ms());
             }
@@ -5691,6 +5758,7 @@ impl App {
             return;
         };
         let web = self.page() == Page::Web;
+        self.refresh_zoom();
         self.ui.set_can_go_back(
             web && (tab.blocked.is_some() || (tab.view.is_some() && tab.can_back)),
         );

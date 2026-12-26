@@ -1143,6 +1143,11 @@ mod imp {
             // CEF positions its own popups (<select> lists, context menus) relative to the
             // parent window, so it must hear about moves.
             WM_MOVE | WM_MOVING => {
+                if msg == WM_MOVE {
+                    crate::app::post(crate::app::Event::WindowMoved(NativeWindow::from_hwnd(
+                        hwnd,
+                    )));
+                }
                 if msg == WM_MOVING {
                     crate::app::tab_drag::moving(NativeWindow::from_hwnd(hwnd));
                 }
@@ -2094,6 +2099,10 @@ mod imp {
         });
         window.on_winit_window_event(move |_, event| {
             match event {
+                WindowEvent::Focused(false) => {
+                    crate::app::post(crate::app::Event::WindowDeactivated(win))
+                }
+                WindowEvent::Moved(_) => crate::app::post(crate::app::Event::WindowMoved(win)),
                 WindowEvent::Focused(true) => {
                     crate::app::post(crate::app::Event::WindowActivated(win))
                 }
