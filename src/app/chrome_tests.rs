@@ -4,7 +4,7 @@
 
 use super::menu::{
     address_menu_entries, bookmark_menu_entries, main_menu_entries, place, place_beside, row_top,
-    tab_menu_entries, Anchor, MainAction, TabMenu, GAP,
+    tab_menu_entries, Anchor, MainAction, TabMenu, GAP, LINE, OVERLAP, PAD, SEPARATOR,
 };
 use super::*;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -148,7 +148,7 @@ fn key(window: &MinimalSoftwareWindow, text: impl Into<SharedString>) {
 
 /// Where line `i` of a menu has its middle, from the top of its window.
 fn middle_of(entries: &[MenuEntry], i: usize) -> f32 {
-    row_top(entries, i) + 16.0
+    row_top(entries, i) + LINE / 2.0
 }
 
 /// A made-up site icon: a disc in one color.
@@ -175,8 +175,7 @@ fn open(windows: &Windows, entries: Vec<MenuEntry>) -> Open {
     let window = last_window(windows);
     // As Menu does: made with no lines, given them just before it shows, and placed by the size
     // it reports then and again whenever that size changes.
-    let model = Rc::new(VecModel::<MenuEntry>::default());
-    menu.set_entries(ModelRc::from(model.clone()));
+    let model = menu::bind_entries(&menu);
     let natural = {
         let menu = menu.as_weak();
         move || {
@@ -189,12 +188,7 @@ fn open(windows: &Windows, entries: Vec<MenuEntry>) -> Open {
         let (placed, natural) = (placed.clone(), natural.clone());
         move || placed.set(natural())
     });
-    menu.set_icons(
-        entries
-            .iter()
-            .any(|e| !e.icon.is_empty() || e.image.size().width > 0),
-    );
-    model.set_vec(entries.clone());
+    menu::fill_entries(&menu, &model, entries.clone());
     placed.set(natural());
     menu.show().unwrap();
     let size = natural();
@@ -623,7 +617,7 @@ fn settings_actions() {
     draw(&window, 1., (WIDTH, HEIGHT)).save(dump.as_deref(), "general-settings");
     press(&window, 1050., 173.);
     assert!(requested.get());
-    ui.set_settings_section(settings_section("tachyon://settings/appearance").unwrap() as i32);
+    ui.set_settings_section(settings_section("tachyon://settings/appearance").unwrap());
     draw(&window, 1., (WIDTH, HEIGHT)).save(dump.as_deref(), "appearance-settings");
 }
 
@@ -826,21 +820,8 @@ fn agent_groups_fold_to_icons_behind_their_chip() {
             favicon: icon.clone(),
             pinned: *lane == Pinned,
             agent: s.grouped,
-            grouped: s.grouped,
             group_id: if s.grouped { 1 } else { 0 },
-            group_start: s.group_start,
-            group_label: if s.group_start {
-                label.into()
-            } else {
-                SharedString::new()
-            },
-            group_first: s.group_first as i32,
-            group_last: s.group_last as i32,
-            folded: s.folded,
-            icons_before: s.icons_before as i32,
-            lead: s.lead,
-            chip_w: s.chip_w,
-            ..Default::default()
+            ..slot_fields(s, || label.into())
         })
         .collect();
     ui.set_tabs(ModelRc::new(VecModel::from(rows)));
@@ -1012,7 +993,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     let main = open(&windows, main_menu_entries(true, true, false, true));
     let lines = main.entries.iter().filter(|e| !e.separator).count() as f32;
     let gaps = main.entries.len() as f32 - lines;
-    let expected = 12.0 + lines * 32.0 + gaps * 9.0;
+    let expected = 2.0 * PAD + lines * LINE + gaps * SEPARATOR;
     assert!(
         (main.size.1 - expected).abs() < 0.5,
         "menu is {} high, not {expected}",
@@ -1206,8 +1187,8 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
         line_top,
         (px(sub.size.0), px(sub.size.1)),
         SCREEN,
-        2,
-        6,
+        px(OVERLAP),
+        px(PAD),
     );
     places.push(("folder", folder_place));
     places.push(("sub", sub_place));
@@ -1600,7 +1581,7 @@ fn agent_closes_keep_tabs_user_used_and_never_quit_the_browser() {
     };
     let run = |app: &mut App, call| {
         let (sender, replies) = std::sync::mpsc::channel();
-        app.run_mcp_call(call, McpAnswer { sender });
+        app.run_mcp_call(call, sender);
         match replies.try_recv() {
             Ok(result) => result,
             _ => panic!("a close answers at once"),
@@ -2345,7 +2326,6 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
             site: "github.com".into(),
             username: "alice@example.com".into(),
             password: "".into(),
-            note: "".into(),
             revealed: false,
             protected: false,
             favicon: Image::default(),
@@ -2355,7 +2335,6 @@ fn autofill_page_prompt_bar_and_popup_render_cleanly() {
             site: "stripe.com".into(),
             username: "billing@example.com".into(),
             password: "".into(),
-            note: "".into(),
             revealed: false,
             protected: true,
             favicon: Image::default(),
@@ -2777,10 +2756,10 @@ fn permission_bar_answers_the_displayed_request_and_settings_show_saved_choices(
     ui.set_display_address("tachyon://settings/privacy".into());
     ui.set_page_url("tachyon://settings/privacy".into());
     ui.set_page(Page::Settings);
-    ui.set_settings_section(settings_section("tachyon://settings/privacy").unwrap() as i32);
+    ui.set_settings_section(settings_section("tachyon://settings/privacy").unwrap());
     let mut cfg = Config::default();
     let switches = chromium::rows(&cfg, None).switches;
-    ui.set_chromium_switches(ModelRc::new(VecModel::from(switches)));
+    ui.set_switches(ModelRc::new(VecModel::from(switches)));
     let before = draw(&window, 1., size);
     ui.set_permissions(ModelRc::new(VecModel::from(rows)));
     let settings = draw(&window, 1., size);
@@ -2789,11 +2768,11 @@ fn permission_bar_answers_the_displayed_request_and_settings_show_saved_choices(
     let started = cfg.chromium.clone();
     cfg.chromium.insert("widevine".into(), true);
     let on = chromium::rows(&cfg, None);
-    ui.set_chromium_switches(ModelRc::new(VecModel::from(on.switches)));
+    ui.set_switches(ModelRc::new(VecModel::from(on.switches)));
     let enabled = draw(&window, 1., size);
     assert!(settings.pixels != enabled.pixels, "the switch turns on");
     let pending = chromium::rows(&cfg, Some(&started));
-    ui.set_chromium_switches(ModelRc::new(VecModel::from(pending.switches)));
+    ui.set_switches(ModelRc::new(VecModel::from(pending.switches)));
     let restart = draw(&window, 1., size);
     restart.save(dump.as_deref(), "privacy-restart");
     assert!(enabled.pixels != restart.pixels, "a restart is offered");
@@ -2885,9 +2864,9 @@ fn external_protocol_prompt_and_settings_rows() {
     ui.set_protocol_prompt_can_allow(true);
     let settings = "tachyon://settings/privacy";
     show_tab(&ui, "Settings", settings, Page::Settings);
-    ui.set_settings_section(settings_section(settings).unwrap() as i32);
+    ui.set_settings_section(settings_section(settings).unwrap());
     let rows = chromium::rows(&Config::default(), None);
-    ui.set_chromium_switches(ModelRc::new(VecModel::from(rows.switches)));
+    ui.set_switches(ModelRc::new(VecModel::from(rows.switches)));
     ui.set_permissions(ModelRc::new(VecModel::from(vec![PermissionData {
         origin: "https://meet.example.org".into(),
         kind: webview::permissions::Permission::Microphone as i32,

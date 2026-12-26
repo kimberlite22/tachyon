@@ -1,4 +1,4 @@
-({op, args: a, cacheKey}, search, view, report, extra, address) => {
+({op, args: a, cacheKey}, mask, search, view, report, extra, address) => {
   if (op === 'snapshot' && document.contentType === 'application/pdf' && a.within != null)
     throw Error('This scope belongs to an HTML document.');
   if (op === 'snapshot' && document.contentType === 'application/pdf')
@@ -201,8 +201,6 @@
     if (end < text.length && /[\uD800-\uDBFF]/.test(text[end-1])) end += end === start + 1 ? 1 : -1;
     return end;
   };
-  const mask = value => value.replace(/https?:\/\/[^\s?"<>]+\?[^\s"<>]*/gi, url => url.split('?')[0] + '?[masked]')
-    .replace(/[\w.%+-]{1,64}@[\w.-]{1,255}\.[a-z]{2,63}\b/gi, '[email]');
   if (op === 'read') {
     // What a view left out or knows about its rows, reported beside the text.
     const notes = {};

@@ -43,6 +43,14 @@ pub(super) fn rows(cfg: &Config, started: Option<&BTreeMap<String, bool>>) -> Ro
     }
 }
 
+impl AppWindow {
+    pub(super) fn set_switches(&self, switches: ModelRc<ChromiumFeature>) {
+        let widevine = switches.iter().position(|f| f.key == "widevine");
+        self.set_chromium_switches(switches);
+        self.set_widevine_index(widevine.map_or(-1, |i| i as i32));
+    }
+}
+
 impl App {
     /// Fills the section in every window.
     pub(super) fn refresh_chromium(&self) {
@@ -55,7 +63,7 @@ impl App {
             model(rows.always_off),
         );
         self.each_ui(|ui| {
-            ui.set_chromium_switches(switches.clone());
+            ui.set_switches(switches.clone());
             ui.set_chromium_missing(missing.clone());
             ui.set_chromium_always_off(always_off.clone());
             ui.set_chromium_restart(rows.restart);

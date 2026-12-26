@@ -704,8 +704,11 @@ impl App {
                         v["active"] = json!(i == selected);
                         v["suspended"] = json!(t.suspended);
                         if i == selected && t.work.mine(&who) && page_of(&t.url) == Page::Settings {
-                            let section = ui.get_settings_section() as usize;
-                            v["settings_section"] = json!(SETTINGS_SECTIONS.get(section));
+                            let section = ui.get_settings_section();
+                            v["settings_section"] = json!(SETTINGS_SECTIONS
+                                .iter()
+                                .find(|s| s.0 == section)
+                                .map(|s| s.1));
                         }
                         if let Some(old) = t.work.previous_tab {
                             v["previous_tab"] = json!(old);
@@ -1385,17 +1388,17 @@ mod tests {
 
     #[test]
     fn settings_links_only_select_existing_sections() {
-        for (index, name) in SETTINGS_SECTIONS.iter().enumerate() {
+        for (section, name) in SETTINGS_SECTIONS {
             let url = format!("tachyon://settings/{name}");
             assert!(page_of(&url) == Page::Settings);
-            assert_eq!(settings_section(&url), Some(index));
+            assert!(settings_section(&url) == Some(section));
         }
         let tab = Tab::new(1, "tachyon://settings/agents".into(), String::new());
-        assert_eq!(tab.pending_section, Some(3));
+        assert!(tab.pending_section == Some(SettingsSection::Agents));
         assert!(page_of("tachyon://settings") == Page::Settings);
         for suffix in ["agents?enabled=true", "agents/allow", "unknown", "../data"] {
             let url = format!("tachyon://settings/{suffix}");
-            assert_eq!(settings_section(&url), None);
+            assert!(settings_section(&url).is_none());
             assert!(page_of(&url) == Page::Web);
         }
     }

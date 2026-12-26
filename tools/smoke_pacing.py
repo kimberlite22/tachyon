@@ -44,7 +44,7 @@ def close_after_input(call, session, tab, wait_for):
         t["tab_id"] != tab for t in json.loads(call("list_tabs", session=session)["text"])["tabs"]), 5)
 
 
-def check_pacing(endpoint, call, credentials, wait_for, personal, restore, log):
+def check_pacing(endpoint, call, credentials, wait_for, personal, log):
     class Pages(BaseHTTPRequestHandler):
         def do_GET(self):
             path = self.path.partition("?")[0]
