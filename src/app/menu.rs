@@ -12,9 +12,9 @@ use slint::winit_030::{EventResult, WinitWindowAccessor};
 
 /// A press outside the menu closes it. When that press was on the button the menu hangs from,
 /// the click it ends in must not open the menu again: the button toggles, as Chrome's does.
-const TOGGLE_GRACE: Duration = Duration::from_millis(800);
+pub(super) const TOGGLE_GRACE: Duration = Duration::from_millis(800);
 /// How far below its button a menu hangs, in logical pixels.
-const GAP: f32 = 4.0;
+pub(super) const GAP: f32 = 4.0;
 /// How far a folder's menu reaches back over the menu it opens from, in logical pixels.
 const OVERLAP: f32 = 2.0;
 /// The space round the lines, and the height of a line and of the gap between groups: as

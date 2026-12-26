@@ -2587,3 +2587,171 @@ fn external_protocol_prompt_and_settings_rows() {
     assert!(removed.borrow().is_empty());
     assert!(!cleared.get());
 }
+
+#[test]
+fn downloads_popup_actions_follow_the_file() {
+    let (screen, dump) = setup();
+    let popup = DownloadsPopup::new().unwrap();
+    let window = screen.windows.borrow().last().unwrap().clone();
+    theme_globals(&ThemeConfig::default(), &popup.global::<Theme>());
+    let make = |id, name: &str, state, received| {
+        downloads::row(&webview::DownloadUpdate {
+            id,
+            state,
+            path: std::env::temp_dir()
+                .join(name)
+                .to_string_lossy()
+                .into_owned(),
+            tab: 1,
+            received,
+            total: 8192,
+            cancel: None,
+        })
+    };
+    let items = Rc::new(VecModel::from(vec![
+        make(1, "Project archive.zip", DownloadState::InProgress, 4096),
+        make(2, "Meeting notes.pdf", DownloadState::Completed, 8192),
+        make(3, "Photo.jpg", DownloadState::Canceled, 2048),
+        make(4, "Budget.xlsx", DownloadState::Interrupted, 1024),
+    ]));
+    popup.set_items(ModelRc::from(items.clone()));
+    popup.set_can_clear(true);
+    popup.set_outline(true);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let record = |kind| {
+        let events = events.clone();
+        move |id: SharedString| events.borrow_mut().push((kind, id.to_string()))
+    };
+    popup.on_cancel(record("cancel"));
+    popup.on_open_file(record("open"));
+    popup.on_show_in_folder(record("reveal"));
+    let button = |kind| {
+        let emit = record(kind);
+        move || emit("".into())
+    };
+    popup.on_clear(button("clear"));
+    popup.on_open_folder(button("folder"));
+    popup.on_dismiss(button("close"));
+    popup.show().unwrap();
+    let (w, h) = (popup.get_natural_width(), popup.get_natural_height());
+    let shot = draw(&window, 1., (w, h));
+    shot.save(dump.as_deref(), "downloads-popup");
+    items.set_row_data(
+        0,
+        make(1, "Project archive.zip", DownloadState::InProgress, 6144),
+    );
+    let progress = draw(&window, 1., (w, h));
+    // The fill starts at the left edge and advances from half to three quarters.
+    assert!((88..102).any(|y| {
+        let start = shot.at(20, y);
+        let end = shot.at(244, y);
+        start != end
+            && shot.at(160, y) == end
+            && progress.at(160, y) == start
+            && progress.at(20, y) == start
+            && progress.at(244, y) == end
+    }));
+    press(&window, w - 50., 74.);
+    press(&window, 80., 134.);
+    press(&window, w - 28., 134.);
+    press(&window, 80., 194.);
+    press(&window, 80., 254.);
+    press(&window, 80., h - 26.);
+    press(&window, w - 48., h - 26.);
+    key(&window, Key::Escape);
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            ("cancel", "1".into()),
+            ("open", "2".into()),
+            ("reveal", "2".into()),
+            ("folder", "".into()),
+            ("clear", "".into()),
+            ("close", "".into()),
+        ]
+    );
+    popup.hide().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn downloads_keep_their_audience_and_save_preference() {
+    let (screen, dump) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, window) = screen.app_window();
+    let mut app = App::new(
+        ui,
+        Paths {
+            root: dir.path().into(),
+        },
+        None,
+        (Config::default(), Vec::new()),
+        Horizon::default(),
+        false,
+    );
+    let mut settings = app.ui.get_settings();
+    assert!(settings.ask_where_to_save);
+    settings.ask_where_to_save = false;
+    app.save_settings(settings);
+    assert!(!Config::load(&app.paths.config()).0.ask_where_to_save);
+    let owner = mcp::agent::Identity::new("test", "Agent", "");
+    let idx = app.insert_agent_tab("https://example.test/".into(), owner, None);
+    let tab = app.tabs[idx].id;
+    let update = |id, state| webview::DownloadUpdate {
+        id,
+        tab,
+        state,
+        path: "report.txt".into(),
+        received: 10,
+        total: 20,
+        cancel: None,
+    };
+    let before = screen.windows.borrow().len();
+    app.on_download(update(1, DownloadState::InProgress));
+    app.tabs[idx].work.important = true;
+    app.on_download(update(1, DownloadState::Completed));
+    assert_eq!(app.download_history.len(), 1);
+    assert!(!app.ui.get_downloads_visible());
+    app.on_download(update(2, DownloadState::InProgress));
+    assert!(app.ui.get_downloading());
+    assert!(app.ui.get_downloads_visible());
+    app.on_download(update(2, DownloadState::Completed));
+    assert!(!app.ui.get_downloading());
+    assert!(app.ui.get_download_done());
+    assert_eq!(app.download_history.len(), 1);
+    assert_eq!(screen.windows.borrow().len(), before);
+    app.ui.show().unwrap();
+    let shot = draw(&window, 1., (WIDTH, HEIGHT));
+    shot.save(dump.as_deref(), "downloads-toolbar");
+    let clicked = Rc::new(Cell::new(false));
+    app.ui.on_downloads_clicked({
+        let clicked = clicked.clone();
+        move || clicked.set(true)
+    });
+    let half = app.ui.get_download_size() / 2.;
+    press(
+        &window,
+        app.ui.get_download_x() + half,
+        app.ui.get_download_y() + half,
+    );
+    assert!(clicked.get());
+    app.show_page(Page::Settings);
+    draw(&window, 1., (WIDTH, HEIGHT)).save(dump.as_deref(), "downloads-settings");
+    app.run_shortcut(Shortcut::NewPrivateTab);
+    assert!(!app.ui.get_downloads_visible());
+    let private = app.tabs[app.active].id;
+    let transfer = |state| webview::DownloadUpdate {
+        tab: private,
+        ..update(3, state)
+    };
+    app.on_download(transfer(DownloadState::InProgress));
+    assert!(app.ui.get_downloading());
+    app.run_shortcut(Shortcut::CloseTab);
+    assert!(!app.ui.get_downloading());
+    assert!(app.ui.get_downloads_visible());
+    app.on_download(transfer(DownloadState::Completed));
+    app.run_shortcut(Shortcut::NewPrivateTab);
+    assert!(!app.ui.get_downloads_visible());
+    assert_eq!(app.download_history.len(), 1);
+    app.ui.hide().unwrap();
+}

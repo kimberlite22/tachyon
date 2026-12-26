@@ -225,6 +225,7 @@ export struct SettingsData {
     // Most frames a second pages draw; 0 is the monitor's rate.
     frame-rate-limit: int,
     restore-session: bool,
+    ask-where-to-save: bool,
     show-bookmarks-bar: bool,
     show-status-bar: bool,
     minimal-new-tab: bool,
@@ -2612,6 +2613,11 @@ export component AppWindow inherits Window {
     in property <bool> restarting;
     // The toolbar's download button: there once a page downloaded something this session.
     in property <bool> downloads-visible;
+    in property <bool> downloads-open;
+    callback downloads-clicked();
+    out property <length> download-x: download-button.absolute-position.x;
+    out property <length> download-y: download-button.absolute-position.y;
+    out property <length> download-size: download-button.width;
     in property <bool> downloading;
     // A download finished since the list was last opened.
     in property <bool> download-done;
@@ -3491,29 +3497,14 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Open the downloads folder and show pending or completed downloads.
-                    if root.downloads-visible: VerticalLayout {
+                    VerticalLayout {
                         alignment: center;
-                        Rectangle {
-                            width: 32px;
-                            height: 32px;
-
-                            IconButton {
-                                icon: Icons.download;
-                                icon-color: root.downloading ? Theme.accent : Theme.icon;
-                                clicked => {
-                                    root.command("downloads");
-                                }
-                            }
-
-                            if root.download-done && !root.downloading: Rectangle {
-                                x: 20px;
-                                y: 6px;
-                                width: 8px;
-                                height: 8px;
-                                border-radius: self.width / 2;
-                                background: Theme.accent;
-                            }
+                        visible: root.downloads-visible;
+                        download-button := IconButton {
+                            icon: Icons.download;
+                            icon-color: root.downloading || root.download-done ? Theme.accent : Theme.icon;
+                            active: root.downloads-open;
+                            clicked => { root.downloads-clicked(); }
                         }
                     }
 
@@ -5339,6 +5330,17 @@ export component AppWindow inherits Window {
                                                     checked: settings-page.draft.restore-session;
                                                     toggled => {
                                                         settings-page.draft.restore-session = self.checked;
+                                                        settings-page.save();
+                                                    }
+                                                }
+                                            }
+
+                                            SettingRow {
+                                                label: "Ask where to save each file before downloading";
+                                                Toggle {
+                                                    checked: settings-page.draft.ask-where-to-save;
+                                                    toggled => {
+                                                        settings-page.draft.ask-where-to-save = self.checked;
                                                         settings-page.save();
                                                     }
                                                 }
@@ -7195,5 +7197,160 @@ export component ApprovalNotice inherits Window {
                 }
             }
         }
+    }
+}
+
+export struct DownloadRow {
+    id: string,
+    name: string,
+    status: string,
+    progress: float,
+    running: bool,
+    completed: bool,
+}
+
+export component DownloadsPopup inherits Window {
+    in property <[DownloadRow]> items;
+    in property <bool> can-clear;
+    in property <bool> outline;
+    in property <length> height-limit: 420px;
+    out property <length> natural-width: 368px;
+    private property <length> row-height: 60px;
+    out property <length> natural-height: min(root.height-limit, 96px + max(1, root.items.length) * root.row-height);
+    callback cancel(string);
+    callback open-file(string);
+    callback show-in-folder(string);
+    callback open-folder();
+    callback clear();
+    callback dismiss();
+
+    title: "Downloads";
+    no-frame: true;
+    width: root.natural-width;
+    height: root.natural-height;
+    background: Theme.popup;
+    default-font-family: Theme.font-family;
+    default-font-size: 13px;
+    forward-focus: keys;
+    init => { Palette.color-scheme = ColorScheme.dark; }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape || (e.modifiers.control && (e.text == "j" || e.text == "J"))) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            HorizontalLayout {
+                height: 44px;
+                padding-left: 16px;
+                padding-right: 8px;
+                Text {
+                    text: "Downloads";
+                    font-weight: 600;
+                    font-size: 15px;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: Icons.close;
+                        clicked => { root.dismiss(); }
+                    }
+                }
+            }
+
+            if root.items.length == 0: Text {
+                text: "No downloads yet";
+                color: Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.items.length > 0: ListView {
+                for item in root.items: Rectangle {
+                    height: root.row-height;
+                    background: open-touch.has-hover && item.completed ? Theme.row-hover : transparent;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            open-touch := TouchArea {
+                                enabled: item.completed;
+                                mouse-cursor: pointer;
+                                clicked => { root.open-file(item.id); }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 4px;
+                                Text {
+                                    text: item.name;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                    wrap: no-wrap;
+                                    font-weight: 500;
+                                }
+                                Text {
+                                    text: item.status;
+                                    color: Theme.text;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                                if item.running && item.progress >= 0: Rectangle {
+                                    height: 3px;
+                                    background: Theme.outline;
+                                    Rectangle {
+                                        x: 0px;
+                                        width: parent.width * item.progress;
+                                        background: Theme.accent;
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            if item.running: Button {
+                                text: "Cancel";
+                                clicked => { root.cancel(item.id); }
+                            }
+                            if item.completed: IconButton {
+                                icon: Icons.folder;
+                                accessible-role: button;
+                                accessible-label: "Show in folder";
+                                clicked => { root.show-in-folder(item.id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 52px;
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 11px;
+                padding-bottom: 11px;
+                Button {
+                    text: "Open downloads folder";
+                    clicked => { root.open-folder(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "Clear";
+                    enabled: root.can-clear;
+                    clicked => { root.clear(); }
+                }
+            }
+        }
+    }
+
+    if root.outline: Rectangle {
+        border-width: 1px;
+        border-color: Theme.popup-border;
     }
 }

@@ -1710,7 +1710,7 @@ mod imp {
         )
     }
 
-    pub fn shell_open(path: &std::path::Path) {
+    pub fn try_shell_open(path: &std::path::Path) -> bool {
         let target = HSTRING::from(path.as_os_str());
         unsafe {
             ShellExecuteW(
@@ -1720,7 +1720,9 @@ mod imp {
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
-            );
+            )
+            .0 as isize
+                > 32
         }
     }
     /// The mouse pointer, in screen pixels.
@@ -2293,12 +2295,12 @@ mod imp {
 
     pub fn set_enabled(_win: NativeWindow, _enabled: bool) {}
 
-    pub fn shell_open(path: &std::path::Path) {
+    pub fn try_shell_open(path: &std::path::Path) -> bool {
         #[cfg(target_os = "macos")]
         let cmd = "open";
         #[cfg(not(target_os = "macos"))]
         let cmd = "xdg-open";
-        let _ = std::process::Command::new(cmd).arg(path).spawn();
+        std::process::Command::new(cmd).arg(path).spawn().is_ok()
     }
 }
 #[cfg(any(windows, target_os = "macos"))]
@@ -2321,9 +2323,30 @@ pub use imp::{
     is_software_renderer, is_window_occluded, keep_below, make_menu, make_notice, make_unowned,
     notice_area, own_later_windows, position_child_window, prepare_main_window,
     primary_button_down, remove_occlusion_hooks, repaint_all, reparent_child, restore_page_focus,
-    select_backend, set_enabled, set_power_throttling, shape_notice, shell_open, watch_desk_notice,
-    window_of, window_state, work_area_at, WindowStateSnapshot,
+    select_backend, set_enabled, set_power_throttling, shape_notice, try_shell_open,
+    watch_desk_notice, window_of, window_state, work_area_at, WindowStateSnapshot,
 };
+
+pub fn shell_open(path: &std::path::Path) {
+    let _ = try_shell_open(path);
+}
+
+pub fn show_in_folder(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    let result = std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(path)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+    #[cfg(any(windows, target_os = "macos"))]
+    return result.is_ok();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    path.parent().is_some_and(try_shell_open)
+}
 
 #[cfg(test)]
 mod tests {
