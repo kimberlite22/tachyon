@@ -158,12 +158,7 @@ fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &
         return;
     }
     if clean_path == format!("/api/{token}/cdp") {
-        let body = match dispatch(Call::CdpInfo) {
-            Ok(v) => serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()),
-            Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
-                .unwrap_or_else(|_| b"{}".to_vec()),
-        };
-        let _ = write_response(&mut out, 200, "application/json", &body);
+        let _ = write_result(&mut out, dispatch(Call::CdpInfo));
         return;
     }
     let open = clean_path == format!("/api/{token}/open");
@@ -173,12 +168,7 @@ fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &
             .and_then(|owner| owner.ok_or(session::REQUIRED))
             .map_err(str::to_string)
             .and_then(|owner| dispatch(legacy_tabs(owner, &args, open)));
-        let body = match result {
-            Ok(res) => serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
-            Err(e) => serde_json::to_vec(&json!({ "ok": false, "error": e }))
-                .unwrap_or_else(|_| b"{}".to_vec()),
-        };
-        let _ = write_response(&mut out, 200, "application/json", &body);
+        let _ = write_result(&mut out, result);
         return;
     }
     if clean_path != format!("/mcp/{token}") {
@@ -191,7 +181,7 @@ fn handle_connection(stream: TcpStream, token: &str, key: &[u8; 32], dispatch: &
         return;
     }
     let response = match serde_json::from_str::<Value>(&request.body) {
-        Ok(message) => handle_message(&message, key, dispatch),
+        Ok(message) => handle_message(message, key, dispatch),
         Err(e) => Some(error_response(
             Value::Null,
             -32700,
@@ -246,8 +236,16 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
     Some(Request {
         method,
         path,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        body: String::from_utf8(body)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
     })
+}
+
+/// A plain API reply. A refusal is still HTTP 200, with `ok` false and the reason.
+fn write_result(out: &mut TcpStream, result: Result<Value, String>) -> std::io::Result<()> {
+    let value = result.unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(out, 200, "application/json", &body)
 }
 
 fn write_response(
@@ -274,13 +272,16 @@ fn write_response(
 }
 
 /// Handles one JSON-RPC message. Returns `None` for notifications (no reply expected).
-fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Option<Value> {
+fn handle_message(mut message: Value, key: &[u8; 32], dispatch: &Dispatcher) -> Option<Value> {
+    let params = message
+        .get_mut("params")
+        .map(Value::take)
+        .unwrap_or_default();
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     let method = message
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let params = message.get("params").cloned().unwrap_or(json!({}));
     let is_notification = message.get("id").is_none();
 
     let result = match method {
@@ -304,9 +305,9 @@ fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Opt
                 session::identity(&params["_meta"], &Value::Null, key),
                 Ok(Some(_))
             );
-            let (catalog_count, catalog_hash) = catalog_summary();
-            Ok(json!({
-                "tools": tool_definitions(),
+            let tools = tool_definitions();
+            let (catalog_count, catalog_hash) = SUMMARY.get_or_init(|| summarize(&tools));
+            let mut listing = json!({
                 "_meta": {
                     "tachyon/sessionVerified": verified,
                     "tachyon/version": crate::update::VERSION,
@@ -315,16 +316,17 @@ fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Opt
                     "tachyon/catalogCount": catalog_count,
                     "tachyon/catalogHash": catalog_hash,
                 }
-            }))
+            });
+            listing["tools"] = Value::Array(tools);
+            Ok(listing)
         }
         "tools/call" => {
             let mut caller = None;
-            let result = call_tool(&params, key, dispatch, &mut caller);
             let raw = matches!(
                 params["name"].as_str(),
                 Some("get_page_text" | "get_page_html" | "execute_js" | "screenshot")
             );
-            result.map(|mut reply| {
+            call_tool(params, key, dispatch, &mut caller).map(|mut reply| {
                 if let Some(notice) = caller.as_deref().and_then(restored::take) {
                     restored::annotate(&mut reply, notice, raw);
                 }
@@ -339,7 +341,12 @@ fn handle_message(message: &Value, key: &[u8; 32], dispatch: &Dispatcher) -> Opt
         return None;
     }
     Some(match result {
-        Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
+        Ok(value) => {
+            // Moved in, since json! would copy a whole page read or image.
+            let mut reply = json!({ "jsonrpc": "2.0", "id": id });
+            reply["result"] = value;
+            reply
+        }
         Err((code, message)) => error_response(id, code, &message),
     })
 }
@@ -351,16 +358,18 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 /// Runs a `tools/call`. Tool failures are reported as `isError` results, not JSON-RPC errors,
 /// so the model sees the message and can adjust. `caller` gets the verified session, if any.
 fn call_tool(
-    params: &Value,
+    mut params: Value,
     key: &[u8; 32],
     dispatch: &Dispatcher,
     caller: &mut Option<String>,
 ) -> Result<Value, (i64, String)> {
+    let mut args = params
+        .get_mut("arguments")
+        .map_or_else(|| json!({}), Value::take);
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
     let mut who = match session::identity(&params["_meta"], &args, key) {
         Ok(who) => who,
         // Bridges from before signed sessions add a "connected" status and a
@@ -465,14 +474,12 @@ fn call_tool(
             json!({ "content": [{ "type": "image", "data": data, "mimeType": "image/png" }] })
         }
         Ok(value) => {
-            let text = match value.as_str() {
-                Some(s) if is_execute_js => {
-                    serde_json::to_string(s).unwrap_or_else(|_| value.to_string())
-                }
-                Some(s) => s.to_string(),
-                None => serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+            let text = match value {
+                Value::String(s) if !is_execute_js => s,
+                Value::String(_) => value.to_string(),
+                value => serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
             };
-            json!({ "content": [{ "type": "text", "text": text }] })
+            agent::content(agent::text_block(text))
         }
         Err(message) => tool_error(&message),
     })
@@ -484,17 +491,19 @@ fn tool_error(message: &str) -> Value {
 
 /// Tool count and short SHA-256 fingerprint of the active MCP catalog.
 pub fn catalog_summary() -> (usize, &'static str) {
-    static SUMMARY: OnceLock<(usize, String)> = OnceLock::new();
-    let (count, hash) = SUMMARY.get_or_init(|| {
-        let defs = tool_definitions();
-        let bytes = serde_json::to_vec(&defs).unwrap_or_default();
-        let digest = format!("{:x}", Sha256::digest(&bytes));
-        (defs.len(), digest[..16].to_owned())
-    });
+    let (count, hash) = SUMMARY.get_or_init(|| summarize(&tool_definitions()));
     (*count, hash.as_str())
 }
 
-/// Tool list. `tab_id` is optional everywhere it appears: the active tab is used when omitted.
+static SUMMARY: OnceLock<(usize, String)> = OnceLock::new();
+
+fn summarize(tools: &[Value]) -> (usize, String) {
+    let bytes = serde_json::to_vec(tools).unwrap_or_default();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    (tools.len(), digest[..16].to_owned())
+}
+
+/// Tool list. Where a schema does not require `tab_id`, the active tab is used when it is omitted.
 pub fn tool_definitions() -> Vec<Value> {
     let tab_id = json!({ "type": "integer", "description": "Tab id from list_tabs; the active tab when omitted" });
     let close_schema = json!({
@@ -602,7 +611,7 @@ pub fn generate_token() -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        bytes.copy_from_slice(&nanos.to_le_bytes().repeat(2)[..16]);
+        bytes = nanos.to_le_bytes();
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -614,20 +623,16 @@ mod tests {
     use std::sync::Mutex;
 
     fn handle_message(message: &Value, dispatch: &Dispatcher) -> Option<Value> {
-        super::handle_message(message, &[7; 32], dispatch)
+        super::handle_message(message.clone(), &[7; 32], dispatch)
     }
 
-    /// Records the calls it receives and answers with a canned value.
+    /// Records the calls it receives and accepts each one.
     fn recorder() -> (Dispatcher, Arc<Mutex<Vec<Call>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
         let dispatch: Dispatcher = Arc::new(move |call| {
-            sink.lock().unwrap().push(call.clone());
-            match call {
-                Call::Screenshot { .. } => Ok(json!({ "png_base64": "aGk=" })),
-                Call::PageText { .. } => Ok(json!("hello page")),
-                _ => Ok(json!({ "ok": true })),
-            }
+            sink.lock().unwrap().push(call);
+            Ok(json!({ "ok": true }))
         });
         (dispatch, seen)
     }
@@ -685,7 +690,7 @@ mod tests {
                 assert!(!reply.to_string().contains(id));
             }
             msg["params"]["_meta"] = signed.clone();
-            let rotated = super::handle_message(&msg, &[8; 32], &dispatch).unwrap();
+            let rotated = super::handle_message(msg.clone(), &[8; 32], &dispatch).unwrap();
             assert_eq!(rotated["result"]["isError"], true);
             msg["params"]["arguments"]["session"] = json!("another");
             assert_eq!(
@@ -696,7 +701,7 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
         let list = json!({"id":1, "method":"tools/list", "params":{"_meta":signed}});
         for (key, verified) in [(7, true), (8, false)] {
-            let discovery = super::handle_message(&list, &[key; 32], &dispatch).unwrap();
+            let discovery = super::handle_message(list.clone(), &[key; 32], &dispatch).unwrap();
             assert_eq!(
                 discovery["result"]["_meta"]["tachyon/sessionVerified"],
                 verified

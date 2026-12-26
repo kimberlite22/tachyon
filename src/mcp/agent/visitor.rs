@@ -39,20 +39,22 @@ pub(super) fn redirects(events: &Value, frame: &str) -> Vec<Value> {
 
 /// A reason seen only by comparing two addresses.
 fn moved(from: &str, to: &str) -> Option<&'static str> {
-    let parts = |url: &str| {
+    fn parts(url: &str) -> Option<(&str, String)> {
         let (scheme, rest) = url.split_once("://")?;
         let host = rest.split('/').next()?;
         let host = match host.rsplit_once(':') {
             Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
             _ => host,
         };
-        Some((scheme.to_owned(), host.to_ascii_lowercase()))
-    };
+        Some((scheme, host.to_ascii_lowercase()))
+    }
+    fn bare(host: &str) -> &str {
+        host.strip_prefix("www.").unwrap_or(host)
+    }
     let ((from_scheme, a), (to_scheme, b)) = (parts(from)?, parts(to)?);
     if a == b {
         return (from_scheme == "http" && to_scheme == "https").then_some("https");
     }
-    let bare = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_owned();
     let (a, b) = (bare(&a), bare(&b));
     if a == b {
         return Some("www");

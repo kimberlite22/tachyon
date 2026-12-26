@@ -12,6 +12,7 @@ fn needs_capture_prepare(args: &Value) -> bool {
 
 /// Returns true when tab metadata suggests an error page so `checked_capture` runs
 /// `capture_prepare` and attaches the `page` error note rather than taking the fast path.
+/// `layers.js` decides. This must accept every title its pattern does, and may accept more.
 fn page_might_be_error(status: &Value) -> bool {
     if status["http_status"]
         .as_i64()
@@ -29,23 +30,27 @@ fn page_might_be_error(status: &Value) -> bool {
         return true;
     }
     status["title"].as_str().is_some_and(|raw| {
-        let title = raw.trim().to_ascii_lowercase();
-        title.contains("error")
-            || title.contains("not found")
-            || title.contains("forbidden")
-            || title.contains("denied")
-            || title.contains("unavailable")
-            || title.contains("timeout")
-            || title.contains("bad request")
-            || title.contains("bad gateway")
-            || title.contains("too many requests")
-            || title.contains("something went wrong")
-            || title.starts_with("40")
-            || title.starts_with("41")
-            || title.starts_with("42")
-            || title.starts_with("50")
-            || title.starts_with("http 4")
-            || title.starts_with("http 5")
+        let title = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let code = title.strip_prefix("http ").unwrap_or(&title).as_bytes();
+        matches!(code, [b'4' | b'5', b'0'..=b'9', b'0'..=b'9', ..])
+            || [
+                "error",
+                "not found",
+                "forbidden",
+                "denied",
+                "unavailable",
+                "timeout",
+                "bad request",
+                "bad gateway",
+                "too many requests",
+                "something went wrong",
+            ]
+            .iter()
+            .any(|words| title.contains(words))
     })
 }
 
@@ -80,14 +85,16 @@ impl Job<'_> {
         } else {
             Ok(())
         };
+        let restored = restored.map_err(|e| {
+            format!("Could not restore hidden popups ({e}). They return within 70 seconds.")
+        });
         let image = match (shot, restored) {
             (Ok(image), Ok(())) => image,
-            (Ok(_), Err(e)) => {
-                return Err(format!(
-                    "Could not restore hidden popups ({e}). They return within 70 seconds."
-                ))
+            (Ok(_), Err(hidden)) => return Err(hidden),
+            (Err(e), Ok(())) => return Err(e),
+            (Err(e), Err(hidden)) => {
+                return Err(format!("{}. {hidden}", e.trim_end_matches('.')));
             }
-            (Err(e), _) => return Err(e),
         };
         let mut note = serde_json::Map::new();
         for key in [
@@ -175,30 +182,26 @@ fn refusal(args: &Value, check: &Value) -> Option<String> {
     })
 }
 
-fn bounds(
+/// Where `clip` starts and ends along one axis of an image of the viewport, in fractional
+/// pixels, or None when either is empty. Callers decide how far outside the image it may lie.
+pub(super) fn project(
     view: &Value,
     clip: &Value,
     pos: &str,
     size: &str,
     pixels: u32,
-) -> Result<(usize, usize), String> {
+) -> Result<Option<(f64, f64)>, String> {
     let number = |n: &Value| n.as_f64().ok_or("Missing viewport geometry");
     let extent = number(&view[size])?;
     let scale = f64::from(pixels) / extent;
     let start = (number(&clip[pos])? - number(&view[pos])?) * scale;
     let end = start + number(&clip[size])? * scale;
-    if extent <= 0.0 || start < 0.0 || end <= start || end > f64::from(pixels) + 0.001 {
-        return Err("Crop outside the composited viewport".into());
-    }
-    Ok((
-        start.floor() as usize,
-        (end.ceil() as usize).min(pixels as usize),
-    ))
+    Ok((extent > 0.0 && end > start).then_some((start, end)))
 }
 
-// Keep only the selected rows. No full-size uncompressed copy besides the decoder.
-pub(super) fn crop(bytes: &[u8], view: &Value, clip: &Value) -> Result<Vec<u8>, String> {
-    let mut reader = png::Decoder::new(bytes)
+/// Opens a viewport screenshot and returns its rows with the bytes per pixel.
+pub(super) fn open_viewport(bytes: &[u8]) -> Result<(png::Reader<&[u8]>, usize), String> {
+    let reader = png::Decoder::new(bytes)
         .read_info()
         .map_err(|e| e.to_string())?;
     let info = reader.info();
@@ -213,6 +216,30 @@ pub(super) fn crop(bytes: &[u8], view: &Value, clip: &Value) -> Result<Vec<u8>, 
     {
         return Err("Unsupported viewport or over 32 megapixels".into());
     }
+    Ok((reader, channels))
+}
+
+/// Whole pixels, rounded outward so a crop keeps its fractional edges.
+fn bounds(
+    view: &Value,
+    clip: &Value,
+    pos: &str,
+    size: &str,
+    pixels: u32,
+) -> Result<(usize, usize), String> {
+    let (start, end) = project(view, clip, pos, size, pixels)?
+        .filter(|(start, end)| *start >= 0.0 && *end <= f64::from(pixels) + 0.001)
+        .ok_or("Crop outside the composited viewport")?;
+    Ok((
+        start.floor() as usize,
+        (end.ceil() as usize).min(pixels as usize),
+    ))
+}
+
+// Keep only the selected rows. No full-size uncompressed copy besides the decoder.
+pub(super) fn crop(bytes: &[u8], view: &Value, clip: &Value) -> Result<Vec<u8>, String> {
+    let (mut reader, channels) = open_viewport(bytes)?;
+    let info = reader.info();
     let (left, right) = bounds(view, clip, "x", "width", info.width)?;
     let (top, bottom) = bounds(view, clip, "y", "height", info.height)?;
     let mut out = Vec::new();
@@ -285,5 +312,24 @@ mod tests {
             &json!({"url":"chrome-error://chromewebdata/"})
         ));
         assert!(page_might_be_error(&json!({"title":"Error Page"})));
+        assert!(!page_might_be_error(&json!({"title":"40 recipes"})));
+    }
+
+    #[test]
+    fn every_error_title_the_page_check_knows_leaves_the_fast_path() {
+        let named = include_str!("layers.js")
+            .split_once("/^(?:")
+            .and_then(|(_, rest)| rest.split_once(")$|"))
+            .unwrap()
+            .0;
+        assert!(named.contains("access denied"));
+        for title in named.split('|') {
+            assert!(page_might_be_error(&json!({"title":title})), "{title}");
+        }
+        for code in 400..600 {
+            for title in [format!("{code}"), format!("HTTP  {code}: Unauthorized")] {
+                assert!(page_might_be_error(&json!({"title":title})), "{title}");
+            }
+        }
     }
 }
