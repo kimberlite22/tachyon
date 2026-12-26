@@ -6412,7 +6412,8 @@ impl App {
         editor.set_url_text(b.url.as_str().into());
         editor.set_folder_text(b.folder.as_str().into());
 
-        let scale = self.current.ui.window().scale_factor();
+        let parent = self.current.ui.window();
+        let scale = parent.scale_factor();
         let (w, h) = ((440.0 * scale) as i32, (250.0 * scale) as i32);
         #[cfg(windows)]
         let (x, y) = {
@@ -6427,8 +6428,8 @@ impl App {
         };
         #[cfg(unix)]
         let (x, y) = {
-            let position = self.ui.window().position();
-            let size = self.ui.window().size();
+            let position = parent.position();
+            let size = parent.size();
             (
                 position.x + (size.width as i32 - w) / 2,
                 position.y + (size.height as i32 - h) / 2,
