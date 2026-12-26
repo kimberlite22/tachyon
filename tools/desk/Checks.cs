@@ -70,7 +70,7 @@ static class Checks
     {
         Refuses(() => Pool.ChooseOffline([pair], true));
         Require(Pool.ChooseOffline([pair], false) == pair);
-        var claim = JsonNode.Parse("""{"method":"tools/call","params":{"name":"desk_claim","arguments":{"label":"Example","show_viewer":false,"running_only":true}}}""")!.AsObject();
+        var claim = JsonNode.Parse("""{"method":"tools/call","params":{"name":"desk_claim","arguments":{"label":"Example","running_only":true}}}""")!.AsObject();
         var worker = new Desktop(pair);
         JsonObject Claim(Func<object, JsonObject> send)
         {
@@ -130,6 +130,23 @@ static class Checks
         var failedRead = Claim(op => JsonSerializer.SerializeToNode(op)!["tool"]!.ToString() == "claim"
             ? new JsonObject { ["acquired"] = true } : throw new IOException("Worker unavailable"));
         Require(failedRead["acquired"]!.GetValue<bool>() && failedRead["stateError"]!.ToString() == "Worker unavailable");
+        // Explicitly requesting show_viewer: true still attempts to open or reuse a viewer.
+        var priorData = Environment.GetEnvironmentVariable("TACHYON_DATA");
+        var noTachyon = Directory.CreateTempSubdirectory("desk-no-tachyon-");
+        try
+        {
+            Environment.SetEnvironmentVariable("TACHYON_DATA", noTachyon.FullName);
+            var withViewer = JsonNode.Parse("""{"method":"tools/call","params":{"name":"desk_claim","arguments":{"label":"Example","show_viewer":true}}}""")!.AsObject();
+            var viewerReply = JsonSerializer.SerializeToNode(Mcp.Invoke(withViewer, "caller", _ =>
+                new JsonObject { ["acquired"] = true, ["mine"] = true, ["desktop"] = 1 }))!;
+            var viewerState = JsonNode.Parse(viewerReply["content"]![0]!["text"]!.ToString())!.AsObject();
+            Require(viewerState["acquired"]!.GetValue<bool>() && viewerState["viewerError"] != null && viewerState["tab"] == null);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TACHYON_DATA", priorData);
+            noTachyon.Delete(true);
+        }
         var directory = Directory.CreateTempSubdirectory("desk-history-");
         try
         {
@@ -346,7 +363,7 @@ static class Checks
         JsonNode Tool(string name) => tools.Single(t => t!["name"]!.ToString() == name)!;
         JsonNode Fields(string name) => Tool(name)["inputSchema"]!["properties"]!;
         var claim = Fields("desk_claim");
-        Require(!claim["running_only"]!["default"]!.GetValue<bool>() && claim["show_viewer"]!["default"]!.GetValue<bool>());
+        Require(!claim["running_only"]!["default"]!.GetValue<bool>() && !claim["show_viewer"]!["default"]!.GetValue<bool>());
         Require(claim["label"]!["maxLength"]!.GetValue<int>() == 48);
         var actions = Fields("desk_perform")["actions"]!;
         var names = actions["items"]!["properties"]!["tool"]!["enum"]!.AsArray().Select(t => t!.ToString()).ToArray();

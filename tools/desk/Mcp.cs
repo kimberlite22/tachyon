@@ -77,8 +77,8 @@ static class Mcp
                     ["description"] = "Choose a desktop. By default, Desk tries running desktops first. Files, settings and accounts may be shared with the user." },
                 "running_only" => new JsonObject { ["type"] = "boolean", ["default"] = false,
                     ["description"] = "Prevent new connections. Desk blocks new connections while Roblox is running because they can close games." },
-                "show_viewer" => new JsonObject { ["type"] = "boolean", ["default"] = true,
-                    ["description"] = "Open or reuse a background viewer. Set false to work without one." },
+                "show_viewer" => new JsonObject { ["type"] = "boolean", ["default"] = false,
+                    ["description"] = "Open or reuse a background viewer. Off by default for quiet background reuse; set true to show one." },
                 "file" => new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 120, ["description"] = "Filename without a path." },
                 "mode" => JsonNode.Parse("""{"type":"string","enum":["observe","guide","steer"],"description":"Observe inspects the window. Guide adds highlighting. Steer also allows mouse and keyboard input."}"""),
                 "view" => new JsonObject { ["type"] = "string", ["description"] = "Use the latest view ID from pc_snapshot, pc_capture or after for one action within 30 seconds." },
@@ -225,7 +225,7 @@ static class Mcp
             if (!name.StartsWith("desk_", StringComparison.Ordinal) || !Tools.ContainsKey(name[5..]))
                 throw new InvalidDataException("Unknown desktop tool.");
             string tool = name[5..];
-            bool viewer = tool == "claim" && (args["show_viewer"]?.GetValue<bool>() ?? true);
+            bool viewer = tool == "claim" && (args["show_viewer"]?.GetValue<bool>() ?? false);
             if (tool == "claim" && args.ContainsKey("running_only"))
                 _ = args["running_only"]?.GetValue<bool>() ?? throw new ArgumentException("Expected running_only to be true or false.");
             var response = send(new { client, tool, args });
