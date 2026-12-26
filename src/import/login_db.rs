@@ -52,8 +52,13 @@ mod tests {
                 password: "an-pw".into(),
             },
         ];
-        let (added, skipped) = store.import_csv_logins(&logins);
-        assert_eq!((added, skipped), (4, 0));
+        assert_eq!(
+            store.import_csv_logins(&logins),
+            crate::autofill::CsvImport {
+                added: logins.len(),
+                ..Default::default()
+            }
+        );
         let listed: Vec<(&str, &str)> = store
             .passwords()
             .iter()
