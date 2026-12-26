@@ -201,89 +201,7 @@ fn page_url(browser: &Browser) -> Option<String> {
     (frame.is_valid() != 0).then(|| CefString::from(&frame.url()).to_string())
 }
 
-// Chromium stores exceptions under primary,secondary content setting patterns.
-// Use only concrete HTTP(S) origins. Never turn a wildcard into a site grant.
-fn exception_origin(pattern: &str) -> Option<String> {
-    let (primary, _) = pattern.split_once(',')?;
-    if primary.contains('*') {
-        return None;
-    }
-    origin_of(primary)
-}
-
-fn keys(dict: &DictionaryValue) -> Result<CefStringList, String> {
-    let mut list = CefStringList::new();
-    if dict.keys(Some(&mut list)) == 0 {
-        return Err("Could not read the account's site permissions.".into());
-    }
-    Ok(list)
-}
-
-fn matches_answer(value: impl Into<i64>, answer: Option<Decision>) -> bool {
-    let value = value.into();
-    match answer {
-        Some(Decision::Allow) => value == i64::from(ContentSettingValues::ALLOW.get_raw()),
-        Some(Decision::Block) => value == i64::from(ContentSettingValues::BLOCK.get_raw()),
-        None => false,
-    }
-}
-
 impl WebView {
-    // When the last view closed, this account stopped receiving edits. Include
-    // exceptions absent from config: Reset removes the origin entirely. Leave
-    // unrelated Chromium settings alone and let the next request use app policy.
-    pub fn reconcile_permissions(&self, saved: &Decisions) -> Result<(), String> {
-        let context = self
-            .host()
-            .and_then(|host| host.request_context())
-            .ok_or("Account profile unavailable")?;
-        let mut exceptions = context
-            .all_preferences(0)
-            .ok_or("Could not read account preferences")?;
-        for key in ["profile", "content_settings", "exceptions"] {
-            let Some(child) = exceptions.dictionary(Some(&CefString::from(key))) else {
-                return Ok(());
-            };
-            exceptions = child;
-        }
-        let mut origins = std::collections::BTreeSet::new();
-        for group in keys(&exceptions)? {
-            if let Some(sites) = exceptions.dictionary(Some(&CefString::from(group.as_str()))) {
-                origins.extend(
-                    keys(&sites)?
-                        .into_iter()
-                        .filter_map(|key| exception_origin(&key)),
-                );
-            }
-        }
-        if origins.is_empty() {
-            return Ok(());
-        }
-        for &kind in Permission::ALL {
-            for &setting in kind.settings() {
-                let mut default = context.website_setting(None, None, setting);
-                for origin in &origins {
-                    let url = CefString::from(origin.as_str());
-                    let Some(value) = context.website_setting(Some(&url), Some(&url), setting)
-                    else {
-                        continue;
-                    };
-                    let answer = saved.get(origin).and_then(|site| site.get(&kind)).copied();
-                    if value.get_type() == ValueType::INT && matches_answer(value.int(), answer) {
-                        continue;
-                    }
-                    if default
-                        .as_mut()
-                        .is_none_or(|d| value.is_equal(Some(d)) == 0)
-                    {
-                        context.set_website_setting(Some(&url), Some(&url), setting, None);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn permission(&self) -> Option<Question> {
         self.cdp
             .borrow()
@@ -386,29 +304,6 @@ wrap_permission_handler! {
 mod tests {
     use super::*;
     use Permission::*;
-
-    #[test]
-    fn dormant_account_exceptions_include_reset_sites_and_nonstandard_ports() {
-        assert_eq!(
-            exception_origin("https://a.test:443,*").as_deref(),
-            Some("https://a.test")
-        );
-        assert_eq!(
-            exception_origin("https://a.test:8443,https://a.test:8443").as_deref(),
-            Some("https://a.test:8443")
-        );
-        for pattern in ["*,*", "https://[*.]a.test,*", "chrome://settings,*"] {
-            assert!(exception_origin(pattern).is_none());
-        }
-        let allow = i64::from(ContentSettingValues::ALLOW.get_raw());
-        let block = i64::from(ContentSettingValues::BLOCK.get_raw());
-        assert!(matches_answer(allow, Some(Decision::Allow)));
-        assert!(matches_answer(block, Some(Decision::Block)));
-        assert!(!matches_answer(allow, Some(Decision::Block)));
-        assert!(!matches_answer(block, Some(Decision::Allow)));
-        assert!(!matches_answer(allow, None));
-        assert!(!matches_answer(block, None));
-    }
 
     #[test]
     fn exact_origin_and_full_mask_are_required() {

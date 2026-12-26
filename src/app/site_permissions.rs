@@ -204,12 +204,10 @@ impl App {
                 if let Some(context) = cef::request_context_get_global_context() {
                     kind.clear(&context, origin);
                 }
+                return;
             }
             use cef::ImplBrowserHost;
-            for tab in self
-                .all_tabs()
-                .filter(|t| t.private == private && (private || t.roblox_profile != 0))
-            {
+            for tab in self.all_tabs().filter(|t| t.private) {
                 if let Some(context) = tab
                     .view
                     .as_ref()

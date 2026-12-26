@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import re
 import socketserver
@@ -1302,11 +1303,6 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         origin, restored = profile_case
         pages = [f"{origin}/test{i}.html" for i in range(len(pages))]
     tabs = [{"title": "", "url": url} for url in ["", *pages]]
-    if profile_case:
-        accounts = [{"id": 7, "name": "First"}, {"id": 8, "name": "Second"}]
-        (root / "roblox-accounts.json").write_text(json.dumps(accounts), encoding="utf-8")
-        for tab, account in zip(tabs[2:], accounts):
-            tab["roblox_profile"] = account["id"]
     resume = profile_case and restored
     session_file = root / "session.json"
     startup = {"tabs": tabs, "active": 0}
@@ -1923,16 +1919,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             wait_for("document", lambda: f"Tachyon page {index}" in call("get_page_text", tab_id=ids[index + 1])["text"])
 
         if profile_case:
-            # One origin, three profiles. Any fallback to the ordinary browser
-            # context or to a temporary context must fail this check.
-            for index, tag in enumerate(["ordinary", "first", "second"]):
-                activate(index)
-                prior = json.loads(call("execute_js", tab_id=ids[index + 1], script="localStorage.getItem('scope') || 'empty'")["text"])
-                assert prior == (tag if restored else "empty"), (index, tag, prior)
-                call("execute_js", tab_id=ids[index + 1], script=f"localStorage.setItem('scope', '{tag}')")
-            print("Isolated profile markers verified", "after restart" if restored else "on first launch", flush=True)
             if sys.platform == "win32" and not restored:
                 check_renderer_cpu(call, pages, ids, wait_for, activate, process.pid)
+            # Opening another personal page earlier would share the CPU fixtures' renderer.
+            activate(1)
+            check_mv3(call, wait_for, ids[2], restored)
             if sys.platform == "win32":
                 def board(**args):
                     return json.loads(call("canvas", session="keep", **args)["text"])
@@ -3582,11 +3573,80 @@ def check_side_by_side(executable, root):
                 process.wait()
 
 
-def check_profiles(executable, root):
+def install_mv3(root):
+    extension = root / "extensions" / "smoke-mv3"
+    extension.mkdir(parents=True)
+    (extension / "manifest.json").write_text(json.dumps({
+        "manifest_version": 3, "name": "Tachyon smoke", "version": "1.0",
+        "permissions": ["cookies", "storage"],
+        "host_permissions": ["http://127.0.0.1/*"],
+        "background": {"service_worker": "worker.js"},
+        "content_scripts": [{"matches": ["http://127.0.0.1/test1.html"], "js": ["content.js"]}],
+    }), encoding="utf-8")
+    (extension / "worker.js").write_text("""
+        async function update(url) {
+            const key = {url, name: "mv3"};
+            const before = await chrome.cookies.get(key);
+            if (!before?.httpOnly) throw new Error("Missing HttpOnly cookie");
+            const {visits = 0} = await chrome.storage.local.get("visits");
+            await chrome.cookies.set({...key, path: "/", httpOnly: true, value: "updated"});
+            const after = await chrome.cookies.get(key);
+            await chrome.storage.local.set({visits: visits + 1});
+            return {before: before.value, after: after?.value, httpOnly: after?.httpOnly, visits};
+        }
+        chrome.runtime.onMessage.addListener((message, sender, reply) => {
+            if (message !== "update") return;
+            update(sender.url).then(reply, error => reply({error: String(error)}));
+            return true;
+        });
+    """, encoding="utf-8")
+    (extension / "content.js").write_text("""
+        const data = document.documentElement.dataset;
+        data.mv3 = "started";
+        async function run() {
+            const result = await chrome.runtime.sendMessage("update");
+            const response = await fetch("/verify-cookie");
+            data.mv3Result = JSON.stringify({...result, sent: await response.text()});
+        }
+        run().catch(error => { data.mv3Result = JSON.stringify({error: String(error)}); });
+    """, encoding="utf-8")
 
+
+def check_mv3(call, wait_for, tab, restored):
+    def read(field):
+        script = f"document.documentElement.dataset.{field} || ''"
+        return json.loads(call("execute_js", tab_id=tab, script=script)["text"])
+
+    wait_for("MV3 content script", lambda: read("mv3") == "started")
+    result = json.loads(wait_for("MV3 service worker reply", lambda: read("mv3Result")))
+    assert result == {"before": "initial", "after": "updated", "httpOnly": True,
+                      "visits": int(restored), "sent": "updated"}, result
+    print("Unpacked MV3 content script, worker messaging, HttpOnly cookie and storage verified",
+          "after restart" if restored else "on first launch", flush=True)
+
+
+def check_profiles(executable, root):
+    class Site(SimpleHTTPRequestHandler):
+        def end_headers(self):
+            if self.path == "/test1.html":
+                self.send_header("Set-Cookie", "mv3=initial; HttpOnly; Path=/")
+                self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def do_GET(self):
+            if self.path != "/verify-cookie":
+                return super().do_GET()
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get("mv3")
+            self.send_response(200)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if cookie:
+                self.wfile.write(cookie.value.encode())
+
+    install_mv3(root)
     site = root / "site"
     site.mkdir()
-    with serve(partial(SimpleHTTPRequestHandler, directory=site)) as origin:
+    with serve(partial(Site, directory=site)) as origin:
         for restored in (False, True):
             # On restart the test site still owns the preferred MCP port.
             smoke(executable, root, profile_case=(origin, restored),

@@ -24,10 +24,8 @@ impl App {
     pub(super) fn bypassed_certificate(&self, tab: &Tab) -> bool {
         let hosts = if tab.private {
             &tab.private_cert_hosts
-        } else if let Some(hosts) = self.bypassed_cert_hosts.get(&tab.roblox_profile) {
-            hosts
         } else {
-            return false;
+            &self.bypassed_cert_hosts
         };
         !hosts.is_empty()
             && tab.url.starts_with("https://")
@@ -40,10 +38,7 @@ impl App {
         if tab.private {
             tab.private_cert_hosts.insert(host);
         } else {
-            self.bypassed_cert_hosts
-                .entry(tab.roblox_profile)
-                .or_default()
-                .insert(host);
+            self.bypassed_cert_hosts.insert(host);
             for slot in &self.parked {
                 if slot
                     .tabs
