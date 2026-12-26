@@ -352,6 +352,8 @@ pub struct Config {
     pub cdp_port: u16,
     /// Reopen the tabs from last time (as discarded tabs, so they cost no memory until opened).
     pub restore_session: bool,
+    /// Show Save As before saving a download.
+    pub ask_where_to_save: bool,
     /// Show the bookmarks bar under the toolbar.
     pub show_bookmarks_bar: bool,
     /// Show the bottom status/RAM bar. Off by default for a clean minimal look.
@@ -416,6 +418,7 @@ impl Default for Config {
             mcp_port: 9340,
             cdp_port: 9222,
             restore_session: true,
+            ask_where_to_save: true,
             show_bookmarks_bar: false,
             show_status_bar: false,
             minimal_new_tab: true,

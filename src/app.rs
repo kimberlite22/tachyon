@@ -57,6 +57,7 @@ mod canvas;
 mod chrome_tests;
 mod chromium;
 mod desk;
+mod downloads;
 #[cfg(test)]
 mod horizon_tests;
 mod hud;
@@ -194,15 +195,7 @@ pub enum Event {
     /// The docked DevTools view finished being created.
     DevtoolsTarget(WinId, u64, Result<String, String>),
     DevtoolsViewCreated(WinId, u64, Result<WebView, String>),
-    /// A download started, finished, or moved between running and interrupted.
-    Download {
-        id: u64,
-        state: DownloadState,
-        path: String,
-        tab: TabId,
-        received: i64,
-        total: i64,
-    },
+    Download(webview::DownloadUpdate),
     /// The background update check moved on.
     Update(UpdateStep),
     /// How the last run ended, read from Windows' records when it did not close.
@@ -404,6 +397,7 @@ pub enum UiEvent {
     CancelAutofillEdit,
     RemoveNeverSaveSite(String),
     AutofillPrompt(i32),
+    Downloads(downloads::Action),
     AutofillPopupPick(usize),
     AutofillPopupPlace,
     AutofillFillTimeout(u64),
@@ -881,6 +875,7 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
     tab_drag::connect(ui);
 
     let ui_post = move |event: UiEvent| post(Event::Ui(win, event));
+    ui.on_downloads_clicked(move || ui_post(UiEvent::Downloads(downloads::Action::Toggle)));
     ui.on_command(move |name| {
         if let Some(s) = shortcuts::from_name(&name) {
             ui_post(UiEvent::Command(s));
@@ -1620,10 +1615,9 @@ struct App {
     /// Why the last notification could not be shown, said once a run.
     toast_error: Option<String>,
     /// Page downloads still running, by id.
-    downloads_running: HashSet<u64>,
+    downloads_running: HashMap<u64, downloads::Audience>,
     download_history: VecDeque<agent::Download>,
-    /// Where the last finished download was saved.
-    last_download: Option<PathBuf>,
+    downloads: downloads::Downloads,
     /// The MCP server's key for this run, which signs the plugins' sessions.
     mcp_key: Option<[u8; 32]>,
     plugins: crate::plugins::Host,
@@ -1801,9 +1795,9 @@ impl App {
             protocols_private: crate::external_protocol::Allowlist::in_memory(),
             push_told: HashSet::new(),
             toast_error: None,
-            downloads_running: HashSet::new(),
+            downloads_running: HashMap::new(),
             download_history: VecDeque::new(),
-            last_download: None,
+            downloads: Default::default(),
             mcp_key: None,
             plugins: plugin_host::host(&paths_for_plugins),
             plugin_opened: Vec::new(),
@@ -1815,6 +1809,7 @@ impl App {
         }
         // Before any page opens, so each finds its site's answer.
         app.publish_notify_answers();
+        webview::set_ask_where_to_save(app.cfg.ask_where_to_save);
         app.refresh_notify_sites();
         app.refresh_protocol_sites();
         app.init_autofill();
@@ -2028,17 +2023,7 @@ impl App {
                     self.on_devtools_view_created(result);
                 }
             }
-            Event::Download {
-                id,
-                state,
-                path,
-                tab,
-                received,
-                total,
-            } => {
-                self.record_download(id, state, &path, tab, received, total);
-                self.on_download(id, state, path, tab)
-            }
+            Event::Download(update) => self.on_download(update),
             Event::Update(step) => self.on_update(step),
             Event::LastRun(last) => self.show_last_run(last),
             Event::Problem(problem) => self.report(problem),
@@ -2479,6 +2464,7 @@ impl App {
                 self.editor_owner = None;
                 self.editing_bookmark = None;
             }
+            self.close_downloads();
             self.menu.forget_owner(hwnd);
             win::forget_window(hwnd);
         }
@@ -2489,6 +2475,7 @@ impl App {
             Self::record_closed_tab(&mut self.closed_tabs, tab);
         }
         self.tabs.clear();
+        self.forget_private_downloads();
         if let Some(hwnd) = self.hwnd {
             use slint::winit_030::WinitWindowAccessor;
             self.ui
@@ -2679,6 +2666,7 @@ impl App {
         let _ = std::fs::remove_file(self.paths.cdp_port());
         let _ = std::fs::remove_file(self.paths.mcp_url());
         let _ = std::fs::remove_file(self.paths.root.join("mcp-session.key"));
+        self.downloads = Default::default();
         // Dropping the WebViews closes their CEF browsers.
         self.for_each_window(|app| {
             app.devtools_view = None;
@@ -2858,6 +2846,7 @@ impl App {
             _ => {}
         }
         match event {
+            UiEvent::Downloads(action) => self.download_action(action),
             UiEvent::Command(s) => self.run_shortcut(s),
             UiEvent::ToggleZoom => {
                 if self.ui.get_zoom_open() {
@@ -3270,17 +3259,7 @@ impl App {
             }
             Shortcut::ShowBookmarks => self.show_page(Page::Bookmarks),
             Shortcut::ShowHistory => self.show_page(Page::History),
-            Shortcut::ShowDownloads => {
-                self.each_ui(|ui| ui.set_download_done(false));
-                let dir = self
-                    .last_download
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(webview::default_downloads_dir);
-                win::shell_open(&dir);
-                self.set_status("Opened downloads folder");
-            }
+            Shortcut::ShowDownloads => self.toggle_downloads(false),
             Shortcut::Reload => self.reload_active(),
             Shortcut::ToggleFullScreen => {
                 self.user_fullscreen = !self.user_fullscreen;
@@ -3772,6 +3751,7 @@ impl App {
             self.say_crashed(idx, true);
         }
         self.close_autofill_popup();
+        self.sync_download_button();
         let tab = &mut self.tabs[idx];
         tab.last_active_ms = now;
         tab.resume(cause);
@@ -3891,6 +3871,9 @@ impl App {
         let next = if selected { self.successor(idx) } else { None };
         self.plugin_tab_closing(idx);
         let tab = self.tabs.remove(idx);
+        if tab.private {
+            self.forget_private_downloads();
+        }
         Self::record_closed_tab(&mut self.closed_tabs, &tab);
         log!("tab {}: closed ({})", tab.id, tab.site());
         Self::remember_closed(&mut self.closed, &tab, idx);
@@ -5016,49 +4999,6 @@ impl App {
         }
     }
 
-    fn on_download(&mut self, id: u64, state: DownloadState, path: String, tab: TabId) {
-        match state {
-            DownloadState::InProgress => {
-                if !self.downloads_running.insert(id) {
-                    return;
-                }
-            }
-            // StateChanged can repeat; only a running download can finish.
-            DownloadState::Completed | DownloadState::Canceled | DownloadState::Interrupted => {
-                if !self.downloads_running.remove(&id) {
-                    return;
-                }
-            }
-        }
-        debug!("download {id}: {state:?} {path}");
-        self.plugin_download(id, state, &path, tab);
-        // The button's colour and dot are easy to miss; say it in words, with the file's name.
-        let path = PathBuf::from(path);
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match state {
-            DownloadState::Completed => {
-                self.set_status(&format!("Downloaded {name}"));
-                self.last_download = Some(path);
-                self.each_ui(|ui| ui.set_download_done(true));
-            }
-            DownloadState::Interrupted => {
-                // Added to an earlier failure's notice, so neither hides the other.
-                let text = format!("{name} did not finish downloading.");
-                self.notices.add(notices::Topic::Download, text, None);
-                self.refresh_notices();
-            }
-            DownloadState::InProgress | DownloadState::Canceled => {}
-        }
-        let downloading = !self.downloads_running.is_empty();
-        self.each_ui(|ui| {
-            ui.set_downloads_visible(true);
-            ui.set_downloading(downloading);
-        });
-    }
-
     // -----------------------------------------------------------------------------------------
     // Address bar and pages
 
@@ -5187,6 +5127,7 @@ impl App {
             disable_gpu: self.cfg.disable_gpu,
             frame_rate_limit: whole(u64::from(self.cfg.frame_rate_limit)),
             restore_session: self.cfg.restore_session,
+            ask_where_to_save: self.cfg.ask_where_to_save,
             show_bookmarks_bar: self.cfg.show_bookmarks_bar,
             show_status_bar: self.cfg.show_status_bar,
             minimal_new_tab: self.cfg.minimal_new_tab,
@@ -5216,6 +5157,7 @@ impl App {
             disable_gpu: s.disable_gpu,
             frame_rate_limit: s.frame_rate_limit.max(0) as u32,
             restore_session: s.restore_session,
+            ask_where_to_save: s.ask_where_to_save,
             show_bookmarks_bar: s.show_bookmarks_bar,
             show_status_bar: s.show_status_bar,
             minimal_new_tab: s.minimal_new_tab,
@@ -5240,6 +5182,7 @@ impl App {
         };
         let problems = cfg.sanitize();
         self.cfg = cfg;
+        webview::set_ask_where_to_save(self.cfg.ask_where_to_save);
         self.report_config(problems);
         let saved = self
             .cfg

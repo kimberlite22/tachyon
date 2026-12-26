@@ -54,6 +54,9 @@ thread_local! {
     static BROWSERS: RefCell<Vec<Rc<RefCell<CdpState>>>> = const { RefCell::new(Vec::new()) };
     static RETIRED_WINDOWS: RefCell<Vec<RetiredWindow>> = const { RefCell::new(Vec::new()) };
     static SANDBOX: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) };
+    static ASK_WHERE_TO_SAVE: Cell<bool> = const { Cell::new(true) };
+    // CEF can be writing a temporary file while the destination is still absent.
+    static DIRECT_TARGETS: RefCell<HashMap<u64, PathBuf>> = RefCell::default();
     static BROWSER_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     static ENGINE_INITIALIZED: Cell<bool> = const { Cell::new(false) };
     static PUMP_RUNNING: Cell<bool> = const { Cell::new(false) };
@@ -1843,14 +1846,67 @@ wrap_request_handler! {
 
 pub fn default_downloads_dir() -> PathBuf {
     #[cfg(windows)]
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        return PathBuf::from(profile).join("Downloads");
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+        };
+
+        // Follow a moved Downloads folder for direct saves and Ctrl+J.
+        unsafe {
+            if let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
+                let folder = std::ffi::OsString::from_wide(path.as_wide());
+                CoTaskMemFree(Some(path.0.cast()));
+                return folder.into();
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile).join("Downloads");
+        }
     }
     #[cfg(not(windows))]
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home).join("Downloads");
     }
     std::env::temp_dir()
+}
+
+pub fn set_ask_where_to_save(ask: bool) {
+    ASK_WHERE_TO_SAVE.set(ask);
+}
+
+/// Reserve names on CEF's UI thread across all tabs. Fall back to Save As on a filesystem error.
+fn direct_target(target: &Path, pending: &HashMap<u64, PathBuf>) -> std::io::Result<PathBuf> {
+    let mut path = target.to_owned();
+    for index in 1_u64.. {
+        if !path.try_exists()?
+            && !pending
+                .values()
+                .any(|other| other.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+        {
+            return Ok(path);
+        }
+        let mut name = target.file_stem().unwrap_or_default().to_owned();
+        name.push(format!(" ({index})"));
+        if let Some(ext) = target.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        path.set_file_name(name);
+    }
+    unreachable!()
+}
+
+pub struct DownloadUpdate {
+    pub id: u64,
+    pub state: DownloadState,
+    pub path: String,
+    pub tab: TabId,
+    pub received: i64,
+    pub total: i64,
+    pub paused: bool,
+    pub callback: Option<DownloadItemCallback>,
 }
 
 wrap_download_handler! {
@@ -1876,7 +1932,7 @@ wrap_download_handler! {
             suggested_name: Option<&CefString>,
             callback: Option<&mut BeforeDownloadCallback>,
         ) -> ::std::os::raw::c_int {
-            let Some(item) = download_item else { return 0 };
+            let (Some(item), Some(cb)) = (download_item, callback) else { return 0 };
             let name = suggested_name
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
@@ -1885,22 +1941,31 @@ wrap_download_handler! {
             let _ = std::fs::create_dir_all(&dir);
             let Some(name) = Path::new(&name).file_name() else { return 0 };
             let target = dir.join(name);
-            let target_str = target.to_string_lossy().into_owned();
-
             let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+            let direct = if ASK_WHERE_TO_SAVE.get() {
+                None
+            } else {
+                DIRECT_TARGETS.with_borrow_mut(|pending| {
+                    let path = direct_target(&target, pending).ok()?;
+                    pending.insert(id, path.clone());
+                    Some(path)
+                })
+            };
+            let ask = direct.is_none();
+            let target_str = direct.unwrap_or(target).to_string_lossy().into_owned();
             if let Ok(mut map) = self.ids.lock() {
                 map.insert(item.id(), id);
             }
             debug!("download {id} starting: {target_str}");
-            post(Event::Download {
+            post(Event::Download(DownloadUpdate {
                 id,
+                paused: item.is_paused() != 0,
+                callback: None,
                 state: DownloadState::InProgress,
                 path: target_str.clone(),
                 tab: self.tab, received: 0, total: item.total_bytes(),
-            });
-            if let Some(cb) = callback {
-                cb.cont(Some(&CefString::from(target_str.as_str())), 1);
-            }
+            }));
+            cb.cont(Some(&CefString::from(target_str.as_str())), i32::from(ask));
             1
         }
 
@@ -1908,7 +1973,7 @@ wrap_download_handler! {
             &self,
             _browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
-            _callback: Option<&mut DownloadItemCallback>,
+            callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else { return };
             let id = self
@@ -1927,12 +1992,18 @@ wrap_download_handler! {
                 DownloadState::InProgress
             };
             if state != DownloadState::InProgress {
+                DIRECT_TARGETS.with_borrow_mut(|pending| pending.remove(&id));
                 if let Ok(mut ids) = self.ids.lock() {
                     ids.remove(&item.id());
                 }
             }
             let path = CefString::from(&item.full_path()).to_string();
-            post(Event::Download { id, state, path, tab: self.tab, received: item.received_bytes(), total: item.total_bytes() });
+            let active = state == DownloadState::InProgress;
+            post(Event::Download(DownloadUpdate {
+                id, state, path, tab: self.tab, received: item.received_bytes(),
+                total: item.total_bytes(), paused: active && item.is_paused() != 0,
+                callback: callback.filter(|_| active).cloned(),
+            }));
         }
     }
 }
@@ -2682,7 +2753,7 @@ impl WebView {
         }
     }
 
-    /// Downloads `url` (the page's own address, for Save page) through the usual Save As dialog.
+    /// Downloads `url` (the page's own address, for Save page) using the download preference.
     pub fn download(&self, url: &str) {
         if let Some(host) = self.browser.host() {
             host.start_download(Some(&CefString::from(url)));
@@ -3284,6 +3355,19 @@ mod tests {
         );
         assert!(state.status_changed(String::new()).is_none());
         assert!(state.status_changed(link.into()).is_some());
+    }
+
+    #[test]
+    fn direct_saves_keep_existing_and_pending_files() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let first = direct_target(&target, &HashMap::new()).unwrap();
+        assert_ne!(target, first);
+        let pending = HashMap::from([(1, first.clone())]);
+        let second = direct_target(&target, &pending).unwrap();
+        assert_ne!(second, first);
+        assert_ne!(second, target);
+        assert_eq!(second.extension(), target.extension());
+        assert_eq!(second.parent(), target.parent());
     }
 
     #[test]

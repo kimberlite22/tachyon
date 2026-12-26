@@ -613,7 +613,7 @@ impl App {
         tab: TabId,
         received: i64,
         total: i64,
-    ) {
+    ) -> bool {
         let previous = self
             .download_history
             .iter()
@@ -630,7 +630,7 @@ impl App {
                     .and_then(|t| t.work.owner.as_ref())
                 else {
                     // Personal and unattributable downloads stay out of MCP.
-                    return;
+                    return false;
                 };
                 (owner.session.clone(), String::new())
             }
@@ -653,6 +653,7 @@ impl App {
             total,
         });
         self.download_history.truncate(100);
+        true
     }
 
     pub(super) fn agent_command(&mut self, cmd: Command, answer: McpAnswer) {
