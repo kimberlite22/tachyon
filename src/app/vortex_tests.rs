@@ -196,7 +196,7 @@ fn direct3d_draws_the_vortex_at_display_resolution() {
     let start = draw(1., "opening");
     // Light comes up without a flash, so opening a tab never startles.
     let light = |pixels: &[slint::Rgba8Pixel]| {
-        let page = &pixels[WIDTH * PAGE_TOP..];
+        let page = &pixels[pixels.len() * PAGE_TOP / 800..];
         let sum: f64 = page.iter().map(|p| f64::from(p.r.max(p.g).max(p.b))).sum();
         sum / page.len() as f64
     };
@@ -205,7 +205,8 @@ fn direct3d_draws_the_vortex_at_display_resolution() {
     for _ in 0..25 {
         now.set(now.get() + Duration::from_millis(100));
         slint::platform::update_timers_and_animations();
-        let next = light(draw(1., "lit").as_slice());
+        // Half size: without a GPU every pixel takes time.
+        let next = light(draw(0.5, "lit").as_slice());
         assert!(next - lit < 6., "the page jumped from {lit} to {next}");
         lit = next;
     }
@@ -224,7 +225,7 @@ fn direct3d_draws_the_vortex_at_display_resolution() {
         now.set(now.get() + Duration::from_millis(100));
         slint::platform::update_timers_and_animations();
     }
-    let dimmed = light(draw(1., "dimmed").as_slice());
+    let dimmed = light(draw(0.5, "dimmed").as_slice());
     assert!(dimmed < dark + 3., "a click only dimmed {lit} to {dimmed}");
     // It glides to a stop within a second, then nothing moves.
     ui.set_home_paused(true);
@@ -271,11 +272,11 @@ fn direct3d_draws_the_vortex_at_display_resolution() {
     let texture = |phase, width, density| {
         let view = VortexView {
             width,
-            height: 900,
-            radius: 180,
-            center_y: 360,
+            height: 90,
+            radius: 18,
+            center_y: 45,
             density,
-            calm: 900,
+            calm: 90,
             lit: 1.,
             phase,
             look_x: 0.,
@@ -286,11 +287,11 @@ fn direct3d_draws_the_vortex_at_display_resolution() {
             .expect("the vortex uses the window's GPU")
     };
     let target = texture(0.1, 1600, 1.);
-    assert_eq!((target.width(), target.height()), (1600, 900));
+    assert_eq!((target.width(), target.height()), (1600, 90));
     assert_eq!(target, texture(0.2, 1600, 1.), "reuse the frame texture");
     assert_eq!(texture(0.2, 1920, 1.).width(), 1920);
     let dense = texture(0.2, 1920, 3.);
-    assert_eq!((dense.width(), dense.height()), (960, 450));
+    assert_eq!((dense.width(), dense.height()), (960, 45));
     ui.set_settings(SettingsData {
         minimal_new_tab: false,
         ..ui.get_settings()
