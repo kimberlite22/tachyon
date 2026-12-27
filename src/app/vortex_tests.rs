@@ -50,7 +50,7 @@ impl Screen {
         }))
         .expect("one platform per test thread");
         let ui = AppWindow::new().unwrap();
-        wire_callbacks(&ui, FIRST_WINDOW, &Horizon::default());
+        wire_callbacks(&ui, FIRST_WINDOW, &Vortex::default());
         ui.set_settings(SettingsData {
             minimal_new_tab: true,
             home_animation,
@@ -148,7 +148,7 @@ impl WindowAdapter for Offscreen {
 
 #[cfg(windows)]
 #[test]
-fn direct3d_draws_horizon_at_display_resolution() {
+fn direct3d_draws_the_vortex_at_display_resolution() {
     use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;
     use slint::wgpu_30::wgpu;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -158,7 +158,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
     let adapter = spin_on::spin_on(instance.request_adapter(&Default::default())).unwrap();
     let (device, queue) =
         spin_on::spin_on(adapter.request_device(&crate::win::ui_device(&adapter))).unwrap();
-    let horizon = Horizon::gpu(device.clone(), queue.clone());
+    let vortex = Vortex::gpu(device.clone(), queue.clone());
     let renderer = FemtoVGWGPURenderer::new(instance, device, queue).unwrap();
     let window = Rc::new_cyclic(|weak: &std::rc::Weak<Offscreen>| Offscreen {
         window: slint::Window::new(weak.clone()),
@@ -172,7 +172,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
     }))
     .unwrap();
     let ui = AppWindow::new().unwrap();
-    wire_callbacks(&ui, FIRST_WINDOW, &horizon);
+    wire_callbacks(&ui, FIRST_WINDOW, &vortex);
     ui.set_settings(SettingsData {
         minimal_new_tab: true,
         home_animation: true,
@@ -202,7 +202,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
     };
     let mut lit = light(start.as_slice());
     let dark = lit;
-    for _ in 0..15 {
+    for _ in 0..21 {
         now.set(now.get() + Duration::from_millis(100));
         slint::platform::update_timers_and_animations();
         let next = light(draw(1., "lit").as_slice());
@@ -210,8 +210,8 @@ fn direct3d_draws_horizon_at_display_resolution() {
         lit = next;
     }
     assert!(lit > dark + 10., "the page only went from {dark} to {lit}");
-    // A click on the hole dims the scene and lights it again.
-    let position = LogicalPosition::new(640., 360.);
+    // A click on the eye dims the scene and lights it again.
+    let position = LogicalPosition::new(640., 440.);
     let button = PointerEventButton::Left;
     for event in [
         WindowEvent::PointerPressed { position, button },
@@ -246,14 +246,14 @@ fn direct3d_draws_horizon_at_display_resolution() {
     let first = draw(1., "orbit");
     advance();
     let second = draw(1., "drift");
-    // The camera, the threads and the pulses keep moving on a page that otherwise stays calm.
+    // The vortex keeps turning, and the page around it stays calm.
     let page = first.as_slice().iter().zip(second.as_slice());
     let moved = page
         .skip(WIDTH * PAGE_TOP)
         .filter(|(a, b)| a.r.abs_diff(b.r).max(a.b.abs_diff(b.b)) > 16)
         .count();
     let share = moved * 100 / (first.as_slice().len() - WIDTH * PAGE_TOP);
-    assert!((8..40).contains(&share), "{share}% of the page moved");
+    assert!((10..70).contains(&share), "{share}% of the page moved");
     ui.set_reduced_motion(true);
     let landed = draw(1., "desktop");
     advance();
@@ -269,7 +269,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
     let scaled = draw(1.25, "scaled");
     assert_eq!((scaled.width(), scaled.height()), (1600, 1000));
     let texture = |phase, width, density| {
-        let view = HorizonView {
+        let view = VortexView {
             width,
             height: 900,
             radius: 180,
@@ -283,7 +283,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
         };
         ui.invoke_home_frame(Color::from_rgb_u8(0, 0, 0), view)
             .to_wgpu_30_texture()
-            .expect("Horizon uses the window's GPU")
+            .expect("the vortex uses the window's GPU")
     };
     let target = texture(0.1, 1600, 1.);
     assert_eq!((target.width(), target.height()), (1600, 900));

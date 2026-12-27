@@ -13,8 +13,8 @@
 // Minimal chrome, live-customizable via theme.toml (Ctrl+Alt+R).
 
 import { ListView, ScrollView, Palette } from "std-widgets.slint";
-import { Horizon, HorizonView } from "horizon.slint";
-export { HorizonView }
+import { Vortex, VortexView } from "vortex.slint";
+export { VortexView }
 // Inter 4.1 (OFL, assets/fonts/OFL-Inter.txt), cut down with fonttools: optical size fixed at 14,
 // weights 400 to 700 kept variable, Latin, Greek, Cyrillic and Vietnamese, default shaping features
 // only (Slint turns on no optional ones), no hints (the software renderer draws outlines unhinted).
@@ -2433,12 +2433,12 @@ export component AppWindow inherits Window {
     in property <bool> reduced-motion;
     in property <bool> home-paused;
     in property <bool> gpu-sky;
-    property <bool> show-horizon: root.page == Page.new-tab && root.settings.home-animation;
-    changed show-horizon => { if !root.show-horizon { root.release-home-frame(); } }
+    property <bool> show-vortex: root.page == Page.new-tab && root.settings.home-animation;
+    changed show-vortex => { if !root.show-vortex { root.release-home-frame(); } }
     callback release-home-frame();
-    // Milliseconds into Horizon's scene, which carries on from one new tab to the next.
+    // Milliseconds into the vortex, which carries on from one new tab to the next.
     property <float> home-clock;
-    pure callback home-frame(color, HorizonView) -> image;
+    pure callback home-frame(color, VortexView) -> image;
     in property <string> app-version;
     // Windows opens http/https links from other apps in Tachyon.
     in property <bool> default-browser;
@@ -4164,18 +4164,17 @@ export component AppWindow inherits Window {
                         : self.minimal ? self.height : self.height < 416px ? 0px : min(self.height - 336px, self.height * 0.36);
                     property <length> top: self.minimal ? 0px : max(24px, (self.height - 300px - self.space) * 0.4);
 
-                    if root.show-horizon: Horizon {
+                    if root.show-vortex: Vortex {
                         width: ntp.width;
                         height: ntp.height;
                         gpu-sky: root.gpu-sky;
-                        center-y: ntp.minimal ? self.height * 0.4 : ntp.top + ntp.space / 2;
-                        property <length> fits: min(ntp.space * (ntp.minimal ? 0.2 : 0.37), self.width * 0.13);
-                        // Without a GPU every pixel of the disk costs the processor time on every
+                        center-y: ntp.minimal ? self.height / 2 : ntp.top + ntp.space / 2;
+                        property <length> fits: min(ntp.space * (ntp.minimal ? 0.205 : 0.3), self.width * 0.13);
+                        // Without a GPU every pixel of the vortex costs the processor time on every
                         // frame, and each new size has to be worked out first.
                         radius: root.gpu-sky ? self.fits : min(110px, Math.floor(self.fits / 10px) * 10px);
                         calm: ntp.minimal ? self.height : ntp.top + ntp.space;
                         lettering: ntp.minimal;
-                        ink: Theme.text;
                         sky: Theme.page;
                         paused: root.home-paused;
                         reduced-motion: root.reduced-motion;

@@ -360,7 +360,7 @@ pub struct Config {
     pub show_status_bar: bool,
     /// Hide the search box and tiles on new tabs.
     pub minimal_new_tab: bool,
-    /// Animate Horizon while a new tab is visible.
+    /// Turn the vortex while a new tab is visible.
     pub home_animation: bool,
     /// Dark browser UI, and pages that have a dark look are asked for it.
     pub dark_mode: bool,

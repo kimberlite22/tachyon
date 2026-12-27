@@ -1,8 +1,8 @@
-// Physical pixels, including the middle of the hole in the full page.
-export struct HorizonView {
+// Physical pixels, including the middle of the eye in the full page.
+export struct VortexView {
     width: int,
     height: int,
-    // Of the ring of light around the hole.
+    // Of the eye.
     radius: int,
     center-y: int,
     // Physical pixels in a logical one.
@@ -18,12 +18,11 @@ export struct HorizonView {
 }
 
 // The timer only exists while this new tab is on screen.
-export component Horizon inherits Rectangle {
+export component Vortex inherits Rectangle {
     in property <length> radius;
     in property <length> center-y;
     in property <length> calm;
     in property <bool> gpu-sky;
-    in property <color> ink;
     in property <color> sky;
     in property <bool> paused;
     in property <bool> reduced-motion;
@@ -31,11 +30,11 @@ export component Horizon inherits Rectangle {
     // Milliseconds into the scene. The window keeps it, so every new tab opens on the same scene
     // where the last one left it instead of starting it over.
     in-out property <float> clock;
-    pure callback render-frame(color, HorizonView) -> image;
+    pure callback render-frame(color, VortexView) -> image;
 
     property <int> pixels: Math.round(root.radius / 1phx);
     property <int> period: 480000;
-    property <int> opening: 1400;
+    property <int> opening: 2000;
     // Milliseconds since this tab opened. It is below zero while a click dims the scene.
     property <int> age;
     property <float> rise: Math.clamp(root.age < 0 ? root.age / -400 : root.age / root.opening, 0, 1);
@@ -84,9 +83,9 @@ export component Horizon inherits Rectangle {
             look-x: root.look-x,
             look-y: root.look-y,
         });
-        // Without a GPU the image is only as large as the disk, see software.rs.
+        // Without a GPU the image is only as large as the vortex, see software.rs.
         width: root.gpu-sky ? parent.width : Math.round(6.4 * root.pixels) * 1phx;
-        height: root.gpu-sky ? parent.height : Math.round(4.4 * root.pixels) * 1phx;
+        height: root.gpu-sky ? parent.height : Math.round(5 * root.pixels) * 1phx;
         x: root.gpu-sky ? 0px : Math.round((parent.width - self.width) / 2 / 1phx) * 1phx;
         y: root.gpu-sky ? 0px : Math.round((root.center-y - self.height / 2) / 1phx) * 1phx;
         image-fit: fill;
@@ -96,18 +95,18 @@ export component Horizon inherits Rectangle {
     touch := TouchArea {
         property <float> x-off: (self.mouse-x - root.width / 2) / max(1px, root.radius);
         property <float> y-off: (self.mouse-y - root.center-y) / max(1px, root.radius);
-        property <bool> on-hole: self.x-off * self.x-off + self.y-off * self.y-off < 1;
+        property <bool> on-eye: self.x-off * self.x-off + self.y-off * self.y-off < 1;
         enabled: !root.reduced-motion;
-        mouse-cursor: self.on-hole ? pointer : default;
-        clicked => { if self.on-hole && root.age >= root.opening { root.age = -400; } }
+        mouse-cursor: self.on-eye ? pointer : default;
+        clicked => { if self.on-eye && root.age >= root.opening { root.age = -400; } }
     }
 
-    // Outlines from the Ion wordmark.
+    // Tachyon's wordmark in outlines, inside the eye.
     if root.lettering: Rectangle {
-        width: 2.24 * root.radius;
+        width: 1.5 * root.radius;
         height: self.width * 60 / 850;
         x: (parent.width - self.width) / 2;
-        y: root.center-y + 2.33 * root.radius;
+        y: root.center-y - self.height / 2;
         for glyph in [
             { left: 0, w: 107, d: "M0 0H107L102 10H59V60H47V10H0Z" },
             { left: 116, w: 102, d: "M0 60L44 0H58L102 60H88L51 9L14 60Z" },
@@ -123,7 +122,8 @@ export component Horizon inherits Rectangle {
             viewbox-width: glyph.w;
             viewbox-height: 60;
             commands: glyph.d;
-            fill: root.ink.with-alpha(root.lit);
+            // The eye is dark on light pages too.
+            fill: #eef4ff.with-alpha(root.lit);
         }
     }
 }
