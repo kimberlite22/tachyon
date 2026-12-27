@@ -242,7 +242,7 @@ fn test_app(root: &Path, cfg: Config, live_restart: bool) -> App {
         Paths { root: root.into() },
         None,
         (cfg, Vec::new()),
-        Horizon::default(),
+        Vortex::default(),
         live_restart,
     )
 }
@@ -885,7 +885,7 @@ fn every_menu_opens_picks_and_draws_in_the_browsers_look() {
     // A browser window on the new tab page, a second tab, a folder and a few bookmarks.
     let ui = AppWindow::new().unwrap();
     let browser = last_window(&windows);
-    wire_callbacks(&ui, FIRST_WINDOW, &Horizon::default());
+    wire_callbacks(&ui, FIRST_WINDOW, &Vortex::default());
     let main_at = Rc::new(Cell::new(None));
     ui.on_main_menu({
         let main_at = main_at.clone();
@@ -2501,7 +2501,7 @@ fn bypassed_certificate_indicator_follows_the_host_and_request_context() {
             },
             None,
             (Config::default(), Vec::new()),
-            Horizon::default(),
+            Vortex::default(),
             false,
         )
     };
@@ -3059,7 +3059,7 @@ fn downloads_keep_their_audience_and_save_preference() {
         },
         None,
         (Config::default(), Vec::new()),
-        Horizon::default(),
+        Vortex::default(),
         false,
     );
     let mut settings = app.ui.get_settings();
@@ -3380,7 +3380,7 @@ fn permission_edits_survive_restart_and_private_edits_never_reach_config() {
         paths,
         None,
         cfg,
-        Horizon::default(),
+        Vortex::default(),
         false,
     );
     let rows = app.permission_rows(origin, false);

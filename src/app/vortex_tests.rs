@@ -50,7 +50,7 @@ impl Screen {
         }))
         .expect("one platform per test thread");
         let ui = AppWindow::new().unwrap();
-        wire_callbacks(&ui, FIRST_WINDOW, &Horizon::default());
+        wire_callbacks(&ui, FIRST_WINDOW, &Vortex::default());
         ui.set_settings(SettingsData {
             minimal_new_tab: true,
             home_animation,
@@ -148,7 +148,7 @@ impl WindowAdapter for Offscreen {
 
 #[cfg(windows)]
 #[test]
-fn direct3d_draws_horizon_at_display_resolution() {
+fn direct3d_draws_the_vortex_at_display_resolution() {
     use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;
     use slint::wgpu_30::wgpu;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -158,7 +158,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
     let adapter = spin_on::spin_on(instance.request_adapter(&Default::default())).unwrap();
     let (device, queue) =
         spin_on::spin_on(adapter.request_device(&crate::win::ui_device(&adapter))).unwrap();
-    let horizon = Horizon::gpu(device.clone(), queue.clone());
+    let vortex = Vortex::gpu(device.clone(), queue.clone());
     let renderer = FemtoVGWGPURenderer::new(instance, device, queue).unwrap();
     let window = Rc::new_cyclic(|weak: &std::rc::Weak<Offscreen>| Offscreen {
         window: slint::Window::new(weak.clone()),
@@ -172,7 +172,7 @@ fn direct3d_draws_horizon_at_display_resolution() {
     }))
     .unwrap();
     let ui = AppWindow::new().unwrap();
-    wire_callbacks(&ui, FIRST_WINDOW, &horizon);
+    wire_callbacks(&ui, FIRST_WINDOW, &vortex);
     ui.set_settings(SettingsData {
         minimal_new_tab: true,
         home_animation: true,
@@ -194,13 +194,46 @@ fn direct3d_draws_horizon_at_display_resolution() {
         snapshot(&ui, name)
     };
     let start = draw(1., "opening");
-    for _ in 0..5 {
+    // Light comes up without a flash, so opening a tab never startles.
+    let light = |pixels: &[slint::Rgba8Pixel]| {
+        let page = &pixels[pixels.len() * PAGE_TOP / 800..];
+        let sum: f64 = page.iter().map(|p| f64::from(p.r.max(p.g).max(p.b))).sum();
+        sum / page.len() as f64
+    };
+    let mut lit = light(start.as_slice());
+    let dark = lit;
+    for _ in 0..25 {
+        now.set(now.get() + Duration::from_millis(100));
+        slint::platform::update_timers_and_animations();
+        // Half size: without a GPU every pixel takes time.
+        let next = light(draw(0.5, "lit").as_slice());
+        assert!(next - lit < 6., "the page jumped from {lit} to {next}");
+        lit = next;
+    }
+    assert!(lit > dark + 10., "the page only went from {dark} to {lit}");
+    // A click on the eye dims the scene and lights it again.
+    let position = LogicalPosition::new(640., 440.);
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerPressed { position, button },
+        WindowEvent::PointerReleased { position, button },
+        WindowEvent::PointerExited,
+    ] {
+        window.window.dispatch_event(event);
+    }
+    for _ in 0..4 {
         now.set(now.get() + Duration::from_millis(100));
         slint::platform::update_timers_and_animations();
     }
-    let active = draw(1., "infall");
-    assert!(start.as_bytes() != active.as_bytes());
+    let dimmed = light(draw(0.5, "dimmed").as_slice());
+    assert!(dimmed < dark + 3., "a click only dimmed {lit} to {dimmed}");
+    // It glides to a stop within a second, then nothing moves.
     ui.set_home_paused(true);
+    for _ in 0..10 {
+        now.set(now.get() + Duration::from_millis(100));
+        slint::platform::update_timers_and_animations();
+    }
+    let stopped = draw(1., "stopped");
     now.set(now.get() + Duration::from_millis(100));
     let paused = draw(1., "paused");
     ui.set_home_paused(false);
@@ -214,18 +247,14 @@ fn direct3d_draws_horizon_at_display_resolution() {
     let first = draw(1., "orbit");
     advance();
     let second = draw(1., "drift");
-    // All four corners must continue moving well after the opening burst.
-    for y in [PAGE_TOP, 700] {
-        for x in [0, WIDTH - 100] {
-            let changed = (y..y + 100)
-                .filter(|row| {
-                    let i = row * WIDTH + x;
-                    first.as_slice()[i..i + 100] != second.as_slice()[i..i + 100]
-                })
-                .count();
-            assert!(changed > 50, "static sky at {x},{y}");
-        }
-    }
+    // The vortex keeps turning, and the page around it stays calm.
+    let page = first.as_slice().iter().zip(second.as_slice());
+    let moved = page
+        .skip(WIDTH * PAGE_TOP)
+        .filter(|(a, b)| a.r.abs_diff(b.r).max(a.b.abs_diff(b.b)) > 16)
+        .count();
+    let share = moved * 100 / (first.as_slice().len() - WIDTH * PAGE_TOP);
+    assert!((10..70).contains(&share), "{share}% of the page moved");
     ui.set_reduced_motion(true);
     let landed = draw(1., "desktop");
     advance();
@@ -240,22 +269,29 @@ fn direct3d_draws_horizon_at_display_resolution() {
     assert!(bright(landed.as_slice()) > bright(start.as_slice()) + 1500);
     let scaled = draw(1.25, "scaled");
     assert_eq!((scaled.width(), scaled.height()), (1600, 1000));
-    let texture = |ms, width| {
-        let view = HorizonView {
+    let texture = |phase, width, density| {
+        let view = VortexView {
             width,
-            height: 900,
-            size: 630,
-            center_y: 398,
-            compact: false,
+            height: 90,
+            radius: 18,
+            center_y: 45,
+            density,
+            calm: 90,
+            lit: 1.,
+            phase,
+            look_x: 0.,
+            look_y: 0.,
         };
-        ui.invoke_home_frame(ms, Color::from_rgb_u8(0, 0, 0), view)
+        ui.invoke_home_frame(Color::from_rgb_u8(0, 0, 0), view)
             .to_wgpu_30_texture()
-            .expect("Horizon uses the window's GPU")
+            .expect("the vortex uses the window's GPU")
     };
-    let target = texture(2000, 1600);
-    assert_eq!((target.width(), target.height()), (1600, 900));
-    assert_eq!(target, texture(2032, 1600), "reuse the frame texture");
-    assert_eq!(texture(2064, 1920).width(), 1920);
+    let target = texture(0.1, 1600, 1.);
+    assert_eq!((target.width(), target.height()), (1600, 90));
+    assert_eq!(target, texture(0.2, 1600, 1.), "reuse the frame texture");
+    assert_eq!(texture(0.2, 1920, 1.).width(), 1920);
+    let dense = texture(0.2, 1920, 3.);
+    assert_eq!((dense.width(), dense.height()), (960, 45));
     ui.set_settings(SettingsData {
         minimal_new_tab: false,
         ..ui.get_settings()
@@ -268,14 +304,14 @@ fn direct3d_draws_horizon_at_display_resolution() {
     let day = draw(1., "day");
     assert!(day.as_slice()[PAGE_TOP * WIDTH].r > 140);
     ui.global::<Theme>().set_use_custom(false);
-    let before_hide = texture(2100, 1920);
+    let before_hide = texture(0.2, 1920, 1.);
     ui.set_page(Page::Web);
     // Render the intervening page so the old animation is unmounted.
     draw(1., "away");
-    assert_ne!(texture(2100, 1920), before_hide);
+    assert_ne!(texture(0.2, 1920, 1.), before_hide);
     // The animation must stop even if a tick was pending. Ignore the toolbar.
     let top = WIDTH * PAGE_TOP;
-    assert!(active.as_slice()[top..] == paused.as_slice()[top..]);
+    assert!(stopped.as_slice()[top..] == paused.as_slice()[top..]);
 
     // Optional real-time sequence for reviewing the complete opening and orbit.
     if std::env::var_os("TACHYON_SKY_FRAMES").is_some()
@@ -287,20 +323,6 @@ fn direct3d_draws_horizon_at_display_resolution() {
         });
         ui.set_reduced_motion(false);
         ui.set_page(Page::NewTab);
-        let size = slint::LogicalSize::new(960., 620.);
-        window.size.set(size.to_physical(1.));
-        window.window.dispatch_event(WindowEvent::Resized { size });
-        slint::platform::update_timers_and_animations();
-        snapshot(&ui, "reopened");
-        // Use the same click-to-replay path as the desktop window.
-        let position = LogicalPosition::new(480., 320.);
-        let button = PointerEventButton::Left;
-        window
-            .window
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        window
-            .window
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
         for i in 0..150 {
             slint::platform::update_timers_and_animations();
             snapshot(&ui, &format!("sky-{i:03}"));

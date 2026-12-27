@@ -20,7 +20,6 @@ use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecMode
 use crate::adblock::{Blocklist, TabBlocks};
 use crate::config::{Config, DevtoolsDock};
 use crate::favicon::{self, FaviconCache};
-use crate::horizon::Horizon;
 use crate::import::{self, Profile};
 use crate::logging::{self, debug, log, trace, Level};
 use crate::memory;
@@ -36,6 +35,7 @@ use crate::tabs::{
 };
 use crate::theme::{self, ThemeConfig};
 use crate::url_input;
+use crate::vortex::Vortex;
 use crate::webview::{
     self, CefEnvironment, DownloadState, EngineEvent, ExtensionChange, ExtensionInfo,
     NewWindowRequest, RetryOutcome, WebView,
@@ -60,8 +60,6 @@ mod chrome_tests;
 mod chromium;
 mod desk;
 mod downloads;
-#[cfg(test)]
-mod horizon_tests;
 mod hud;
 mod menu;
 mod notices;
@@ -73,6 +71,8 @@ mod site_notify;
 mod site_permissions;
 pub(crate) mod tab_drag;
 mod tab_order;
+#[cfg(test)]
+mod vortex_tests;
 
 use agent_groups::{AgentGroup, Lane};
 use blocked::BlockedSite;
@@ -563,12 +563,12 @@ pub fn run() {
     });
 
     let config = Config::load(&paths.config());
-    let horizon = match win::select_backend(config.0.disable_gpu) {
+    let vortex = match win::select_backend(config.0.disable_gpu) {
         #[cfg(windows)]
         Ok(Some(slint::wgpu_30::WGPUConfiguration::Manual { device, queue, .. })) => {
-            Horizon::gpu(device, queue)
+            Vortex::gpu(device, queue)
         }
-        Ok(_) => Horizon::default(),
+        Ok(_) => Vortex::default(),
         Err(e) => {
             log!("cannot start the UI backend: {e}");
             platform::show_error(&format!("Tachyon could not draw its window.\n\n{e}"));
@@ -583,7 +583,7 @@ pub fn run() {
             return;
         }
     };
-    wire_callbacks(&ui, FIRST_WINDOW, &horizon);
+    wire_callbacks(&ui, FIRST_WINDOW, &vortex);
     ui.set_reduced_motion(win::reduced_motion());
 
     let _ = std::fs::remove_file(paths.cdp_port());
@@ -595,7 +595,7 @@ pub fn run() {
         paths,
         launch_url,
         config,
-        horizon,
+        vortex,
         live_restart,
     );
     app.recall_last_run(unclosed, update_failed);
@@ -876,8 +876,8 @@ fn row_change(old: &[i32], new: &[i32]) -> RowChange {
     }
 }
 
-fn wire_callbacks(ui: &AppWindow, win: WinId, horizon: &Horizon) {
-    horizon.connect(ui);
+fn wire_callbacks(ui: &AppWindow, win: WinId, vortex: &Vortex) {
+    vortex.connect(ui);
     desk::connect(ui);
     ui.set_frame_rate_available(cfg!(windows));
     tab_drag::connect(ui);
@@ -1531,7 +1531,7 @@ struct App {
     next_win: WinId,
     paths: Paths,
     cfg: Config,
-    horizon: Horizon,
+    vortex: Vortex,
     theme: ThemeConfig,
     user_css_script: Option<String>,
     engine_starting: bool,
@@ -1671,7 +1671,7 @@ impl App {
         paths: Paths,
         launch_url: Option<String>,
         config: (Config, Vec<String>),
-        horizon: Horizon,
+        vortex: Vortex,
         live_restart: bool,
     ) -> Self {
         let (cfg, cfg_problems) = config;
@@ -1717,7 +1717,7 @@ impl App {
             next_win: FIRST_WINDOW + 1,
             paths,
             cfg,
-            horizon,
+            vortex,
             theme,
             user_css_script,
             engine_starting: false,
@@ -2168,7 +2168,7 @@ impl App {
         };
         let id = self.next_win;
         self.next_win += 1;
-        wire_callbacks(&ui, id, &self.horizon);
+        wire_callbacks(&ui, id, &self.vortex);
         self.init_window_ui(&ui);
         let from = self.win;
         self.parked.push(WindowSlot::new(id, ui));
@@ -5454,7 +5454,7 @@ impl App {
             );
         }
         self.last_tick_ms = now;
-        self.horizon.trim_idle();
+        self.vortex.trim_idle();
         self.for_each_window(Self::tick_window);
         self.update_power_throttling();
 

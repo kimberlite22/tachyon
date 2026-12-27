@@ -7,7 +7,6 @@ mod crx;
 mod devtools;
 mod external_protocol;
 mod favicon;
-mod horizon;
 mod import;
 mod logging;
 mod mcp;
@@ -23,6 +22,7 @@ mod tabs;
 mod theme;
 mod update;
 mod url_input;
+mod vortex;
 mod webview;
 mod win;
 

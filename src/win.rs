@@ -273,7 +273,7 @@ mod imp {
 
     /// The interface's device. wgpu reserves one shader-visible heap for a million texture and
     /// buffer views by default, about 90 MB of this process's memory; a frame of tabs, icons and
-    /// Horizon binds two per image it draws, so 65,536 leaves room for 30,000 images in flight.
+    /// the vortex binds two per image it draws, so 65,536 leaves room for 30,000 images in flight.
     pub fn ui_device(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
         wgpu::DeviceDescriptor {
             required_limits: wgpu::Limits {

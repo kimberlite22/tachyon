@@ -1,0 +1,129 @@
+// Physical pixels, including the middle of the eye in the full page.
+export struct VortexView {
+    width: int,
+    height: int,
+    // Of the eye.
+    radius: int,
+    center-y: int,
+    // Physical pixels in a logical one.
+    density: float,
+    // The page is calmer from here down.
+    calm: int,
+    // How far the scene has lit up, and how far it is through its repeat.
+    lit: float,
+    phase: float,
+    // Where the pointer is, from -1 to 1 across the page.
+    look-x: float,
+    look-y: float,
+}
+
+// The timer only exists while this new tab is on screen.
+export component Vortex inherits Rectangle {
+    in property <length> radius;
+    in property <length> center-y;
+    in property <length> calm;
+    in property <bool> gpu-sky;
+    in property <color> sky;
+    in property <bool> paused;
+    in property <bool> reduced-motion;
+    in property <bool> lettering;
+    // Milliseconds into the scene. The window keeps it, so every new tab opens on the same scene
+    // where the last one left it instead of starting it over.
+    in-out property <float> clock;
+    pure callback render-frame(color, VortexView) -> image;
+
+    property <int> pixels: Math.round(root.radius / 1phx);
+    property <int> period: 480000;
+    property <int> opening: 2400;
+    // Milliseconds since this tab opened. It is below zero while a click dims the scene.
+    property <int> age;
+    property <float> rise: Math.clamp(root.age < 0 ? root.age / -400 : root.age / root.opening, 0, 1);
+    // The page brightens evenly while its light goes up like this, so opening a tab never startles.
+    property <float> lit: root.reduced-motion ? 1 : self.rise * self.rise;
+    property <duration> last-tick;
+    // The scene glides to a stop when it pauses, and back up to speed.
+    property <float> pace: 1;
+    property <float> look-x;
+    property <float> look-y;
+
+    function play() {
+        root.last-tick = animation-tick();
+        root.age = 0;
+    }
+
+    init => { root.play(); }
+    changed paused => { root.last-tick = animation-tick(); }
+    Timer {
+        // Only the opening needs every frame. Without a GPU each one costs the processor more.
+        interval: root.age < root.opening ? 16ms : root.gpu-sky ? 32ms : 48ms;
+        running: !root.reduced-motion && (!root.paused || root.pace > 0);
+        triggered => {
+            let step = Math.clamp((animation-tick() - root.last-tick) / 1ms, 0, 100);
+            root.last-tick = animation-tick();
+            root.pace = Math.clamp(root.pace + (root.paused ? -step : step) / 800, 0, 1);
+            root.clock = Math.mod(root.clock + step * root.pace, root.period);
+            root.age = min(root.opening, root.age + step);
+            let ease = step / 700;
+            root.look-x += ((touch.has-hover ? 2 * touch.mouse-x / root.width - 1 : 0) - root.look-x) * ease;
+            root.look-y += ((touch.has-hover ? 2 * touch.mouse-y / root.height - 1 : 0) - root.look-y) * ease;
+        }
+    }
+
+    if root.radius > 0px: Image {
+        source: root.render-frame(root.sky, {
+            width: Math.round(root.width / 1phx),
+            height: Math.round(root.height / 1phx),
+            radius: root.pixels,
+            center-y: Math.round(root.center-y / 1phx),
+            density: 1px / 1phx,
+            calm: Math.round(root.calm / 1phx),
+            lit: root.lit,
+            // Reduced motion holds the scene where it looks most like the icon.
+            phase: (root.reduced-motion ? 5000 : root.clock) / root.period,
+            look-x: root.look-x,
+            look-y: root.look-y,
+        });
+        // Without a GPU the image is only as large as the vortex, see software.rs.
+        width: root.gpu-sky ? parent.width : Math.round(6.4 * root.pixels) * 1phx;
+        height: root.gpu-sky ? parent.height : Math.round(5 * root.pixels) * 1phx;
+        x: root.gpu-sky ? 0px : Math.round((parent.width - self.width) / 2 / 1phx) * 1phx;
+        y: root.gpu-sky ? 0px : Math.round((root.center-y - self.height / 2) / 1phx) * 1phx;
+        image-fit: fill;
+        image-rendering: smooth;
+    }
+
+    touch := TouchArea {
+        property <float> x-off: (self.mouse-x - root.width / 2) / max(1px, root.radius);
+        property <float> y-off: (self.mouse-y - root.center-y) / max(1px, root.radius);
+        property <bool> on-eye: self.x-off * self.x-off + self.y-off * self.y-off < 1;
+        enabled: !root.reduced-motion;
+        mouse-cursor: self.on-eye ? pointer : default;
+        clicked => { if self.on-eye && root.age >= root.opening { root.age = -400; } }
+    }
+
+    // Tachyon's wordmark in outlines, inside the eye.
+    if root.lettering: Rectangle {
+        width: 1.5 * root.radius;
+        height: self.width * 60 / 850;
+        x: (parent.width - self.width) / 2;
+        y: root.center-y - self.height / 2;
+        for glyph in [
+            { left: 0, w: 107, d: "M0 0H107L102 10H59V60H47V10H0Z" },
+            { left: 116, w: 102, d: "M0 60L44 0H58L102 60H88L51 9L14 60Z" },
+            { left: 245, w: 98, d: "M98 0L91 10H35C20 10 13 16 13 30S20 50 35 50H98L91 60H34C12 60 1 50 1 30S12 0 34 0Z" },
+            { left: 379, w: 93, d: "M0 0H12V25H81V0H93V60H81V35H12V60H0Z" },
+            { left: 500, w: 106, d: "M0 0H17L53 29L89 0H106L59 38V60H47V38Z" },
+            { left: 623, w: 102, d: "M32 0H69C91 0 102 10 102 30S91 60 69 60H32C10 60 0 50 0 30S10 0 32 0Z M33 10C18 10 12 16 12 30S18 50 33 50H68C83 50 90 44 90 30S83 10 68 10Z" },
+            { left: 755, w: 95, d: "M0 60V0H12L83 46V0H95V60H83L12 14V60H0Z" }
+        ]: Path {
+            width: parent.width * glyph.w / 850;
+            height: parent.height;
+            x: parent.width * glyph.left / 850;
+            viewbox-width: glyph.w;
+            viewbox-height: 60;
+            commands: glyph.d;
+            // The eye is dark on light pages too.
+            fill: #eef4ff.with-alpha(root.lit);
+        }
+    }
+}
