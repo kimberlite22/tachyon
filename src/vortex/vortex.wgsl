@@ -2,7 +2,7 @@
 // Lengths are in radii of the eye, and angles in radians.
 
 struct Frame {
-    // Page width and height, then the middle of the eye, in physical pixels.
+    // Page width and height and how far down the eye is, in physical pixels, then 1 on a light page.
     page: vec4f,
     // Physical pixels per radius of the eye, how far the scene has lit up, how far it is through
     // its repeat, and where the page needs it calmer.
@@ -119,12 +119,13 @@ fn turned(p: vec3f) -> vec3f {
 fn seen(p: vec3f) -> vec3f {
     let q = turned(p);
     let far = max(CAMERA - q.z, 0.25);
-    return vec3f(frame.page.zw + vec2f(q.x, -q.y) * CAMERA / far * frame.view.x, far);
+    return vec3f(vec2f(0.5 * frame.page.x, frame.page.z) + vec2f(q.x, -q.y) * CAMERA / far * frame.view.x, far);
 }
 
 @vertex
 fn ribbon(@builtin(vertex_index) id: u32, ribbon: Ribbon) -> Strip {
     let kind = ribbon.look.x;
+    let day = frame.page.w > 0.5;
     let segments = select(select(48.0, 64.0, kind == BLADE), 128.0, kind >= WELL);
     let side = f32(id & 1u) * 2.0 - 1.0;
     let t = f32(id >> 1u) / segments;
@@ -164,10 +165,11 @@ fn ribbon(@builtin(vertex_index) id: u32, ribbon: Ribbon) -> Strip {
             roll = 0.48 * sin(1.3 * q + ribbon.ride.z) * smoothstep(1.2, 2.2, r) + 0.10;
             // Twice around the eye the arms turn to the light, as in the icon.
             let sheen = 0.13 * cos(2.0 * (atan2(at.y, at.x) - frame.flow.x - 2.15));
-            tone = mix(tone + sheen + 0.13 * surge, mix(0.30, 0.70, smoothstep(0.05, 0.6, near)),
+            tone = mix(tone + 0.10 * frame.page.w + sheen + 0.13 * surge, mix(0.30, 0.70, smoothstep(0.05, 0.6, near)),
                 crest);
-            light = mix(0.03, 1.0, near) + 0.12 * surge;
-            cover = born * smoothstep(0.0, 0.12, near + 0.12 * surge);
+            // Far out it goes dark, or fades into a light page.
+            light = mix(select(0.03, 0.75, day), 1.0, near) + 0.12 * surge;
+            cover = born * smoothstep(0.0, select(0.12, 0.60, day), near + 0.12 * surge);
             drift = 0.07 * q - frame.view.z * GLINTS + ribbon.ride.y;
         } else {
             half = ribbon.shape.w * (0.5 + 0.35 * r) * pow(max(sin(PI * inside), 0.0), 0.6);
@@ -197,7 +199,11 @@ fn ribbon(@builtin(vertex_index) id: u32, ribbon: Ribbon) -> Strip {
     let blur = 1.0 + 0.05 * frame.page.y * abs(1.0 / middle.z - 1.0 / CAMERA);
     let gone = cover == 0.0 || light < 0.002 && kind < HOOP;
     let reach = select(pixels + blur + select(0.0, SHADE * pixels, kind == BLADE), 0.0, gone);
-    let place = 0.5 * (left + right) + square * side * reach * select(-1.0, 1.0, wide >= 0.0);
+    var place = 0.5 * (left + right) + square * side * reach * select(-1.0, 1.0, wide >= 0.0);
+    if kind == PUPIL {
+        // Its strips meet in the middle without overlapping. The rims cover its edge.
+        place = seen(at + width * half * side).xy;
+    }
 
     var strip: Strip;
     strip.position = vec4f(place.x / frame.page.x * 2.0 - 1.0, 1.0 - place.y / frame.page.y * 2.0,
@@ -225,8 +231,13 @@ fn ribbon(@builtin(vertex_index) id: u32, ribbon: Ribbon) -> Strip {
     return strip;
 }
 
+// Light comes up from the dark, but a light page lets it through at once and covers it instead.
 fn exposed(light: vec3f) -> vec3f {
-    return 1.0 - exp(-frame.view.y * light);
+    return 1.0 - exp(-max(frame.view.y, frame.page.w) * light);
+}
+
+fn arrived() -> f32 {
+    return select(smoothstep(0.0, 0.3, frame.view.y), frame.view.y, frame.page.w > 0.5);
 }
 
 // Everything below the scene's own part of the page is calmer.
@@ -250,9 +261,11 @@ fn blade(strip: Strip) -> @location(0) vec4f {
     let v = strip.across.x / pixels;
     let edge = (1.0 - abs(v)) * pixels;
     let cover = saturate(edge / strip.across.z + 0.5);
-    let shown = smoothstep(0.0, 0.3, frame.view.y) * calm(strip.position.y);
+    let shown = arrived() * calm(strip.position.y);
     if strip.kind == PUPIL {
-        return vec4f(0.006, 0.008, 0.020, 1.0) * cover * shown;
+        // On a light page it darkens through blue.
+        let blue = vec3f(0.0, 0.10, 0.60) * (1.0 - shown) * frame.page.w;
+        return vec4f(vec3f(0.006, 0.008, 0.020) + blue, 1.0) * shown;
     }
     if strip.kind == WELL {
         return vec4f(exposed(ramp(0.3) * strip.look.y * cover) * shown, 0.0);
@@ -292,7 +305,7 @@ fn blade(strip: Strip) -> @location(0) vec4f {
         * (0.25 + 0.9 * sky);
     let body = cover * strip.look.z;
     let past = max(abs(v) - 1.0, 0.0) / SHADE;
-    let shadow = 0.62 * (1.0 - smoothstep(0.0, 1.0, past)) * strip.look.z * large * (1.0 - cover);
+    let shadow = mix(0.62, 0.34, frame.page.w) * (1.0 - smoothstep(0.0, 1.0, past)) * strip.look.z * large * (1.0 - cover);
     // Shadows on something this bright are blue, not gray.
     return vec4f(exposed(c * light) * body + vec3f(0.01, 0.03, 0.22) * shadow, body + shadow) * shown;
 }

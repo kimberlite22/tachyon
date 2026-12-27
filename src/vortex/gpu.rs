@@ -322,14 +322,15 @@ impl Renderer {
             *target = None;
         }
         let target = target.get_or_insert_with(|| self.target(width, height));
+        let day = is_light(page);
         let moment = Moment::at(view.phase, [view.look_x, view.look_y]);
         let radius = view.radius.max(1) as f32 * scale;
         let frame = [
             [
                 width as f32,
                 height as f32,
-                width as f32 / 2.,
                 view.center_y as f32 * scale,
+                f32::from(day),
             ],
             [
                 // The camera is still arriving while the scene lights up.
@@ -389,7 +390,7 @@ impl Renderer {
             }
         });
         // A light page is brighter than any glow on it.
-        if !is_light(page) {
+        if !day {
             let mut fill = |view, load, pipeline, reads: &wgpu::BindGroup| {
                 onto(view, load, &|pass| {
                     pass.set_pipeline(pipeline);
