@@ -237,7 +237,7 @@ fn exposed(light: vec3f) -> vec3f {
 }
 
 fn arrived() -> f32 {
-    return select(smoothstep(0.0, 0.3, frame.view.y), frame.view.y, frame.page.w > 0.5);
+    return select(smoothstep(0.0, 0.05, frame.view.y), frame.view.y, frame.page.w > 0.5);
 }
 
 // Everything below the scene's own part of the page is calmer.

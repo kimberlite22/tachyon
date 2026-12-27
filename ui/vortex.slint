@@ -34,12 +34,12 @@ export component Vortex inherits Rectangle {
 
     property <int> pixels: Math.round(root.radius / 1phx);
     property <int> period: 480000;
-    property <int> opening: 2000;
+    property <int> opening: 2400;
     // Milliseconds since this tab opened. It is below zero while a click dims the scene.
     property <int> age;
     property <float> rise: Math.clamp(root.age < 0 ? root.age / -400 : root.age / root.opening, 0, 1);
-    // Light comes up the way eyes get used to the dark, so opening a tab never startles.
-    property <float> lit: root.reduced-motion ? 1 : Math.pow(self.rise * self.rise * (3 - 2 * self.rise), 2);
+    // The page brightens evenly while its light goes up like this, so opening a tab never startles.
+    property <float> lit: root.reduced-motion ? 1 : self.rise * self.rise;
     property <duration> last-tick;
     // The scene glides to a stop when it pauses, and back up to speed.
     property <float> pace: 1;

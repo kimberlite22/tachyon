@@ -202,7 +202,7 @@ fn direct3d_draws_the_vortex_at_display_resolution() {
     };
     let mut lit = light(start.as_slice());
     let dark = lit;
-    for _ in 0..21 {
+    for _ in 0..25 {
         now.set(now.get() + Duration::from_millis(100));
         slint::platform::update_timers_and_animations();
         let next = light(draw(1., "lit").as_slice());
