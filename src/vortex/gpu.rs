@@ -325,6 +325,7 @@ impl Renderer {
         let day = is_light(page);
         let moment = Moment::at(view.phase, [view.look_x, view.look_y]);
         let radius = view.radius.max(1) as f32 * scale;
+        let arrived = view.lit.sqrt();
         let frame = [
             [
                 width as f32,
@@ -333,8 +334,8 @@ impl Renderer {
                 f32::from(day),
             ],
             [
-                // The camera is still arriving while the scene lights up.
-                (0.94 + 0.06 * view.lit) * radius,
+                // The camera settles into place while the scene lights up.
+                (0.94 + 0.06 * arrived * (2. - arrived)) * radius,
                 view.lit,
                 view.phase,
                 view.calm as f32 * scale,
