@@ -4664,9 +4664,20 @@ mod tests {
 
     #[test]
     fn download_path_validation_and_reservation_handle_collisions_and_overwrite() {
-        let dir = tempfile::tempdir().unwrap();
-        let dir_str = dir.path().to_string_lossy().into_owned();
-        let file = dir.path().join("report.csv");
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "tachyon-dl-webview-test-{}",
+            NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed)
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let dir_str = dir.0.to_string_lossy().into_owned();
+        let file = dir.0.join("report.csv");
         let file_str = file.to_string_lossy().into_owned();
 
         assert!(validate_save_path("relative.csv", false).is_err());
@@ -4679,7 +4690,7 @@ mod tests {
             validate_save_path(&dir_str, false).unwrap_err(),
             "save_to is a directory; use save_dir"
         );
-        assert_eq!(validate_save_path(&dir_str, true).unwrap(), dir.path());
+        assert_eq!(validate_save_path(&dir_str, true).unwrap(), dir.0);
         assert_eq!(validate_save_path(&file_str, false).unwrap(), file);
 
         let mut pending = HashMap::new();
@@ -4735,16 +4746,16 @@ mod tests {
 
         // save_dir picks a unique name when overwrite=false and replaces when overwrite=true.
         let numbered = reserve_agent_target(
-            DownloadTarget::Dir(dir.path().to_owned()),
+            DownloadTarget::Dir(dir.0.clone()),
             "report.csv",
             false,
             &mut pending,
             5,
         )
         .unwrap();
-        assert_eq!(numbered, dir.path().join("report (1).csv"));
+        assert_eq!(numbered, dir.0.join("report (1).csv"));
         let replaced = reserve_agent_target(
-            DownloadTarget::Dir(dir.path().to_owned()),
+            DownloadTarget::Dir(dir.0.clone()),
             "report.csv",
             true,
             &mut pending,

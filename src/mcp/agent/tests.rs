@@ -2556,9 +2556,20 @@ fn autofill_tool_dispatches_and_is_not_batchable() {
 #[test]
 fn downloads_tool_validates_modes_and_dispatches_url_target_and_cancel() {
     assert!(!catalog::batchable("downloads"));
-    let dir = tempfile::tempdir().unwrap();
-    let dir_str = dir.path().to_string_lossy().into_owned();
-    let file_str = dir.path().join("out.csv").to_string_lossy().into_owned();
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "tachyon-dl-mcp-test-{}",
+        NEXT_DOWNLOAD_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir_str = dir.0.to_string_lossy().into_owned();
+    let file_str = dir.0.join("out.csv").to_string_lossy().into_owned();
 
     // Schema exposes expected types and bounds without verbose.
     let tool = tools()
