@@ -2734,12 +2734,13 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
             configured = dl("downloads", tab=tab, save_dir=str(sticky))
             assert Path(configured["save_dir"]).resolve() == sticky.resolve(), configured
             for payload in ("click-1", "click-2"):
-                call("execute_js", session="agent-dl", tab_id=tab, script=f"""
+                call("execute_js", session="agent-dl", tab_id=tab, script=f"""(() => {{
                     const a = document.createElement('a');
                     a.download = 'clicked.txt';
                     a.href = URL.createObjectURL(new Blob([{json.dumps(payload)}], {{type:'text/plain'}}));
-                    a.click(); true
-                """)
+                    a.click();
+                    return true;
+                }})()""")
             def both_sticky_done():
                 done = [
                     d for d in dl("downloads", tab=tab)
