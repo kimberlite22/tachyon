@@ -2728,6 +2728,9 @@ wrap_download_handler! {
                 self.ids.borrow_mut().remove(&item.id());
             }
             let path = CefString::from(&item.full_path()).to_string();
+            if state != DownloadState::InProgress {
+                debug!("download {id} {state:?}: {path} (error={error:?})");
+            }
             let next_dialog = SAVE_DIALOGS.with_borrow_mut(|queue| {
                 queue.on_update(id, state != DownloadState::InProgress, !path.is_empty())
             });

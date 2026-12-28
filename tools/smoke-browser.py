@@ -2118,6 +2118,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 if sys.platform == "win32":
                     check_windows_page_input(process.pid, pages, activate, call, wait_for, state,
                                              root / "tachyon.log")
+                    check_agent_downloads(process.pid, pages, call, wait_for, root)
                     check_takeover_download(process.pid, pages, call, wait_for, root)
         if sys.platform == "win32":
             subprocess.run(["pwsh", "-NoProfile", "-Command",
@@ -2654,6 +2655,126 @@ def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
           flush=True)
 
 
+def check_agent_downloads(pid, pages, call, wait_for, root):
+    """Exercise direct agent downloads: url, save_to, overwrite, sticky save_dir, cancel, and 404."""
+    import threading
+    release_slow = threading.Event()
+
+    class Files(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/v1":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Disposition", 'attachment; filename="report.txt"')
+                self.send_header("Content-Length", "8")
+                self.end_headers()
+                self.wfile.write(b"hello-v1")
+            elif self.path == "/v2":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Disposition", 'attachment; filename="report.txt"')
+                self.send_header("Content-Length", "8")
+                self.end_headers()
+                self.wfile.write(b"hello-v2")
+            elif self.path == "/slow":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", 'attachment; filename="slow.bin"')
+                self.send_header("Content-Length", "65537")
+                self.end_headers()
+                try:
+                    self.wfile.write(b"z" * 65536)
+                    self.wfile.flush()
+                    release_slow.wait(30)
+                    self.wfile.write(b"!")
+                except OSError:
+                    pass
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "9")
+                self.end_headers()
+                self.wfile.write(b"not found")
+
+    def dl(name, **args):
+        return json.loads(call(name, session="agent-dl", **args)["text"])
+
+    opened = dl("open", url=pages[0])
+    tab = opened["tab"]
+    out_dir = root / "agent-downloads"
+    exact = out_dir / "custom" / "report.txt"
+    sticky = out_dir / "sticky"
+    slow_file = out_dir / "slow.bin"
+    missing_file = out_dir / "missing.bin"
+    with serve(Files) as origin:
+        try:
+            # 1. Explicit URL download to exact save_to path without Save As.
+            first = dl("downloads", tab=tab, url=f"{origin}/v1", save_to=str(exact), timeout=10000)
+            assert first["state"] == "Completed", first
+            assert Path(first["path"]).resolve() == exact.resolve(), first
+            assert exact.read_bytes() == b"hello-v1"
+            assert "filename" not in first, first
+            assert first.get("mime_type") == "text/plain", first
+            assert first.get("url") == f"{origin}/v1", first
+
+            # 2. Collision rejected unless overwrite=true.
+            try:
+                dl("downloads", tab=tab, url=f"{origin}/v2", save_to=str(exact), timeout=5000)
+            except RuntimeError as err:
+                assert "File exists; pass overwrite=true" in str(err), err
+            else:
+                raise AssertionError("Expected collision error without overwrite=true")
+            assert exact.read_bytes() == b"hello-v1"
+
+            overwritten = dl("downloads", tab=tab, url=f"{origin}/v2", save_to=str(exact),
+                             overwrite=True, timeout=10000)
+            assert overwritten["state"] == "Completed", overwritten
+            assert exact.read_bytes() == b"hello-v2"
+
+            # 3. Sticky save_dir routes page-triggered downloads and deduplicates collisions.
+            configured = dl("downloads", tab=tab, save_dir=str(sticky))
+            assert Path(configured["save_dir"]).resolve() == sticky.resolve(), configured
+            for payload in ("click-1", "click-2"):
+                call("execute_js", session="agent-dl", tab_id=tab, script=f"""
+                    const a = document.createElement('a');
+                    a.download = 'clicked.txt';
+                    a.href = URL.createObjectURL(new Blob([{json.dumps(payload)}], {{type:'text/plain'}}));
+                    a.click(); true
+                """)
+            def both_sticky_done():
+                done = [
+                    d for d in dl("downloads", tab=tab)
+                    if d["state"] == "Completed" and Path(d["path"]).parent.resolve() == sticky.resolve()
+                ]
+                return len(done) == 2 and (sticky / "clicked.txt").is_file() and (sticky / "clicked (1).txt").is_file()
+            wait_for("both sticky save_dir downloads", both_sticky_done, 10)
+            contents = {(sticky / "clicked.txt").read_bytes(), (sticky / "clicked (1).txt").read_bytes()}
+            assert contents == {b"click-1", b"click-2"}, contents
+
+            # 4. Cancel an in-progress download started with wait=false.
+            started = dl("downloads", tab=tab, url=f"{origin}/slow", save_to=str(slow_file),
+                         wait=False, timeout=10000)
+            assert started["state"] == "InProgress", started
+            canceled = dl("downloads", cancel=started["id"])
+            if canceled["state"] == "InProgress":
+                canceled = dl("downloads", wait_for=started["id"], timeout=5000)
+            assert canceled["state"] == "Canceled", canceled
+
+            # 5. HTTP 404 reports Interrupted promptly instead of hanging.
+            failed = dl("downloads", tab=tab, url=f"{origin}/missing", save_to=str(missing_file),
+                        timeout=10000)
+            assert failed["state"] == "Interrupted" and failed.get("error"), failed
+            assert not missing_file.exists()
+
+            # None of these agent downloads should have left a Save As dialog open.
+            dialogs = [w for w in describe_save_dialogs(pid)["windows"] if w["class"] == "#32770"]
+            assert not dialogs, dialogs
+        finally:
+            release_slow.set()
+            call("close_tab", session="agent-dl", tab_id=tab)
+    print("Direct agent downloads (url, save_to, overwrite, save_dir, cancel, 404) passed without Save As",
+          flush=True)
+
+
 def check_takeover_download(pid, pages, call, wait_for, root):
     """Keep an agent transfer running across a trusted click and a personal download."""
     import threading
@@ -2723,6 +2844,17 @@ def check_takeover_download(pid, pages, call, wait_for, root):
     try:
         wait_for("personal file saved", saved, 15)
     except Exception:
+        print("Takeover download paths", {"before": before, "personal": str(personal)}, flush=True)
+        try:
+            print("Downloads dir listing", sorted(p.name for p in personal.parent.iterdir()), flush=True)
+        except Exception as err:
+            print("Downloads dir listing failed", err, flush=True)
+        try:
+            dl_lines = [line for line in (root / "tachyon.log").read_text(encoding="utf-8", errors="replace").splitlines()
+                        if "download " in line.lower()]
+            print("Download log lines", dl_lines[-30:], flush=True)
+        except Exception as err:
+            print("Download log lines failed", err, flush=True)
         log_save_dialog_diagnostics(pid)
         raise
     assert personal.read_bytes() == b"personal file"
