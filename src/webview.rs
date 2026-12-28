@@ -63,6 +63,10 @@ thread_local! {
     static ASK_WHERE_TO_SAVE: Cell<bool> = const { Cell::new(true) };
     // CEF can be writing a temporary file while the destination is still absent.
     static DIRECT_TARGETS: RefCell<HashMap<u64, PathBuf>> = RefCell::default();
+    // Chromium's Windows Save As dialog uses a process-wide singleton (CHECK(!g_instance)).
+    // Queue show_dialog callbacks across all tabs so two Save As dialogs never overlap.
+    static SAVE_DIALOGS: RefCell<SaveDialogQueue<(BeforeDownloadCallback, String)>> =
+        RefCell::default();
     static BROWSER_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     static ENGINE_INITIALIZED: Cell<bool> = const { Cell::new(false) };
     static PUMP_RUNNING: Cell<bool> = const { Cell::new(false) };
@@ -2160,6 +2164,50 @@ pub struct DownloadUpdate {
     pub callback: Option<DownloadItemCallback>,
 }
 
+struct SaveDialogQueue<T> {
+    active: Option<u64>,
+    pending: std::collections::VecDeque<(u64, T)>,
+}
+
+impl<T> Default for SaveDialogQueue<T> {
+    fn default() -> Self {
+        Self {
+            active: None,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl<T> SaveDialogQueue<T> {
+    /// Returns `prompt` immediately when no Save As dialog is open; otherwise queues FIFO.
+    fn enqueue(&mut self, id: u64, prompt: T) -> Option<T> {
+        if self.active.is_none() {
+            self.active = Some(id);
+            Some(prompt)
+        } else {
+            self.pending.push_back((id, prompt));
+            None
+        }
+    }
+
+    /// Releases the active slot once its Save As dialog finishes (a path was chosen or the
+    /// transfer ended) and returns the next queued prompt to show.
+    fn on_update(&mut self, id: u64, ended: bool, has_path: bool) -> Option<T> {
+        if self.active == Some(id) {
+            if ended || has_path {
+                self.active = None;
+                if let Some((next_id, next)) = self.pending.pop_front() {
+                    self.active = Some(next_id);
+                    return Some(next);
+                }
+            }
+        } else if ended {
+            self.pending.retain(|(queued, _)| *queued != id);
+        }
+        None
+    }
+}
+
 wrap_download_handler! {
     struct TachyonDownloadHandler {
         tab: TabId,
@@ -2215,7 +2263,15 @@ wrap_download_handler! {
                 path: target_str.clone(),
                 tab: self.tab, received: 0, total: item.total_bytes(),
             }));
-            cb.cont(Some(&CefString::from(target_str.as_str())), i32::from(ask));
+            if ask {
+                let ready = SAVE_DIALOGS
+                    .with_borrow_mut(|queue| queue.enqueue(id, (cb.clone(), target_str)));
+                if let Some((cb, target_str)) = ready {
+                    cb.cont(Some(&CefString::from(target_str.as_str())), 1);
+                }
+            } else {
+                cb.cont(Some(&CefString::from(target_str.as_str())), 0);
+            }
             1
         }
 
@@ -2242,6 +2298,13 @@ wrap_download_handler! {
                 self.ids.borrow_mut().remove(&item.id());
             }
             let path = CefString::from(&item.full_path()).to_string();
+            let next_dialog = SAVE_DIALOGS.with_borrow_mut(|queue| {
+                queue.on_update(id, state != DownloadState::InProgress, !path.is_empty())
+            });
+            if let Some((cb, target_str)) = next_dialog {
+                cb.cont(Some(&CefString::from(target_str.as_str())), 1);
+                arm_pump(Instant::now());
+            }
             let active = state == DownloadState::InProgress;
             post(Event::Download(DownloadUpdate {
                 id, state, path, tab: self.tab, received: item.received_bytes(),
@@ -4075,5 +4138,28 @@ mod tests {
         assert!(state.set_agent(true));
         assert!(state.take().is_none());
         assert!(state.on_responsive().is_none());
+    }
+
+    #[test]
+    fn save_dialog_queue_serializes_prompts_and_drops_canceled_waiters() {
+        let mut queue = SaveDialogQueue::default();
+        assert_eq!(queue.enqueue(1, "first"), Some("first"));
+        assert_eq!(queue.enqueue(2, "second"), None);
+        assert_eq!(queue.enqueue(3, "third"), None);
+
+        // Progress updates without a resolved path keep the active dialog holding the slot.
+        assert_eq!(queue.on_update(1, false, false), None);
+        assert_eq!(queue.on_update(2, false, false), None);
+
+        // A queued download that ends before its turn is dropped without opening a dialog.
+        assert_eq!(queue.on_update(2, true, false), None);
+
+        // Once the active dialog picks a path, the next surviving queued prompt opens.
+        assert_eq!(queue.on_update(1, false, true), Some("third"));
+        // Subsequent completion of the first download does not disturb the new active dialog.
+        assert_eq!(queue.on_update(1, true, true), None);
+        // Canceling the active dialog frees the queue so a future prompt runs immediately.
+        assert_eq!(queue.on_update(3, true, false), None);
+        assert_eq!(queue.enqueue(4, "fourth"), Some("fourth"));
     }
 }
