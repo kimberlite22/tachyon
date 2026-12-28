@@ -3,13 +3,15 @@ use cef::ImplDownloadItemCallback;
 use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 use webview::DownloadUpdate;
 
-#[derive(Clone, Copy)]
 pub(super) enum Audience {
     User {
         private: bool,
         pending: Option<Control>,
     },
-    Agent,
+    Agent {
+        callback: Option<cef::DownloadItemCallback>,
+        pending_cancel: bool,
+    },
     Unlisted,
 }
 
@@ -237,48 +239,85 @@ impl App {
     }
 
     pub(super) fn on_download(&mut self, item: DownloadUpdate) {
-        let DownloadUpdate {
-            id,
-            state,
-            tab,
-            received,
-            total,
-            ..
-        } = item;
+        let id = item.id;
+        let state = item.state;
+        let tab = item.tab;
         // Save the audience once. A trusted click, tab close or MCP history eviction
         // during the transfer must never move a file to another list.
         let starting = !self.downloads_running.contains_key(&id);
-        let audience = if state != DownloadState::InProgress {
-            let Some(audience) = self.downloads_running.remove(&id) else {
-                return;
-            };
-            self.plugin_download(id, state, &item.path, tab);
-            audience
-        } else if let Some(audience) = self.downloads_running.get_mut(&id) {
-            if let (Audience::User { pending, .. }, Some(cb)) = (&mut *audience, &item.callback) {
-                if let Some(control) = pending.take() {
-                    control.apply(cb);
+        let user_private = if state != DownloadState::InProgress {
+            match self.downloads_running.remove(&id) {
+                Some(Audience::User { private, .. }) => {
+                    self.plugin_download(id, state, &item.path, tab);
+                    Some(private)
+                }
+                Some(Audience::Agent { .. }) => {
+                    self.plugin_download(id, state, &item.path, tab);
+                    self.record_download(&item);
+                    return;
+                }
+                Some(Audience::Unlisted) => {
+                    self.plugin_download(id, state, &item.path, tab);
+                    return;
+                }
+                None => {
+                    // Immediate failures (e.g. 404/network error or agent filesystem rejection)
+                    // arrive without a prior InProgress event.
+                    self.record_download(&item);
+                    return;
                 }
             }
-            *audience
+        } else if let Some(audience) = self.downloads_running.get_mut(&id) {
+            match audience {
+                Audience::User { private, pending } => {
+                    if let Some(cb) = &item.callback {
+                        if let Some(control) = pending.take() {
+                            control.apply(cb);
+                        }
+                    }
+                    Some(*private)
+                }
+                Audience::Agent {
+                    callback,
+                    pending_cancel,
+                } => {
+                    if let Some(cb) = &item.callback {
+                        if *pending_cancel {
+                            cb.cancel();
+                            *pending_cancel = false;
+                        }
+                        *callback = Some(cb.clone());
+                    }
+                    self.record_download(&item);
+                    return;
+                }
+                Audience::Unlisted => return,
+            }
+        } else if self.record_download(&item) {
+            self.downloads_running.insert(
+                id,
+                Audience::Agent {
+                    callback: item.callback.clone(),
+                    pending_cancel: false,
+                },
+            );
+            return;
         } else {
-            let audience = if self.record_download(id, state, &item.path, tab, received, total) {
-                Audience::Agent
-            } else {
-                self.all_tabs()
-                    .find(|t| t.id == tab && (!t.agent || t.work.important))
-                    .map_or(Audience::Unlisted, |t| Audience::User {
-                        private: t.private,
-                        pending: None,
-                    })
+            let audience = self
+                .all_tabs()
+                .find(|t| t.id == tab && (!t.agent || t.work.important))
+                .map_or(Audience::Unlisted, |t| Audience::User {
+                    private: t.private,
+                    pending: None,
+                });
+            let private = match audience {
+                Audience::User { private, .. } => Some(private),
+                _ => None,
             };
             self.downloads_running.insert(id, audience);
-            audience
+            private
         };
-        let Audience::User { private, .. } = audience else {
-            if !starting && matches!(audience, Audience::Agent) {
-                self.record_download(id, state, &item.path, tab, received, total);
-            }
+        let Some(private) = user_private else {
             return;
         };
 
@@ -309,6 +348,32 @@ impl App {
         if starting || state != DownloadState::InProgress {
             self.update_buttons();
         }
+    }
+
+    pub(super) fn cancel_agent_download(
+        &mut self,
+        who: &mcp::agent::Identity,
+        id: u64,
+    ) -> Result<serde_json::Value, String> {
+        let current = self
+            .download_history
+            .iter()
+            .find(|d| d.id == id && d.owner == who.session)
+            .ok_or_else(|| "Download not found".to_string())?;
+        if current.state == DownloadState::InProgress {
+            if let Some(Audience::Agent {
+                callback,
+                pending_cancel,
+            }) = self.downloads_running.get_mut(&id)
+            {
+                if let Some(cb) = callback {
+                    cb.cancel();
+                } else {
+                    *pending_cancel = true;
+                }
+            }
+        }
+        Ok(serde_json::json!(current))
     }
 
     pub(super) fn close_downloads(&mut self) {
@@ -564,6 +629,11 @@ mod tests {
             total,
             callback: None,
             paused: false,
+            mime_type: String::new(),
+            url: String::new(),
+            error: None,
+            explicit_owner: None,
+            request_id: None,
         };
         use DownloadState::*;
         history.update(item(1, InProgress, "one.zip", 0, -1), None);

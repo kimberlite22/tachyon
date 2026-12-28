@@ -1059,6 +1059,10 @@ struct CdpState {
     tab: TabId,
     parent: NativeWindow,
     is_agent: bool,
+    agent_auto_download: bool,
+    tab_download_dir: Option<(PathBuf, bool)>,
+    next_download_target: Option<(PathBuf, bool)>,
+    pending_url_downloads: std::collections::VecDeque<PendingUrlDownload>,
     permissions: Vec<permissions::Pending>,
     pending: HashMap<i32, CdpCallback>,
     cert_nav_url: Option<String>,
@@ -1086,6 +1090,10 @@ impl CdpState {
             tab,
             parent,
             is_agent: false,
+            agent_auto_download: false,
+            tab_download_dir: None,
+            next_download_target: None,
+            pending_url_downloads: std::collections::VecDeque::new(),
             permissions: Vec::new(),
             pending: HashMap::new(),
             cert_nav_url: None,
@@ -1572,11 +1580,30 @@ wrap_life_span_handler! {
             let mut state = self.cdp.borrow_mut();
             state.unresponsive.clear();
             state.shared.close_auth();
+            let pending_downloads: Vec<_> = state.pending_url_downloads.drain(..).collect();
             if !state.closing {
                 state.closing = true;
                 post_engine(self.tab, EngineEvent::CloseRequested);
             }
             drop(state);
+            for pending in pending_downloads {
+                let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+                post(Event::Download(DownloadUpdate {
+                    id,
+                    state: DownloadState::Canceled,
+                    path: String::new(),
+                    tab: self.tab,
+                    received: 0,
+                    total: 0,
+                    paused: false,
+                    callback: None,
+                    mime_type: String::new(),
+                    url: pending.normalized_url,
+                    error: Some("Tab closed".into()),
+                    explicit_owner: Some(pending.owner),
+                    request_id: Some(pending.request_id),
+                }));
+            }
             permissions::cancel(&self.cdp);
         }
     }
@@ -2131,15 +2158,199 @@ pub fn set_ask_where_to_save(ask: bool) {
     ASK_WHERE_TO_SAVE.set(ask);
 }
 
-/// Reserve names on CEF's UI thread across all tabs. Fall back to Save As on a filesystem error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadTarget {
+    Default,
+    Dir(PathBuf),
+    File(PathBuf),
+}
+
+struct PendingUrlDownload {
+    request_id: u64,
+    normalized_url: String,
+    owner: String,
+    target: DownloadTarget,
+    overwrite: bool,
+}
+
+pub fn normalize_download_url(raw: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw) {
+        parsed.set_fragment(None);
+        return parsed.into();
+    }
+    raw.split('#').next().unwrap_or(raw).to_owned()
+}
+
+pub fn normalize_download_path(raw: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let replaced = raw.replace('/', "\\");
+        let (prefix, rest) = if let Some(after) = replaced.strip_prefix("\\\\?\\") {
+            ("\\\\?\\", after)
+        } else if let Some(after) = replaced.strip_prefix("\\\\") {
+            ("\\\\", after)
+        } else {
+            ("", replaced.as_str())
+        };
+        let mut out = String::with_capacity(replaced.len());
+        out.push_str(prefix);
+        let mut prev_sep = false;
+        for ch in rest.chars() {
+            if ch == '\\' {
+                if !prev_sep {
+                    out.push(ch);
+                }
+                prev_sep = true;
+            } else {
+                out.push(ch);
+                prev_sep = false;
+            }
+        }
+        // Strip trailing separator unless it's a drive root ("C:\") or UNC share root.
+        while out.ends_with('\\') {
+            let without = &out[..out.len() - 1];
+            if without.len() == 2 && without.as_bytes()[1] == b':' {
+                break;
+            }
+            if without == "\\\\?" || without == "\\" || without.is_empty() {
+                break;
+            }
+            out.pop();
+        }
+        PathBuf::from(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut out = String::with_capacity(raw.len());
+        let mut prev_sep = false;
+        for ch in raw.chars() {
+            if ch == '/' {
+                if !prev_sep {
+                    out.push(ch);
+                }
+                prev_sep = true;
+            } else {
+                out.push(ch);
+                prev_sep = false;
+            }
+        }
+        while out.len() > 1 && out.ends_with('/') {
+            out.pop();
+        }
+        PathBuf::from(out)
+    }
+}
+
+#[cfg(windows)]
+fn invalid_windows_component(component: &str) -> bool {
+    if component.is_empty() || component.ends_with(' ') || component.ends_with('.') {
+        return true;
+    }
+    if component
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return true;
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn validate_save_path(raw: &str, is_dir: bool) -> Result<PathBuf, String> {
+    let invalid = || {
+        if is_dir {
+            "save_dir must be an absolute directory path".to_string()
+        } else {
+            "save_to must be an absolute file path".to_string()
+        }
+    };
+    if raw.is_empty() || raw.chars().any(|c| c == '\0' || (c as u32) < 0x20) {
+        return Err(invalid());
+    }
+    if !is_dir && (raw.ends_with('/') || raw.ends_with('\\')) {
+        return Err("save_to is a directory; use save_dir".into());
+    }
+    let path = normalize_download_path(raw);
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir | std::path::Component::ParentDir => {
+                return Err(invalid());
+            }
+            #[cfg(windows)]
+            std::path::Component::Normal(part)
+                if part.to_str().is_none_or(invalid_windows_component) =>
+            {
+                return Err(invalid());
+            }
+            _ => {}
+        }
+    }
+    if !is_dir {
+        if path.file_name().is_none() {
+            return Err(invalid());
+        }
+        if path.is_dir() {
+            return Err("save_to is a directory; use save_dir".into());
+        }
+    } else if path.is_file() {
+        return Err("save_dir is a file; use save_to".into());
+    }
+    Ok(path)
+}
+
+fn same_download_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        normalize_download_path(&a.to_string_lossy())
+            .as_os_str()
+            .eq_ignore_ascii_case(normalize_download_path(&b.to_string_lossy()).as_os_str())
+    }
+    #[cfg(not(windows))]
+    {
+        normalize_download_path(&a.to_string_lossy())
+            == normalize_download_path(&b.to_string_lossy())
+    }
+}
+
+fn path_in_use(path: &Path, pending: &HashMap<u64, PathBuf>) -> bool {
+    pending
+        .values()
+        .any(|other| same_download_path(other, path))
+}
+
+/// Reserve names on CEF's UI thread across all tabs. User downloads fall back to Save As on
+/// a filesystem error; agent downloads return the error without prompting.
 fn direct_target(target: &Path, pending: &HashMap<u64, PathBuf>) -> std::io::Result<PathBuf> {
     let mut path = target.to_owned();
     for index in 1_u64.. {
-        if !path.try_exists()?
-            && !pending
-                .values()
-                .any(|other| other.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
-        {
+        if !path.try_exists()? && !path_in_use(&path, pending) {
             return Ok(path);
         }
         let mut name = target.file_stem().unwrap_or_default().to_owned();
@@ -2153,6 +2364,79 @@ fn direct_target(target: &Path, pending: &HashMap<u64, PathBuf>) -> std::io::Res
     unreachable!()
 }
 
+fn safe_suggested_name(suggested_name: &str) -> std::ffi::OsString {
+    Path::new(suggested_name)
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| std::ffi::OsString::from("download"), ToOwned::to_owned)
+}
+
+fn reserve_agent_target(
+    target: DownloadTarget,
+    suggested_name: &str,
+    overwrite: bool,
+    pending: &mut HashMap<u64, PathBuf>,
+    id: u64,
+) -> Result<PathBuf, String> {
+    match target {
+        DownloadTarget::File(path) => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Cannot create directory: {e}"))?;
+            }
+            if path_in_use(&path, pending) {
+                return Err("Path in use by another download".into());
+            }
+            if !overwrite
+                && path
+                    .try_exists()
+                    .map_err(|e| format!("Cannot check destination: {e}"))?
+            {
+                return Err("File exists; pass overwrite=true".into());
+            }
+            pending.insert(id, path.clone());
+            Ok(path)
+        }
+        DownloadTarget::Dir(dir) => {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create directory: {e}"))?;
+            let candidate = dir.join(safe_suggested_name(suggested_name));
+            if overwrite {
+                if path_in_use(&candidate, pending) {
+                    return Err("Path in use by another download".into());
+                }
+                pending.insert(id, candidate.clone());
+                Ok(candidate)
+            } else {
+                let path = direct_target(&candidate, pending)
+                    .map_err(|e| format!("Cannot prepare download path: {e}"))?;
+                pending.insert(id, path.clone());
+                Ok(path)
+            }
+        }
+        DownloadTarget::Default => {
+            let dir = default_downloads_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create directory: {e}"))?;
+            let candidate = dir.join(safe_suggested_name(suggested_name));
+            let path = direct_target(&candidate, pending)
+                .map_err(|e| format!("Cannot prepare download path: {e}"))?;
+            pending.insert(id, path.clone());
+            Ok(path)
+        }
+    }
+}
+
+fn interrupt_reason_text(reason: DownloadInterruptReason) -> Option<String> {
+    if reason == DownloadInterruptReason::NONE {
+        return None;
+    }
+    let raw = format!("{:?}", reason.as_ref());
+    Some(
+        raw.strip_prefix("CEF_DOWNLOAD_INTERRUPT_REASON_")
+            .unwrap_or(&raw)
+            .to_owned(),
+    )
+}
+
 pub struct DownloadUpdate {
     pub id: u64,
     pub state: DownloadState,
@@ -2162,6 +2446,11 @@ pub struct DownloadUpdate {
     pub total: i64,
     pub paused: bool,
     pub callback: Option<DownloadItemCallback>,
+    pub mime_type: String,
+    pub url: String,
+    pub error: Option<String>,
+    pub explicit_owner: Option<String>,
+    pub request_id: Option<u64>,
 }
 
 struct SaveDialogQueue<T> {
@@ -2211,6 +2500,7 @@ impl<T> SaveDialogQueue<T> {
 wrap_download_handler! {
     struct TachyonDownloadHandler {
         tab: TabId,
+        cdp: Rc<RefCell<CdpState>>,
         // CEF calls every download handler method on its UI thread.
         ids: Rc<RefCell<HashMap<u32, u64>>>,
     }
@@ -2237,11 +2527,97 @@ wrap_download_handler! {
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "download".into());
+            let mime_type = CefString::from(&item.mime_type()).to_string();
+            let final_url = CefString::from(&item.url()).to_string();
+            let original_url = CefString::from(&item.original_url()).to_string();
+            let norm_orig = normalize_download_url(if original_url.is_empty() {
+                &final_url
+            } else {
+                &original_url
+            });
+            let norm_final = normalize_download_url(&final_url);
+
+            let agent_route = {
+                let mut state = self.cdp.borrow_mut();
+                if let Some(pos) = state.pending_url_downloads.iter().position(|p| {
+                    p.normalized_url == norm_orig || p.normalized_url == norm_final
+                }) {
+                    let pending = state.pending_url_downloads.remove(pos).unwrap();
+                    Some((
+                        pending.target,
+                        pending.overwrite,
+                        Some(pending.owner),
+                        Some(pending.request_id),
+                    ))
+                } else if state.agent_auto_download {
+                    let (target, overwrite) = if let Some((file, ow)) =
+                        state.next_download_target.take()
+                    {
+                        (DownloadTarget::File(file), ow)
+                    } else if let Some((dir, ow)) = state.tab_download_dir.clone() {
+                        (DownloadTarget::Dir(dir), ow)
+                    } else {
+                        (DownloadTarget::Default, false)
+                    };
+                    Some((target, overwrite, None, None))
+                } else {
+                    None
+                }
+            };
+
+            let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+            if let Some((target, overwrite, explicit_owner, request_id)) = agent_route {
+                let resolved = DIRECT_TARGETS.with_borrow_mut(|pending| {
+                    reserve_agent_target(target, &name, overwrite, pending, id)
+                });
+                match resolved {
+                    Ok(path) => {
+                        let target_str = path.to_string_lossy().into_owned();
+                        self.ids.borrow_mut().insert(item.id(), id);
+                        debug!("download {id} starting: {target_str}");
+                        post(Event::Download(DownloadUpdate {
+                            id,
+                            paused: item.is_paused() != 0,
+                            callback: None,
+                            state: DownloadState::InProgress,
+                            path: target_str.clone(),
+                            tab: self.tab,
+                            received: 0,
+                            total: item.total_bytes(),
+                            mime_type,
+                            url: final_url,
+                            error: None,
+                            explicit_owner,
+                            request_id,
+                        }));
+                        cb.cont(Some(&CefString::from(target_str.as_str())), 0);
+                        return 1;
+                    }
+                    Err(error) => {
+                        debug!("download {id} rejected: {error}");
+                        post(Event::Download(DownloadUpdate {
+                            id,
+                            paused: false,
+                            callback: None,
+                            state: DownloadState::Interrupted,
+                            path: String::new(),
+                            tab: self.tab,
+                            received: 0,
+                            total: item.total_bytes(),
+                            mime_type,
+                            url: final_url,
+                            error: Some(error),
+                            explicit_owner,
+                            request_id,
+                        }));
+                        return 0;
+                    }
+                }
+            }
+
             let dir = default_downloads_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let Some(name) = Path::new(&name).file_name() else { return 0 };
-            let target = dir.join(name);
-            let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+            let target = dir.join(safe_suggested_name(&name));
             let direct = if ASK_WHERE_TO_SAVE.get() {
                 None
             } else {
@@ -2261,7 +2637,14 @@ wrap_download_handler! {
                 callback: None,
                 state: DownloadState::InProgress,
                 path: target_str.clone(),
-                tab: self.tab, received: 0, total: item.total_bytes(),
+                tab: self.tab,
+                received: 0,
+                total: item.total_bytes(),
+                mime_type,
+                url: final_url,
+                error: None,
+                explicit_owner: None,
+                request_id: None,
             }));
             if ask {
                 let ready = SAVE_DIALOGS
@@ -2282,8 +2665,6 @@ wrap_download_handler! {
             callback: Option<&mut DownloadItemCallback>,
         ) {
             let Some(item) = download_item else { return };
-            let id = self.ids.borrow().get(&item.id()).copied();
-            let Some(id) = id else { return };
             let state = if item.is_complete() != 0 {
                 DownloadState::Completed
             } else if item.is_canceled() != 0 {
@@ -2293,11 +2674,63 @@ wrap_download_handler! {
             } else {
                 DownloadState::InProgress
             };
+            let mime_type = CefString::from(&item.mime_type()).to_string();
+            let final_url = CefString::from(&item.url()).to_string();
+            let error = (state == DownloadState::Interrupted)
+                .then(|| interrupt_reason_text(item.interrupt_reason()))
+                .flatten();
+            let id = self.ids.borrow().get(&item.id()).copied();
+            let Some(id) = id else {
+                // A failed start_download (404/403/network error) skips on_before_download and
+                // reports directly here as Interrupted or Canceled.
+                if state != DownloadState::InProgress {
+                    let original_url = CefString::from(&item.original_url()).to_string();
+                    let norm_orig = normalize_download_url(if original_url.is_empty() {
+                        &final_url
+                    } else {
+                        &original_url
+                    });
+                    let norm_final = normalize_download_url(&final_url);
+                    let matched = {
+                        let mut cdp = self.cdp.borrow_mut();
+                        cdp.pending_url_downloads
+                            .iter()
+                            .position(|p| {
+                                p.normalized_url == norm_orig || p.normalized_url == norm_final
+                            })
+                            .and_then(|pos| cdp.pending_url_downloads.remove(pos))
+                    };
+                    if let Some(pending) = matched {
+                        let id = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+                        post(Event::Download(DownloadUpdate {
+                            id,
+                            state,
+                            path: String::new(),
+                            tab: self.tab,
+                            received: item.received_bytes(),
+                            total: item.total_bytes(),
+                            paused: false,
+                            callback: None,
+                            mime_type,
+                            url: final_url,
+                            error: error.or_else(|| {
+                                (state == DownloadState::Canceled).then(|| "Canceled".into())
+                            }),
+                            explicit_owner: Some(pending.owner),
+                            request_id: Some(pending.request_id),
+                        }));
+                    }
+                }
+                return;
+            };
             if state != DownloadState::InProgress {
                 DIRECT_TARGETS.with_borrow_mut(|pending| pending.remove(&id));
                 self.ids.borrow_mut().remove(&item.id());
             }
             let path = CefString::from(&item.full_path()).to_string();
+            if state != DownloadState::InProgress {
+                debug!("download {id} {state:?}: {path} (error={error:?})");
+            }
             let next_dialog = SAVE_DIALOGS.with_borrow_mut(|queue| {
                 queue.on_update(id, state != DownloadState::InProgress, !path.is_empty())
             });
@@ -2307,9 +2740,19 @@ wrap_download_handler! {
             }
             let active = state == DownloadState::InProgress;
             post(Event::Download(DownloadUpdate {
-                id, state, path, tab: self.tab, received: item.received_bytes(),
-                total: item.total_bytes(), paused: active && item.is_paused() != 0,
+                id,
+                state,
+                path,
+                tab: self.tab,
+                received: item.received_bytes(),
+                total: item.total_bytes(),
+                paused: active && item.is_paused() != 0,
                 callback: callback.filter(|_| active).cloned(),
+                mime_type,
+                url: final_url,
+                error,
+                explicit_owner: None,
+                request_id: None,
             }));
         }
     }
@@ -2707,6 +3150,7 @@ pub fn create_view(
     let shared = {
         let mut state = cdp.borrow_mut();
         state.is_agent = is_agent;
+        state.agent_auto_download = is_agent;
         state.unresponsive.set_agent(is_agent);
         if !is_agent && tab != 0 && initial_url.starts_with("https://") {
             state.cert_nav_url = Some(initial_url.to_string());
@@ -2727,7 +3171,7 @@ pub fn create_view(
         TachyonDisplayHandler::new(tab, cdp.clone()),
         TachyonLoadHandler::new(tab, cdp.clone()),
         TachyonRequestHandler::new(tab, shared.clone(), cdp.clone(), blocker, blocklist, blocks),
-        TachyonDownloadHandler::new(tab, Rc::default()),
+        TachyonDownloadHandler::new(tab, cdp.clone(), Rc::default()),
         TachyonKeyboardHandler::new(tab),
         audio::TabAudio::new(shared),
         TachyonFindHandler::new(tab),
@@ -3086,12 +3530,70 @@ impl WebView {
         }
     }
 
-    /// Downloads `url` (the page's own address, for Save page) using the download preference.
+    /// Downloads `url` (for Save page) using the user's download preference.
     pub fn download(&self, url: &str) {
         if let Some(host) = self.browser.host() {
             host.start_download(Some(&CefString::from(url)));
             arm_pump(Instant::now());
         }
+    }
+
+    /// Controls whether page-triggered downloads on this view save directly without prompting.
+    /// Turning this off also clears any armed agent download paths on the view.
+    pub fn set_agent_auto_download(&self, enabled: bool) {
+        let mut state = self.cdp.borrow_mut();
+        state.agent_auto_download = enabled;
+        if !enabled {
+            state.tab_download_dir = None;
+            state.next_download_target = None;
+        }
+    }
+
+    /// Syncs the tab's armed agent download paths (`save_to` one-shot and `save_dir` sticky).
+    pub fn set_download_targets(
+        &self,
+        save_to: Option<(PathBuf, bool)>,
+        save_dir: Option<(PathBuf, bool)>,
+    ) {
+        let mut state = self.cdp.borrow_mut();
+        state.next_download_target = save_to;
+        state.tab_download_dir = save_dir;
+    }
+
+    /// Starts an explicit agent download through this tab's profile without prompting.
+    pub fn start_agent_download(
+        &self,
+        request_id: u64,
+        url: &str,
+        owner: String,
+        target: DownloadTarget,
+        overwrite: bool,
+    ) -> Result<(), String> {
+        let Some(host) = self.browser.host() else {
+            return Err("Tab is not ready".into());
+        };
+        let normalized_url = normalize_download_url(url);
+        self.cdp
+            .borrow_mut()
+            .pending_url_downloads
+            .push_back(PendingUrlDownload {
+                request_id,
+                normalized_url,
+                owner,
+                target,
+                overwrite,
+            });
+        host.start_download(Some(&CefString::from(url)));
+        arm_pump(Instant::now());
+        Ok(())
+    }
+
+    /// Removes a pending `start_agent_download` waiter that never triggered CEF callbacks.
+    pub fn cancel_pending_url_download(&self, request_id: u64) {
+        self.cdp
+            .borrow_mut()
+            .pending_url_downloads
+            .retain(|p| p.request_id != request_id);
     }
 
     pub fn stop(&self) {
@@ -4161,5 +4663,112 @@ mod tests {
         // Canceling the active dialog frees the queue so a future prompt runs immediately.
         assert_eq!(queue.on_update(3, true, false), None);
         assert_eq!(queue.enqueue(4, "fourth"), Some("fourth"));
+    }
+
+    #[test]
+    fn download_path_validation_and_reservation_handle_collisions_and_overwrite() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "tachyon-dl-webview-test-{}",
+            NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed)
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let dir_str = dir.0.to_string_lossy().into_owned();
+        let file = dir.0.join("report.csv");
+        let file_str = file.to_string_lossy().into_owned();
+
+        assert!(validate_save_path("relative.csv", false).is_err());
+        assert!(validate_save_path("relative_dir", true).is_err());
+        assert_eq!(
+            validate_save_path(&format!("{dir_str}/"), false).unwrap_err(),
+            "save_to is a directory; use save_dir"
+        );
+        assert_eq!(
+            validate_save_path(&dir_str, false).unwrap_err(),
+            "save_to is a directory; use save_dir"
+        );
+        assert_eq!(validate_save_path(&dir_str, true).unwrap(), dir.0);
+        assert_eq!(validate_save_path(&file_str, false).unwrap(), file);
+
+        let mut pending = HashMap::new();
+        let first = reserve_agent_target(
+            DownloadTarget::File(file.clone()),
+            "ignored.csv",
+            false,
+            &mut pending,
+            1,
+        )
+        .unwrap();
+        assert_eq!(first, file);
+        assert_eq!(
+            reserve_agent_target(
+                DownloadTarget::File(file.clone()),
+                "ignored.csv",
+                true,
+                &mut pending,
+                2,
+            )
+            .unwrap_err(),
+            "Path in use by another download"
+        );
+        pending.remove(&1);
+        std::fs::write(&file, b"old").unwrap();
+        assert_eq!(
+            validate_save_path(&file_str, true).unwrap_err(),
+            "save_dir is a file; use save_to"
+        );
+        assert_eq!(
+            reserve_agent_target(
+                DownloadTarget::File(file.clone()),
+                "ignored.csv",
+                false,
+                &mut pending,
+                3,
+            )
+            .unwrap_err(),
+            "File exists; pass overwrite=true"
+        );
+        assert_eq!(
+            reserve_agent_target(
+                DownloadTarget::File(file.clone()),
+                "ignored.csv",
+                true,
+                &mut pending,
+                4,
+            )
+            .unwrap(),
+            file
+        );
+        pending.remove(&4);
+
+        // save_dir picks a unique name when overwrite=false and replaces when overwrite=true.
+        let numbered = reserve_agent_target(
+            DownloadTarget::Dir(dir.0.clone()),
+            "report.csv",
+            false,
+            &mut pending,
+            5,
+        )
+        .unwrap();
+        assert_eq!(numbered, dir.0.join("report (1).csv"));
+        let replaced = reserve_agent_target(
+            DownloadTarget::Dir(dir.0.clone()),
+            "report.csv",
+            true,
+            &mut pending,
+            6,
+        )
+        .unwrap();
+        assert_eq!(replaced, file);
+        assert_eq!(
+            normalize_download_url("https://Example.COM/a/b?x=1#frag"),
+            "https://example.com/a/b?x=1"
+        );
     }
 }

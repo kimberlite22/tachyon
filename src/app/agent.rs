@@ -63,6 +63,10 @@ pub(super) struct Activity {
     /// Downloads started on this tab since the last reply, cleared once surfaced.
     pending_downloads: Vec<Value>,
     pending_downloads_omitted: usize,
+    /// Sticky download directory for page-triggered downloads on this untouched agent tab.
+    pub(super) tab_download_dir: Option<(PathBuf, bool)>,
+    /// One-shot destination file path for the next page-triggered download on this tab.
+    pub(super) next_download_target: Option<(PathBuf, bool)>,
     review: Option<Box<str>>,
     /// Where the owner parked this tab, until the tab is used again.
     parked: Option<Value>,
@@ -149,6 +153,9 @@ impl Activity {
             takeover_reason: self.takeover_reason,
             user_kept: self.user_kept,
             started: Some(Instant::now()),
+            tab_download_dir: (!self.important || self.canvas)
+                .then(|| self.tab_download_dir.clone())
+                .flatten(),
             ..Default::default()
         }
     }
@@ -353,21 +360,39 @@ impl Activity {
         self.last_reported_host = url_input::host_of(url);
     }
 
-    pub(super) fn note_download(&mut self, id: u64, path: &str, state: DownloadState, total: i64) {
+    pub(super) fn note_download(
+        &mut self,
+        id: u64,
+        path: &str,
+        state: DownloadState,
+        total: i64,
+        error: Option<&str>,
+    ) {
+        if let Some(existing) = self.pending_downloads.iter_mut().find(|d| d["id"] == id) {
+            if !path.is_empty() {
+                existing["path"] = json!(path);
+            }
+            existing["state"] = json!(state);
+            existing["total"] = json!(total);
+            if let Some(err) = error {
+                existing["error"] = json!(err);
+            }
+            return;
+        }
         if self.pending_downloads.len() >= 8 {
             self.pending_downloads_omitted += 1;
             return;
         }
-        let filename = std::path::Path::new(path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        self.pending_downloads.push(json!({
+        let mut entry = json!({
             "id": id,
-            "filename": filename,
+            "path": path,
             "state": state,
             "total": total,
-        }));
+        });
+        if let Some(err) = error {
+            entry["error"] = json!(err);
+        }
+        self.pending_downloads.push(entry);
     }
 
     fn take_tab_notices(&mut self, current_url: &str, status: &mut Value) {
@@ -528,13 +553,42 @@ impl RendererTabs {
 #[derive(serde::Serialize)]
 pub(super) struct Download {
     #[serde(skip)]
-    owner: String,
-    id: u64,
+    pub(super) owner: String,
+    #[serde(skip)]
+    request_id: Option<u64>,
+    pub(super) id: u64,
     tab: TabId,
-    state: DownloadState,
+    pub(super) state: DownloadState,
     path: String,
     received: i64,
     total: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url_redacted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn sanitize_download_url(raw: &str) -> (Option<String>, Option<bool>) {
+    if raw.is_empty() {
+        return (None, None);
+    }
+    if let Some((prefix, _)) = raw
+        .starts_with("data:")
+        .then(|| raw.split_once(','))
+        .flatten()
+    {
+        if raw.len() > 128 {
+            return (Some(format!("{prefix},...")), Some(true));
+        }
+        return (Some(raw.to_owned()), None);
+    }
+    let clean = mcp::agent::diagnostics::redact_url(raw);
+    let redacted = (clean.as_deref() != Some(raw)).then_some(true);
+    (clean, redacted)
 }
 
 impl App {
@@ -574,6 +628,14 @@ impl App {
             .get_mut(idx)
             .is_some_and(|tab| tab.user_input(navigating, reason))
         {
+            let tab = &mut self.tabs[idx];
+            if !tab.work.canvas {
+                tab.work.tab_download_dir = None;
+                tab.work.next_download_target = None;
+                if let Some(view) = &tab.view {
+                    view.set_agent_auto_download(false);
+                }
+            }
             // User interaction restores the site's own behavior, autoplay included.
             if let Some(view) = &self.tabs[idx].view {
                 view.execute_script("window[Symbol.for('tachyon.ended.v1')]?.off()", |_| {});
@@ -592,52 +654,101 @@ impl App {
         }
     }
 
-    pub(super) fn record_download(
-        &mut self,
-        id: u64,
-        state: DownloadState,
-        path: &str,
-        tab: TabId,
-        received: i64,
-        total: i64,
-    ) -> bool {
+    pub(super) fn record_download(&mut self, item: &webview::DownloadUpdate) -> bool {
         let previous = self
             .download_history
             .iter()
-            .position(|d| d.id == id)
+            .position(|d| d.id == item.id)
             .and_then(|i| self.download_history.remove(i));
         let is_new = previous.is_none();
-        let (owner, mut saved_path) = match previous {
+        let (
+            owner,
+            request_id,
+            mut saved_path,
+            mut mime_type,
+            mut url,
+            mut url_redacted,
+            mut error,
+        ) = match previous {
             // A transfer already underway keeps its original owner across takeover.
-            Some(d) => (d.owner, d.path),
+            Some(d) => (
+                d.owner,
+                d.request_id.or(item.request_id),
+                d.path,
+                d.mime_type,
+                d.url,
+                d.url_redacted,
+                d.error,
+            ),
             None => {
-                let Some(owner) = self
-                    .all_tabs()
-                    .find(|t| t.id == tab && (!t.work.important || t.work.canvas))
-                    .and_then(|t| t.work.owner.as_ref())
-                else {
-                    // Personal and unattributable downloads stay out of MCP.
-                    return false;
+                let owner = if let Some(explicit) = &item.explicit_owner {
+                    explicit.clone()
+                } else {
+                    let Some(owner) = self
+                        .all_tabs()
+                        .find(|t| t.id == item.tab && (!t.work.important || t.work.canvas))
+                        .and_then(|t| t.work.owner.as_ref())
+                    else {
+                        // Personal and unattributable downloads stay out of MCP.
+                        return false;
+                    };
+                    owner.session.clone()
                 };
-                (owner.session.clone(), String::new())
+                (
+                    owner,
+                    item.request_id,
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                    None,
+                )
             }
         };
-        if !path.is_empty() && saved_path != path {
-            path.clone_into(&mut saved_path);
+        if !item.path.is_empty() && saved_path != item.path {
+            item.path.clone_into(&mut saved_path);
         }
-        if is_new {
-            if let Some(t) = self.all_tabs_mut().find(|t| t.id == tab && t.agent) {
-                t.work.note_download(id, &saved_path, state, total);
+        if !item.mime_type.is_empty() {
+            item.mime_type.clone_into(&mut mime_type);
+        }
+        if !item.url.is_empty() {
+            let (clean, redacted) = sanitize_download_url(&item.url);
+            url = clean;
+            url_redacted = redacted;
+        }
+        if let Some(err) = &item.error {
+            error = Some(err.clone());
+        }
+        if request_id.is_none() {
+            if let Some(t) = self.all_tabs_mut().find(|t| t.id == item.tab && t.agent) {
+                if is_new {
+                    // One-shot save_to was consumed by WebView in on_before_download.
+                    t.work.next_download_target = None;
+                }
+                if is_new || t.work.pending_downloads.iter().any(|d| d["id"] == item.id) {
+                    t.work.note_download(
+                        item.id,
+                        &saved_path,
+                        item.state,
+                        item.total,
+                        error.as_deref(),
+                    );
+                }
             }
         }
         self.download_history.push_front(Download {
             owner,
-            id,
-            tab,
-            state,
+            request_id,
+            id: item.id,
+            tab: item.tab,
+            state: item.state,
             path: saved_path,
-            received,
-            total,
+            received: item.received,
+            total: item.total,
+            mime_type,
+            url,
+            url_redacted,
+            error,
         });
         self.download_history.truncate(100);
         true
@@ -779,6 +890,26 @@ impl App {
                     .iter()
                     .filter(|d| d.owner == who.session && tab.is_none_or(|t| d.tab == t))
                     .collect::<Vec<_>>())))
+            }
+            Op::DownloadCancel(id) => {
+                return self.cancel_agent_download(&who, id).map(Some);
+            }
+            Op::DownloadFind { id, request_id } => {
+                let found = self.download_history.iter().find(|d| {
+                    d.owner == who.session
+                        && id.is_none_or(|want| d.id == want)
+                        && request_id.is_none_or(|want| d.request_id == Some(want))
+                        && tab.is_none_or(|t| d.tab == t)
+                });
+                return Ok(Some(found.map_or(Value::Null, |d| json!(d))));
+            }
+            Op::DownloadReleasePending(request_id) => {
+                for t in self.all_tabs() {
+                    if let Some(view) = &t.view {
+                        view.cancel_pending_url_download(request_id);
+                    }
+                }
+                return Ok(Some(Value::Null));
             }
             Op::Cleanup(options) => {
                 let mut kept = Vec::new();
@@ -991,6 +1122,132 @@ impl App {
             Op::Unblock(unblock) => {
                 self.agent_unblock(idx, &unblock, &who);
                 return Ok(Some(Value::Null));
+            }
+            Op::DownloadStart {
+                request_id,
+                url,
+                save_to,
+                save_dir,
+                overwrite,
+            } => {
+                if self.cfg.adblock {
+                    if let Some(host) = url_input::host_of(&url) {
+                        if !self.tabs[idx].blocks.allows(&host)
+                            && self.blocklist.rule(&host).is_some()
+                        {
+                            return Err(format!("Blocked by Tachyon's ad blocker ({host})"));
+                        }
+                    }
+                }
+                if let Some(ref path) = save_to {
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("Cannot create directory: {e}"))?;
+                    }
+                    if !overwrite
+                        && path
+                            .try_exists()
+                            .map_err(|e| format!("Cannot check destination: {e}"))?
+                    {
+                        return Err("File exists; pass overwrite=true".into());
+                    }
+                }
+                if let Some(ref dir) = save_dir {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("Cannot create directory: {e}"))?;
+                }
+                if self.tabs[idx].view.is_none() {
+                    if page_of(&self.tabs[idx].url) != Page::Web {
+                        return Err("This tab does not contain a web page".into());
+                    }
+                    self.ensure_view(idx);
+                    return Ok(Some(json!({"waiting_for_view": true})));
+                }
+                let target = if let Some(path) = save_to {
+                    webview::DownloadTarget::File(path)
+                } else if let Some(dir) = save_dir {
+                    webview::DownloadTarget::Dir(dir)
+                } else {
+                    webview::DownloadTarget::Default
+                };
+                self.tabs[idx]
+                    .view
+                    .as_ref()
+                    .ok_or("Tab is not ready")?
+                    .start_agent_download(
+                        request_id,
+                        &url,
+                        who.session.clone(),
+                        target,
+                        overwrite,
+                    )?;
+                return Ok(Some(json!({"started": true})));
+            }
+            Op::DownloadTarget {
+                save_to,
+                save_dir,
+                overwrite,
+            } => {
+                let arg = if save_to.is_some() {
+                    "save_to"
+                } else {
+                    "save_dir"
+                };
+                if !t.agent || (t.work.important && !t.work.canvas) {
+                    return Err(format!("{arg} on a user tab requires url"));
+                }
+                if let Some(update) = save_to {
+                    match update {
+                        None => t.work.next_download_target = None,
+                        Some(path) => {
+                            if let Some(parent) =
+                                path.parent().filter(|p| !p.as_os_str().is_empty())
+                            {
+                                std::fs::create_dir_all(parent)
+                                    .map_err(|e| format!("Cannot create directory: {e}"))?;
+                            }
+                            if !overwrite
+                                && path
+                                    .try_exists()
+                                    .map_err(|e| format!("Cannot check destination: {e}"))?
+                            {
+                                return Err("File exists; pass overwrite=true".into());
+                            }
+                            t.work.next_download_target = Some((path, overwrite));
+                        }
+                    }
+                }
+                if let Some(update) = save_dir {
+                    match update {
+                        None => t.work.tab_download_dir = None,
+                        Some(dir) => {
+                            std::fs::create_dir_all(&dir)
+                                .map_err(|e| format!("Cannot create directory: {e}"))?;
+                            t.work.tab_download_dir = Some((dir, overwrite));
+                        }
+                    }
+                }
+                if let Some(view) = &t.view {
+                    view.set_download_targets(
+                        t.work.next_download_target.clone(),
+                        t.work.tab_download_dir.clone(),
+                    );
+                }
+                let mut reply = json!({
+                    "tab": t.id,
+                    "save_to": t.work.next_download_target.as_ref().map(|(p, _)| p.to_string_lossy().into_owned()),
+                    "save_dir": t.work.tab_download_dir.as_ref().map(|(p, _)| p.to_string_lossy().into_owned()),
+                });
+                let active_overwrite = t
+                    .work
+                    .next_download_target
+                    .as_ref()
+                    .is_some_and(|(_, ow)| *ow)
+                    || t.work.tab_download_dir.as_ref().is_some_and(|(_, ow)| *ow);
+                if active_overwrite {
+                    reply["overwrite"] = json!(true);
+                }
+                return Ok(Some(reply));
             }
             Op::Begin(action) | Op::BeginBatch(action) => {
                 if action.starts_with("canvas") && !(t.work.canvas && t.work.mine(&who)) {
@@ -1544,6 +1801,7 @@ mod tests {
             "C:\\Users\\demo\\Downloads\\OperaSetup.exe",
             DownloadState::InProgress,
             3_563_288,
+            None,
         );
         let mut status = json!({});
         // Starting another action must not discard an unreported redirect.
@@ -1559,7 +1817,11 @@ mod tests {
             "https://www.opera.com/download/"
         );
         assert!(status["cross_site_redirect"].get("url_redacted").is_none());
-        assert_eq!(status["downloads_started"][0]["filename"], "OperaSetup.exe");
+        assert_eq!(
+            status["downloads_started"][0]["path"],
+            "C:\\Users\\demo\\Downloads\\OperaSetup.exe"
+        );
+        assert!(status["downloads_started"][0].get("filename").is_none());
         // Surfaced once; the following reply has neither field.
         let mut next = json!({});
         work.take_tab_notices("https://www.opera.com/download/", &mut next);

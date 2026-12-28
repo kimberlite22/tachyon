@@ -94,6 +94,7 @@ test('long waits extend only the relevant calls and keep the original page timeo
   assert.equal(callTimeout(request('open',{queue_timeout_ms:0})),125000);
   assert.equal(callTimeout(request('watch',{seconds:240})),365000);
   assert.equal(callTimeout(request('listen',{seconds:120})),245000);
+  assert.equal(callTimeout(request('downloads',{timeout:240000})),365000);
   assert.equal(callTimeout(request('read',{timeout_seconds:180})),125000);
 });
 

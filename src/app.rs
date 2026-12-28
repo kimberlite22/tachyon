@@ -4031,6 +4031,15 @@ impl App {
                 if self.tabs[idx].agent {
                     view.set_agent(true);
                 }
+                let auto_download = self.tabs[idx].agent
+                    && (!self.tabs[idx].work.important || self.tabs[idx].work.canvas);
+                view.set_agent_auto_download(auto_download);
+                if auto_download {
+                    view.set_download_targets(
+                        self.tabs[idx].work.next_download_target.clone(),
+                        self.tabs[idx].work.tab_download_dir.clone(),
+                    );
+                }
                 view.set_dark(self.cfg.dark_mode);
                 let tab = &mut self.tabs[idx];
                 // Navigate deferred tabs for the first time here. Other tabs only
@@ -6710,6 +6719,9 @@ impl App {
                 // refer to closed tabs and cleanup can race with manual close.
                 Op::Tabs { .. }
                 | Op::Downloads
+                | Op::DownloadCancel(_)
+                | Op::DownloadFind { .. }
+                | Op::DownloadReleasePending(_)
                 | Op::Cleanup(_)
                 | Op::Close
                 | Op::Review(_)

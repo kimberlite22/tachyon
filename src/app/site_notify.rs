@@ -25,7 +25,7 @@ impl Drop for TabToasts {
 
 impl Tab {
     /// Adds `note` to what the agent hears about this tab's notifications.
-    fn note_for_agent(&mut self, note: Value) {
+    pub(super) fn note_for_agent(&mut self, note: Value) {
         if self.notify_notes.len() >= AGENT_NOTES {
             self.notify_notes.pop_front();
         }
