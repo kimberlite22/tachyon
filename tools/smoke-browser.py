@@ -2663,7 +2663,14 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
     class Files(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/page":
-                body = b"<!doctype html><title>Agent DL</title>ok"
+                body = (
+                    b"<!doctype html><title>Agent DL</title>"
+                    b"<button id='dl' style='width:120px;height:40px'>Download</button>"
+                    b"<script>let n=0;document.getElementById('dl').onclick=()=>{"
+                    b"const a=document.createElement('a');a.download='clicked.txt';"
+                    b"a.href=URL.createObjectURL(new Blob(['click-'+(++n)],{type:'text/plain'}));"
+                    b"a.click();};</script>"
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
                 self.send_header("Content-Length", str(len(body)))
@@ -2742,14 +2749,8 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
             # 3. Sticky save_dir routes page-triggered downloads and deduplicates collisions.
             configured = dl("downloads", tab=tab, save_dir=str(sticky))
             assert Path(configured["save_dir"]).resolve() == sticky.resolve(), configured
-            for payload in ("click-1", "click-2"):
-                call("execute_js", session="agent-dl", tab_id=tab, script=f"""(() => {{
-                    const a = document.createElement('a');
-                    a.download = 'clicked.txt';
-                    a.href = URL.createObjectURL(new Blob([{json.dumps(payload)}], {{type:'text/plain'}}));
-                    a.click();
-                    return true;
-                }})()""")
+            for _ in range(2):
+                dl("click", tab=tab, selector="#dl", snapshot=False)
             def both_sticky_done():
                 done = [
                     d for d in dl("downloads", tab=tab)
