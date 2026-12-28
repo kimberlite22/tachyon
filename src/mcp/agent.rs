@@ -121,6 +121,24 @@ pub enum Op {
     },
     Review(bool),
     Downloads,
+    DownloadStart {
+        request_id: u64,
+        url: String,
+        save_to: Option<std::path::PathBuf>,
+        save_dir: Option<std::path::PathBuf>,
+        overwrite: bool,
+    },
+    DownloadTarget {
+        save_to: Option<Option<std::path::PathBuf>>,
+        save_dir: Option<Option<std::path::PathBuf>>,
+        overwrite: bool,
+    },
+    DownloadCancel(u64),
+    DownloadFind {
+        id: Option<u64>,
+        request_id: Option<u64>,
+    },
+    DownloadReleasePending(u64),
     Cleanup(CleanupOptions),
     /// Sets the session's group label to `who.label`; empty clears it.
     Label,
@@ -233,8 +251,12 @@ pub const REASON_LIMIT: usize = 120;
 pub const APPROVAL_SECONDS: u64 = 45;
 /// Maximum single timer in the stdio bridge, less the usual transport allowance.
 pub const MAX_WAIT_MS: u64 = i32::MAX as u64 - 125_000;
+/// Default and maximum wait timeouts (ms) for the `downloads` tool.
+pub(super) const DOWNLOAD_TIMEOUT_DEFAULT_MS: u64 = 30_000;
+pub(super) const DOWNLOAD_TIMEOUT_MAX_MS: u64 = 300_000;
 /// UTF-16 budget for automatic follow-up snapshots returned by open, go, and actions.
 const AUTO_SNAPSHOT_LIMIT: usize = 6000;
+static NEXT_DOWNLOAD_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The reason as the user reads it: one line of plain text, checked before anything is shown.
 pub fn approval_reason(args: &Value) -> Result<String, String> {
@@ -614,6 +636,12 @@ pub(crate) fn call_as(
     catalog::validate(name, args)?;
     let extra_budget = if matches!(name, "watch" | "listen") {
         args["seconds"].as_u64().unwrap_or(5).min(300)
+    } else if name == "downloads" {
+        args["timeout"]
+            .as_u64()
+            .unwrap_or(DOWNLOAD_TIMEOUT_DEFAULT_MS)
+            .min(DOWNLOAD_TIMEOUT_MAX_MS)
+            .div_ceil(1000)
     } else {
         0
     };
@@ -1341,18 +1369,156 @@ impl Job<'_> {
         }
     }
 
+    fn download_in_progress_error(d: &Value) -> String {
+        let id = d["id"].as_u64().unwrap_or(0);
+        let received = d["received"].as_i64().unwrap_or(0);
+        let total = d["total"].as_i64().unwrap_or(0);
+        if total > 0 {
+            format!("Download {id} still in progress ({received} of {total} bytes); use wait_for or cancel")
+        } else {
+            format!("Download {id} still in progress ({received} bytes); use wait_for or cancel")
+        }
+    }
+
+    fn wait_download(&self, id: u64, end: Instant) -> ResultValue {
+        loop {
+            let found = self.send(Op::DownloadFind {
+                id: Some(id),
+                request_id: None,
+            })?;
+            if found.is_null() {
+                return Err("Download not found".into());
+            }
+            if found["state"] != "InProgress" {
+                return Ok(found);
+            }
+            if Instant::now() >= end {
+                return Err(Self::download_in_progress_error(&found));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn downloads(&self, args: &Value) -> ResultValue {
-        let Some(id) = args["wait_for"].as_u64() else {
-            return self.send(Op::Downloads);
-        };
-        self.until(args, "download completion", || {
-            let list = self.send(Op::Downloads)?;
-            let d = list
-                .as_array()
-                .and_then(|v| v.iter().find(|r| r["id"] == id))
-                .ok_or("Download ID not in recent history")?;
-            Ok((d["state"] != "InProgress").then(|| d.clone()))
-        })
+        if let Some(id) = args["cancel"].as_u64() {
+            let mut current = self.send(Op::DownloadCancel(id))?;
+            if current["state"] == "InProgress" {
+                let end = (Instant::now() + Duration::from_secs(5)).min(self.deadline);
+                while Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let next = self.send(Op::DownloadFind {
+                        id: Some(id),
+                        request_id: None,
+                    })?;
+                    if next.is_null() {
+                        break;
+                    }
+                    current = next;
+                    if current["state"] != "InProgress" {
+                        break;
+                    }
+                }
+            }
+            return Ok(current);
+        }
+
+        let timeout_ms = args["timeout"]
+            .as_u64()
+            .unwrap_or(DOWNLOAD_TIMEOUT_DEFAULT_MS)
+            .clamp(1, DOWNLOAD_TIMEOUT_MAX_MS);
+        let end = Instant::now() + Duration::from_millis(timeout_ms);
+
+        if let Some(id) = args["wait_for"].as_u64() {
+            return self.wait_download(id, end);
+        }
+
+        if let Some(url) = args["url"].as_str() {
+            let save_to = match args["save_to"].as_str() {
+                Some(raw) => Some(crate::webview::validate_save_path(raw, false)?),
+                None => None,
+            };
+            let save_dir = match args["save_dir"].as_str() {
+                Some(raw) => Some(crate::webview::validate_save_path(raw, true)?),
+                None => None,
+            };
+            let overwrite = args["overwrite"] == true;
+            let wait = args["wait"] != false;
+            let request_id =
+                NEXT_DOWNLOAD_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut started = self.send(Op::DownloadStart {
+                request_id,
+                url: url.to_owned(),
+                save_to: save_to.clone(),
+                save_dir: save_dir.clone(),
+                overwrite,
+            })?;
+            if started["waiting_for_view"] == true {
+                loop {
+                    let status = self.send(Op::Status)?;
+                    if let Some(err) = status["error"].as_str() {
+                        return Err(err.to_owned());
+                    }
+                    if status["loaded"] == true {
+                        break;
+                    }
+                    if Instant::now() >= end {
+                        return Err("Download did not start".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                started = self.send(Op::DownloadStart {
+                    request_id,
+                    url: url.to_owned(),
+                    save_to,
+                    save_dir,
+                    overwrite,
+                })?;
+                if started["waiting_for_view"] == true {
+                    return Err("Download did not start".into());
+                }
+            }
+            let first = loop {
+                let found = self.send(Op::DownloadFind {
+                    id: None,
+                    request_id: Some(request_id),
+                })?;
+                if !found.is_null() {
+                    break found;
+                }
+                if Instant::now() >= end {
+                    let _ = self.send(Op::DownloadReleasePending(request_id));
+                    return Err("Download did not start".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            if !wait || first["state"] != "InProgress" {
+                return Ok(first);
+            }
+            let Some(id) = first["id"].as_u64() else {
+                return Ok(first);
+            };
+            return self.wait_download(id, end);
+        }
+
+        if args.get("save_to").is_some() || args.get("save_dir").is_some() {
+            let save_to = match args["save_to"].as_str() {
+                Some("") => Some(None),
+                Some(raw) => Some(Some(crate::webview::validate_save_path(raw, false)?)),
+                None => None,
+            };
+            let save_dir = match args["save_dir"].as_str() {
+                Some("") => Some(None),
+                Some(raw) => Some(Some(crate::webview::validate_save_path(raw, true)?)),
+                None => None,
+            };
+            return self.send(Op::DownloadTarget {
+                save_to,
+                save_dir,
+                overwrite: args["overwrite"] == true,
+            });
+        }
+
+        self.send(Op::Downloads)
     }
 
     fn run(

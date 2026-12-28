@@ -784,7 +784,7 @@ def check_canvas(call, state, wait_for, pid):
                 call("downloads", session="other", wait_for=download["id"], timeout=1000)
                 raise AssertionError("Another session waited for the download")
             except RuntimeError as err:
-                assert "Download ID not in recent history" in str(err), err
+                assert "Download not found" in str(err), err
 
         save_attempts = {}
 

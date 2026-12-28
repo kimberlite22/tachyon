@@ -20,6 +20,7 @@ enum Action {
 fn policy(
     question: &Question,
     agent: bool,
+    untouched_agent: bool,
     saved: impl Fn(Permission) -> Option<Decision>,
 ) -> Action {
     let mut missing = false;
@@ -30,7 +31,7 @@ fn policy(
             _ => missing = true,
         }
     }
-    if !missing {
+    if !missing || (untouched_agent && question.kinds == [Permission::Downloads]) {
         Action::Answer(Some(Decision::Allow))
     } else if agent {
         // A Chromium Deny would write a persistent exception on behalf of the agent.
@@ -57,20 +58,55 @@ impl App {
         {
             return Action::Answer(None);
         }
-        policy(question, tab.agent, |kind| {
+        let untouched_agent = tab.agent && (!tab.work.important || tab.work.canvas);
+        policy(question, tab.agent, untouched_agent, |kind| {
             self.saved_permission(&question.origin, tab.private, kind)
         })
     }
 
-    pub(super) fn resolve_permissions(&self, idx: usize) {
-        let tab = &self.tabs[idx];
-        if let Some(view) = &tab.view {
-            while let Some(question) = view.permission() {
-                let Action::Answer(answer) = self.permission_action(tab, &question) else {
-                    break;
-                };
-                view.answer_permission(question.id, answer);
+    pub(super) fn resolve_permissions(&mut self, idx: usize) {
+        let mut blocked_downloads = false;
+        {
+            let tab = &self.tabs[idx];
+            if let Some(view) = &tab.view {
+                while let Some(question) = view.permission() {
+                    let Action::Answer(answer) = self.permission_action(tab, &question) else {
+                        break;
+                    };
+                    let ephemeral_download = answer == Some(Decision::Allow)
+                        && question.kinds == [Permission::Downloads]
+                        && self
+                            .saved_permission(&question.origin, tab.private, Permission::Downloads)
+                            .is_none();
+                    if answer == Some(Decision::Block)
+                        && tab.agent
+                        && question.kinds == [Permission::Downloads]
+                    {
+                        blocked_downloads = true;
+                    }
+                    view.answer_permission(question.id, answer);
+                    // Clear Chromium's persisted AUTOMATIC_DOWNLOADS grant when it was auto-allowed
+                    // only for an untouched agent tab, so the user's saved permissions stay clean.
+                    if ephemeral_download && self.env.is_some() {
+                        use cef::ImplBrowserHost;
+                        let ctx = if tab.private {
+                            view.host().and_then(|h| h.request_context())
+                        } else {
+                            cef::request_context_get_global_context()
+                        };
+                        if let Some(context) = ctx {
+                            Permission::Downloads.clear(&context, &question.origin);
+                        }
+                    }
+                }
             }
+        }
+        if blocked_downloads {
+            self.tabs[idx].note_for_agent(serde_json::json!({
+                "kind": "permission_blocked",
+                "permission": "downloads",
+                "message": "Multiple automatic downloads blocked by site settings",
+            }));
         }
         if idx == self.active {
             self.refresh_site_prompt();
@@ -162,12 +198,18 @@ impl App {
             self.refresh_permissions();
         }
         self.for_each_window(|app| {
-            for (idx, tab) in app.tabs.iter().enumerate() {
-                if tab.private == private
-                    && tab.view.as_ref().and_then(WebView::permission).is_some()
-                {
-                    app.resolve_permissions(idx);
-                }
+            let pending: Vec<_> = app
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| {
+                    tab.private == private
+                        && tab.view.as_ref().and_then(WebView::permission).is_some()
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            for idx in pending {
+                app.resolve_permissions(idx);
             }
             app.refresh_site_prompt();
         });
@@ -262,23 +304,44 @@ mod tests {
             kinds: vec![Camera, Microphone],
         };
         let mic = |kind| (kind == Microphone).then_some(Allow);
-        assert!(matches!(policy(&q, false, mic), Action::Ask));
-        assert!(matches!(policy(&q, true, mic), Action::Answer(None)));
+        assert!(matches!(policy(&q, false, false, mic), Action::Ask));
+        assert!(matches!(policy(&q, true, true, mic), Action::Answer(None)));
         for agent in [false, true] {
             assert!(matches!(
-                policy(&q, agent, |_| Some(Allow)),
+                policy(&q, agent, agent, |_| Some(Allow)),
                 Action::Answer(Some(Allow))
             ));
             assert!(matches!(
-                policy(&q, agent, |k| (k == Microphone).then_some(Block)),
+                policy(&q, agent, agent, |k| (k == Microphone).then_some(Block)),
                 Action::Answer(Some(Block))
             ));
         }
         q.kinds.push(Screen);
-        assert!(matches!(policy(&q, false, |_| Some(Allow)), Action::Ask));
         assert!(matches!(
-            policy(&q, true, |_| Some(Allow)),
+            policy(&q, false, false, |_| Some(Allow)),
+            Action::Ask
+        ));
+        assert!(matches!(
+            policy(&q, true, true, |_| Some(Allow)),
             Action::Answer(None)
+        ));
+        let dl = Question {
+            id: 2,
+            origin: "https://a.test".into(),
+            page: "https://a.test".into(),
+            kinds: vec![Downloads],
+        };
+        assert!(matches!(
+            policy(&dl, true, true, |_| None),
+            Action::Answer(Some(Allow))
+        ));
+        assert!(matches!(
+            policy(&dl, true, false, |_| None),
+            Action::Answer(None)
+        ));
+        assert!(matches!(
+            policy(&dl, true, true, |_| Some(Block)),
+            Action::Answer(Some(Block))
         ));
     }
 }

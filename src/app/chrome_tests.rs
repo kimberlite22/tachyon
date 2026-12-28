@@ -2956,6 +2956,11 @@ fn downloads_popup_actions_follow_the_file() {
             total: 8192,
             callback: None,
             paused,
+            mime_type: String::new(),
+            url: String::new(),
+            error: None,
+            explicit_owner: None,
+            request_id: None,
         })
     };
     let items = Rc::new(VecModel::from(vec![
@@ -3079,6 +3084,11 @@ fn downloads_keep_their_audience_and_save_preference() {
         total: 20,
         callback: None,
         paused: false,
+        mime_type: String::new(),
+        url: String::new(),
+        error: None,
+        explicit_owner: None,
+        request_id: None,
     };
     let before = screen.windows.borrow().len();
     app.on_download(update(1, DownloadState::InProgress));

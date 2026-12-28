@@ -20,7 +20,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"plugins",desc:"List plugins, commands, errors and the plugin folder by default. Enable or disable a plugin persistently. Reload one by ID or all if omitted. Run sends a command for the specified or foreground tab and returns without waiting for completion.",fields:"action? plugin? command? tab?"},
     Tool{name:"autofill",desc:"List, read, fill, save or delete Tachyon autofill passwords, payment methods and addresses. Agent-tier entries work immediately; Protected-tier entries ask the user via Tachyon's approval notice unless autofill_protected is switched off in guardrails.",fields:"action? kind? id? tab? site? query? tier? timeout_seconds? wait_ms? username? password? note? label? holder? number? exp_month? exp_year? cvc? billing_zip? full_name? email? phone? organization? street? street2? city? state? postal_code? country?"},
     Tool{name:"cleanup",desc:"Close this session's idle tabs. Report which tabs stayed open and why.",fields:"keep_canvas? keep_review? keep_user_modified? idle_seconds? preview?"},
-    Tool{name:"downloads",desc:"List this session's recent downloads with IDs, paths, byte counts and status. Optionally wait for one to finish.",fields:"tab? wait_for? timeout?"},
+    Tool{name:"downloads",desc:"List this session's downloads, download a URL, set a tab's save path, wait or cancel.",fields:"tab? url? save_to? save_dir? overwrite? wait? wait_for? cancel? timeout?"},
     Tool{name:"go",desc:"Navigate an existing tab to an absolute URL. A snapshot follows by default.",fields:"tab url timeout? snapshot? ready? unblock? always_allow?"},
     Tool{name:"read",desc:"Read page or element text. Continue with the same arguments plus continue_with. A changed HTML revision returns a restart position. PDF scan size is adjustable.",fields:"tab selector? element? within? scan_limit? revision? offset? limit? find? max_matches? context? structured? view? collapsed? mask? report? ready? timeout? page? end_page?"},
     Tool{name:"snapshot",desc:"List visible text and controls with stable IDs. When controls share a label, context_rows maps each ID to its unique nearby text row index (or null). Set changes=true for differences since the last snapshot of the same scope; full_view_reason explains when a full view is returned instead. Use within to inspect marked open components and same-origin frames.",fields:"tab selector? element? within? changes? offset? limit? mask? account_rows?"},
@@ -91,7 +91,7 @@ fn kind(field: &str) -> &'static str {
         "scan_limit" | "idle_seconds" | "page" | "end_page" | "hold_ms" | "repeat"
         | "interval_ms" | "exp_month" | "exp_year" => "integer",
         "max_matches" | "timeout_seconds" | "seconds" | "frames" | "tab" | "wait_for"
-        | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms" | "context"
+        | "cancel" | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms" | "context"
         | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count" | "max_size"
         | "cpu_seconds" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
@@ -99,9 +99,8 @@ fn kind(field: &str) -> &'static str {
         | "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
         | "accept" | "enabled" | "clear" | "structured" | "mine" | "details" | "keep"
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
-        | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" | "always_allow" => {
-            "boolean"
-        }
+        | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" | "always_allow"
+        | "overwrite" => "boolean",
         "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
         "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
         | "on" => "array",
@@ -464,6 +463,30 @@ fn describe(tool: &Tool) -> Value {
             }
             "muted" if matches!(tool.name, "open" | "check") => {
                 json!({"type":"boolean","default":true})
+            }
+            "tab" if tool.name == "downloads" => {
+                json!({"type":"integer","description":"Filters list; required for url (uses its profile), save_to and save_dir."})
+            }
+            "url" if tool.name == "downloads" => {
+                json!({"type":"string","description":"Absolute http or https URL."})
+            }
+            "save_to" => {
+                json!({"type":"string","description":"Absolute file path. Without url, next download on tab; empty clears."})
+            }
+            "save_dir" => {
+                json!({"type":"string","description":"Absolute directory. Without url, sticky on tab; empty clears."})
+            }
+            "overwrite" => {
+                json!({"type":"boolean","default":false,"description":"Replace existing file."})
+            }
+            "wait" if tool.name == "downloads" => {
+                json!({"type":"boolean","default":true,"description":"With url: false returns once started."})
+            }
+            "wait_for" | "cancel" => {
+                json!({"type":"integer","description":"Download ID."})
+            }
+            "timeout" if tool.name == "downloads" => {
+                json!({"type":"integer","minimum":1,"maximum":super::DOWNLOAD_TIMEOUT_MAX_MS,"default":super::DOWNLOAD_TIMEOUT_DEFAULT_MS,"description":"Milliseconds."})
             }
             "wait" if tool.name == "open" => json!({"type":"boolean","default":true}),
             "snapshot" => json!({"type":"boolean","default":true}),
@@ -875,6 +898,88 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
             .is_some_and(|v| v.as_u64().is_none_or(|n| !(64..=4096).contains(&n)))
         {
             return Err("Use a max_size of 64 to 4096 pixels".into());
+        }
+    }
+    if name == "downloads" {
+        let has_tab = args.get("tab").is_some();
+        let has_url = args.get("url").is_some();
+        let has_save_to = args.get("save_to").is_some();
+        let has_save_dir = args.get("save_dir").is_some();
+        let has_wait_for = args.get("wait_for").is_some();
+        let has_cancel = args.get("cancel").is_some();
+        let has_wait = args.get("wait").is_some();
+        let has_overwrite = args.get("overwrite").is_some();
+        let has_timeout = args.get("timeout").is_some();
+
+        if usize::from(has_url) + usize::from(has_wait_for) + usize::from(has_cancel) > 1 {
+            return Err("Choose one of url, wait_for or cancel".into());
+        }
+        if has_save_to && has_save_dir {
+            return Err("Choose either save_to or save_dir".into());
+        }
+        if let Some(op) = has_wait_for
+            .then_some("wait_for")
+            .or(has_cancel.then_some("cancel"))
+        {
+            if let Some(arg) = has_save_to
+                .then_some("save_to")
+                .or(has_save_dir.then_some("save_dir"))
+            {
+                return Err(format!("{arg} cannot be used with {op}"));
+            }
+        }
+        if has_url && !has_tab {
+            return Err("url requires tab".into());
+        }
+        if has_save_to && !has_tab {
+            return Err("save_to requires tab".into());
+        }
+        if has_save_dir && !has_tab {
+            return Err("save_dir requires tab".into());
+        }
+        if has_wait && !has_url {
+            return Err("wait requires url".into());
+        }
+        if has_timeout && !(has_wait_for || has_url) {
+            return Err("timeout requires wait_for or url".into());
+        }
+        if let Some(v) = args.get("timeout") {
+            if v.as_u64()
+                .is_none_or(|n| !(1..=super::DOWNLOAD_TIMEOUT_MAX_MS).contains(&n))
+            {
+                return Err(format!(
+                    "Use timeout from 1 to {} ms",
+                    super::DOWNLOAD_TIMEOUT_MAX_MS
+                ));
+            }
+        }
+        let non_empty_path = args["save_to"].as_str().is_some_and(|s| !s.is_empty())
+            || args["save_dir"].as_str().is_some_and(|s| !s.is_empty());
+        if has_overwrite && !non_empty_path {
+            return Err("overwrite requires save_to or save_dir".into());
+        }
+        if let Some(v) = args.get("url") {
+            if v.as_str().is_none_or(|url| !web_url(url)) {
+                return Err("Use an absolute http or https URL".into());
+            }
+        }
+        if let Some(v) = args.get("save_to") {
+            match v.as_str() {
+                Some("") if !has_url => {}
+                Some(raw) => {
+                    crate::webview::validate_save_path(raw, false)?;
+                }
+                None => return Err("Invalid save_to, expected string".into()),
+            }
+        }
+        if let Some(v) = args.get("save_dir") {
+            match v.as_str() {
+                Some("") if !has_url => {}
+                Some(raw) => {
+                    crate::webview::validate_save_path(raw, true)?;
+                }
+                None => return Err("Invalid save_dir, expected string".into()),
+            }
         }
     }
     // Arguments the page or key step would refuse, checked before a batch sends its first step.

@@ -2552,3 +2552,131 @@ fn autofill_tool_dispatches_and_is_not_batchable() {
     );
     assert_eq!(tool["inputSchema"]["properties"]["kind"]["default"], "all");
 }
+
+#[test]
+fn downloads_tool_validates_modes_and_dispatches_url_target_and_cancel() {
+    assert!(!catalog::batchable("downloads"));
+    let dir = tempfile::tempdir().unwrap();
+    let dir_str = dir.path().to_string_lossy().into_owned();
+    let file_str = dir.path().join("out.csv").to_string_lossy().into_owned();
+
+    // Schema exposes expected types and bounds without verbose.
+    let tool = tools()
+        .into_iter()
+        .find(|t| t["name"] == "downloads")
+        .unwrap();
+    let props = &tool["inputSchema"]["properties"];
+    assert!(props.get("verbose").is_none());
+    assert_eq!(props["timeout"]["maximum"], DOWNLOAD_TIMEOUT_MAX_MS);
+    assert_eq!(props["timeout"]["default"], DOWNLOAD_TIMEOUT_DEFAULT_MS);
+    assert_eq!(props["overwrite"]["default"], false);
+    assert_eq!(props["wait"]["default"], true);
+
+    // Invalid combinations fail validation before dispatch.
+    for bad in [
+        json!({"url": "https://example.test/a.zip"}),
+        json!({"save_to": file_str}),
+        json!({"save_dir": dir_str}),
+        json!({"tab": 1, "save_to": file_str, "save_dir": dir_str}),
+        json!({"tab": 1, "url": "https://example.test/a.zip", "wait_for": 5}),
+        json!({"tab": 1, "url": "https://example.test/a.zip", "cancel": 5}),
+        json!({"wait_for": 5, "cancel": 6}),
+        json!({"tab": 1, "save_to": file_str, "wait_for": 5}),
+        json!({"tab": 1, "url": "file:///etc/passwd"}),
+        json!({"tab": 1, "save_to": "relative.csv"}),
+        json!({"tab": 1, "overwrite": true}),
+        json!({"tab": 1, "save_to": "", "overwrite": true}),
+        json!({"wait": false}),
+        json!({"timeout": 5000}),
+        json!({"wait_for": 1, "timeout": 0}),
+        json!({"wait_for": 1, "timeout": DOWNLOAD_TIMEOUT_MAX_MS + 1}),
+    ] {
+        assert!(
+            catalog::validate("downloads", &bad).is_err(),
+            "expected invalid: {bad}"
+        );
+    }
+
+    // url + wait=true polls until Completed; cancel returns finished object idempotently.
+    let polls = Arc::new(Mutex::new(0u32));
+    let polls_ref = polls.clone();
+    let file_out = file_str.clone();
+    let dispatch: Dispatcher = Arc::new(move |c| {
+        let Call::Agent(cmd) = c else { panic!() };
+        match cmd.op {
+            Op::DownloadStart { .. } => Ok(json!({"started": true})),
+            Op::DownloadFind {
+                request_id: Some(_),
+                ..
+            } => Ok(json!({
+                "id": 9, "tab": 1, "state": "InProgress", "path": file_out, "received": 10, "total": 20
+            })),
+            Op::DownloadFind { id: Some(9), .. } => {
+                let mut n = polls_ref.lock().unwrap();
+                *n += 1;
+                let state = if *n >= 2 { "Completed" } else { "InProgress" };
+                Ok(json!({
+                    "id": 9, "tab": 1, "state": state, "path": file_out, "received": 20, "total": 20, "mime_type": "text/csv"
+                }))
+            }
+            Op::DownloadTarget {
+                save_to,
+                save_dir,
+                overwrite,
+            } => Ok(json!({
+                "tab": 1,
+                "save_to": save_to.flatten().map(|p| p.to_string_lossy().into_owned()),
+                "save_dir": save_dir.flatten().map(|p| p.to_string_lossy().into_owned()),
+                "overwrite": overwrite,
+            })),
+            Op::DownloadCancel(9) => Ok(json!({
+                "id": 9, "tab": 1, "state": "Completed", "path": file_out, "received": 20, "total": 20
+            })),
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+
+    let done = call(
+        "downloads",
+        &json!({"session": "s", "tab": 1, "url": "https://example.test/a.csv", "save_to": file_str, "overwrite": true}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(done["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["id"], 9);
+    assert_eq!(parsed["state"], "Completed");
+    assert_eq!(parsed["mime_type"], "text/csv");
+
+    let armed = call(
+        "downloads",
+        &json!({"session": "s", "tab": 1, "save_dir": dir_str}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    let armed: Value = serde_json::from_str(armed["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(armed["save_dir"], dir_str);
+
+    let cleared = call(
+        "downloads",
+        &json!({"session": "s", "tab": 1, "save_dir": ""}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    let cleared: Value =
+        serde_json::from_str(cleared["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(cleared["save_dir"].is_null());
+
+    let canceled = call(
+        "downloads",
+        &json!({"session": "s", "cancel": 9}),
+        &Value::Null,
+        &dispatch,
+    )
+    .unwrap();
+    let canceled: Value =
+        serde_json::from_str(canceled["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(canceled["state"], "Completed");
+}
