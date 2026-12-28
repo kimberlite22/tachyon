@@ -2662,7 +2662,14 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
 
     class Files(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == "/v1":
+            if self.path == "/page":
+                body = b"<!doctype html><title>Agent DL</title>ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/v1":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain")
                 self.send_header("Content-Disposition", 'attachment; filename="report.txt"')
@@ -2698,15 +2705,17 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
     def dl(name, **args):
         return json.loads(call(name, session="agent-dl", **args)["text"])
 
-    opened = dl("open", url=pages[0])
-    tab = opened["tab"]
     out_dir = root / "agent-downloads"
     exact = out_dir / "custom" / "report.txt"
     sticky = out_dir / "sticky"
     slow_file = out_dir / "slow.bin"
     missing_file = out_dir / "missing.bin"
     with serve(Files) as origin:
+        tab = None
         try:
+            opened = dl("open", url=f"{origin}/page")
+            tab = opened["tab"]
+
             # 1. Explicit URL download to exact save_to path without Save As.
             first = dl("downloads", tab=tab, url=f"{origin}/v1", save_to=str(exact), timeout=10000)
             assert first["state"] == "Completed", first
@@ -2747,7 +2756,12 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
                     if d["state"] == "Completed" and Path(d["path"]).parent.resolve() == sticky.resolve()
                 ]
                 return len(done) == 2 and (sticky / "clicked.txt").is_file() and (sticky / "clicked (1).txt").is_file()
-            wait_for("both sticky save_dir downloads", both_sticky_done, 10)
+            try:
+                wait_for("both sticky save_dir downloads", both_sticky_done, 10)
+            except Exception:
+                print("Sticky downloads history", dl("downloads", tab=tab), flush=True)
+                print("Sticky dir listing", sorted(p.name for p in sticky.iterdir()) if sticky.exists() else [], flush=True)
+                raise
             contents = {(sticky / "clicked.txt").read_bytes(), (sticky / "clicked (1).txt").read_bytes()}
             assert contents == {b"click-1", b"click-2"}, contents
 
@@ -2771,7 +2785,8 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
             assert not dialogs, dialogs
         finally:
             release_slow.set()
-            call("close_tab", session="agent-dl", tab_id=tab)
+            if tab is not None:
+                call("close_tab", session="agent-dl", tab_id=tab)
     print("Direct agent downloads (url, save_to, overwrite, save_dir, cancel, 404) passed without Save As",
           flush=True)
 
