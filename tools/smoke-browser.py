@@ -3469,6 +3469,12 @@ def check_notifications(executable, root, benchmark=False):
             shown = wait_for("the notification's answer", lambda: js(chat_tab, "window.shown"), 10)
             status = json.loads(call("browser_status")[0]["text"])
             notices = [n["text"] for n in status.get("notices", [])]
+            if os.name == "nt":
+                icon_file = data / "notification-icon.png"
+                assert icon_file.is_file(), f"missing {icon_file}; notices={notices}"
+                assert icon_file.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), (
+                    "notification icon is not a PNG"
+                )
             if shown == "error":
                 # A runner without a desktop session may refuse toasts; the user must hear why.
                 assert any("Could not show a notification" in n for n in notices), notices
