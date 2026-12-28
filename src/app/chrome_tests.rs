@@ -1386,11 +1386,19 @@ fn bookmarks_load_only_for_visible_lists_and_share_icons_across_windows() {
             .width
     };
     assert_eq!(icon(), 0);
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 16, 16);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255; 16 * 16 * 4]).unwrap();
+        writer.finish().unwrap();
+    }
     app.favicons
         .borrow_mut()
-        .store("https://a.test/", include_bytes!("../../assets/icon.png"))
+        .store("https://a.test/", &png_bytes)
         .unwrap();
-    assert_eq!(icon(), 256);
+    assert_eq!(icon(), 16);
     assert_eq!(
         app.models
             .bookmarks

@@ -95,6 +95,29 @@ fn short(text: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Picks the largest icon's `RT_ICON` resource ID from a Win32 `GRPICONDIR` resource.
+fn largest_icon_id(group: &[u8]) -> Option<u16> {
+    if group.len() < 6
+        || u16::from_le_bytes([group[0], group[1]]) != 0
+        || u16::from_le_bytes([group[2], group[3]]) != 1
+    {
+        return None;
+    }
+    let count = u16::from_le_bytes([group[4], group[5]]) as usize;
+    let entries = group.get(6..6 + count.checked_mul(14)?)?;
+    entries
+        .as_chunks::<14>()
+        .0
+        .iter()
+        .max_by_key(|entry| {
+            let side = |b: u8| if b == 0 { 256u32 } else { u32::from(b) };
+            let area = side(entry[0]) * side(entry[1]);
+            let bpp = u16::from_le_bytes([entry[6], entry[7]]);
+            (area, bpp)
+        })
+        .map(|entry| u16::from_le_bytes([entry[12], entry[13]]))
+}
+
 #[cfg(windows)]
 pub use imp::{clear, forget_tab, hide, show};
 
@@ -103,9 +126,15 @@ mod imp {
     use super::*;
     use crate::platform::set_reg_string;
     use std::cell::RefCell;
-    use windows::core::{IInspectable, HSTRING};
+    use windows::core::{IInspectable, HSTRING, PCWSTR};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        FindResourceW, GetModuleHandleExW, GetModuleHandleW, LoadResource, LockResource,
+        SizeofResource, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
     use windows::UI::Notifications::{
         NotificationSetting, ToastDismissalReason, ToastDismissedEventArgs, ToastNotification,
         ToastNotificationManager, ToastNotifier,
@@ -133,11 +162,65 @@ mod imp {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     }
 
+    fn resource_bytes(module: HMODULE, kind: u16, id: u16) -> Option<Vec<u8>> {
+        unsafe {
+            let res = FindResourceW(
+                Some(module),
+                PCWSTR(std::ptr::without_provenance(usize::from(id))),
+                PCWSTR(std::ptr::without_provenance(usize::from(kind))),
+            );
+            if res.is_invalid() {
+                return None;
+            }
+            let size = SizeofResource(Some(module), res) as usize;
+            let loaded = LoadResource(Some(module), res).ok()?;
+            let ptr = LockResource(loaded) as *const u8;
+            if ptr.is_null() || size == 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(ptr, size).to_vec())
+        }
+    }
+
+    /// Reads the largest PNG frame from Tachyon's embedded Win32 icon resource so notifications
+    /// reuse `assets/icon.ico` without embedding a second copy in the binary.
+    fn app_icon_png() -> Result<Vec<u8>, String> {
+        const RT_ICON: u16 = 3;
+        const RT_GROUP_ICON: u16 = 14;
+        const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+        let mut dll = HMODULE::default();
+        let dll_module = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(app_icon_png as *const () as *const u16),
+                &mut dll,
+            )
+            .ok()
+            .map(|()| dll)
+        };
+        let exe_module = unsafe { GetModuleHandleW(PCWSTR::null()).ok() };
+
+        for module in [dll_module, exe_module].into_iter().flatten() {
+            if let Some(group) = resource_bytes(module, RT_GROUP_ICON, 1) {
+                if let Some(id) = largest_icon_id(&group) {
+                    if let Some(bytes) = resource_bytes(module, RT_ICON, id) {
+                        if bytes.starts_with(PNG_HEADER) {
+                            return Ok(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        Err("Embedded application icon PNG resource not found".into())
+    }
+
     fn register(data_dir: &Path) -> Result<(), String> {
         let icon = data_dir.join("notification-icon.png");
-        let bytes: &[u8] = include_bytes!("../../assets/icon.png");
-        if std::fs::metadata(&icon).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
-            crate::paths::write_atomic(&icon, bytes).map_err(|e| e.to_string())?;
+        let bytes = app_icon_png()?;
+        if std::fs::read(&icon).ok().as_deref() != Some(bytes.as_slice()) {
+            crate::paths::write_atomic(&icon, &bytes).map_err(|e| e.to_string())?;
         }
         let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
         set_reg_string(&key, "DisplayName", "Tachyon")?;
@@ -318,6 +401,24 @@ mod tests {
             sticky: false,
             icon: None,
         }
+    }
+
+    #[test]
+    fn picks_largest_icon_from_group_directory() {
+        let mut group = Vec::new();
+        group.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        group.extend_from_slice(&1u16.to_le_bytes()); // icon
+        group.extend_from_slice(&3u16.to_le_bytes()); // count
+        for (w, h, bpp, id) in [(16u8, 16u8, 32u16, 1u16), (0, 0, 32, 10), (128, 128, 32, 9)] {
+            group.extend_from_slice(&[w, h, 0, 0]);
+            group.extend_from_slice(&1u16.to_le_bytes());
+            group.extend_from_slice(&bpp.to_le_bytes());
+            group.extend_from_slice(&100u32.to_le_bytes());
+            group.extend_from_slice(&id.to_le_bytes());
+        }
+        assert_eq!(largest_icon_id(&group), Some(10));
+        assert_eq!(largest_icon_id(&group[..5]), None);
+        assert_eq!(largest_icon_id(&group[..group.len() - 1]), None);
     }
 
     #[test]
