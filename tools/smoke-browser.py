@@ -2829,6 +2829,7 @@ def check_takeover_download(pid, pages, call, wait_for, root):
             except Exception:
                 log_save_dialog_diagnostics(pid)
                 raise
+            assert not save_attempts, "Untouched agent tab should not open Save As"
             assert transfer["state"] == "InProgress" and not current()["important"]
             # Windows can leave keyboard focus on the shell after Save As.
             # Click the exact renderer directly, outside MCP's agent input guard.
@@ -2845,8 +2846,15 @@ def check_takeover_download(pid, pages, call, wait_for, root):
     owner("go", tab=tab, url=pages[1])
     wait_for("personal navigation", lambda: current()["title"] == "Page 1")
     assert current()["important"]
-    personal = Path(before["path"]).with_name("after-takeover.txt")
-    assert not personal.exists()
+    # Before takeover, the untouched agent tab saved directly to Downloads without Save As.
+    # After takeover, the personal download opens Save As, which on a fresh Windows profile
+    # may default to %USERPROFILE% rather than Downloads.
+    personal_candidates = []
+    for candidate in (Path(before["path"]).with_name("after-takeover.txt"), Path.home() / "after-takeover.txt"):
+        if candidate not in personal_candidates:
+            personal_candidates.append(candidate)
+    for candidate in personal_candidates:
+        assert not candidate.exists(), candidate
     call("execute_js", session="transfer", tab_id=tab, script="""
         const link = document.createElement('a');
         link.download = 'after-takeover.txt';
@@ -2857,15 +2865,11 @@ def check_takeover_download(pid, pages, call, wait_for, root):
     def saved():
         confirm_save(pid, attempts=save_attempts)
         assert owner("downloads") == [before], "Personal download reached agent history"
-        return personal.is_file()
+        return next((p for p in personal_candidates if p.is_file()), None)
     try:
-        wait_for("personal file saved", saved, 15)
+        personal = wait_for("personal file saved", saved, 15)
     except Exception:
-        print("Takeover download paths", {"before": before, "personal": str(personal)}, flush=True)
-        try:
-            print("Downloads dir listing", sorted(p.name for p in personal.parent.iterdir()), flush=True)
-        except Exception as err:
-            print("Downloads dir listing failed", err, flush=True)
+        print("Takeover download paths", {"before": before, "candidates": [str(p) for p in personal_candidates]}, flush=True)
         try:
             dl_lines = [line for line in (root / "tachyon.log").read_text(encoding="utf-8", errors="replace").splitlines()
                         if "download " in line.lower()]
@@ -2874,6 +2878,7 @@ def check_takeover_download(pid, pages, call, wait_for, root):
             print("Download log lines failed", err, flush=True)
         log_save_dialog_diagnostics(pid)
         raise
+    assert save_attempts, "Expected Save As dialog for personal download after takeover"
     assert personal.read_bytes() == b"personal file"
     assert owner("downloads", tab=tab) == [before]
     from smoke_pacing import close_after_input
