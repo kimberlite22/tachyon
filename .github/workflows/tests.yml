@@ -64,8 +64,8 @@ jobs:
           New-Item -ItemType Directory -Force report | Out-Null
           "SUITE_START=$([DateTime]::UtcNow.Ticks)" >> $env:GITHUB_ENV
 
-      - name: Check MCP discovery and page reads
-        run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs
+      - name: Check MCP discovery and page scripts
+        run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs tools/steps.test.mjs
 
       - name: Run Python tool tests
         run: python -m unittest discover -s tools -p "*_test.py" -v

@@ -3142,6 +3142,7 @@ pub fn create_view(
     profile: Profile,
     tab: TabId,
     is_agent: bool,
+    hold_steps: bool,
     blocklist: Option<Arc<Blocklist>>,
     blocks: Arc<TabBlocks>,
     done: impl FnOnce(Result<WebView, String>) + 'static,
@@ -3190,12 +3191,16 @@ pub fn create_view(
         ..Default::default()
     };
 
-    // Tells the tab's page processes to give its pages the notification API.
+    // Tells the tab's page processes which scripts its pages get.
     let mut extra = (tab != 0).then(dictionary_value_create).flatten();
     if let Some(extra) = &extra {
         extra.set_bool(
             Some(&CefString::from(page_process::TAB_KEY)),
             i32::from(matches!(profile, Profile::Private)),
+        );
+        extra.set_bool(
+            Some(&CefString::from(page_process::STEPS_KEY)),
+            i32::from(hold_steps),
         );
     }
     let mut context = profile.context()?;
