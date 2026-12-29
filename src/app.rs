@@ -1588,6 +1588,7 @@ struct App {
     /// Agent tab groups by their agent session's key, shared by every window.
     agent_groups: HashMap<String, AgentGroup>,
     canvas_archive: Option<canvas::Archive>,
+    flushes: canvas::Flushes,
     pending_canvases: Vec<(String, String)>,
     /// Group chips' slot widths by label, each measured once.
     chip_widths: RefCell<HashMap<String, f32>>,
@@ -1751,6 +1752,7 @@ impl App {
             devtools_tabs: HashSet::new(),
             agent_groups: HashMap::new(),
             canvas_archive: None,
+            flushes: canvas::Flushes::default(),
             pending_canvases: Vec::new(),
             chip_widths: RefCell::new(HashMap::new()),
             bookmark_editor: None,
@@ -2384,7 +2386,12 @@ impl App {
         for tab in &self.current.tabs {
             Self::record_closed_tab(&mut self.closed_tabs, tab);
         }
-        self.tabs.clear();
+        let canvases: Vec<_> = (self.tabs.iter())
+            .map(|tab| self.canvas_geometry(tab))
+            .collect();
+        for (tab, canvas) in std::mem::take(&mut self.tabs).into_iter().zip(canvases) {
+            self.drop_tab(tab, canvas);
+        }
         self.forget_private_downloads();
         if let Some(hwnd) = self.hwnd {
             use slint::winit_030::WinitWindowAccessor;
@@ -2584,6 +2591,7 @@ impl App {
                 win::forget_window(hwnd);
             }
         });
+        self.flushes = canvas::Flushes::default();
         // A click on a site's notification could no longer reach its page.
         crate::notifications::toast::clear();
         // Release the process-wide CEF task observer before cef_shutdown.
@@ -3789,6 +3797,7 @@ impl App {
         let selected = idx == self.active;
         let next = if selected { self.successor(idx) } else { None };
         self.plugin_tab_closing(idx);
+        let canvas = self.canvas_geometry(&self.tabs[idx]);
         let tab = self.tabs.remove(idx);
         if tab.private {
             self.forget_private_downloads();
@@ -3798,13 +3807,13 @@ impl App {
         Self::remember_closed(&mut self.closed, &tab, idx);
         if self.tabs.is_empty() {
             // Its window goes with it; the other windows stay.
-            drop(tab);
+            self.drop_tab(tab, canvas);
             self.drop_window();
             return;
         }
         self.pass_on_openers(tab.id, tab.strip_opener);
         let had_view = tab.view.is_some();
-        drop(tab); // closes its WebView
+        self.drop_tab(tab, canvas);
         if had_view {
             self.memory_sampler.invalidate();
         }
@@ -4489,6 +4498,10 @@ impl App {
                 EngineEvent::ProcessFailed(detail) => {
                     log!("view {id} (not a tab): CEF {detail}")
                 }
+                // A closed Canvas still saves its last change.
+                EngineEvent::CanvasStore(message) => self.keep_canvas(id, message),
+                EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(id, n, error, kept),
+                EngineEvent::CanvasFlushed(problem) => self.canvas_flushed(id, &problem),
                 _ => {}
             }
             return;
@@ -4576,7 +4589,7 @@ impl App {
                     }
                 }
             }
-            EngineEvent::CanvasStore(message) => self.keep_canvas(idx, message),
+            EngineEvent::CanvasStore(message) => self.keep_canvas(id, message),
             EngineEvent::PermissionChanged => self.resolve_permissions(idx),
             EngineEvent::Notify(payload) => self.on_notify_call(idx, &payload),
             EngineEvent::AutofillEvent { frame_id, payload } => {
@@ -4588,7 +4601,8 @@ impl App {
             EngineEvent::AutofillFrameRect { seq, payload } => {
                 self.on_autofill_frame_rect(idx, seq, &payload)
             }
-            EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(idx, n, error, kept),
+            EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(id, n, error, kept),
+            EngineEvent::CanvasFlushed(problem) => self.canvas_flushed(id, &problem),
             EngineEvent::HumanInput => {
                 if is_active && self.focused == self.win && !self.tabs[idx].work.injecting() {
                     if self.ui.get_zoom_open() {
@@ -7301,7 +7315,9 @@ impl App {
     fn quit(&mut self, reason: &str) {
         log!("quitting: {reason}");
         self.save_all();
-        slint::quit_event_loop().ok();
+        if !self.flush_canvases_to_quit() {
+            slint::quit_event_loop().ok();
+        }
     }
 
     fn set_devtools_side(&mut self, dock: DevtoolsDock) {

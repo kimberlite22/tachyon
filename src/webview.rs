@@ -188,6 +188,8 @@ pub enum EngineEvent {
     HumanInput,
     CanvasStore(String),
     CanvasSaved(u64, String, bool),
+    /// A Canvas about to close handed over its last change, or this went wrong.
+    CanvasFlushed(String),
     CloseRequested,
     RendererGone,
     /// The tab's renderer stopped responding (true) or recovered (false).

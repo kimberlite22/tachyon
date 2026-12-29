@@ -52,6 +52,28 @@ def serve(handler):
             runner.join()
 
 
+# It changes too often for the save a Canvas makes once its changes pause.
+COUNTING_CANVAS = """<div id="count" data-canvas-id="count" data-canvas-json="0"></div>
+    <span id="began" data-canvas-state="began">0</span>
+    <script>
+    const box=document.querySelector('#count');
+    addEventListener('canvasrestore',()=>{document.querySelector('#began').textContent=box.dataset.canvasJson});
+    setInterval(()=>{
+      box.dataset.canvasJson=String(Number(box.dataset.canvasJson)+1);
+      dispatchEvent(new Event('canvaschange'));
+    },50);
+    </script>"""
+
+
+def counted(call, tab, least, wait_for):
+    """What an open `COUNTING_CANVAS` counted to, once that is at least `least`."""
+    def count():
+        found = json.loads(call("canvas", session="automatic", tab=tab)["text"])
+        editor, = found["health"]["editors"]
+        return int(editor["json"]) >= least and editor["json"]
+    return int(wait_for("the Canvas to count on", count, 10))
+
+
 def wait_for_process(process, description, check, timeout=30, *, on_timeout=None):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
@@ -1306,6 +1328,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
     resume = profile_case and restored
     session_file = root / "session.json"
     startup = {"tabs": tabs, "active": 0}
+    last_count = None
     two_windows = sys.platform == "darwin" and resume
     if two_windows:
         # A second native new-tab window keeps startup free of renderers.
@@ -1884,8 +1907,16 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
             saved_tab = wait_for("automatic Canvas recovery", reopened)
             resumed = json.loads(call("canvas",session="automatic", tab=saved_tab["tab"])["text"])
             assert resumed["health"]["ready"] and resumed["kept"], resumed
+            began = int(resumed["health"]["state"]["began"])
+            assert began > 0, resumed
+            count = counted(call, saved_tab["tab"], began + 3, wait_for)
             call("close_tab", session="automatic", tab_id=saved_tab["tab"])
-            print("Kept open review automatically restored at startup",flush=True)
+            review, = json.loads(call("canvas", session="automatic", recent=True)["text"])["recent"]
+            again = json.loads(call("canvas", session="automatic", restore=review["id"])["text"])
+            assert int(again["health"]["state"]["began"]) >= count, (count, again)
+            call("close_tab", session="automatic", tab_id=again["tab"])
+            print("Kept open review automatically restored at startup, and with its last change after closing",
+                  flush=True)
         elif not benchmark:
             assert info["processes"] == 1 and not any(t["loaded"] for t in info["tabs"])
         if resume:
@@ -1976,10 +2007,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 call("close_tab", session="keep", tab_id=kept["tab"])
                 if not restored:
                     sticky=json.loads(call("canvas", session="automatic",title="Sticky draft",
-                                           activate=True)["text"])["tab"]
+                                           html=COUNTING_CANVAS,activate=True)["text"])["tab"]
                     call("click",session="automatic",tab=sticky,selector="#keep",snapshot=False)
                     wait_for("sticky review saved",lambda: json.loads(call("execute_js",session="automatic",tab_id=sticky,
                              script="document.querySelector('#keep span').textContent")["text"])=="Saved",5)
+                    last_count = counted(call, sticky, counted(call, sticky, 0, wait_for) + 3, wait_for)
         elif agent_only:
             benchmark_agent()
         elif defaults:
@@ -2141,6 +2173,12 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                            check=True, timeout=5)
         assert process.wait(timeout=15) == 0
         assert not (root / "running.json").exists(), "a run that closed leaves no mark"
+        if last_count is not None:
+            copy, = [text for path in (root / "canvases").glob("*.json")
+                     if "Sticky draft" in (text := path.read_text(encoding="utf-8")).split("\n", 1)[0]]
+            editor, = json.loads(copy.split("\n", 1)[1])["doc"]["editors"]
+            assert int(editor["json"]) >= last_count, (last_count, editor)
+            print("Quitting saved a kept Canvas that was still changing", flush=True)
         if two_windows:
             saved = json.loads(session_file.read_text(encoding="utf-8"))
             assert [t["url"] for t in saved["tabs"]] == ["", *pages], saved

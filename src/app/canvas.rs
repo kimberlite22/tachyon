@@ -7,6 +7,10 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 
 const LIMIT: usize = 6 * 1024 * 1024;
 
+/// How long closing waits for a Canvas's last change. Its page gives up on its content sooner, so
+/// only one that stopped running takes this long.
+const FLUSH_WAIT: Duration = Duration::from_secs(2);
+
 pub(super) struct Board {
     pub id: String,
     pub token: String,
@@ -208,7 +212,101 @@ impl Archive {
     }
 }
 
+/// Canvases asked for the change they have not saved yet, since a page saves a moment after it.
+#[derive(Default)]
+pub(super) struct Flushes {
+    /// A closed tab keeps its page here until then. A tab still open is one quitting waits for.
+    waiting: Vec<(TabId, Option<Closed>)>,
+    /// Reads asked for meanwhile, which must find that change.
+    reads: Vec<Task>,
+    quitting: bool,
+}
+
+struct Closed {
+    tab: Tab,
+    /// The window as it was, which may be gone by the time the page answers.
+    geometry: Value,
+}
+
+/// Asks a page for its unsaved change. `CanvasFlushed` follows it, or comes without it in the end.
+fn flush(view: &WebView, id: TabId) {
+    let done = move |problem: String| {
+        post(Event::Engine(id, EngineEvent::CanvasFlushed(problem)));
+    };
+    view.agent_cdp(
+        "Runtime.evaluate",
+        json!({"expression":"window.__tachyonFlush?.()","awaitPromise":true,"returnByValue":true}),
+        move |result| {
+            done(match result {
+                Ok(reply) => reply["exceptionDetails"]["exception"]["description"]
+                    .as_str()
+                    .or(reply["result"]["value"].as_str())
+                    .and_then(|text| text.lines().next())
+                    .unwrap_or_default()
+                    .to_owned(),
+                Err(e) => e,
+            })
+        },
+    );
+    slint::Timer::single_shot(FLUSH_WAIT, move || done("its page did not answer".into()));
+}
+
 impl App {
+    /// Drops a tab taken off the strip, which closes its page. A Canvas's page first saves what
+    /// changed; `geometry` is its window's, from `canvas_geometry` before the tab left it.
+    pub(super) fn drop_tab(&mut self, tab: Tab, geometry: Option<Value>) {
+        let (Some(view), Some(geometry)) = (&tab.view, geometry) else {
+            return;
+        };
+        view.set_visibility(PageVisibility::Background);
+        flush(view, tab.id);
+        self.flushes
+            .waiting
+            .push((tab.id, Some(Closed { tab, geometry })));
+    }
+
+    pub(super) fn canvas_geometry(&self, tab: &Tab) -> Option<Value> {
+        (tab.work.canvas && tab.view.is_some()).then(|| self.canvas_window())
+    }
+
+    /// Asks every open Canvas for its unsaved change. Returns whether quitting has to wait, in
+    /// which case it goes on by itself.
+    pub(super) fn flush_canvases_to_quit(&mut self) -> bool {
+        if !std::mem::replace(&mut self.flushes.quitting, true) {
+            let open: Vec<_> = self
+                .all_tabs()
+                .filter(|tab| tab.work.canvas)
+                .filter_map(|tab| {
+                    flush(tab.view.as_ref()?, tab.id);
+                    Some((tab.id, None))
+                })
+                .collect();
+            self.flushes.waiting.extend(open);
+        }
+        !self.flushes.waiting.is_empty()
+    }
+
+    pub(super) fn canvas_flushed(&mut self, id: TabId, problem: &str) {
+        let waiting = &mut self.flushes.waiting;
+        let Some(at) = waiting.iter().position(|(tab, _)| *tab == id) else {
+            return;
+        };
+        if !problem.is_empty() {
+            log!("tab {id}: its Canvas closed without its last change: {problem}");
+        }
+        waiting.remove(at);
+        if !waiting.is_empty() {
+            return;
+        }
+        for read in std::mem::take(&mut self.flushes.reads) {
+            // Dropping a read that cannot be queued answers it with an error.
+            let _ = self.queue_canvas(read, true);
+        }
+        if self.flushes.quitting {
+            slint::quit_event_loop().ok();
+        }
+    }
+
     pub(super) fn restore_canvases(&mut self) {
         let boards = std::mem::take(&mut self.pending_canvases);
         if boards.is_empty() {
@@ -254,16 +352,21 @@ impl App {
         });
     }
 
-    fn queue_canvas(&mut self, task: Task) -> Result<(), String> {
+    /// `wait` holds the UI thread until the writer has room, for a change that has no second chance.
+    fn queue_canvas(&mut self, task: Task, wait: bool) -> Result<(), String> {
         let store = self
             .canvas_archive
             .get_or_insert_with(|| Archive::start(self.paths.root.join("canvases")));
-        store
-            .sender
-            .as_ref()
-            .unwrap()
-            .try_send(task)
-            .map_err(|_| "Canvas storage is busy. Please retry.".to_owned())
+        let sender = store.sender.as_ref().unwrap();
+        if wait {
+            sender
+                .send(task)
+                .map_err(|_| "Canvas storage stopped".to_owned())
+        } else {
+            sender
+                .try_send(task)
+                .map_err(|_| "Canvas storage is busy. Please retry.".to_owned())
+        }
     }
     pub(super) fn read_canvas(
         &mut self,
@@ -271,14 +374,28 @@ impl App {
         key: Option<String>,
         answer: McpAnswer,
     ) -> Result<(), String> {
-        self.queue_canvas(Task::Read {
+        let read = Task::Read {
             session,
             key,
             answer,
-        })
+        };
+        if !self.flushes.waiting.is_empty() {
+            self.flushes.reads.push(read);
+            return Ok(());
+        }
+        self.queue_canvas(read, false)
     }
-    pub(super) fn keep_canvas(&mut self, idx: usize, payload: String) {
-        let t = &self.tabs[idx];
+    pub(super) fn keep_canvas(&mut self, id: TabId, payload: String) {
+        let closed = self.flushes.waiting.iter().find_map(|(tab, closed)| {
+            let closed = closed.as_ref()?;
+            (*tab == id).then_some(closed)
+        });
+        let Some(t) = closed
+            .map(|closed| &closed.tab)
+            .or_else(|| self.all_tabs().find(|t| t.id == id))
+        else {
+            return;
+        };
         if !t.work.canvas {
             return;
         }
@@ -295,14 +412,21 @@ impl App {
             tab: t.id,
             id: board.id.clone(),
             session: owner.session.clone(),
-            geometry: self.canvas_window(),
+            geometry: closed.map_or_else(|| self.canvas_window(), |closed| closed.geometry.clone()),
             message,
         };
-        if let Err(e) = self.queue_canvas(Task::Save(task)) {
-            self.canvas_saved(idx, 0, e, false)
+        let last = closed.is_some() || self.flushes.quitting;
+        if let Err(e) = self.queue_canvas(Task::Save(task), last) {
+            self.canvas_saved(id, 0, e, false)
         }
     }
-    pub(super) fn canvas_saved(&mut self, idx: usize, version: u64, error: String, kept: bool) {
+    pub(super) fn canvas_saved(&mut self, id: TabId, version: u64, error: String, kept: bool) {
+        let Some(idx) = self.index_of(id) else {
+            if !error.is_empty() {
+                log!("tab {id}: its closed Canvas could not be saved: {error}");
+            }
+            return;
+        };
         if error.is_empty() {
             if let Some(board) = &mut self.tabs[idx].work.board {
                 if board.kept != kept {
