@@ -623,14 +623,14 @@ impl Config {
         args.extend([
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
-            // Share renderers per site and limit process count and caches. V8's space for new
-            // objects may grow to 8 MB: --optimize-for-size held it at 1 MB, and pages that make
-            // many objects then used nearly twice the CPU for no less memory.
+            // Share renderers per site and limit process count. V8's space for new objects may
+            // grow to 8 MB: --optimize-for-size held it at 1 MB, and pages that make many objects
+            // then used nearly twice the CPU for no less memory. Chromium sizes its disk caches by
+            // free space: held at 100 MB, they lost compiled scripts within hours, and pages
+            // fetched and compiled them again.
             "--process-per-site".into(),
             format!("--renderer-process-limit={renderer_cap}"),
             "--js-flags=--max-semi-space-size=8".into(),
-            "--disk-cache-size=104857600".into(),
-            "--media-cache-size=33554432".into(),
         ]);
         if self.disable_gpu {
             args.push("--disable-gpu".into());
