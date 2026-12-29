@@ -563,7 +563,7 @@ pub fn run() {
     });
 
     let config = Config::load(&paths.config());
-    let vortex = match win::select_backend(config.0.disable_gpu) {
+    let vortex = match win::select_backend(config.0.disable_gpu, config.0.merge_mouse_moves) {
         #[cfg(windows)]
         Ok(Some(slint::wgpu_30::WGPUConfiguration::Manual { device, queue, .. })) => {
             Vortex::gpu(device, queue)
