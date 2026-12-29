@@ -1,5 +1,13 @@
 //! Minimal entry point for the macOS renderer, GPU, and utility app bundles.
-//! This executable intentionally has no dependency on the Tachyon UI library.
+//! This executable intentionally has no dependency on the Tachyon UI library. It compiles only the
+//! files that run in page processes.
+
+#[cfg(target_os = "macos")]
+#[path = "notifications/page.rs"]
+mod notifications;
+#[cfg(target_os = "macos")]
+#[path = "webview/page_process.rs"]
+mod page_process;
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
@@ -13,7 +21,12 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
-    let status = cef::execute_process(Some(args.as_main_args()), None, std::ptr::null_mut());
+    let mut app = page_process::PageProcessApp::new();
+    let status = cef::execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
     std::process::ExitCode::from(u8::try_from(status).unwrap_or(1))
 }
 

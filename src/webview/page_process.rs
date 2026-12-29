@@ -1,6 +1,7 @@
-//! What Tachyon runs inside Chromium's page processes, which start as this same program:
+//! What Tachyon runs inside Chromium's page processes, which start as this same program, or on
+//! macOS as the small one in `mac_helper.rs`, which compiles this file too:
 //! 1. The notification API for tab pages ([`crate::notifications::page_script`]).
-//! 2. Tachyon's cross-frame autofill script ([`crate::autofill::PAGE_SCRIPT`]), running inside a
+//! 2. Tachyon's cross-frame autofill script ([`AUTOFILL_SCRIPT`]), running inside a
 //!    private V8 closure per frame (main frame and cross-origin payment iframes) with nothing
 //!    exposed on `window`.
 //!
@@ -19,7 +20,7 @@ use std::rc::Rc;
 
 use cef::*;
 
-use crate::{autofill, notifications};
+use crate::notifications;
 
 /// The page process switches with the answers for ordinary and for private tabs.
 pub(super) const ANSWERS_SWITCH: &str = "tachyon-notify";
@@ -28,6 +29,9 @@ pub(super) const PRIVATE_ANSWERS_SWITCH: &str = "tachyon-notify-private";
 pub(super) const ANSWERS_MESSAGE: &str = "tachyon-notify-answers";
 /// In a tab's extra information: whether the tab is private.
 pub(super) const TAB_KEY: &str = "tachyon-tab-private";
+
+/// Finds, fills and reads the fields of a frame's forms.
+const AUTOFILL_SCRIPT: &str = include_str!("../autofill/page.js");
 
 /// Autofill IPC message names between renderer frames and the browser process.
 pub(super) const AUTOFILL_EVENT_MSG: &str = "tachyon-autofill-event";
@@ -150,7 +154,7 @@ fn install_autofill(browser_id: i32, frame: &Frame, context: &mut V8Context) {
     }
     let (mut factory, mut exception) = (None, None);
     let ok = context.eval(
-        Some(&CefString::from(autofill::PAGE_SCRIPT)),
+        Some(&CefString::from(AUTOFILL_SCRIPT)),
         Some(&CefString::from("tachyon://autofill")),
         1,
         Some(&mut factory),

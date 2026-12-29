@@ -24,9 +24,6 @@ use crate::logging::log;
 use crate::paths::{write_atomic, Paths};
 use crate::platform;
 
-/// The page-side field detector, filler, and form-capture script.
-pub const PAGE_SCRIPT: &str = include_str!("autofill/page.js");
-
 /// Access tier for an autofill entry, matching the Automatoes vault model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
