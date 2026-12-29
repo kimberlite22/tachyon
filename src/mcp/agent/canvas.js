@@ -338,7 +338,7 @@ function mount(url, toolbar, colors, content, token) {
   // Private by default. Persist the replayable document, opted-in controls
   // and explicit markup only. Never serialize the entire live DOM.
   const keep=el('keep'), strokes=new Map();
-  let kept=false, version=0, saveTimer, saveIssue='';
+  let kept=false, version=0, saveTimer, saveIssue='', edits=0, stored=0;
   function savedLabel(text) {
     keep.querySelector('span').textContent=text;
     keep.setAttribute('aria-pressed',String(kept));
@@ -354,7 +354,7 @@ function mount(url, toolbar, colors, content, token) {
   };
   async function saveCopy() {
     clearTimeout(saveTimer);
-    const n=++version;
+    const n=++version, at=edits;
     savedLabel('Saving');
     try {
       if (kept) await inspect();
@@ -362,16 +362,26 @@ function mount(url, toolbar, colors, content, token) {
       const snapshot=kept?{doc:{...shown,controls:health?.controls,editors:health?.editors},ink:[...strokes.values()],
         cursor,revision,selection}:null;
       window.__tachyonCanvasStore(token+JSON.stringify({n,snapshot}));
+      stored=at;
     } catch (e) { window.__tachyonSaved(n,'Could not save this Canvas. '+e.message); }
   }
   function changed() {
     if (!kept) return;
+    edits++;
     clearTimeout(saveTimer);
     saveTimer=setTimeout(saveCopy,180);
   }
+  // Tachyon waits for this before it closes the page.
+  window.__tachyonFlush=async ()=>{
+    // The content reports a change over the same port, so its answer comes after the report.
+    if (kept) await inspect();
+    if (stored!==edits) await saveCopy();
+    return saveIssue;
+  };
   keep.onclick=()=>{
     if (!saveIssue) kept=!kept;
     saveIssue='';
+    edits++;
     saveCopy();
   };
   addEventListener('resize',changed);
