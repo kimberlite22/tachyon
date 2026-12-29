@@ -338,6 +338,10 @@ pub struct Config {
     /// rate. Every frame costs CPU in the page, the GPU process and Tachyon. Windows only, and
     /// Chromium ignores it with `disable_gpu`. Needs a restart.
     pub frame_rate_limit: u32,
+    /// While no button is down, handle the mouse twice a frame rather than on each of the 1,000
+    /// or more reports a second it can send. Windows merges the reports between, so the newest
+    /// position always counts. Windows only. Needs a restart.
+    pub merge_mouse_moves: bool,
     /// Which side of the page DevTools dock on.
     pub devtools_dock: DevtoolsDock,
     /// Check GitHub for a newer release at startup (off by default for custom builds).
@@ -413,6 +417,7 @@ impl Default for Config {
             adblock: true,
             disable_gpu: false,
             frame_rate_limit: 0,
+            merge_mouse_moves: true,
             devtools_dock: DevtoolsDock::Bottom,
             auto_update: false,
             mcp_enabled: true,

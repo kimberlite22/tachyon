@@ -210,22 +210,28 @@ pub fn page_background_click() -> bool {
 mod imp {
     use super::*;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::GetUpdateRect;
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS,
+    };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
-        VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
+        GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, GetKeyboardState, SetFocus,
+        SetKeyboardState, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW, SendMessageW, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
-        LR_SHARED, MINMAXINFO, NCCALCSIZE_PARAMS, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WA_INACTIVE, WM_ACTIVATE,
-        WM_APPCOMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE,
-        WM_MOVING, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
+        GetCursorInfo, GetWindowLongPtrW, IsChild, IsWindowVisible, LoadImageW,
+        MsgWaitForMultipleObjectsEx, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        CURSORINFO, CURSOR_SHOWING, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
+        LR_SHARED, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, QS_ALLINPUT,
+        QS_MOUSEMOVE, QUEUE_STATUS_FLAGS, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WA_INACTIVE, WM_ACTIVATE, WM_APPCOMMAND,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
+        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_MOVING,
+        WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_PARENTNOTIFY, WM_RBUTTONDOWN,
         WM_SETFOCUS, WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_XBUTTONDOWN,
         WS_CLIPCHILDREN, WS_MAXIMIZE, WS_MINIMIZE, WS_THICKFRAME,
     };
@@ -249,6 +255,8 @@ mod imp {
             const { Cell::new(None) };
         /// True when Slint fell back to its software renderer (which needs explicit full repaints).
         static SOFTWARE_RENDERER: Cell<bool> = const { Cell::new(false) };
+        /// When the last mouse move with no button down went to a window, until the next may follow.
+        static LAST_HOVER: Cell<Option<Instant>> = const { Cell::new(None) };
         /// Last power throttling state applied to this process, to avoid redundant syscalls.
         static POWER_THROTTLED: Cell<Option<bool>> = const { Cell::new(None) };
         /// The power throttling failure last logged. Each request tries again, but only a new
@@ -309,11 +317,15 @@ mod imp {
         })
     }
 
-    /// Winit asks Windows for a raw copy of every mouse and keyboard report on top of the normal
-    /// messages, and each copy costs a turn of the event loop. Nothing here reads them.
-    struct NoRawInput;
+    /// What Tachyon changes in winit's event loop.
+    struct EventLoopHooks {
+        /// Merges mouse moves between frames; made with the first move.
+        rest: Option<HoverRest>,
+    }
 
-    impl slint::winit_030::CustomApplicationHandler for NoRawInput {
+    impl slint::winit_030::CustomApplicationHandler for EventLoopHooks {
+        /// Winit asks Windows for a raw copy of every mouse and keyboard report on top of the
+        /// normal messages, and each copy costs a turn of the event loop. Nothing here reads them.
         fn resumed(
             &mut self,
             event_loop: &slint::winit_030::winit::event_loop::ActiveEventLoop,
@@ -322,13 +334,119 @@ mod imp {
                 .listen_device_events(slint::winit_030::winit::event_loop::DeviceEvents::Never);
             slint::winit_030::EventResult::Propagate
         }
+
+        fn new_events(
+            &mut self,
+            _event_loop: &slint::winit_030::winit::event_loop::ActiveEventLoop,
+            _cause: slint::winit_030::winit::event::StartCause,
+        ) -> slint::winit_030::EventResult {
+            if let Some(moved) = LAST_HOVER.get() {
+                let rest = self
+                    .rest
+                    .get_or_insert_with(|| HoverRest::new(hover_gap(fastest_monitor_hz())));
+                match rest.gap.checked_sub(moved.elapsed()) {
+                    Some(left) => rest.wait(left),
+                    None => LAST_HOVER.set(None),
+                }
+            }
+            slint::winit_030::EventResult::Propagate
+        }
+    }
+
+    /// The least time between two mouse moves with no button down. A mouse reports 1,000 times a
+    /// second or more, each report costs the event loop, Chromium and the page work, and a page
+    /// shows at most one position a frame. Two a frame keep the shown position fresh; slow monitors
+    /// still get 250 a second.
+    fn hover_gap(monitor_hz: u32) -> Duration {
+        let hz = if monitor_hz > 1 { monitor_hz } else { 240 };
+        Duration::from_secs_f64(0.5 / f64::from(hz)).min(Duration::from_millis(4))
+    }
+
+    /// Notes when a mouse move with no button down goes to a window. Drags and drawing keep every
+    /// position the mouse reports.
+    fn note_hover(message: *const std::ffi::c_void) -> bool {
+        // MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1 and MK_XBUTTON2.
+        const BUTTONS: usize = 0x73;
+        let message = unsafe { &*message.cast::<MSG>() };
+        match message.message {
+            WM_MOUSEMOVE if message.wParam.0 & BUTTONS != 0 => LAST_HOVER.set(None),
+            WM_MOUSEMOVE | WM_NCMOUSEMOVE => LAST_HOVER.set(Some(Instant::now())),
+            _ => {}
+        }
+        false
+    }
+
+    /// Lets the event loop rest between two mouse moves. Windows merges the moves nobody has asked
+    /// for yet into one with the newest position, so none gets lost.
+    struct HoverRest {
+        gap: Duration,
+        /// None before Windows 10 1803, whose timers are too coarse for this.
+        timer: Option<HANDLE>,
+    }
+
+    impl HoverRest {
+        fn new(gap: Duration) -> Self {
+            let timer = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+            };
+            Self {
+                gap,
+                timer: timer
+                    .inspect_err(|e| log!("mouse moves are not merged: {e}"))
+                    .ok(),
+            }
+        }
+
+        /// Waits for `left`, until the next timer of the interface, or until anything but a mouse
+        /// move comes in, whichever is first.
+        fn wait(&self, left: Duration) {
+            let left = slint::platform::duration_until_next_timer_update()
+                .map_or(left, |timer| timer.min(left));
+            let Some(timer) = self.timer.filter(|_| !left.is_zero() && !mouse_taken()) else {
+                return;
+            };
+            // Negative means from now, in steps of 100 ns.
+            let due = -(left.as_nanos() as i64 / 100).max(1);
+            unsafe {
+                if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                    // The timer ends it; the 20 ms are for a timer that fails.
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&[timer]),
+                        20,
+                        QUEUE_STATUS_FLAGS(QS_ALLINPUT.0 & !QS_MOUSEMOVE.0),
+                        MWMO_INPUTAVAILABLE,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether a drag has the mouse, or a page has hidden the pointer, as games that lock it do.
+    fn mouse_taken() -> bool {
+        let mut cursor = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            !GetCapture().is_invalid()
+                || GetCursorInfo(&mut cursor).is_ok()
+                    && (cursor.flags != CURSOR_SHOWING || cursor.hCursor.is_invalid())
+        }
     }
 
     /// Picks Slint's winit backend with a hook that lets `own_later_windows` hand windows their owner.
     pub fn select_backend(
         disable_gpu: bool,
+        merge_mouse_moves: bool,
     ) -> Result<Option<WGPUConfiguration>, slint::PlatformError> {
-        use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+        use slint::winit_030::winit::platform::windows::{
+            EventLoopBuilderExtWindows, WindowAttributesExtWindows,
+        };
         let selector = slint::BackendSelector::new();
         let graphics = if disable_gpu {
             log!("UI renderer: software (GPU disabled in settings)");
@@ -345,8 +463,13 @@ mod imp {
                 .require_wgpu_30(config.clone()),
             None => selector.renderer_name("software".into()),
         };
+        let mut event_loop = slint::winit_030::winit::event_loop::EventLoop::with_user_event();
+        if merge_mouse_moves {
+            event_loop.with_msg_hook(note_hover);
+        }
         selector
-            .with_winit_custom_application_handler(NoRawInput)
+            .with_winit_event_loop_builder(event_loop)
+            .with_winit_custom_application_handler(EventLoopHooks { rest: None })
             .with_winit_window_attributes_hook(|attributes| {
                 if MAKING_UNOWNED.get() {
                     return attributes;
@@ -1803,6 +1926,56 @@ mod imp {
             HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
         };
 
+        #[test]
+        fn mouse_moves_come_twice_a_frame() {
+            let rate = |hz| (1.0 / hover_gap(hz).as_secs_f64()).round();
+            assert_eq!([rate(240), rate(144), rate(360)], [480.0, 288.0, 720.0]);
+            // Slow monitors, and ones Windows does not know the rate of.
+            assert_eq!([rate(60), rate(0), rate(1)], [250.0, 480.0, 480.0]);
+        }
+
+        #[test]
+        fn a_rest_between_mouse_moves_ends_for_anything_else() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                PeekMessageW, PostThreadMessageW, PM_REMOVE, WM_APP,
+            };
+            let rest = HoverRest::new(Duration::from_millis(4));
+            let mut message = MSG::default();
+            // Gives the thread its message queue.
+            let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) };
+            let waited = |left| {
+                let start = Instant::now();
+                rest.wait(left);
+                start.elapsed()
+            };
+            if !mouse_taken() {
+                assert!(waited(Duration::from_millis(4)) >= Duration::from_millis(3));
+            }
+            let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            unsafe { PostThreadMessageW(thread, WM_APP, WPARAM(0), LPARAM(0)) }.unwrap();
+            // Much less than the 20 ms the wait lasts without a timer.
+            assert!(waited(Duration::from_millis(15)) < Duration::from_millis(12));
+        }
+
+        #[test]
+        fn a_drag_is_not_a_hover() {
+            let send = |message, buttons| {
+                let message = MSG {
+                    message,
+                    wParam: WPARAM(buttons),
+                    ..Default::default()
+                };
+                assert!(!note_hover((&raw const message).cast()));
+                LAST_HOVER.get().is_some()
+            };
+            assert!(send(WM_MOUSEMOVE, 0));
+            // MK_LBUTTON, then MK_SHIFT alone.
+            assert!(!send(WM_MOUSEMOVE, 1));
+            assert!(send(WM_MOUSEMOVE, 4));
+            // Something else in between changes nothing.
+            assert!(send(WM_KEYDOWN, 1));
+        }
+
         const CAPTION: Caption = Caption {
             top_edge: 4.0,
             buttons: 138.0,
@@ -1872,7 +2045,10 @@ mod imp {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    pub fn select_backend(_disable_gpu: bool) -> Result<(), slint::PlatformError> {
+    pub fn select_backend(
+        _disable_gpu: bool,
+        _merge_mouse_moves: bool,
+    ) -> Result<(), slint::PlatformError> {
         // Windowed CEF needs an XID. Use XWayland on Wayland desktops.
         use slint::winit_030::winit::{
             event_loop::EventLoop, platform::x11::EventLoopBuilderExtX11,
@@ -1904,7 +2080,10 @@ mod imp {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn select_backend(_disable_gpu: bool) -> Result<(), slint::PlatformError> {
+    pub fn select_backend(
+        _disable_gpu: bool,
+        _merge_mouse_moves: bool,
+    ) -> Result<(), slint::PlatformError> {
         extern "C" fn request_quit() {
             use crate::app::{post, Event, UiEvent, ANY_WINDOW};
             post(Event::Ui(ANY_WINDOW, UiEvent::QuitApplication));
