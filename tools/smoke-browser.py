@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, Thread
 import re
 import socketserver
 import statistics
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -461,6 +462,9 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     assert detached and user.IsWindowVisible(detached)
     assert not user.GetWindow(detached, 4), "Detached browser window still has an owner"  # GW_OWNER
     print("Detached page has an independent top-level window", flush=True)
+    # The closed menu is kept, hidden, and Windows never repaints a hidden window. Waiting for that
+    # after the tab's animations would wake the UI thread at the monitor's rate from then on.
+    wait_for("the UI thread to rest", lambda: win.wakes(window) < 40, 15)
     return lambda: user.PostMessageW(detached, 16, 0, 0)  # WM_CLOSE
 
 
@@ -534,6 +538,35 @@ class _Win32User:
 
     def popups(self, window):
         return (h for h in self.iter_windows() if self._user.GetWindow(h, 4) == window and self.is_visible(h))
+
+    def wakes(self, hwnd, seconds=1):
+        """How often a second the thread that owns this window ran, by Windows' own count."""
+        process = self._wintypes.DWORD()
+        thread = self._user.GetWindowThreadProcessId(hwnd, self._ctypes.byref(process))
+
+        def switches():
+            size = 1 << 20
+            while True:
+                buffer, used = self._ctypes.create_string_buffer(size), self._wintypes.ULONG()
+                status = self._ctypes.WinDLL("ntdll").NtQuerySystemInformation(
+                    5, buffer, size, self._ctypes.byref(used))  # SystemProcessInformation
+                if not status:
+                    break
+                assert status & 0xFFFFFFFF == 0xC0000004, hex(status)  # STATUS_INFO_LENGTH_MISMATCH
+                size = used.value + (1 << 18)
+            data, at = buffer.raw, 0
+            while struct.unpack_from("<Q", data, at + 0x50)[0] != process.value:
+                following = struct.unpack_from("<I", data, at)[0]
+                assert following, "Process not listed"
+                at += following
+            # SYSTEM_THREAD_INFORMATION: 80 bytes, thread id at 48, context switches at 64.
+            rows = range(at + 0x100, at + 0x100 + 80 * struct.unpack_from("<I", data, at + 4)[0], 80)
+            return next(struct.unpack_from("<I", data, row + 64)[0] for row in rows
+                        if struct.unpack_from("<Q", data, row + 48)[0] == thread)
+
+        before, started = switches(), time.monotonic()
+        time.sleep(seconds)
+        return (switches() - before) / (time.monotonic() - started)
 
     def owner_pid(self, hwnd):
         owner = self._wintypes.DWORD()
