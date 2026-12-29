@@ -3671,7 +3671,9 @@ def check_notifications(executable, root, benchmark=False):
         (data / "config.toml").write_text(
             "mcp_port = 0\ncdp_port = 0\nsuspend_after_secs = 5\nunload_after_mins = 1\n"
             f"discard_grace_mins = 0\nnotify_in_background = {str(keep_running).lower()}\n"
-            f"log_level = \"{'trace' if benchmark else 'debug'}\"\n", encoding="utf-8")
+            f"log_level = \"{'trace' if benchmark else 'debug'}\"\nreduced_motion_sites = [\"{asking}\"]\n"
+            # A runner's Windows may prefer less motion everywhere.
+            'extra_browser_args = "--force-prefers-no-reduced-motion"\n', encoding="utf-8")
         (data / "notifications.json").write_text(json.dumps({allowed: "allow"}), encoding="utf-8")
         tabs = [{"title": "", "url": ""}, {"title": "Chat", "url": f"{allowed}/chat.html"},
                 {"title": "Ask", "url": f"{asking}/ask.html"}]
@@ -3860,6 +3862,16 @@ def check_notifications(executable, root, benchmark=False):
             events = call("evaluate", tab=agent_tab, script="window.noteEvents")
             assert json.loads(events[1]["text"]) == ["show"], events
             print("Agent tabs recorded a single notification response and no user question", flush=True)
+
+            # The choice follows the site a tab is on, not the tab.
+            def reduced(tab):
+                return js(tab, "matchMedia('(prefers-reduced-motion: reduce)').matches")
+
+            assert reduced(other) and not reduced(agent_tab), (reduced(other), reduced(agent_tab))
+            for site, asked in ((asking, True), (allowed, False)):
+                call("go", tab=agent_tab, url=f"{site}/ask.html")
+                wait_for(f"reduced motion {asked} at {site}", lambda: reduced(agent_tab) is asked, 10)
+            print("Only the chosen site was asked for less motion", flush=True)
         except Exception:
             show_log(data)
             raise

@@ -4058,7 +4058,7 @@ impl App {
                         self.tabs[idx].work.tab_download_dir.clone(),
                     );
                 }
-                view.set_dark(self.cfg.dark_mode);
+                view.set_look(self.look(&self.tabs[idx].url));
                 let tab = &mut self.tabs[idx];
                 // Navigate deferred tabs for the first time here. Other tabs only
                 // need this when the URL changed while creating the view.
@@ -4281,6 +4281,24 @@ impl App {
             view.set_visibility(PageVisibility::Background);
             view.try_suspend(id);
             tab.suspending = true;
+        }
+    }
+
+    /// How the page at `url` is asked to look.
+    fn look(&self, url: &str) -> webview::Look {
+        webview::Look {
+            dark: self.cfg.dark_mode,
+            reduced_motion: !self.cfg.reduced_motion_sites.is_empty()
+                && crate::notifications::origin_of(url)
+                    .is_some_and(|site| self.cfg.reduced_motion_sites.contains(&site)),
+        }
+    }
+
+    fn apply_looks(&self) {
+        for tab in self.all_tabs() {
+            if let Some(view) = &tab.view {
+                view.set_look(self.look(&tab.url));
+            }
         }
     }
 
@@ -4578,6 +4596,9 @@ impl App {
                 // every change, not only when the URL differs: the omnibox and MCP set the tab's
                 // URL before the page loads.
                 self.apply_zoom(idx);
+                if let Some(view) = &self.tabs[idx].view {
+                    view.set_look(self.look(&self.tabs[idx].url));
+                }
                 let tab = &mut self.current.tabs[idx];
                 let had_prompt = tab.autofill.shown().is_some();
                 tab.autofill.moved_to(&tab.url);
@@ -5244,9 +5265,7 @@ impl App {
         // The browser's own chrome is always black; the setting only asks websites for their
         // dark color scheme.
         if old.dark_mode != self.cfg.dark_mode {
-            for view in self.all_tabs().filter_map(|t| t.view.as_ref()) {
-                view.set_dark(self.cfg.dark_mode);
-            }
+            self.apply_looks();
         }
         let needs_restart = old.disable_gpu != self.cfg.disable_gpu
             || old.frame_rate_limit != self.cfg.frame_rate_limit
