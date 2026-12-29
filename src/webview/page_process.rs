@@ -4,7 +4,8 @@
 //! 2. Tachyon's cross-frame autofill script ([`AUTOFILL_SCRIPT`]), running inside a
 //!    private V8 closure per frame (main frame and cross-origin payment iframes) with nothing
 //!    exposed on `window`.
-//! 3. The script that draws stepped animations only when a step is due ([`STEPS_SCRIPT`]).
+//! 3. The script that holds endless animations while nobody can see a change
+//!    ([`ANIMATIONS_SCRIPT`]).
 //!
 //! It goes in as each page's JavaScript starts, before the page's own scripts, including a new
 //! tab's first page. The DevTools route cannot reach that page: Chromium holds DevTools messages
@@ -30,10 +31,11 @@ pub(super) const PRIVATE_ANSWERS_SWITCH: &str = "tachyon-notify-private";
 pub(super) const ANSWERS_MESSAGE: &str = "tachyon-notify-answers";
 /// In a tab's extra information: whether the tab is private.
 pub(super) const TAB_KEY: &str = "tachyon-tab-private";
-/// In a tab's extra information: whether its pages get [`STEPS_SCRIPT`].
+/// In a tab's extra information: which animations [`ANIMATIONS_SCRIPT`] holds.
 pub(super) const STEPS_KEY: &str = "tachyon-tab-steps";
+pub(super) const UNSEEN_KEY: &str = "tachyon-tab-unseen";
 
-const STEPS_SCRIPT: &str = include_str!("steps.js");
+const ANIMATIONS_SCRIPT: &str = include_str!("animations.js");
 
 /// Finds, fills and reads the fields of a frame's forms.
 const AUTOFILL_SCRIPT: &str = include_str!("../autofill/page.js");
@@ -56,6 +58,7 @@ struct FrameApi {
 struct Tab {
     private: bool,
     steps: bool,
+    unseen: bool,
 }
 
 #[derive(Default)]
@@ -296,11 +299,13 @@ wrap_render_process_handler! {
             let (Some(browser), Some(info)) = (browser, extra_info) else { return };
             let key = CefString::from(TAB_KEY);
             if info.has_key(Some(&key)) != 0 {
-                let private = info.bool(Some(&key)) != 0;
-                let steps = info.bool(Some(&CefString::from(STEPS_KEY))) != 0;
-                STATE.with_borrow_mut(|state| {
-                    state.tabs.insert(browser.identifier(), Tab { private, steps })
-                });
+                let has = |key| info.bool(Some(&CefString::from(key))) != 0;
+                let tab = Tab {
+                    private: has(TAB_KEY),
+                    steps: has(STEPS_KEY),
+                    unseen: has(UNSEEN_KEY),
+                };
+                STATE.with_borrow_mut(|state| state.tabs.insert(browser.identifier(), tab));
             }
         }
 
@@ -325,8 +330,9 @@ wrap_render_process_handler! {
             let tab = STATE.with_borrow(|state| state.tabs.get(&browser_id).copied());
             let Some(tab) = tab else { return };
             run(context, &script(tab.private), "tachyon://notifications");
-            if tab.steps {
-                run(context, STEPS_SCRIPT, "tachyon://steps");
+            if tab.steps || tab.unseen {
+                let script = format!("({ANIMATIONS_SCRIPT})({}, {})", tab.steps, tab.unseen);
+                run(context, &script, "tachyon://animations");
             }
             if let Some(frame) = frame {
                 install_autofill(browser_id, frame, context);

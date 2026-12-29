@@ -345,6 +345,9 @@ pub struct Config {
     /// Draw a page's stepped CSS animations only when a step is due, not on every screen refresh.
     /// They look the same and cost less CPU. Used by tabs opened afterwards.
     pub hold_stepped_animations: bool,
+    /// Let a page's endless CSS animations rest while their element is scrolled out of view. Used
+    /// by tabs opened afterwards.
+    pub rest_unseen_animations: bool,
     /// Which side of the page DevTools dock on.
     pub devtools_dock: DevtoolsDock,
     /// Check GitHub for a newer release at startup (off by default for custom builds).
@@ -422,6 +425,7 @@ impl Default for Config {
             frame_rate_limit: 0,
             merge_mouse_moves: true,
             hold_stepped_animations: true,
+            rest_unseen_animations: true,
             devtools_dock: DevtoolsDock::Bottom,
             auto_update: false,
             mcp_enabled: true,

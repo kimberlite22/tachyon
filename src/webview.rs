@@ -3143,6 +3143,7 @@ pub fn create_view(
     tab: TabId,
     is_agent: bool,
     hold_steps: bool,
+    rest_unseen: bool,
     blocklist: Option<Arc<Blocklist>>,
     blocks: Arc<TabBlocks>,
     done: impl FnOnce(Result<WebView, String>) + 'static,
@@ -3201,6 +3202,10 @@ pub fn create_view(
         extra.set_bool(
             Some(&CefString::from(page_process::STEPS_KEY)),
             i32::from(hold_steps),
+        );
+        extra.set_bool(
+            Some(&CefString::from(page_process::UNSEEN_KEY)),
+            i32::from(rest_unseen),
         );
     }
     let mut context = profile.context()?;

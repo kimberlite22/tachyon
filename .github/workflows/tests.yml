@@ -65,7 +65,7 @@ jobs:
           "SUITE_START=$([DateTime]::UtcNow.Ticks)" >> $env:GITHUB_ENV
 
       - name: Check MCP discovery and page scripts
-        run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs tools/steps.test.mjs
+        run: node --test tools/tachyon-stdio.test.mjs tools/agent-read.test.mjs tools/animations.test.mjs
 
       - name: Run Python tool tests
         run: python -m unittest discover -s tools -p "*_test.py" -v
