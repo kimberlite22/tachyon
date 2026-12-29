@@ -31,7 +31,8 @@ pub(super) const PRIVATE_ANSWERS_SWITCH: &str = "tachyon-notify-private";
 pub(super) const ANSWERS_MESSAGE: &str = "tachyon-notify-answers";
 /// In a tab's extra information: whether the tab is private.
 pub(super) const TAB_KEY: &str = "tachyon-tab-private";
-/// In a tab's extra information: which animations [`ANIMATIONS_SCRIPT`] holds.
+/// In a tab's extra information: which animations [`ANIMATIONS_SCRIPT`] holds. For the stepped ones
+/// it is the screen's refresh rate, or 0.
 pub(super) const STEPS_KEY: &str = "tachyon-tab-steps";
 pub(super) const UNSEEN_KEY: &str = "tachyon-tab-unseen";
 
@@ -57,7 +58,7 @@ struct FrameApi {
 #[derive(Clone, Copy)]
 struct Tab {
     private: bool,
-    steps: bool,
+    steps: i32,
     unseen: bool,
 }
 
@@ -302,7 +303,7 @@ wrap_render_process_handler! {
                 let has = |key| info.bool(Some(&CefString::from(key))) != 0;
                 let tab = Tab {
                     private: has(TAB_KEY),
-                    steps: has(STEPS_KEY),
+                    steps: info.int(Some(&CefString::from(STEPS_KEY))),
                     unseen: has(UNSEEN_KEY),
                 };
                 STATE.with_borrow_mut(|state| state.tabs.insert(browser.identifier(), tab));
@@ -330,7 +331,7 @@ wrap_render_process_handler! {
             let tab = STATE.with_borrow(|state| state.tabs.get(&browser_id).copied());
             let Some(tab) = tab else { return };
             run(context, &script(tab.private), "tachyon://notifications");
-            if tab.steps || tab.unseen {
+            if tab.steps != 0 || tab.unseen {
                 let script = format!("({ANIMATIONS_SCRIPT})({}, {})", tab.steps, tab.unseen);
                 run(context, &script, "tachyon://animations");
             }

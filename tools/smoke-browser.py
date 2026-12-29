@@ -2629,42 +2629,46 @@ def check_held_animations(call, wait_for):
         box.innerHTML = `<style>
             @keyframes tachyon-steps { from { background-position-x: 0px } to { background-position-x: 100px } }
             .steps { animation: tachyon-steps 1s steps(5) infinite }
+            @keyframes tachyon-pulse { from { opacity: 0 } to { opacity: 1 } }
+            .pulse { animation: tachyon-pulse 1s steps(5) infinite }
             .far { animation: tachyon-steps 1s infinite; position: absolute; top: 9000px; width: 50px; height: 50px }</style>
-            <p class="steps"></p><p class="steps"></p><p class="far"></p><p class="far"></p>`;
+            <p class="steps"></p><p class="steps"></p><p class="pulse"></p><p class="pulse"></p><p class="far"></p><p class="far"></p>`;
         document.body.append(box);
-        const pair = name => [...box.querySelectorAll(name)].map((element, i) => {
+        const pair = (name, property = 'backgroundPositionX') => [...box.querySelectorAll(name)].map((element, i) => {
             const one = { element, animation: element.getAnimations()[0], rounds: 0,
-                          x: () => parseFloat(getComputedStyle(element).backgroundPositionX) };
+                          x: () => parseFloat(getComputedStyle(element)[property]) };
             if (i) one.animation.playbackRate = 1.00001;
             element.addEventListener('animationiteration', () => one.rounds++);
             return one;
         });
-        const [held, native] = pair('.steps'), [rests, runs] = pair('.far');
-        window.steps = { box, held, native, rests, runs };
+        const shimmer = pair('.steps'), [rests, runs] = pair('.far');
+        window.steps = { box, shimmer, held: shimmer[0], rests, runs, pulse: pair('.pulse', 'opacity') };
         return 1;
     })()""")
-    wait_for("a stepped animation to be held", lambda: js("steps.held.animation.playbackRate") == 0, 10)
-    assert js("steps.native.animation.playbackRate") == 1.00001
-    js("""(() => {
-        const { held, native } = steps, end = performance.now() + 3000;
-        const seen = { frames: 0, same: 0, values: [], held: held.rounds, native: native.rounds };
-        requestAnimationFrame(function look() {
-            const x = held.x();
-            seen.frames++;
-            seen.same += x === native.x();
-            if (!seen.values.includes(x)) seen.values.push(x);
-            if (performance.now() < end) { requestAnimationFrame(look); return; }
-            seen.held = held.rounds - seen.held;
-            seen.native = native.rounds - seen.native;
-            steps.seen = seen;
-        });
-        return 1;
-    })()""")
-    seen = wait_for("three seconds of a stepped animation", lambda: js("steps.seen ?? null"), 15)
-    print("Held animation against Chromium's", seen, flush=True)
-    assert sorted(seen["values"]) == [0, 20, 40, 60, 80], seen
-    assert seen["same"] >= .8 * seen["frames"], seen
-    assert seen["native"] >= 2 and abs(seen["held"] - seen["native"]) <= 1, seen
+    for kind, values in ("shimmer", [0, 20, 40, 60, 80]), ("pulse", [0, .2, .4, .6, .8]):
+        wait_for(f"a stepped {kind} to be held", lambda: js(f"steps.{kind}[0].animation.playbackRate") == 0, 10)
+        assert js(f"steps.{kind}[1].animation.playbackRate") == 1.00001
+        js("""(() => {
+            const [held, native] = steps.KIND, end = performance.now() + 3000;
+            const seen = { frames: 0, same: 0, values: [], held: held.rounds, native: native.rounds };
+            steps.seen = null;
+            requestAnimationFrame(function look() {
+                const x = held.x();
+                seen.frames++;
+                seen.same += x === native.x();
+                if (!seen.values.includes(x)) seen.values.push(x);
+                if (performance.now() < end) { requestAnimationFrame(look); return; }
+                seen.held = held.rounds - seen.held;
+                seen.native = native.rounds - seen.native;
+                steps.seen = seen;
+            });
+            return 1;
+        })()""".replace("KIND", kind))
+        seen = wait_for(f"three seconds of a stepped {kind}", lambda: js("steps.seen"), 15)
+        print(f"Held {kind} against Chromium's", seen, flush=True)
+        assert sorted(seen["values"]) == values, seen
+        assert seen["same"] >= .8 * seen["frames"], seen
+        assert seen["native"] >= 2 and abs(seen["held"] - seen["native"]) <= 1, seen
     # The page's own CSS still pauses and resumes it.
     paused = js("steps.held.element.style.animationPlayState = 'paused', steps.held.x()")
     time.sleep(1.3)

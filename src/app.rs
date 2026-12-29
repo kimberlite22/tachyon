@@ -1537,6 +1537,8 @@ struct App {
     engine_starting: bool,
     /// The Chromium switches the running engine started with, to tell what needs a restart.
     engine_chromium: Option<std::collections::BTreeMap<String, bool>>,
+    /// How many times a second pages were drawn on the fastest monitor when the engine started.
+    page_hz: u32,
     models: Models,
     env: Option<CefEnvironment>,
     blocklist: Arc<Blocklist>,
@@ -1723,6 +1725,7 @@ impl App {
             user_css_script,
             engine_starting: false,
             engine_chromium: None,
+            page_hz: 60,
             models,
             env: None,
             // Set from the saved session below, before any tab exists.
@@ -2492,12 +2495,16 @@ impl App {
         #[cfg(windows)]
         {
             let (limit, hz) = (self.cfg.frame_rate_limit, win::fastest_monitor_hz());
+            if hz > 1 {
+                self.page_hz = hz;
+            }
             match crate::config::frame_rate_switch(limit, hz) {
                 Some(_) if self.cfg.disable_gpu => {
                     log!("frame rate limit {limit} has no effect while the GPU is off");
                 }
                 Some(switch) => {
                     log!("pages draw at most about {limit} frames a second (fastest monitor {hz} Hz)");
+                    self.page_hz = limit;
                     // First, so the same switch in extra_browser_args wins.
                     args = format!("{switch} {args}");
                 }
@@ -3973,7 +3980,7 @@ impl App {
             profile,
             id,
             self.tabs[idx].agent,
-            self.cfg.hold_stepped_animations,
+            u32::from(self.cfg.hold_stepped_animations) * self.page_hz,
             self.cfg.rest_unseen_animations,
             blocklist,
             self.tabs[idx].blocks.clone(),
@@ -7088,7 +7095,7 @@ impl App {
                 webview::Profile::Default,
                 0,
                 false,
-                false,
+                0,
                 false,
                 None,
                 Arc::default(),
