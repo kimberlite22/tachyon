@@ -3135,7 +3135,8 @@ impl Drop for WebView {
     }
 }
 
-/// Starts creating an Alloy-style CEF child browser inside `parent`.
+/// Starts creating an Alloy-style CEF child browser inside `parent`. `hold_steps_hz` is how often
+/// pages are drawn while their stepped animations are held, or 0.
 #[allow(clippy::too_many_arguments)]
 pub fn create_view(
     initial_url: &str,
@@ -3144,7 +3145,7 @@ pub fn create_view(
     profile: Profile,
     tab: TabId,
     is_agent: bool,
-    hold_steps: bool,
+    hold_steps_hz: u32,
     rest_unseen: bool,
     blocklist: Option<Arc<Blocklist>>,
     blocks: Arc<TabBlocks>,
@@ -3201,9 +3202,9 @@ pub fn create_view(
             Some(&CefString::from(page_process::TAB_KEY)),
             i32::from(matches!(profile, Profile::Private)),
         );
-        extra.set_bool(
+        extra.set_int(
             Some(&CefString::from(page_process::STEPS_KEY)),
-            i32::from(hold_steps),
+            hold_steps_hz as i32,
         );
         extra.set_bool(
             Some(&CefString::from(page_process::UNSEEN_KEY)),

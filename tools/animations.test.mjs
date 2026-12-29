@@ -6,7 +6,7 @@ import {runInNewContext} from 'node:vm';
 const script = readFileSync(new URL('../src/webview/animations.js', import.meta.url), 'utf8');
 
 // A page with the parts of Web Animations the script uses, on a clock the test moves.
-function page({steps = true, unseen = true} = {}) {
+function page({steps = 240, unseen = true} = {}) {
   let time = 0, timers = [], ids = 0, refreshes = 0, restyles = 0, dirty = false, observer;
   const listeners = {}, animations = [];
   const timeline = {behind: 0, get currentTime() { return time - this.behind; }};
@@ -68,7 +68,7 @@ function page({steps = true, unseen = true} = {}) {
     getAnimations() { return animations.filter(a => !a.gone); }
     querySelectorAll() { return uses; }
   }
-  const document = Object.assign(new Document(), {timeline, hidden: false});
+  const document = Object.assign(new Document(), {timeline, hidden: false, readyState: 'complete'});
   runInNewContext(`(${script})(${steps}, ${unseen})`, {
     document, Document, Element, IntersectionObserver, getComputedStyle: (element, pseudo) => pseudo ? element.pseudo : element.style, performance: {now: () => time},
     setTimeout: (run, delay) => { timers.push({id: ++ids, at: time + Math.max(1, delay), run}); return ids; },
@@ -94,6 +94,8 @@ function page({steps = true, unseen = true} = {}) {
     scroll(inView, target, size = 10) {
       observer.tell([{target, isIntersecting: inView, boundingClientRect: {width: size, height: size}}]);
     },
+    // The page's own script runs that long, so no timer can.
+    block(ms) { time += ms; },
     show(visible) { document.hidden = !visible; listeners.visibilitychange({}); },
     run(ms, each = () => {}) {
       for (const end = time + ms; time < end;) {
@@ -145,15 +147,16 @@ test('a held animation shows the same steps at the same times without a refresh 
   }
 });
 
-test('only stepped animations that Chromium runs on the main thread are held', () => {
+test('only stepped animations are held', () => {
   const cases = [
     [true, {duration: 1000}, frames('steps(4, start)')],
     [true, {duration: 1000, easing: 'steps(10)'}, frames('linear')],
     [true, {duration: 1000}, frames('linear', 'color', ['red', 'red'])],
     [false, {duration: 1000}, frames('linear')],
     [false, {duration: 1000}, frames('steps(60)')],
-    [false, {duration: 1000}, frames('steps(4)', 'opacity', ['0', '1'])],
-    [false, {duration: 1000}, frames('steps(4)', 'transform', ['none', 'rotate(1turn)'])],
+    [true, {duration: 1000}, frames('steps(4)', 'opacity', ['0', '1'])],
+    [true, {duration: 1000}, frames('steps(4)', 'transform', ['none', 'rotate(1turn)'])],
+    [false, {duration: 1000}, frames('linear', 'transform', ['none', 'rotate(1turn)'])],
     [false, {duration: 1000, iterations: 3}, frames('steps(4)')],
     [false, {duration: 'auto'}, frames('steps(4)')],
     [false, {duration: 1000}, frames('steps(4)').slice(1)],
@@ -162,6 +165,44 @@ test('only stepped animations that Chromium runs on the main thread are held', (
     const tab = page(), animation = tab.animate(timing, keyframes);
     tab.run(3000);
     assert.equal(animation.playbackRate, held ? 0 : 1, JSON.stringify([timing, keyframes]));
+  }
+});
+
+const pulse = tab => tab.animate({duration: 1000}, frames('steps(9)', 'opacity', ['0', '1']));
+const isHeld = animation => animation.playbackRate === 0;
+
+test("Chromium's compositor keeps its own while a page loads or its scripts are busy", () => {
+  const tab = page(), animation = pulse(tab), other = tab.animate({duration: 1000}, frames('steps(9)'));
+  tab.document.readyState = 'interactive';
+  tab.run(3000);
+  assert.deepEqual([animation, other].map(isHeld), [false, true]);
+  tab.document.readyState = 'complete';
+  tab.run(1100);
+  assert.deepEqual([animation, other].map(isHeld), [true, true]);
+  tab.block(300);
+  tab.run(2);
+  assert.deepEqual([animation, other].map(isHeld), [false, true]);
+  assert.ok(Math.abs(animation.currentTime - 4402) < 1, String(animation.currentTime));
+  tab.run(2000);
+  assert.equal(isHeld(animation), false);
+  tab.run(2100);
+  assert.equal(isHeld(animation), true);
+});
+
+test('the compositor keeps its own when holding them would cost more', () => {
+  // Ten steps a second each. The slower the screen, the less a held one saves.
+  for (const [hz, most] of [[240, 4], [120, 2], [60, 1], [50, 0]]) {
+    const tab = page({steps: hz}), animations = Array.from({length: most}, () => pulse(tab));
+    const other = tab.animate({duration: 1000}, frames('steps(9)'));
+    tab.run(3000);
+    assert.ok(animations.every(isHeld), `${hz} Hz`);
+    const last = pulse(tab);
+    tab.run(3000);
+    assert.ok(![...animations, last].some(isHeld), `${hz} Hz, one more`);
+    assert.ok(isHeld(other));
+    last.gone = true;
+    tab.run(1100);
+    assert.ok(animations.every(isHeld), `${hz} Hz, one less`);
   }
 });
 

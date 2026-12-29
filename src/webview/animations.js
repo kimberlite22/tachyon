@@ -1,7 +1,7 @@
 // Chromium redraws a page on every screen refresh while an endless CSS animation runs, also when
 // nobody can see a change. This holds two kinds of them at speed 0, which needs no refreshes:
-// - `steps`: ones that Chromium runs on the page's main thread and that move in steps(). They move
-//   on when their next step is due, so the page shows the same steps at the same times.
+// - `steps`, the screen's refresh rate: ones that move in steps(). They move on when their next
+//   step is due, so the page shows the same steps at the same times.
 // - `unseen`: ones on an element out of view. They move on once a round, and run normally again
 //   just before the element scrolls into view.
 // An animation the page controls from its own script goes back to Chromium.
@@ -10,7 +10,8 @@
   const timeline = document.timeline, styleOf = getComputedStyle, Observer = IntersectionObserver;
   const inDocument = Document.prototype.getAnimations, onElement = Element.prototype.getAnimations;
   const findAll = Document.prototype.querySelectorAll;
-  // Chromium's compositor runs these by itself and already skips the refreshes between steps.
+  // Chromium's compositor moves these by itself, also while the page's scripts are busy. Between
+  // steps it draws nothing, but still wakes up on every refresh.
   const COMPOSITED = /^(opacity|transform|translate|rotate|scale|filter|backdropFilter|clipPath)$/;
   // These change nothing outside the element's own box.
   const OWN_BOX = /^(background(PositionX|PositionY|Color|Size|Image)|border(Top|Right|Bottom|Left)Color|outlineColor|boxShadow)$/;
@@ -21,11 +22,13 @@
   const DEFINITION = /^(defs|symbol|clipPath|mask|pattern|marker|linearGradient|radialGradient|filter)$/;
   const STEPS = /^steps\((\d+)[,)]/;
   const NOT_PROPERTIES = new Set(['offset', 'computedOffset', 'easing', 'composite']);
+  // A step from here costs what about six of those wake-ups do.
+  const MAX_COMPOSITED_STEPS_PER_SECOND = steps / 6, LATE_MS = 50, CALM_MS = 3000;
   const MAX_STEPS_PER_SECOND = 30, SETTLE_MS = 250, WATCH_MS = 1000, TOGETHER_MS = 4, UNSEEN_MS = 250, RECHECK_MS = 5000;
   const held = new Map(), waiting = new Set(), started = new Map(), skip = new WeakSet();
   // The animations of each watched element, and the elements out of view.
   const watched = new WeakMap(), away = new WeakSet();
-  let moveTimer = 0, lookTimer = 0, watchTimer = 0, observer;
+  let moveTimer = 0, lookTimer = 0, watchTimer = 0, calmFrom = 0, observer;
 
   // The animation's properties, each with its value and easing along the round.
   function tracksOf(effect) {
@@ -43,12 +46,12 @@
   }
 
   // The points in one round, from 0 to 1, where the picture can change. None when it can change
-  // anywhere, or when the compositor runs the animation.
-  function points(effect, tracks) {
-    if (!steps || [...tracks.keys()].every(name => COMPOSITED.test(name))) return;
+  // anywhere or too often.
+  function points(effect, tracks, perSecond) {
+    if (!steps) return;
     const { easing, direction, duration } = effect.getTiming();
     const found = new Set([1]);
-    const most = MAX_STEPS_PER_SECOND * duration / 1000;
+    const most = perSecond * duration / 1000;
     const add = (from, to, count) => {
       if (count <= most) for (let i = 0; i <= count; i++) found.add(from + (to - from) * i / count);
       return count <= most;
@@ -137,14 +140,17 @@
   const clockRuns = () => Math.abs(timeline.currentTime - now()) < 2000;
 
   // When the animation has to move: `at` which points of a round, or not at all as long as it is
-  // in view. Nothing when Chromium always has to run it.
+  // in view. `composited` is how many steps a second that takes from Chromium's compositor. Nothing
+  // when Chromium always has to run it.
   function planFor(animation) {
     const { effect } = animation, tracks = effect && tracksOf(effect);
     if (!tracks) return;
-    const at = points(effect, tracks), box = boxOf(effect, tracks);
+    const composited = [...tracks.keys()].every(name => COMPOSITED.test(name));
+    const at = points(effect, tracks, composited ? MAX_COMPOSITED_STEPS_PER_SECOND : MAX_STEPS_PER_SECOND);
+    const box = boxOf(effect, tracks);
     if (box) watch(box, animation);
-    if (away.has(box)) return { at: [1], every: UNSEEN_MS };
-    if (at || box) return { at, every: 0 };
+    if (away.has(box)) return { at: [1], every: UNSEEN_MS, composited: 0 };
+    if (at || box) return { at, every: 0, composited: at && composited ? at.length * 1000 / effect.getTiming().duration : 0 };
   }
 
   // Reads all the animations before it changes one: after a change, Chromium restyles the page for
@@ -160,13 +166,26 @@
       if (playState === 'running' && !animation.pending && startTime !== null && clockRuns()) found.push([animation, next, startTime]);
       else if (playState !== 'idle') waiting.add(animation);
     }
-    const time = now();
-    for (const [animation, { at, every }, startTime] of found) {
-      const entry = { at, every, start: startTime, startTime, set: animation.currentTime, moved: time, checked: time, due: 0, round: 0 };
+    const time = now(), taken = [];
+    // The compositor's own are only worth taking all together.
+    const composited = [...held.values(), ...found.map(([, next]) => next)].reduce((sum, next) => sum + next.composited, 0);
+    const leave = composited > MAX_COMPOSITED_STEPS_PER_SECOND || time < calmFrom || document.readyState !== 'complete';
+    for (const [animation, next, startTime] of found) {
+      if (leave && next.composited) { waiting.add(animation); continue; }
+      const entry = { ...next, start: startTime, startTime, set: animation.currentTime, moved: time, checked: time, due: 0, round: 0 };
       aim(animation, entry, time);
       held.set(animation, entry);
+      taken.push(animation);
     }
-    for (const [animation] of found) animation.playbackRate = 0;
+    for (const animation of taken) animation.playbackRate = 0;
+    if (leave) giveBack();
+  }
+
+  // Lets the compositor run its own animations again until the next look.
+  function giveBack() {
+    const own = [...held].filter(([, { composited }]) => composited).map(([animation]) => animation);
+    release(own);
+    for (const animation of own) waiting.add(animation);
   }
 
   // Works out when the animation has to move next.
@@ -244,6 +263,11 @@
     moveTimer = 0;
     if (!clockRuns()) { release([...held.keys()]); return; }
     const time = now(), ready = [];
+    // The page's scripts kept this from running. The compositor would have moved on meanwhile.
+    if ([...held.values()].some(({ composited, due }) => composited && time > due + LATE_MS)) {
+      calmFrom = time + CALM_MS;
+      giveBack();
+    }
     for (const [animation, entry] of held) {
       if (entry.due <= time + TOGETHER_MS && step(animation, entry, time)) ready.push([animation, entry]);
     }
