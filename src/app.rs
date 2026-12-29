@@ -3965,6 +3965,7 @@ impl App {
             id,
             self.tabs[idx].agent,
             self.cfg.hold_stepped_animations,
+            self.cfg.rest_unseen_animations,
             blocklist,
             self.tabs[idx].blocks.clone(),
             move |result| {
@@ -7072,6 +7073,7 @@ impl App {
                 self.devtools_bounds(),
                 webview::Profile::Default,
                 0,
+                false,
                 false,
                 false,
                 None,

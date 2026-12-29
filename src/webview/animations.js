@@ -1,19 +1,31 @@
-// While a CSS animation runs on the page's main thread, Chromium restyles the page on every screen
-// refresh, also when the animation moves in steps() and looks the same for many refreshes in a row.
-// This holds such an animation at speed 0, which needs no refreshes, and moves it on when its next
-// step is due, so the page shows the same steps at the same times. An animation the page controls
-// from its own script goes back to Chromium.
-(() => {
+// Chromium redraws a page on every screen refresh while an endless CSS animation runs, also when
+// nobody can see a change. This holds two kinds of them at speed 0, which needs no refreshes:
+// - `steps`: ones that Chromium runs on the page's main thread and that move in steps(). They move
+//   on when their next step is due, so the page shows the same steps at the same times.
+// - `unseen`: ones on an element out of view. They move on once a round, and run normally again
+//   just before the element scrolls into view.
+// An animation the page controls from its own script goes back to Chromium.
+((steps, unseen) => {
   const later = setTimeout, stop = clearTimeout, now = performance.now.bind(performance);
-  const timeline = document.timeline;
+  const timeline = document.timeline, styleOf = getComputedStyle, Observer = IntersectionObserver;
   const inDocument = Document.prototype.getAnimations, onElement = Element.prototype.getAnimations;
+  const findAll = Document.prototype.querySelectorAll;
   // Chromium's compositor runs these by itself and already skips the refreshes between steps.
   const COMPOSITED = /^(opacity|transform|translate|rotate|scale|filter|backdropFilter|clipPath)$/;
+  // These change nothing outside the element's own box.
+  const OWN_BOX = /^(background(PositionX|PositionY|Color|Size|Image)|border(Top|Right|Bottom|Left)Color|outlineColor|boxShadow)$/;
+  // These also change what is inside the element.
+  const CONTENT = /^(opacity|color|visibility|rotate|fill|stroke|strokeDasharray|strokeDashoffset|strokeWidth)$/;
+  const TURN = /^(none|rotateZ?\([^()]*\))$/;
+  // Drawings in these show wherever something refers to them.
+  const DEFINITION = /^(defs|symbol|clipPath|mask|pattern|marker|linearGradient|radialGradient|filter)$/;
   const STEPS = /^steps\((\d+)[,)]/;
   const NOT_PROPERTIES = new Set(['offset', 'computedOffset', 'easing', 'composite']);
-  const MAX_STEPS_PER_SECOND = 30, SETTLE_MS = 250, WATCH_MS = 1000, TOGETHER_MS = 4;
+  const MAX_STEPS_PER_SECOND = 30, SETTLE_MS = 250, WATCH_MS = 1000, TOGETHER_MS = 4, UNSEEN_MS = 250, RECHECK_MS = 5000;
   const held = new Map(), waiting = new Set(), started = new Map(), skip = new WeakSet();
-  let moveTimer = 0, lookTimer = 0, watchTimer = 0;
+  // The animations of each watched element, and the elements out of view.
+  const watched = new WeakMap(), away = new WeakSet();
+  let moveTimer = 0, lookTimer = 0, watchTimer = 0, observer;
 
   // The animation's properties, each with its value and easing along the round.
   function tracksOf(effect) {
@@ -33,7 +45,7 @@
   // The points in one round, from 0 to 1, where the picture can change. None when it can change
   // anywhere, or when the compositor runs the animation.
   function points(effect, tracks) {
-    if ([...tracks.keys()].every(name => COMPOSITED.test(name))) return;
+    if (!steps || [...tracks.keys()].every(name => COMPOSITED.test(name))) return;
     const { easing, direction, duration } = effect.getTiming();
     const found = new Set([1]);
     const most = MAX_STEPS_PER_SECOND * duration / 1000;
@@ -57,12 +69,82 @@
     if (sorted.length <= most) return sorted;
   }
 
-  // DevTools can slow a page's animations down; they follow Chromium's clock then, not this one.
-  const clockRuns = () => Math.abs(timeline.currentTime - now()) < 200;
+  // Whether nothing inside the element shows outside it. The page's own overflow is the window's,
+  // and inline text has none.
+  function clips(element) {
+    const { overflow, display } = styleOf(element);
+    return !overflow.includes('visible') && element !== document.body && element !== document.documentElement
+      && (element.tagName === 'svg' || /^(inline-)?(block|flex|grid)$|^(flow-root|list-item|table-cell)$/.test(display));
+  }
 
-  function pointsOf({ effect }) {
-    const tracks = effect && tracksOf(effect);
-    return tracks && points(effect, tracks);
+  // Whether another drawing can show this part as well.
+  const copied = ({ id }) => [...findAll.call(document, 'use, feImage')].some(({ href }) => href.baseVal.endsWith(`#${id}`));
+
+  // The element that shows everything the animation changes. None when the change can show elsewhere.
+  function boxOf(effect, tracks) {
+    const { target, pseudoElement } = effect, names = [...tracks.keys()];
+    if (!unseen || !target?.isConnected || target === document.body || target === document.documentElement) return;
+    if (pseudoElement && !/^::(before|after)$/.test(pseudoElement)) return;
+    let svg = target.closest('svg');
+    while (svg?.parentElement?.closest('svg')) svg = svg.parentElement.closest('svg');
+    if (svg) {
+      for (let part = target; part; part = part === svg ? null : part.parentElement) {
+        if (DEFINITION.test(part.tagName) || part.id && copied(part)) return;
+      }
+      if (!clips(svg)) return;
+    }
+    // Everything a box that clips has inside stays inside.
+    const alone = !!pseudoElement || !target.firstElementChild;
+    const outer = pseudoElement ? target : alone && target.parentElement;
+    const { position } = styleOf(target, pseudoElement);
+    const inside = position !== 'fixed' && outer && (position !== 'absolute' || styleOf(outer).position !== 'static');
+    if (pseudoElement && !inside) return;
+    if (names.every(name => OWN_BOX.test(name)
+      || (alone || svg) && (CONTENT.test(name)
+        || name === 'transform' && tracks.get(name).every(({ value }) => TURN.test(value))))) return svg || target;
+    const frame = svg && svg !== target ? svg : inside && clips(outer) && outer;
+    if (frame && !names.some(name => name.startsWith('--'))) return frame;
+  }
+
+  function watch(box, animation) {
+    if (!watched.has(box)) {
+      watched.set(box, new Set());
+      // Chromium tells of a change with the next frame, so the margins leave it time.
+      observer ??= new Observer(look, { rootMargin: '100px', scrollMargin: '100px' });
+      observer.observe(box);
+    }
+    watched.get(box).add(animation);
+  }
+
+  function look(entries) {
+    const changed = [];
+    for (const { target, isIntersecting, boundingClientRect: { width, height } } of entries) {
+      const gone = !isIntersecting && width > 0 && height > 0;
+      if (gone === away.has(target)) continue;
+      if (gone) away.add(target); else away.delete(target);
+      const animations = watched.get(target) ?? new Set();
+      for (const animation of animations) {
+        if (animation.playState === 'idle') animations.delete(animation); else changed.push(animation);
+      }
+    }
+    release(changed);
+    consider(changed);
+    plan();
+  }
+
+  // DevTools can slow a page's animations down; they follow Chromium's clock then, not this one.
+  // Chromium's stands still between two frames, which can take long on a busy page.
+  const clockRuns = () => Math.abs(timeline.currentTime - now()) < 2000;
+
+  // When the animation has to move: `at` which points of a round, or not at all as long as it is
+  // in view. Nothing when Chromium always has to run it.
+  function planFor(animation) {
+    const { effect } = animation, tracks = effect && tracksOf(effect);
+    if (!tracks) return;
+    const at = points(effect, tracks), box = boxOf(effect, tracks);
+    if (box) watch(box, animation);
+    if (away.has(box)) return { at: [1], every: UNSEEN_MS };
+    if (at || box) return { at, every: 0 };
   }
 
   // Reads all the animations before it changes one: after a change, Chromium restyles the page for
@@ -71,15 +153,16 @@
     const found = [];
     for (const animation of animations) {
       if (held.has(animation) || skip.has(animation)) continue;
-      const at = animation.timeline === timeline && animation.playbackRate === 1 && pointsOf(animation);
-      if (!at) { skip.add(animation); continue; }
+      const next = animation.timeline === timeline && animation.playbackRate === 1 && planFor(animation);
+      if (!next) { skip.add(animation); continue; }
+      if (!next.at) continue;
       const { playState, startTime } = animation;
-      if (playState === 'running' && !animation.pending && startTime !== null && clockRuns()) found.push([animation, at, startTime]);
+      if (playState === 'running' && !animation.pending && startTime !== null && clockRuns()) found.push([animation, next, startTime]);
       else if (playState !== 'idle') waiting.add(animation);
     }
     const time = now();
-    for (const [animation, at, startTime] of found) {
-      const entry = { at, start: startTime, startTime, set: animation.currentTime, moved: time, due: 0, round: 0 };
+    for (const [animation, { at, every }, startTime] of found) {
+      const entry = { at, every, start: startTime, startTime, set: animation.currentTime, moved: time, checked: time, due: 0, round: 0 };
       aim(animation, entry, time);
       held.set(animation, entry);
     }
@@ -93,6 +176,7 @@
     const next = entry.at.find(point => (point - part) * duration > .25) ?? 1 + entry.at[0];
     entry.round = Math.floor(rounds);
     entry.due = time + (next - part) * duration;
+    if (entry.every) entry.due = Math.ceil(entry.due / entry.every) * entry.every;
   }
 
   // Gives the animation back to Chromium, at the time it would have reached there.
@@ -145,9 +229,10 @@
     if (entry.due <= time + TOGETHER_MS) time = Math.max(time, entry.due + .5);
     const { round } = entry;
     aim(animation, entry, time);
-    if (round !== entry.round) {
-      entry.at = pointsOf(animation);
-      if (!entry.at) { letGo(animation, entry.start); skip.add(animation); return; }
+    if (round !== entry.round && (!entry.every || time - entry.checked > RECHECK_MS)) {
+      const next = planFor(animation);
+      if (!next?.at) { letGo(animation, entry.start); if (!next) skip.add(animation); return; }
+      Object.assign(entry, next, { checked: time });
       aim(animation, entry, time);
     }
     entry.set = time - entry.start;
@@ -213,4 +298,4 @@
     for (const timer of [moveTimer, lookTimer, watchTimer]) stop(timer);
     moveTimer = lookTimer = watchTimer = 0;
   }, true);
-})();
+})

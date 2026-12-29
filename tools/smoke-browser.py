@@ -2033,7 +2033,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 wait_for("the custom stylesheet", lambda: json.loads(call(
                     "execute_js", script="getComputedStyle(document.querySelector('h1')).color"
                 )["text"]) == "rgb(17, 34, 51)", timeout=5)
-                check_stepped_animations(call, wait_for)
+                check_held_animations(call, wait_for)
                 call("execute_js", script="window.freezeMarker = 42")
                 assert base64.b64decode(call("screenshot")["data"])[:8] == b"\x89PNG\r\n\x1a\n"
             info = sample("One local page")
@@ -2539,10 +2539,10 @@ def takeover_controls(pid, wait_for):
     return window, key, unmute
 
 
-def check_stepped_animations(call, wait_for):
-    """Tachyon holds an animation between its steps (src/webview/steps.js). It has to look like the
-    same animation left to Chromium, which the second one is: Tachyon leaves one with a changed
-    speed alone."""
+def check_held_animations(call, wait_for):
+    """Tachyon holds an endless animation between its steps and out of view
+    (src/webview/animations.js). It has to look like the same animation left to Chromium, which the
+    second of each pair is: Tachyon leaves one with a changed speed alone."""
     def js(script):
         return json.loads(call("execute_js", script=script)["text"])
 
@@ -2550,17 +2550,19 @@ def check_stepped_animations(call, wait_for):
         const box = document.createElement('div');
         box.innerHTML = `<style>
             @keyframes tachyon-steps { from { background-position-x: 0px } to { background-position-x: 100px } }
-            .steps { animation: tachyon-steps 1s steps(5) infinite }</style>
-            <p class="steps"></p><p class="steps"></p>`;
+            .steps { animation: tachyon-steps 1s steps(5) infinite }
+            .far { animation: tachyon-steps 1s infinite; position: absolute; top: 9000px; width: 50px; height: 50px }</style>
+            <p class="steps"></p><p class="steps"></p><p class="far"></p><p class="far"></p>`;
         document.body.append(box);
-        const [held, native] = [...box.querySelectorAll('.steps')].map((element, i) => {
+        const pair = name => [...box.querySelectorAll(name)].map((element, i) => {
             const one = { element, animation: element.getAnimations()[0], rounds: 0,
                           x: () => parseFloat(getComputedStyle(element).backgroundPositionX) };
             if (i) one.animation.playbackRate = 1.00001;
             element.addEventListener('animationiteration', () => one.rounds++);
             return one;
         });
-        window.steps = { box, held, native };
+        const [held, native] = pair('.steps'), [rests, runs] = pair('.far');
+        window.steps = { box, held, native, rests, runs };
         return 1;
     })()""")
     wait_for("a stepped animation to be held", lambda: js("steps.held.animation.playbackRate") == 0, 10)
@@ -2592,8 +2594,23 @@ def check_stepped_animations(call, wait_for):
     js("steps.held.element.style.animationPlayState = 'running', 1")
     wait_for("a resumed animation to move", lambda: js("steps.held.x()") != paused, 5)
     wait_for("a resumed animation to be held", lambda: js("steps.held.animation.playbackRate") == 0, 5)
-    js("steps.box.remove(), delete window.steps, 1")
     print("A held stepped animation looks like Chromium's own", flush=True)
+
+    # Out of view an animation rests, and still tells the page of each round.
+    wait_for("an animation out of view to rest", lambda: js("steps.rests.animation.playbackRate") == 0, 5)
+    assert js("steps.runs.animation.playbackRate") == 1.00001
+    before = js("[steps.rests.rounds, steps.runs.rounds]")
+    time.sleep(3)
+    rests, runs = (after - first for after, first in zip(js("[steps.rests.rounds, steps.runs.rounds]"), before))
+    assert runs >= 2 and abs(rests - runs) <= 1, (rests, runs)
+    js("steps.rests.element.scrollIntoView(), 1")
+    wait_for("an animation in view to run again", lambda: js("steps.rests.animation.playbackRate") == 1, 5)
+    apart = js("Math.abs(steps.rests.animation.currentTime - steps.runs.animation.currentTime)")
+    assert apart < 50, f"{apart} ms from where Chromium is"
+    js("scrollTo(0, 0), 1")
+    wait_for("an animation to rest again", lambda: js("steps.rests.animation.playbackRate") == 0, 5)
+    js("steps.box.remove(), delete window.steps, 1")
+    print("An animation out of view rests and comes back where Chromium's own is", flush=True)
 
 
 def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):
