@@ -418,7 +418,7 @@ mod imp {
             if next == 0 {
                 return Some(pairs);
             }
-            if next % size_of::<usize>() != 0 {
+            if !next.is_multiple_of(size_of::<usize>()) {
                 return None;
             }
             at = at.checked_add(next / size_of::<usize>())?;
