@@ -39,6 +39,9 @@ on:
       - src/mcp.rs
       - src/mcp/**
       - src/autofill/**
+      - src/mac_helper.rs
+      - src/notifications/page.rs
+      - src/webview/page_process.rs
       - src/app/agent.rs
       - src/app/restart.rs
   workflow_dispatch:
