@@ -57,9 +57,14 @@ const help = new Map([
 ]);
 const toolInfo = {
   name:'tool_info',
-  description:'List current tool names or look up one tool\'s description and arguments by name.',
-  inputSchema:{type:'object',properties:{name:{type:'string'}},additionalProperties:false},
+  description:'List, search, or inspect Tachyon browser tools and their schemas.',
+  inputSchema:{type:'object',properties:{name:{type:'string'},query:{type:'string'}},additionalProperties:false},
   annotations:{readOnlyHint:true}
+};
+const toolCall = {
+  name:'tool_call',
+  description:'Invoke a Tachyon browser tool by exact name.',
+  inputSchema:{type:'object',properties:{name:{type:'string'},arguments:{type:'object'}},required:['name'],additionalProperties:false}
 };
 const connectionInfo = {
   name:'connection_status',
@@ -67,6 +72,46 @@ const connectionInfo = {
   inputSchema:{type:'object',properties:{},additionalProperties:false},
   annotations:{readOnlyHint:true}
 };
+const directTools = new Set(['new_page','list_pages','close_page',toolInfo.name,toolCall.name]);
+// Stay under Antigravity's ~10 KB inline MCP tool result ceiling so schemas never truncate.
+const MAX_SEARCH_BYTES = 8000;
+
+function searchTools(tools, query) {
+  const terms = String(query).toLowerCase().split(/[^a-z0-9_]+/u).filter(Boolean);
+  if (!terms.length) return {tools:[],total_matches:0};
+  const scored = [];
+  for (const tool of tools) {
+    if (tool.name === toolInfo.name || tool.name === toolCall.name) continue;
+    const name = tool.name.toLowerCase();
+    const desc = String(tool.description ?? '').toLowerCase();
+    const extra = String(help.get(tool.name) ?? '').toLowerCase();
+    let score = 0;
+    for (const term of terms) {
+      if (term === name) score += 100;
+      else if (name.includes(term)) score += 3;
+      if (desc.includes(term)) score += 1;
+      if (extra.includes(term)) score += 1;
+    }
+    if (score > 0) scored.push({tool,score});
+  }
+  scored.sort((a,b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+  const packed = [];
+  let truncated = false;
+  for (const {tool} of scored) {
+    const full = {name:tool.name,description:tool.description,inputSchema:tool.inputSchema};
+    if (help.has(tool.name)) full.help = help.get(tool.name);
+    if (Buffer.byteLength(JSON.stringify({tools:[...packed,full]}),'utf8') <= MAX_SEARCH_BYTES) {
+      packed.push(full);
+      continue;
+    }
+    truncated = true;
+    const compact = {name:tool.name,description:tool.description};
+    if (packed.length === 0 || Buffer.byteLength(JSON.stringify({tools:[...packed,compact]}),'utf8') <= MAX_SEARCH_BYTES) {
+      packed.push(compact);
+    } else break;
+  }
+  return {tools:packed,total_matches:scored.length,...(truncated ? {truncated:true} : {})};
+}
 
 // Exited zombie processes whose handle is still open can appear in tasklist with 0 K memory.
 export function parseTasklistRunning(csv) {
@@ -130,7 +175,7 @@ function discovery(tools) {
       compatibility.set(name,tool);
     } else result.push(tool);
   }
-  result.push(toolInfo,connectionInfo);
+  result.push(toolInfo,toolCall,connectionInfo);
   return {tools:result,compatibility};
 }
 
@@ -525,6 +570,22 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
       who['tachyon/agent'] = agentName(process.env, message.params?.clientInfo?.name);
     }
     const call = message.method === 'tools/call';
+    if (call && message.params?.name === toolCall.name) {
+      const rawArgs = message.params.arguments;
+      checkSession(rawArgs,who);
+      const target = rawArgs?.name;
+      const targetArgs = rawArgs?.arguments ?? {};
+      if (typeof target !== 'string' || !target) {
+        return output({jsonrpc:'2.0',id:message.id,result:{isError:true,content:[{type:'text',text:'Provide the tool name.'}]}});
+      }
+      if (target === toolCall.name || target === toolInfo.name) {
+        return output({jsonrpc:'2.0',id:message.id,result:{isError:true,content:[{type:'text',text:`Call ${target} directly instead of through tool_call.`}]}});
+      }
+      if (typeof targetArgs !== 'object' || targetArgs === null || Array.isArray(targetArgs)) {
+        return output({jsonrpc:'2.0',id:message.id,result:{isError:true,content:[{type:'text',text:'Tool arguments must be an object.'}]}});
+      }
+      message = {...message, params:{...message.params, name:target, arguments:targetArgs}};
+    }
     const local = [toolInfo.name,connectionInfo.name].includes(message.params?.name);
     if (call && local) checkSession(message.params.arguments,who);
     const endpoint = call && !local ? await link.ready(message.id) : link.read();
@@ -562,7 +623,12 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
       try {
         const {tools} = await list(endpoint);
         discoveryFailed = false;
-        return respond({tools:canvasRequested ? tools : tools.filter(t=>t.name!=='canvas')});
+        const visible = canvasRequested ? tools : tools.filter(t=>t.name!=='canvas');
+        const compact = process.env.TACHYON_MCP_ALL_TOOLS !== '1' && visible.length > directTools.size + 1;
+        const advertised = compact
+          ? visible.filter(t => directTools.has(t.name) || (canvasRequested && t.name === 'canvas'))
+          : visible;
+        return respond({tools:advertised});
       }
       catch {
         // A stale endpoint must not hide the local recovery tool on a fresh connection.
@@ -591,15 +657,23 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     if (call && message.params?.name === toolInfo.name) {
       const {tools,compatibility} = await list(endpoint);
       const name = message.params.arguments?.name;
-      const tool = tools.find(t => t.name === name) ?? compatibility.get(name);
-      if (tool && name==='canvas' && !canvasRequested) {
-        canvasRequested = true;
-        output({jsonrpc:'2.0',method:'notifications/tools/list_changed'});
+      const query = message.params.arguments?.query;
+      if (name !== undefined) {
+        const tool = tools.find(t => t.name === name) ?? compatibility.get(name);
+        if (tool && name==='canvas' && !canvasRequested) {
+          canvasRequested = true;
+          output({jsonrpc:'2.0',method:'notifications/tools/list_changed'});
+        }
+        const info = tool ? {tool,help:help.get(name)} : {error:'Unknown tool',tools:tools.map(t => t.name)};
+        return respond({isError:!!info.error,content:[{type:'text',
+          text:JSON.stringify({source:endpoint?'live':'offline',...info})}]});
       }
-      const info = name === undefined ? {tools:tools.map(t => t.name)} :
-        tool ? {tool,help:help.get(name)} : {error:'Unknown tool',tools:tools.map(t => t.name)};
-      return respond({isError:!!info.error,content:[{type:'text',
-        text:JSON.stringify({source:endpoint?'live':'offline',...info})}]});
+      if (query !== undefined) {
+        return respond({content:[{type:'text',
+          text:JSON.stringify({source:endpoint?'live':'offline',query,...searchTools(tools,query)})}]});
+      }
+      return respond({content:[{type:'text',
+        text:JSON.stringify({source:endpoint?'live':'offline',tools:tools.map(t => t.name)})}]});
     }
     function initializeOffline() {
       return output({jsonrpc:'2.0',id:message.id,result:{

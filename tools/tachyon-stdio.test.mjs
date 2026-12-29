@@ -119,7 +119,7 @@ test('only the bridge can supply session metadata, including for aliases and old
   const closer = tool('close_page');
   closer.inputSchema.properties.session = {type:'string'};
   const listed = catalog([stale,closer]);
-  assert.deepEqual(listed.map(t=>t.name),['list_pages','close_page','tool_info','connection_status']);
+  assert.deepEqual(listed.map(t=>t.name),['list_pages','close_page','tool_info','tool_call','connection_status']);
   assert.ok(listed.every(t=>!t.inputSchema.properties.session));
   for (const name of ['tabs','read','close_tab','close_page','close_all_pages','new_page']) {
     const message = {method:'tools/call',params:{name,arguments:{tab:5,session:'other'},
@@ -139,7 +139,7 @@ test('one visible name per tab action, with background and activation flags kept
   const listed = shown.map(t=>t.name);
   assert.ok(names.listed.every(name=>listed.includes(name)), listed.join());
   assert.ok(names.hidden.every(name=>!listed.includes(name)), listed.join());
-  assert.deepEqual(listed,['new_page','list_pages','cleanup','close_page','perform','tool_info','connection_status']);
+  assert.deepEqual(listed,['new_page','list_pages','cleanup','close_page','perform','tool_info','tool_call','connection_status']);
   assert.deepEqual(shown[0].inputSchema.properties,{background:{type:'boolean',default:true}});
   assert.ok(raw[0].inputSchema.properties.activate && raw[0].inputSchema.properties.session);
   const call = (name,args={})=>translate({method:'tools/call',params:{name,arguments:args}},{}).params;
@@ -676,3 +676,95 @@ for (const mode of ['native', 'offline', 'legacy']) {
     assert.equal((await lines.next()).done,true);
   });
 }
+
+test('large catalogs compact tools/list to the 5 core tools while tool_info and tool_call reach every tool', async t => {
+  const calls = [];
+  const rawTools = [
+    {name:'open',description:'Open a tab in the signed-in profile.',inputSchema:{type:'object',properties:{url:{type:'string'},activate:{type:'boolean'}}}},
+    {name:'tabs',description:'List open tabs.',inputSchema:{type:'object',properties:{mine:{type:'boolean'}}}},
+    {name:'close_page',description:'Close a tab.',inputSchema:{type:'object',properties:{tab_id:{type:'integer'}}}},
+    {name:'read',description:'Read page text.',inputSchema:{type:'object',properties:{tab:{type:'integer'}}}},
+    {name:'snapshot',description:'Inspect page controls.',inputSchema:{type:'object',properties:{tab:{type:'integer'}}}},
+    {name:'video_frames',description:'Capture timestamped frames from a playing video.',inputSchema:{type:'object',properties:{tab:{type:'integer'},times:{type:'array'}}}},
+    {name:'cleanup',description:'Close idle tabs.',inputSchema:{type:'object',properties:{}}},
+    {name:'guardrails',description:'Manage session limits.',inputSchema:{type:'object',properties:{}}},
+  ];
+  const fake = await fakeTachyon(t, request => {
+    if (request.method === 'tools/call') calls.push(request.params);
+    return request.method === 'tools/list' ? {tools:rawTools} : {content:[{type:'text',text:'{"ok":true}'}]};
+  }, {running:()=>true});
+  const {handle,messages} = fake;
+
+  const prevAll = process.env.TACHYON_MCP_ALL_TOOLS;
+  delete process.env.TACHYON_MCP_ALL_TOOLS;
+  t.after(() => {
+    if (prevAll === undefined) delete process.env.TACHYON_MCP_ALL_TOOLS;
+    else process.env.TACHYON_MCP_ALL_TOOLS = prevAll;
+  });
+
+  await handle({id:1,method:'tools/list'});
+  assert.deepEqual(
+    messages.at(-1).result.tools.map(entry => entry.name),
+    ['new_page','list_pages','close_page','tool_info','tool_call']
+  );
+
+  // Opt-out restores the full catalog.
+  process.env.TACHYON_MCP_ALL_TOOLS = '1';
+  await handle({id:2,method:'tools/list'});
+  assert.ok(messages.at(-1).result.tools.some(entry => entry.name === 'video_frames'));
+  delete process.env.TACHYON_MCP_ALL_TOOLS;
+
+  // tool_info search returns full schema and help for matching tools.
+  await handle({id:3,method:'tools/call',params:{name:'tool_info',arguments:{query:'video frames'}}});
+  const searched = JSON.parse(messages.at(-1).result.content[0].text);
+  assert.equal(searched.total_matches, 1);
+  assert.equal(searched.tools[0].name, 'video_frames');
+  assert.ok(searched.tools[0].inputSchema.properties.times);
+  assert.ok(searched.tools[0].help);
+
+  // tool_call routes deferred tools, aliased tools, and local connection_status cleanly.
+  await handle({id:4,method:'tools/call',params:{name:'tool_call',arguments:{name:'video_frames',arguments:{tab:7,times:[1,5]}}}});
+  assert.equal(messages.at(-1).result.isError, undefined);
+  await handle({id:5,method:'tools/call',params:{name:'tool_call',arguments:{name:'close_page',arguments:{tab:7}}}});
+  assert.equal(messages.at(-1).result.isError, undefined);
+  await handle({id:6,method:'tools/call',params:{name:'tool_call',arguments:{name:'connection_status'}}});
+  assert.equal(JSON.parse(messages.at(-1).result.content[0].text).state, 'connected');
+  assert.deepEqual(calls.map(c => [c.name, c.arguments]), [
+    ['video_frames', {tab:7,times:[1,5]}],
+    ['close_page', {tab_id:7}],
+  ]);
+
+  // Direct calls to deferred tools stay allowed.
+  await handle({id:7,method:'tools/call',params:{name:'read',arguments:{tab:7}}});
+  assert.equal(calls.at(-1).name, 'read');
+
+  // Recursive or malformed tool_call fails cleanly without touching the browser.
+  const sentBefore = calls.length;
+  for (const args of [{name:'tool_call'}, {name:'tool_info'}, {name:''}, {name:'read',arguments:['bad']}]) {
+    await handle({id:8,method:'tools/call',params:{name:'tool_call',arguments:args}});
+    assert.equal(messages.at(-1).result.isError, true);
+  }
+  assert.equal(calls.length, sentBefore);
+});
+
+test('tool_info query caps oversized schema results at 8000 bytes and flags truncation', async t => {
+  const bigDesc = 'x'.repeat(2500);
+  const rawTools = Array.from({length:8}, (_, i) => ({
+    name:`alpha_${i}`,
+    description:'match keyword',
+    inputSchema:{type:'object',properties:{payload:{type:'string',description:bigDesc}}}
+  }));
+  const fake = await fakeTachyon(t, request =>
+    request.method === 'tools/list' ? {tools:rawTools} : {content:[{type:'text',text:'{}'}]},
+    {running:()=>true}
+  );
+  const {handle,messages} = fake;
+  await handle({id:1,method:'tools/call',params:{name:'tool_info',arguments:{query:'match'}}});
+  const body = messages.at(-1).result.content[0].text;
+  const parsed = JSON.parse(body);
+  assert.equal(parsed.total_matches, 8);
+  assert.equal(parsed.truncated, true);
+  assert.ok(Buffer.byteLength(body, 'utf8') <= 8500);
+  assert.ok(parsed.tools.some(entry => entry.inputSchema));
+  assert.ok(parsed.tools.some(entry => !entry.inputSchema));
+});
