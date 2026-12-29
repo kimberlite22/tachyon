@@ -1954,7 +1954,14 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     top = float(call("execute_js",session="keep",tab_id=ident,
                                      script="document.querySelector('iframe').getBoundingClientRect().top")["text"])
                     call("click",session="keep",tab=ident,x=55,y=top+26,snapshot=False)
-                    wait_for("editor layout update",lambda: board(recent=True)["recent"][0]["saved"]>initial["saved"],5)
+                    def layout_saved():
+                        # Moving or resizing the window saves too, maybe from before the click.
+                        if board(recent=True)["recent"][0]["saved"] <= initial["saved"]:
+                            return False
+                        copy = (root / "canvases" / f"{initial['id']}.json").read_text(encoding="utf-8")
+                        editor, = json.loads(copy.split("\n", 1)[1])["doc"]["editors"]
+                        return json.loads(editor["json"]).get("x") == 48
+                    wait_for("editor layout update", layout_saved, 5)
                     changed = board(tab=ident)
                     assert json.loads(changed["health"]["editors"][0]["json"])["x"] == 48, changed
                 else:
