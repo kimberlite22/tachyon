@@ -102,7 +102,6 @@ pub type Dispatcher = Arc<dyn Fn(Call) -> Result<Value, String> + Send + Sync>;
 
 pub const SERVER_NAME: &str = "tachyon";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
-const SERVER_INSTRUCTIONS: &str = "Tachyon browser MCP. Open background silent tabs with new_page (pass private=true for a clean in-memory profile and a short label for the tab group) and close them with close_page or cleanup when done. Pass ready conditions on navigation and clicks to wait for target content instead of polling. Use read (view=\"article\" or find) for prose, snapshot with changes=true for incremental updates, and perform to batch up to 40 steps on one tab. guardrails lists active limits and switches them for this session with a logged reason shown in browser_status.";
 
 /// The previous process may still own the preferred port during an update.
 /// Let the OS choose and reserve a replacement in one operation on the same
@@ -295,7 +294,6 @@ fn handle_message(mut message: Value, key: &[u8; 32], dispatch: &Dispatcher) -> 
                 "protocolVersion": protocol,
                 "capabilities": { "tools": {}, "experimental": { "tachyon/deskSlots": {} } },
                 "serverInfo": { "name": SERVER_NAME, "version": crate::update::VERSION },
-                "instructions": SERVER_INSTRUCTIONS,
             }))
         }
         "ping" => Ok(json!({})),
