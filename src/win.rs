@@ -309,6 +309,21 @@ mod imp {
         })
     }
 
+    /// Winit asks Windows for a raw copy of every mouse and keyboard report on top of the normal
+    /// messages, and each copy costs a turn of the event loop. Nothing here reads them.
+    struct NoRawInput;
+
+    impl slint::winit_030::CustomApplicationHandler for NoRawInput {
+        fn resumed(
+            &mut self,
+            event_loop: &slint::winit_030::winit::event_loop::ActiveEventLoop,
+        ) -> slint::winit_030::EventResult {
+            event_loop
+                .listen_device_events(slint::winit_030::winit::event_loop::DeviceEvents::Never);
+            slint::winit_030::EventResult::Propagate
+        }
+    }
+
     /// Picks Slint's winit backend with a hook that lets `own_later_windows` hand windows their owner.
     pub fn select_backend(
         disable_gpu: bool,
@@ -331,6 +346,7 @@ mod imp {
             None => selector.renderer_name("software".into()),
         };
         selector
+            .with_winit_custom_application_handler(NoRawInput)
             .with_winit_window_attributes_hook(|attributes| {
                 if MAKING_UNOWNED.get() {
                     return attributes;
