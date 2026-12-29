@@ -2033,6 +2033,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 wait_for("the custom stylesheet", lambda: json.loads(call(
                     "execute_js", script="getComputedStyle(document.querySelector('h1')).color"
                 )["text"]) == "rgb(17, 34, 51)", timeout=5)
+                check_stepped_animations(call, wait_for)
                 call("execute_js", script="window.freezeMarker = 42")
                 assert base64.b64decode(call("screenshot")["data"])[:8] == b"\x89PNG\r\n\x1a\n"
             info = sample("One local page")
@@ -2536,6 +2537,63 @@ def takeover_controls(pid, wait_for):
         key(menu, 0x0D)
 
     return window, key, unmute
+
+
+def check_stepped_animations(call, wait_for):
+    """Tachyon holds an animation between its steps (src/webview/steps.js). It has to look like the
+    same animation left to Chromium, which the second one is: Tachyon leaves one with a changed
+    speed alone."""
+    def js(script):
+        return json.loads(call("execute_js", script=script)["text"])
+
+    js("""(() => {
+        const box = document.createElement('div');
+        box.innerHTML = `<style>
+            @keyframes tachyon-steps { from { background-position-x: 0px } to { background-position-x: 100px } }
+            .steps { animation: tachyon-steps 1s steps(5) infinite }</style>
+            <p class="steps"></p><p class="steps"></p>`;
+        document.body.append(box);
+        const [held, native] = [...box.querySelectorAll('.steps')].map((element, i) => {
+            const one = { element, animation: element.getAnimations()[0], rounds: 0,
+                          x: () => parseFloat(getComputedStyle(element).backgroundPositionX) };
+            if (i) one.animation.playbackRate = 1.00001;
+            element.addEventListener('animationiteration', () => one.rounds++);
+            return one;
+        });
+        window.steps = { box, held, native };
+        return 1;
+    })()""")
+    wait_for("a stepped animation to be held", lambda: js("steps.held.animation.playbackRate") == 0, 10)
+    assert js("steps.native.animation.playbackRate") == 1.00001
+    js("""(() => {
+        const { held, native } = steps, end = performance.now() + 3000;
+        const seen = { frames: 0, same: 0, values: [], held: held.rounds, native: native.rounds };
+        requestAnimationFrame(function look() {
+            const x = held.x();
+            seen.frames++;
+            seen.same += x === native.x();
+            if (!seen.values.includes(x)) seen.values.push(x);
+            if (performance.now() < end) { requestAnimationFrame(look); return; }
+            seen.held = held.rounds - seen.held;
+            seen.native = native.rounds - seen.native;
+            steps.seen = seen;
+        });
+        return 1;
+    })()""")
+    seen = wait_for("three seconds of a stepped animation", lambda: js("steps.seen ?? null"), 15)
+    print("Held animation against Chromium's", seen, flush=True)
+    assert sorted(seen["values"]) == [0, 20, 40, 60, 80], seen
+    assert seen["same"] >= .8 * seen["frames"], seen
+    assert seen["native"] >= 2 and abs(seen["held"] - seen["native"]) <= 1, seen
+    # The page's own CSS still pauses and resumes it.
+    paused = js("steps.held.element.style.animationPlayState = 'paused', steps.held.x()")
+    time.sleep(1.3)
+    assert js("[steps.held.x(), steps.held.animation.playState]") == [paused, "paused"]
+    js("steps.held.element.style.animationPlayState = 'running', 1")
+    wait_for("a resumed animation to move", lambda: js("steps.held.x()") != paused, 5)
+    wait_for("a resumed animation to be held", lambda: js("steps.held.animation.playbackRate") == 0, 5)
+    js("steps.box.remove(), delete window.steps, 1")
+    print("A held stepped animation looks like Chromium's own", flush=True)
 
 
 def check_windows_page_input(pid, pages, activate, call, wait_for, state, log):

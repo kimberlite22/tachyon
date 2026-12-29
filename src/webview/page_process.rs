@@ -4,6 +4,7 @@
 //! 2. Tachyon's cross-frame autofill script ([`AUTOFILL_SCRIPT`]), running inside a
 //!    private V8 closure per frame (main frame and cross-origin payment iframes) with nothing
 //!    exposed on `window`.
+//! 3. The script that draws stepped animations only when a step is due ([`STEPS_SCRIPT`]).
 //!
 //! It goes in as each page's JavaScript starts, before the page's own scripts, including a new
 //! tab's first page. The DevTools route cannot reach that page: Chromium holds DevTools messages
@@ -29,6 +30,10 @@ pub(super) const PRIVATE_ANSWERS_SWITCH: &str = "tachyon-notify-private";
 pub(super) const ANSWERS_MESSAGE: &str = "tachyon-notify-answers";
 /// In a tab's extra information: whether the tab is private.
 pub(super) const TAB_KEY: &str = "tachyon-tab-private";
+/// In a tab's extra information: whether its pages get [`STEPS_SCRIPT`].
+pub(super) const STEPS_KEY: &str = "tachyon-tab-steps";
+
+const STEPS_SCRIPT: &str = include_str!("steps.js");
 
 /// Finds, fills and reads the fields of a frame's forms.
 const AUTOFILL_SCRIPT: &str = include_str!("../autofill/page.js");
@@ -47,10 +52,16 @@ struct FrameApi {
     api: V8Value,
 }
 
+#[derive(Clone, Copy)]
+struct Tab {
+    private: bool,
+    steps: bool,
+}
+
 #[derive(Default)]
 struct State {
-    /// Tabs in this process, by browser id: whether each is private.
-    tabs: HashMap<i32, bool>,
+    /// Tabs in this process, by browser id.
+    tabs: HashMap<i32, Tab>,
     /// The notification page script for ordinary and private tabs, built when first needed.
     scripts: [Option<Rc<str>>; 2],
     /// Answers from a message, which replace the command line's.
@@ -251,6 +262,18 @@ fn call_frame_active_rect(frame_id: &str) -> String {
     .unwrap_or_else(|| "null".into())
 }
 
+/// Runs a script in a starting page. If it fails, the page goes on without it.
+fn run(context: &V8Context, script: &str, name: &str) {
+    let (mut value, mut exception) = (None, None);
+    context.eval(
+        Some(&CefString::from(script)),
+        Some(&CefString::from(name)),
+        1,
+        Some(&mut value),
+        Some(&mut exception),
+    );
+}
+
 wrap_app! {
     pub(super) struct PageProcessApp {}
 
@@ -274,7 +297,10 @@ wrap_render_process_handler! {
             let key = CefString::from(TAB_KEY);
             if info.has_key(Some(&key)) != 0 {
                 let private = info.bool(Some(&key)) != 0;
-                STATE.with_borrow_mut(|state| state.tabs.insert(browser.identifier(), private));
+                let steps = info.bool(Some(&CefString::from(STEPS_KEY))) != 0;
+                STATE.with_borrow_mut(|state| {
+                    state.tabs.insert(browser.identifier(), Tab { private, steps })
+                });
             }
         }
 
@@ -297,17 +323,11 @@ wrap_render_process_handler! {
             let (Some(browser), Some(context)) = (browser, context) else { return };
             let browser_id = browser.identifier();
             let tab = STATE.with_borrow(|state| state.tabs.get(&browser_id).copied());
-            let Some(private) = tab else { return };
-            let script = script(private);
-            let (mut value, mut exception) = (None, None);
-            // A failure stays in `exception`: the page goes on without the API.
-            context.eval(
-                Some(&CefString::from(&*script)),
-                Some(&CefString::from("tachyon://notifications")),
-                1,
-                Some(&mut value),
-                Some(&mut exception),
-            );
+            let Some(tab) = tab else { return };
+            run(context, &script(tab.private), "tachyon://notifications");
+            if tab.steps {
+                run(context, STEPS_SCRIPT, "tachyon://steps");
+            }
             if let Some(frame) = frame {
                 install_autofill(browser_id, frame, context);
             }
