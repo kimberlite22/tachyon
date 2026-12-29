@@ -35,7 +35,7 @@ sha2 = "0.10"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Windowed Alloy. The Windows bootstrap loads tachyon.dll and supplies the sandbox.
 cef = { version = "=158.1.1", default-features = false, features = ["sandbox"] }
-slint = { version = "1.18", default-features = false, features = [
+slint = { version = "1.19", default-features = false, features = [
     "std",
     "compat-1-2",
     "backend-winit",
@@ -49,7 +49,7 @@ png = "0.17"
 
 [target.'cfg(windows)'.dependencies]
 # Share the Windows shell's Direct3D device without pulling it into Unix builds.
-slint = { version = "1.18", default-features = false, features = ["renderer-femtovg-wgpu", "unstable-wgpu-30"] }
+slint = { version = "1.19", default-features = false, features = ["renderer-femtovg-wgpu", "unstable-wgpu-30"] }
 bytemuck = "1"
 spin_on = "0.1"
 tempfile = "3"
@@ -95,7 +95,7 @@ ttf-parser = "0.25"
 [build-dependencies]
 pkg-config = "0.3"
 cc = "1"
-slint-build = "1.18"
+slint-build = "1.19"
 embed-resource = "3"
 
 [profile.release]

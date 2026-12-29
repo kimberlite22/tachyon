@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, Thread
 import re
 import socketserver
 import statistics
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -445,8 +446,13 @@ def detach_windows_tab(pid, index, count, wait_for, call):
         assert user.PostMessageW(window, msg, buttons, (parent_width - 24) | (57 << 16))
         time.sleep(.1)
     wait_for("the owned menu over Chromium", popup, 8)
+    assert user.PostMessageW(popup(), 0x0200, 0, 60 | 40 << 16)  # WM_MOUSEMOVE, over a line
+    time.sleep(.2)
     assert user.PostMessageW(popup(), 16, 0, 0)  # WM_CLOSE
     wait_for("the menu to close", lambda: not popup(), 8)
+    # The closed menu is kept, hidden. A repaint it still waited for would never come, and the UI
+    # thread would wake at the monitor's rate for as long as Tachyon runs.
+    wait_for("the UI thread to rest after a menu", lambda: win.wakes(window) < 40, 15)
     assert user.IsWindowVisible(child) and user.GetAncestor(child, 2) == window
     print("The owned menu opened and closed over the original Chromium page", flush=True)
 
@@ -534,6 +540,35 @@ class _Win32User:
 
     def popups(self, window):
         return (h for h in self.iter_windows() if self._user.GetWindow(h, 4) == window and self.is_visible(h))
+
+    def wakes(self, hwnd, seconds=1):
+        """How often a second the thread that owns this window ran, by Windows' own count."""
+        process = self._wintypes.DWORD()
+        thread = self._user.GetWindowThreadProcessId(hwnd, self._ctypes.byref(process))
+
+        def switches():
+            size = 1 << 20
+            while True:
+                buffer, used = self._ctypes.create_string_buffer(size), self._wintypes.ULONG()
+                status = self._ctypes.WinDLL("ntdll").NtQuerySystemInformation(
+                    5, buffer, size, self._ctypes.byref(used))  # SystemProcessInformation
+                if not status:
+                    break
+                assert status & 0xFFFFFFFF == 0xC0000004, hex(status)  # STATUS_INFO_LENGTH_MISMATCH
+                size = used.value + (1 << 18)
+            data, at = buffer.raw, 0
+            while struct.unpack_from("<Q", data, at + 0x50)[0] != process.value:
+                following = struct.unpack_from("<I", data, at)[0]
+                assert following, "Process not listed"
+                at += following
+            # SYSTEM_THREAD_INFORMATION: 80 bytes, thread id at 48, context switches at 64.
+            rows = range(at + 0x100, at + 0x100 + 80 * struct.unpack_from("<I", data, at + 4)[0], 80)
+            return next(struct.unpack_from("<I", data, row + 64)[0] for row in rows
+                        if struct.unpack_from("<Q", data, row + 48)[0] == thread)
+
+        before, started = switches(), time.monotonic()
+        time.sleep(seconds)
+        return (switches() - before) / (time.monotonic() - started)
 
     def owner_pid(self, hwnd):
         owner = self._wintypes.DWORD()
