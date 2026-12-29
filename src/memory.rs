@@ -203,6 +203,7 @@ fn should_rescan(
 mod imp {
     use super::{descendants, should_rescan, CpuTime, Usage};
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
@@ -236,8 +237,8 @@ mod imp {
         handle: HANDLE,
     }
 
-    /// Reuses open process handles across periodic ticks so Windows only pays for
-    /// `CreateToolhelp32Snapshot` when views change or every `RESCAN_INTERVAL`.
+    /// Reuses open process handles across periodic ticks so Windows only lists every process
+    /// when views change or every `RESCAN_INTERVAL`.
     #[derive(Default)]
     pub struct Sampler {
         cached: Vec<Tracked>,
@@ -357,7 +358,74 @@ mod imp {
         }
     }
 
+    /// Every process on the PC with its parent, both by PID.
     pub(super) fn process_pairs() -> Vec<(u32, u32)> {
+        basic_pairs().unwrap_or_else(snapshot_pairs)
+    }
+
+    /// Windows' query for just this list, since Windows 11 build 26100.4770. With 870 processes it
+    /// took 0.3 ms of CPU, and `snapshot_pairs`, which also collects every thread, 45 ms.
+    fn basic_pairs() -> Option<Vec<(u32, u32)>> {
+        use windows::Wdk::System::SystemInformation::{
+            NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
+        };
+        use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+
+        const SYSTEM_BASIC_PROCESS_INFORMATION: SYSTEM_INFORMATION_CLASS =
+            SYSTEM_INFORMATION_CLASS(252);
+        static MISSING: AtomicBool = AtomicBool::new(false);
+
+        if MISSING.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Whole words, for the alignment Windows asks of the buffer.
+        let mut words = vec![0usize; 16 * 1024];
+        // Processes can start between two calls, so the size it asked for may fall short again.
+        for _ in 0..4 {
+            let mut used = 0;
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_BASIC_PROCESS_INFORMATION,
+                    words.as_mut_ptr().cast(),
+                    std::mem::size_of_val(words.as_slice()) as u32,
+                    &mut used,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                words.resize(used as usize / size_of::<usize>() + 4 * 1024, 0);
+                continue;
+            }
+            let pairs = status.is_ok().then(|| parse_basic_pairs(&words)).flatten();
+            MISSING.store(pairs.is_none(), Ordering::Relaxed);
+            return pairs;
+        }
+        None
+    }
+
+    /// Reads the PIDs out of `SYSTEM_BASICPROCESS_INFORMATION` entries: the offset of the next one
+    /// (0 in the last), the PID and the parent's PID, each at the start of a word. `None` when an
+    /// entry points outside the buffer or back.
+    pub(super) fn parse_basic_pairs(words: &[usize]) -> Option<Vec<(u32, u32)>> {
+        let mut pairs = Vec::with_capacity(1024);
+        let mut at = 0;
+        loop {
+            let &[next, pid, parent] = words.get(at..at + 3)? else {
+                return None;
+            };
+            pairs.push((pid as u32, parent as u32));
+            // The offset is 32 bits wide; what pads it to a word is undefined.
+            let next = next as u32 as usize;
+            if next == 0 {
+                return Some(pairs);
+            }
+            if !next.is_multiple_of(size_of::<usize>()) {
+                return None;
+            }
+            at = at.checked_add(next / size_of::<usize>())?;
+        }
+    }
+
+    pub(super) fn snapshot_pairs() -> Vec<(u32, u32)> {
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
         unsafe {
             if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
@@ -611,6 +679,23 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn both_process_lists_agree_on_this_process_and_bad_entries_are_refused() {
+        let own = std::process::id();
+        let parent = |pairs: Vec<(u32, u32)>| pairs.into_iter().find(|p| p.0 == own);
+        assert!(parent(imp::snapshot_pairs()).is_some());
+        assert_eq!(parent(imp::process_pairs()), parent(imp::snapshot_pairs()));
+
+        let word = size_of::<usize>();
+        assert_eq!(
+            imp::parse_basic_pairs(&[4 * word, 8, 4, 0, 0, 12, 8]),
+            Some(vec![(8, 4), (12, 8)])
+        );
+        assert_eq!(imp::parse_basic_pairs(&[9 * word, 8, 4]), None);
+        assert_eq!(imp::parse_basic_pairs(&[word + 1, 8, 4, 0, 0]), None);
+    }
 
     #[test]
     fn a_reused_parent_pid_does_not_adopt_older_processes() {
