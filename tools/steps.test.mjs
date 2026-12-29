@@ -7,7 +7,7 @@ const script = readFileSync(new URL('../src/webview/steps.js', import.meta.url),
 
 // A page with the parts of Web Animations the script uses, on a clock the test moves.
 function page() {
-  let time = 0, timers = [], ids = 0, refreshes = 0;
+  let time = 0, timers = [], ids = 0, refreshes = 0, restyles = 0, dirty = false;
   const listeners = {}, animations = [];
   const timeline = {get currentTime() { return time; }};
 
@@ -23,11 +23,13 @@ function page() {
     }
     get currentTime() { return this.#held ?? (time - this.#start) * this.#rate; }
     set currentTime(value) {
+      dirty = true;
       if (this.#held !== null || this.#rate === 0) this.#held = value;
       else this.#start = time - value / this.#rate;
     }
     get playbackRate() { return this.#rate; }
     set playbackRate(rate) {
+      dirty = true;
       const at = this.currentTime;
       this.#rate = rate;
       if (this.#paused || rate === 0) this.#held = at;
@@ -35,7 +37,11 @@ function page() {
     }
     get startTime() { return this.#paused ? null : this.#start; }
     set startTime(value) { this.#start = value; if (this.#rate !== 0) this.#held = null; }
-    get playState() { return this.gone ? 'idle' : this.#paused ? 'paused' : 'running'; }
+    get playState() {
+      // Chromium brings the page's style up to date to answer.
+      if (dirty) { restyles++; dirty = false; }
+      return this.gone ? 'idle' : this.#paused ? 'paused' : 'running';
+    }
     css(state) {
       if (state === 'paused') { this.#held = this.currentTime; this.#paused = true; return; }
       this.#paused = false;
@@ -57,6 +63,7 @@ function page() {
   return {
     document,
     refreshes: () => refreshes,
+    restyles: () => restyles,
     timers: () => timers.length,
     animate(timing, keyframes) {
       const animation = new Animation(timing, keyframes);
@@ -198,4 +205,23 @@ test('a changed speed or shape takes effect by the next round', () => {
   assert.equal(step(slower.currentTime, {duration: 4000}, 4), step(2600, {duration: 4000}, 4));
   assert.equal(smooth.playbackRate, 1);
   assert.equal(Math.round(smooth.currentTime), 2600);
+});
+
+test('an animation that loses its duration goes back to Chromium without a busy timer', () => {
+  const tab = page(), animation = tab.animate({duration: 1000}, frames('steps(4)'));
+  tab.run(1100);
+  assert.equal(animation.playbackRate, 0);
+  animation.timing.duration = 0;
+  tab.run(1000);
+  assert.equal(animation.playbackRate, 1);
+  assert.equal(tab.timers(), 0);
+});
+
+test('moving many animations restyles the page once', () => {
+  const tab = page(), all = Array.from({length: 50}, () => tab.animate({duration: 1000}, frames('steps(4)')));
+  tab.run(1000);
+  const before = tab.restyles();
+  tab.run(1000);
+  assert.ok(tab.restyles() - before <= 8, `${tab.restyles() - before} restyles for 4 steps`);
+  assert.ok(all.every(animation => animation.playbackRate === 0));
 });
