@@ -3191,8 +3191,8 @@ def check_fill_and_visitor(root):
         wrong = json.loads(ok("evaluate", tab=tab, script=f"({checks})({json.dumps(source)}, '/blank')")[1]["text"])
         assert wrong == [], "\n".join(wrong)
         # Page processes start another program on macOS, which has to bring the page scripts too.
-        scripts = json.loads(ok("evaluate", tab=tab, script="typeof __tachyonNotifyEvent")[1]["text"])
-        assert scripts == "function", f"Tachyon's page scripts did not load: {scripts}"
+        loaded = json.loads(ok("evaluate", tab=tab, script="typeof __tachyonNotifyEvent === 'function'")[1]["text"])
+        assert loaded is True, "Tachyon's page scripts did not load"
         ok("close_tab", tab=tab)
         print("Password forms were captured, filled and left alone as expected", flush=True)
         print("Fill used the visible field behind a hidden copy and counted the settled results", flush=True)
