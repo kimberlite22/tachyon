@@ -2390,7 +2390,7 @@ impl App {
             .map(|tab| self.canvas_geometry(tab))
             .collect();
         for (tab, canvas) in std::mem::take(&mut self.tabs).into_iter().zip(canvases) {
-            self.drop_tab(tab, canvas);
+            self.dispose_tab(tab, canvas);
         }
         self.forget_private_downloads();
         if let Some(hwnd) = self.hwnd {
@@ -3807,13 +3807,13 @@ impl App {
         Self::remember_closed(&mut self.closed, &tab, idx);
         if self.tabs.is_empty() {
             // Its window goes with it; the other windows stay.
-            self.drop_tab(tab, canvas);
+            self.dispose_tab(tab, canvas);
             self.drop_window();
             return;
         }
         self.pass_on_openers(tab.id, tab.strip_opener);
         let had_view = tab.view.is_some();
-        self.drop_tab(tab, canvas);
+        self.dispose_tab(tab, canvas);
         if had_view {
             self.memory_sampler.invalidate();
         }

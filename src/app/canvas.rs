@@ -254,7 +254,7 @@ fn flush(view: &WebView, id: TabId) {
 impl App {
     /// Drops a tab taken off the strip, which closes its page. A Canvas's page first saves what
     /// changed; `geometry` is its window's, from `canvas_geometry` before the tab left it.
-    pub(super) fn drop_tab(&mut self, tab: Tab, geometry: Option<Value>) {
+    pub(super) fn dispose_tab(&mut self, tab: Tab, geometry: Option<Value>) {
         let (Some(view), Some(geometry)) = (&tab.view, geometry) else {
             return;
         };
