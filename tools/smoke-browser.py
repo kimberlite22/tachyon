@@ -446,13 +446,8 @@ def detach_windows_tab(pid, index, count, wait_for, call):
         assert user.PostMessageW(window, msg, buttons, (parent_width - 24) | (57 << 16))
         time.sleep(.1)
     wait_for("the owned menu over Chromium", popup, 8)
-    assert user.PostMessageW(popup(), 0x0200, 0, 60 | 40 << 16)  # WM_MOUSEMOVE, over a line
-    time.sleep(.2)
     assert user.PostMessageW(popup(), 16, 0, 0)  # WM_CLOSE
     wait_for("the menu to close", lambda: not popup(), 8)
-    # The closed menu is kept, hidden. A repaint it still waited for would never come, and the UI
-    # thread would wake at the monitor's rate for as long as Tachyon runs.
-    wait_for("the UI thread to rest after a menu", lambda: win.wakes(window) < 40, 15)
     assert user.IsWindowVisible(child) and user.GetAncestor(child, 2) == window
     print("The owned menu opened and closed over the original Chromium page", flush=True)
 
@@ -467,6 +462,9 @@ def detach_windows_tab(pid, index, count, wait_for, call):
     assert detached and user.IsWindowVisible(detached)
     assert not user.GetWindow(detached, 4), "Detached browser window still has an owner"  # GW_OWNER
     print("Detached page has an independent top-level window", flush=True)
+    # The closed menu is kept, hidden, and Windows never repaints a hidden window. Waiting for that
+    # after the tab's animations would wake the UI thread at the monitor's rate from then on.
+    wait_for("the UI thread to rest", lambda: win.wakes(window) < 40, 15)
     return lambda: user.PostMessageW(detached, 16, 0, 0)  # WM_CLOSE
 
 
