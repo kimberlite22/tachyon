@@ -2747,6 +2747,7 @@ fn permission_bar_answers_the_displayed_request_and_settings_show_saved_choices(
             .collect::<Vec<_>>(),
         [true, false]
     );
+    entries.extend(blocked::look_entries(true));
     entries.extend(blocked::page_info_entries(&Default::default(), |_| false));
     let menu = open(&screen.windows, entries);
     menu.draw(1.).save(dump.as_deref(), "permission-menu");

@@ -1531,6 +1531,7 @@ wrap_life_span_handler! {
                 _cdp_reg: registration,
                 bounds: Cell::new(Bounds::default()),
                 visibility: Cell::new(None),
+                look: Cell::default(),
             };
             if let Some(cb) = self.on_created.borrow_mut().take() {
                 cb(Ok(view));
@@ -3112,6 +3113,14 @@ pub struct WebView {
     _cdp_reg: Option<Registration>,
     bounds: Cell<Bounds>,
     visibility: Cell<Option<PageVisibility>>,
+    look: Cell<Look>,
+}
+
+/// What a page is asked to look like.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Look {
+    pub dark: bool,
+    pub reduced_motion: bool,
 }
 
 impl Drop for WebView {
@@ -3993,14 +4002,21 @@ impl WebView {
         }
     }
 
-    /// Emulates `prefers-color-scheme: dark` (or clears the override when off).
-    pub fn set_dark(&self, dark: bool) {
+    /// Asks the page for its dark look, and for its look with less motion. What is off is left to
+    /// the system's own preference.
+    pub fn set_look(&self, look: Look) {
+        if self.look.replace(look) == look {
+            return;
+        }
         if let Some(host) = self.browser.host() {
-            let features = if dark {
-                serde_json::json!([{ "name": "prefers-color-scheme", "value": "dark" }])
-            } else {
-                serde_json::json!([])
-            };
+            let features: Vec<_> = [
+                (look.dark, "prefers-color-scheme", "dark"),
+                (look.reduced_motion, "prefers-reduced-motion", "reduce"),
+            ]
+            .into_iter()
+            .filter(|(on, ..)| *on)
+            .map(|(_, name, value)| serde_json::json!({ "name": name, "value": value }))
+            .collect();
             send_cdp(
                 &host,
                 &self.cdp,

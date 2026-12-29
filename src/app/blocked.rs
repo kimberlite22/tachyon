@@ -205,6 +205,12 @@ impl App {
             let permissions = self.permission_rows(&origin, tab.private);
             let notifications = self.decisions(tab.private).get(&origin);
             entries.extend(permission_entries(&permissions, notifications));
+            // A private tab leaves no record of its visits: it follows a choice, but offers none.
+            if !tab.private {
+                entries.extend(look_entries(
+                    self.cfg.reduced_motion_sites.contains(&origin),
+                ));
+            }
         }
         entries.extend(page_info_entries(&page, |host| {
             self.blocklist.is_allowed(host)
@@ -228,6 +234,16 @@ impl App {
                 return false;
             };
             let private = active.private;
+            if id == REDUCE_MOTION {
+                let on = !self.cfg.reduced_motion_sites.remove(origin);
+                if on {
+                    self.cfg.reduced_motion_sites.insert(origin.to_owned());
+                }
+                self.save_config();
+                self.apply_looks();
+                self.menu.set_checked(id, on);
+                return true;
+            }
             let rows = self.permission_rows(origin, private);
             if id == RESET || id == NOTIFY {
                 if let Some(old) = self.decisions(private).get(origin) {
@@ -314,7 +330,16 @@ impl App {
 
 const RESET: i32 = -3;
 const NOTIFY: i32 = -4;
-const FIRST_PERMISSION: i32 = -5;
+const REDUCE_MOTION: i32 = -5;
+const FIRST_PERMISSION: i32 = -6;
+
+/// How the site is asked to look.
+pub(super) fn look_entries(reduced_motion: bool) -> Vec<MenuEntry> {
+    let mut line = menu::line(REDUCE_MOTION, "Reduce motion", "", "");
+    line.toggle = true;
+    line.checked = reduced_motion;
+    vec![line, menu::gap()]
+}
 
 pub(super) fn permission_entries(
     rows: &[PermissionData],

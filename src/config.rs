@@ -1,7 +1,7 @@
 //! User settings stored in `config.toml`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -374,6 +374,10 @@ pub struct Config {
     pub home_animation: bool,
     /// Dark browser UI, and pages that have a dark look are asked for it.
     pub dark_mode: bool,
+    /// Sites, by origin, that are asked for less motion as if the system preferred it. Those with
+    /// such a look drop decoration that never stops moving, which costs less CPU.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub reduced_motion_sites: BTreeSet<String>,
     /// Extra Chromium command-line switches for CEF. Needs a restart.
     pub extra_browser_args: String,
     /// Legacy lists consumed by sanitize. Only site_permissions is written after migration.
@@ -439,6 +443,7 @@ impl Default for Config {
             minimal_new_tab: true,
             home_animation: true,
             dark_mode: true,
+            reduced_motion_sites: BTreeSet::new(),
             extra_browser_args: String::new(),
             microphone_origins: Vec::new(),
             blocked_microphone_origins: Vec::new(),
@@ -514,6 +519,8 @@ impl Config {
         let mut changed = Vec::new();
         self.site_permissions
             .retain(|site, _| valid(site, "site_permissions", &mut changed));
+        self.reduced_motion_sites
+            .retain(|site| valid(site, "reduced_motion_sites", &mut changed));
         for (name, sites, answer) in [
             (
                 "microphone_origins",
@@ -736,6 +743,22 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.sanitize().len(), 5);
         assert!(cfg.site_permissions.is_empty());
+    }
+
+    #[test]
+    fn sites_with_reduced_motion_are_kept_by_exact_origin() {
+        let mut cfg: Config = toml::from_str(
+            r#"reduced_motion_sites = ["http://127.0.0.1:3773", "https://example.com/chat"]"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.sanitize().len(), 1, "the path is reported");
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        let read: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(read, cfg);
+        assert!(read
+            .reduced_motion_sites
+            .iter()
+            .eq(["http://127.0.0.1:3773"]));
     }
 
     #[test]
