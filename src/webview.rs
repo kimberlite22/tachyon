@@ -2722,7 +2722,7 @@ wrap_download_handler! {
                     let owner = browser
                         .and_then(|b| b.host())
                         .map_or(0, |h| h.window_handle().0 as isize);
-                    let suggested = safe_suggested_name(&name);
+                    let suggested = safe_suggested_name(&name).to_string_lossy().into_owned();
                     let tab = self.tab;
                     let mime_for_cancel = CefString::from(&item.mime_type()).to_string();
                     let url_for_cancel = CefString::from(&item.url()).to_string();
