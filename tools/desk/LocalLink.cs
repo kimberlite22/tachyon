@@ -136,6 +136,11 @@ static class LocalLink
                 done = await Task.WhenAny(end, audio);
             }
             stop.Cancel();
+            if (done == audio && audio.IsFaulted && !child.HasExited)
+            {
+                try { child.Kill(); }
+                catch (Exception e) when (e is InvalidOperationException or Win32Exception) { }
+            }
             await done;
             failed = child.HasExited && child.ExitCode != 0;
             return failed ? 1 : 0;
@@ -187,7 +192,7 @@ static class LocalLink
     }
 
     // The local link produces 16-bit PCM, at most stereo at 48 kHz.
-    internal const int MinClipMs = 100, MaxClipMs = 10_000;
+    internal const int MinClipMs = 100, MaxClipMs = 10_000, LateReplyTimeoutMs = 5_000;
     const int WavHeader = 44, MaxFramesPerSecond = 48_000, MaxChannels = 2;
     const int MaxClipBytes = WavHeader + MaxFramesPerSecond * MaxClipMs / 1000 * MaxChannels * sizeof(short);
 
@@ -206,8 +211,11 @@ static class LocalLink
         }
     }
 
-    internal static async Task ServeClip(Stream pipe, TextWriter input, TextReader output, CancellationToken cancel)
+    internal static async Task ServeClip(Stream pipe, TextWriter input, TextReader output, CancellationToken cancel,
+        int? clipTimeoutMs = null, int? lateReplyTimeoutMs = null)
     {
+        int replyWait = clipTimeoutMs ?? MaxClipMs + 2000;
+        int drainWait = lateReplyTimeoutMs ?? LateReplyTimeoutMs;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         timeout.CancelAfter(MaxClipMs + 4000);
         Task<string?>? reply = null;
@@ -219,7 +227,7 @@ static class LocalLink
             if (!ValidDuration(ms)) return;
             await input.WriteLineAsync(ms.ToString(System.Globalization.CultureInfo.InvariantCulture));
             reply = output.ReadLineAsync();
-            var data = await reply.WaitAsync(TimeSpan.FromMilliseconds(MaxClipMs + 2000), timeout.Token);
+            var data = await reply.WaitAsync(TimeSpan.FromMilliseconds(replyWait), timeout.Token);
             var payload = data switch
             {
                 null => throw new EndOfStreamException(),
@@ -233,10 +241,12 @@ static class LocalLink
         catch (FormatException) { } // An empty reply reports a failed clip to Listen.
         catch (Exception e) when (!cancel.IsCancellationRequested && e is TimeoutException or OperationCanceledException)
         {
-            // WaitAsync leaves the read running. Close this request and discard its
-            // late line before starting another recording on the same connection.
+            // WaitAsync leaves the read running. Close this request and wait briefly
+            // for its late line before starting another recording on the same connection.
+            // If the helper never replies, let the timeout end the link as connection_failed.
             pipe.Dispose();
-            if (reply is { IsCompleted: false }) await reply.WaitAsync(cancel);
+            if (reply is { IsCompleted: false })
+                await reply.WaitAsync(TimeSpan.FromMilliseconds(drainWait), cancel);
         }
     }
 
