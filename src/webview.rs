@@ -64,10 +64,15 @@ thread_local! {
     static ASK_WHERE_TO_SAVE: Cell<bool> = const { Cell::new(true) };
     // CEF can be writing a temporary file while the destination is still absent.
     static DIRECT_TARGETS: RefCell<HashMap<u64, PathBuf>> = RefCell::default();
-    // Chromium's Windows Save As dialog uses a process-wide singleton (CHECK(!g_instance)).
+    // Chromium's non-Windows Save As dialog uses a process-wide singleton (CHECK(!g_instance)).
     // Queue show_dialog callbacks across all tabs so two Save As dialogs never overlap.
+    #[cfg(not(windows))]
     static SAVE_DIALOGS: RefCell<SaveDialogQueue<(BeforeDownloadCallback, String)>> =
         RefCell::default();
+    // On Windows, the native Save As dialog runs on a worker thread while CEF's callback stays
+    // on the UI thread.
+    #[cfg(windows)]
+    static SAVE_CALLBACKS: RefCell<HashMap<u64, BeforeDownloadCallback>> = RefCell::default();
     static BROWSER_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     static ENGINE_INITIALIZED: Cell<bool> = const { Cell::new(false) };
     static PUMP_RUNNING: Cell<bool> = const { Cell::new(false) };
@@ -2476,11 +2481,53 @@ pub struct DownloadUpdate {
     pub request_id: Option<u64>,
 }
 
+#[cfg(windows)]
+wrap_task! {
+    struct FinishSaveDialog {
+        id: u64,
+        tab: TabId,
+        chosen: Option<PathBuf>,
+        mime_type: String,
+        url: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            let Some(cb) = SAVE_CALLBACKS.with_borrow_mut(|map| map.remove(&self.id)) else {
+                return;
+            };
+            if let Some(path) = &self.chosen {
+                let target = path.to_string_lossy();
+                cb.cont(Some(&CefString::from(target.as_ref())), 0);
+                arm_pump(Instant::now());
+            } else {
+                drop(cb);
+                post(Event::Download(DownloadUpdate {
+                    id: self.id,
+                    paused: false,
+                    callback: None,
+                    state: DownloadState::Canceled,
+                    path: String::new(),
+                    tab: self.tab,
+                    received: 0,
+                    total: 0,
+                    mime_type: self.mime_type.clone(),
+                    url: self.url.clone(),
+                    error: None,
+                    explicit_owner: None,
+                    request_id: None,
+                }));
+            }
+        }
+    }
+}
+
+#[cfg(any(test, not(windows)))]
 struct SaveDialogQueue<T> {
     active: Option<u64>,
     pending: std::collections::VecDeque<(u64, T)>,
 }
 
+#[cfg(any(test, not(windows)))]
 impl<T> Default for SaveDialogQueue<T> {
     fn default() -> Self {
         Self {
@@ -2490,6 +2537,7 @@ impl<T> Default for SaveDialogQueue<T> {
     }
 }
 
+#[cfg(any(test, not(windows)))]
 impl<T> SaveDialogQueue<T> {
     /// Returns `prompt` immediately when no Save As dialog is open; otherwise queues FIFO.
     fn enqueue(&mut self, id: u64, prompt: T) -> Option<T> {
@@ -2540,7 +2588,7 @@ wrap_download_handler! {
 
         fn on_before_download(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
             suggested_name: Option<&CefString>,
             callback: Option<&mut BeforeDownloadCallback>,
@@ -2670,10 +2718,37 @@ wrap_download_handler! {
                 request_id: None,
             }));
             if ask {
-                let ready = SAVE_DIALOGS
-                    .with_borrow_mut(|queue| queue.enqueue(id, (cb.clone(), target_str)));
-                if let Some((cb, target_str)) = ready {
-                    cb.cont(Some(&CefString::from(target_str.as_str())), 1);
+                #[cfg(windows)]
+                {
+                    let owner = browser
+                        .and_then(|b| b.host())
+                        .map_or(0, |h| h.window_handle().0 as isize);
+                    let suggested = safe_suggested_name(&name).to_string_lossy().into_owned();
+                    let tab = self.tab;
+                    let mime_for_cancel = CefString::from(&item.mime_type()).to_string();
+                    let url_for_cancel = CefString::from(&item.url()).to_string();
+                    SAVE_CALLBACKS.with_borrow_mut(|map| map.insert(id, cb.clone()));
+                    std::thread::spawn(move || {
+                        let chosen = crate::platform::save_file_dialog(owner, dir, suggested);
+                        let mut task = FinishSaveDialog::new(
+                            id,
+                            tab,
+                            chosen,
+                            mime_for_cancel,
+                            url_for_cancel,
+                        );
+                        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                            log!("CEF could not dispatch the Save As result to its UI thread");
+                        }
+                    });
+                }
+                #[cfg(not(windows))]
+                {
+                    let ready = SAVE_DIALOGS
+                        .with_borrow_mut(|queue| queue.enqueue(id, (cb.clone(), target_str)));
+                    if let Some((cb, target_str)) = ready {
+                        cb.cont(Some(&CefString::from(target_str.as_str())), 1);
+                    }
                 }
             } else {
                 cb.cont(Some(&CefString::from(target_str.as_str())), 0);
@@ -2754,12 +2829,15 @@ wrap_download_handler! {
             if state != DownloadState::InProgress {
                 debug!("download {id} {state:?}: {path} (error={error:?})");
             }
-            let next_dialog = SAVE_DIALOGS.with_borrow_mut(|queue| {
-                queue.on_update(id, state != DownloadState::InProgress, !path.is_empty())
-            });
-            if let Some((cb, target_str)) = next_dialog {
-                cb.cont(Some(&CefString::from(target_str.as_str())), 1);
-                arm_pump(Instant::now());
+            #[cfg(not(windows))]
+            {
+                let next_dialog = SAVE_DIALOGS.with_borrow_mut(|queue| {
+                    queue.on_update(id, state != DownloadState::InProgress, !path.is_empty())
+                });
+                if let Some((cb, target_str)) = next_dialog {
+                    cb.cont(Some(&CefString::from(target_str.as_str())), 1);
+                    arm_pump(Instant::now());
+                }
             }
             let active = state == DownloadState::InProgress;
             post(Event::Download(DownloadUpdate {
