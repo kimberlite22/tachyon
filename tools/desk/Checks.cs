@@ -102,6 +102,47 @@ static class Checks
         using var sent = new StringReader(requests.ToString());
         Require(int.Parse(sent.ReadLine()!) == LocalLink.MinClipMs && int.Parse(sent.ReadLine()!) == LocalLink.MaxClipMs);
         Require(result["wav"]!.ToString() == data && result["sampleBytes"]!.GetValue<int>() == sampleBytes);
+
+        // A late reply drains cleanly within the bound; a stuck helper faults the clip loop.
+        var lateReader = new LateReader();
+        using var lateStream = new ClosingStream(BitConverter.GetBytes(LocalLink.MinClipMs));
+        var lateServe = LocalLink.ServeClip(lateStream, requests, lateReader, default, clipTimeoutMs: 30, lateReplyTimeoutMs: 5000);
+        lateStream.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Require(!lateServe.IsCompleted);
+        lateReader.Complete("silent");
+        lateServe.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+
+        var stuckReader = new LateReader();
+        using var stuckStream = new ClosingStream(BitConverter.GetBytes(LocalLink.MinClipMs));
+        var stuckServe = LocalLink.ServeClip(stuckStream, requests, stuckReader, default, clipTimeoutMs: 30, lateReplyTimeoutMs: 60);
+        try
+        {
+            stuckStream.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            try
+            {
+                stuckServe.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                throw new InvalidDataException("Stuck audio reply did not time out.");
+            }
+            catch (TimeoutException) { }
+        }
+        finally { stuckReader.Complete(null); }
+    }
+
+    sealed class LateReader : TextReader
+    {
+        readonly TaskCompletionSource<string?> reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override Task<string?> ReadLineAsync() => reply.Task;
+        public void Complete(string? line) => reply.TrySetResult(line);
+    }
+
+    sealed class ClosingStream(byte[] data) : MemoryStream(data)
+    {
+        internal readonly TaskCompletionSource Disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override void Dispose(bool disposing)
+        {
+            Disposed.TrySetResult();
+            base.Dispose(disposing);
+        }
     }
 
     static void CheckFrames()
