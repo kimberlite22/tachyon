@@ -3203,12 +3203,19 @@ fn a_captured_login_waits_for_its_answer_on_its_own_site() {
     went(&mut app, "https://www.shop.test/home");
     assert_ne!(app.ui.get_autofill_prompt_text(), "");
     assert_eq!(app.ui.get_autofill_prompt_username(), "ann");
+    went(&mut app, "https://sso.other.test/callback");
+    assert_ne!(app.ui.get_autofill_prompt_text(), "");
+    assert_eq!(app.ui.get_autofill_prompt_username(), "ann");
 
-    // Closed without an answer it stays behind the key, until the tab leaves the site.
+    // Closed without an answer it stays behind the key through redirects, including cross-site
+    // SSO, until a navigation the user starts leaves the site.
     app.answer_autofill_prompt(0);
     assert_eq!(app.ui.get_autofill_prompt_text(), "");
     assert_eq!(app.ui.get_autofill_prompt_password(), "");
     assert!(app.ui.get_show_passwords_key());
+    went(&mut app, "https://app.other.test/callback");
+    assert!(app.ui.get_show_passwords_key());
+    app.handle_engine(tab, EngineEvent::UserNavigation);
     went(&mut app, "https://news.test/");
     assert!(!app.ui.get_show_passwords_key());
     went(&mut app, "https://login.shop.test/");

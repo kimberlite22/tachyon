@@ -46,6 +46,8 @@ pub(super) struct TabAutofill {
     prompt_page: String,
     /// The user closed the bar without an answer; the key button still has the offer.
     dismissed: bool,
+    /// Set when the user starts a navigation so automatic SSO redirects keep the offer.
+    left_by_user: bool,
     /// The page that showed login fields.
     pub login_page: Option<String>,
 }
@@ -57,6 +59,12 @@ impl TabAutofill {
         self.prompt = Some(prompt);
         self.prompt_page = page.to_string();
         self.dismissed = false;
+        self.left_by_user = false;
+    }
+
+    /// Marks the upcoming navigation as user-initiated so a cross-site move ends a pending offer.
+    pub fn note_user_navigation(&mut self) {
+        self.left_by_user = true;
     }
 
     /// The offer in the bar.
@@ -69,9 +77,14 @@ impl TabAutofill {
         self.prompt.as_ref().filter(|p| p.login().is_some())
     }
 
-    /// The tab went to `url`. An offer stays through its own site's redirects after a login.
+    /// The tab went to `url`. An offer survives redirects (including cross-site SSO) and ends
+    /// only when a navigation the user started leaves the site.
     pub fn moved_to(&mut self, url: &str) {
-        if self.prompt.is_some() && autofill::site_match_score(url, &self.prompt_page) == 0 {
+        let left_by_user = std::mem::take(&mut self.left_by_user);
+        if self.prompt.is_some()
+            && left_by_user
+            && autofill::site_match_score(url, &self.prompt_page) == 0
+        {
             self.prompt = None;
         }
         let page = |url: &str| url.split(['?', '#']).next().map(str::to_string);

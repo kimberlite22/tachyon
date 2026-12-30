@@ -4662,6 +4662,9 @@ impl App {
                     }
                 }
             }
+            EngineEvent::UserNavigation => {
+                self.tabs[idx].autofill.note_user_navigation();
+            }
             EngineEvent::NavigationStarting { reload } => {
                 if is_active {
                     self.dismiss_huds();
