@@ -43,10 +43,10 @@ function Invoke-Native($Exe, $Arguments) {
                 {"name":"summary","conclusion":"failure","check_run_url":"https://example/check-runs/4"}
             ]}'
         }
-        'repos/org/repo/check-runs/3/annotations' {
+        'repos/org/repo/check-runs/3/annotations?per_page=100&page=1' {
             return '[{"annotation_level":"failure","message":"Job not acquired"},{"annotation_level":"notice","message":"Capacity constraints"}]'
         }
-        'repos/org/repo/check-runs/4/annotations' {
+        'repos/org/repo/check-runs/4/annotations?per_page=100&page=1' {
             $global:LASTEXITCODE = 1
             $script:NativeStderr = 'permission denied'
             return
@@ -573,6 +573,74 @@ $rlJobs = @(
 )
 $null = @(Get-JobDiagnostics -Repo org/repo -Jobs $rlJobs 3>$null)
 if ($script:annotationCalls -ne 1) { throw "Expected Get-JobDiagnostics to stop on rate limit, got $($script:annotationCalls) calls" }
+
+# Get-CloudJobs and Get-JobDiagnostics paginate past the first page and warn on incomplete reads.
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    $script:NativeStderr = ''
+    $path = $Arguments[1]
+    if ($path -eq 'repos/org/repo/actions/runs/50/jobs?per_page=100') {
+        $j1 = @(1..100 | ForEach-Object { @{ name = "job-$_"; conclusion = 'success' } })
+        return (@{ total_count = 101; jobs = $j1 } | ConvertTo-Json -Compress -Depth 4)
+    }
+    if ($path -eq 'repos/org/repo/actions/runs/50/jobs?per_page=100&page=2') {
+        return '{"total_count":101,"jobs":[{"name":"job-101","conclusion":"failure"}]}'
+    }
+    if ($path -eq 'repos/org/repo/actions/runs/51/jobs?per_page=100') {
+        return '{"total_count":10,"jobs":[{"name":"job-1","conclusion":"success"}]}'
+    }
+    if ($path -eq 'repos/org/repo/actions/runs/51/jobs?per_page=100&page=2') {
+        return '{"total_count":10,"jobs":[]}'
+    }
+    if ($path -eq 'repos/org/repo/actions/runs/52/jobs?per_page=100') {
+        $j1 = @(1..100 | ForEach-Object { @{ name = "job-$_"; conclusion = 'success' } })
+        return (@{ total_count = 101; jobs = $j1 } | ConvertTo-Json -Compress -Depth 4)
+    }
+    if ($path -eq 'repos/org/repo/actions/runs/52/jobs?per_page=100&page=2') {
+        $global:LASTEXITCODE = 1
+        $script:NativeStderr = 'HTTP 429'
+        return ''
+    }
+    if ($path -eq 'repos/org/repo/check-runs/81/annotations?per_page=100&page=1') {
+        $a1 = @(1..100 | ForEach-Object { @{ message = "note $_" } })
+        return (ConvertTo-Json $a1 -Compress -Depth 4)
+    }
+    if ($path -eq 'repos/org/repo/check-runs/81/annotations?per_page=100&page=2') {
+        return '[{"message":"The job was not acquired by Runner of type hosted"}]'
+    }
+    if ($path -eq 'repos/org/repo/check-runs/82/annotations?per_page=100&page=1') {
+        $a1 = @(1..100 | ForEach-Object { @{ message = "keep $_" } })
+        return (ConvertTo-Json $a1 -Compress -Depth 4)
+    }
+    if ($path -eq 'repos/org/repo/check-runs/82/annotations?per_page=100&page=2') {
+        $global:LASTEXITCODE = 1
+        $script:NativeStderr = 'HTTP 502'
+        return ''
+    }
+    throw "Unexpected pagination request: $path"
+}
+$pagedJobs = @(Get-CloudJobs org/repo 50)
+if ($pagedJobs.Count -ne 101 -or $pagedJobs[-1].name -cne 'job-101') { throw "Missed job on page 2: count=$($pagedJobs.Count)" }
+$truncWarns = @()
+$truncJobs = @(Get-CloudJobs org/repo 51 3>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.WarningRecord]) { $truncWarns += $_.Message } else { $_ } })
+if ($truncJobs.Count -ne 1 -or ($truncWarns -join ' ') -notmatch 'Incomplete pagination' -or $script:LastCloudError -notmatch 'Incomplete pagination') {
+    throw "Did not warn on incomplete job pagination: warns=$($truncWarns -join ';') err=$script:LastCloudError"
+}
+$rlWarns = @()
+$rlPage2Jobs = @(Get-CloudJobs org/repo 52 3>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.WarningRecord]) { $rlWarns += $_.Message } else { $_ } })
+if ($rlPage2Jobs.Count -ne 0 -or !$script:LastCloudRateLimit -or ($rlWarns -join ' ') -notmatch 'Rate limited') {
+    throw "Page-2 rate limit must clear partial jobs and flag rate limit: count=$($rlPage2Jobs.Count) rl=$script:LastCloudRateLimit warns=$($rlWarns -join ';')"
+}
+$p2Diag = Get-JobDiagnostics -Repo org/repo -Jobs @((New-Job 'mac' 'cancelled' '' 81))
+if (-not $p2Diag.Incomplete -or ($p2Diag.Missed.Name -join ',') -cne 'mac') {
+    throw "Missed no-runner annotation on page 2: $($p2Diag | ConvertTo-Json -Compress -Depth 4)"
+}
+$p2AnnWarns = @()
+$p2AnnDiag = $null
+$null = & { $script:p2AnnDiag = Get-JobDiagnostics -Repo org/repo -Jobs @((New-Job 'linux' 'failure' 'r1' 82)) } 3>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.WarningRecord]) { $p2AnnWarns += $_.Message } }
+if (@($script:p2AnnDiag.Failed[0].Notes).Count -ne 100 -or ($p2AnnWarns -join ' ') -notmatch 'page 2') {
+    throw "Expected page 1 annotations kept and page 2 warning: count=$(@($script:p2AnnDiag.Failed[0].Notes).Count) warns=$($p2AnnWarns -join ';')"
+}
 
 # Missing runs must not hang.
 function Get-CloudRunState($Repo, $RunId) {
