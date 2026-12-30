@@ -1754,6 +1754,10 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                 const el = document.createElement('audio');
                 document.body.append(el); el.srcObject=sink.stream; await el.play(); return true;
             })()""")
+            # Cropping to a non-player must leave the tab's soundtrack intact.
+            cropped = request("first", "watch", tab=tab, seconds=1, frames=1, selector="input")
+            assert any(b["type"] == "image" for b in cropped)
+            assert any(b["type"] == "audio" and any(base64.b64decode(b["data"])[44:]) for b in cropped)
             clip = request("first", "listen", tab=tab, seconds=2, selector="audio")
             sound = base64.b64decode(clip[-1]["data"])
             assert sound[:4] == b"RIFF" and len(sound) > 16000 and any(sound[44:]), len(sound)
