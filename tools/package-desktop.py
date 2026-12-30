@@ -106,13 +106,44 @@ def app_bundle(release, version, parent, name, suffix=""):
     return contents
 
 
-def main():
-    import tomllib
+def _cargo_version(cargo_toml):
+    try:
+        import tomllib
 
+        return tomllib.loads(Path(cargo_toml).read_text(encoding="utf-8"))["package"]["version"]
+    except ImportError:
+        import json
+
+        manifest = Path(cargo_toml).resolve()
+        metadata = subprocess.check_output(
+            ["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"],
+            cwd=manifest.parent,
+        )
+        return next(
+            p["version"]
+            for p in json.loads(metadata)["packages"]
+            if Path(p["manifest_path"]).resolve() == manifest
+        )
+
+
+def resolve_version(env=None, cargo_toml="Cargo.toml"):
+    """Return the CI-stamped version when present, otherwise the Cargo.toml version."""
+    source = os.environ if env is None else env
+    stamped = (source.get("TACHYON_VERSION") or "").strip()
+    if stamped:
+        return stamped
+    base = _cargo_version(cargo_toml)
+    build = (source.get("TACHYON_BUILD") or "").strip()
+    if build and build.isascii() and build.isdigit():
+        return f"{base}.{build}"
+    return base
+
+
+def main():
     release = Path("target/release")
     dist = Path("dist")
     dist.mkdir(exist_ok=True)
-    version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+    version = resolve_version()
 
     if sys.platform == "darwin":
         root = app_bundle(release, version, dist, "Tachyon")

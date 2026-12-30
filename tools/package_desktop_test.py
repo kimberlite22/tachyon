@@ -40,6 +40,17 @@ class DesktopIconPackaging(unittest.TestCase):
                 path = linux / f"usr/share/icons/hicolor/{pixels}x{pixels}/apps/tachyon.png"
                 self.assertEqual(png_size(path.read_bytes()), (pixels, pixels))
 
+    def test_resolve_version_prefers_ci_stamp_and_build_number(self):
+        from unittest import mock
+
+        with mock.patch.object(package_desktop, "_cargo_version", return_value="0.2.3"):
+            self.assertEqual(package_desktop.resolve_version({}), "0.2.3")
+            self.assertEqual(package_desktop.resolve_version({"TACHYON_BUILD": "42"}), "0.2.3.42")
+            self.assertEqual(
+                package_desktop.resolve_version({"TACHYON_VERSION": "0.2.3.99", "TACHYON_BUILD": "42"}),
+                "0.2.3.99",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
