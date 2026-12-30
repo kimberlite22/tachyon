@@ -616,8 +616,11 @@ impl App {
     }
 
     pub(super) fn user_navigation(&mut self, idx: usize) {
-        if let Some(tab) = self.tabs.get_mut(idx).filter(|t| t.view.is_some()) {
-            tab.clear_exited_unresponsive();
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.autofill.note_user_navigation();
+            if tab.view.is_some() {
+                tab.clear_exited_unresponsive();
+            }
         }
         self.record_user_input(idx, true, "user_navigation");
     }

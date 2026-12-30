@@ -169,6 +169,8 @@ pub enum EngineEvent {
     NavigationStarting {
         reload: bool,
     },
+    /// The user started a non-redirect, non-form main-frame navigation inside the page.
+    UserNavigation,
     /// Main-frame HTTP response status code reported when a document finishes loading.
     HttpStatus(i32),
     /// Replaces the failed load's completion only when a retry is eligible.
@@ -954,6 +956,19 @@ pub enum RetryOutcome {
 #[allow(clippy::unnecessary_cast)]
 fn transition_bits(transition: TransitionType) -> u32 {
     transition.get_raw() as u32
+}
+
+fn is_user_navigation_away(transition_raw: u32, user_gesture: bool, is_redirect: bool) -> bool {
+    if !user_gesture || is_redirect {
+        return false;
+    }
+    let flags = transition_bits(TransitionType::CLIENT_REDIRECT_FLAG)
+        | transition_bits(TransitionType::SERVER_REDIRECT_FLAG);
+    if (transition_raw & flags) != 0 {
+        return false;
+    }
+    let core = transition_raw & transition_bits(TransitionType::SOURCE_MASK);
+    core != transition_bits(TransitionType::FORM_SUBMIT)
 }
 
 /// Only plain GET navigations without post data, not triggered by a form submission or history
@@ -1926,7 +1941,7 @@ wrap_request_handler! {
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
-            _user_gesture: i32,
+            user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
             let Some(request) = request else {return 0;};
@@ -1951,6 +1966,10 @@ wrap_request_handler! {
             if let Some(event) = self.cdp.borrow_mut().unresponsive.on_responsive() {
                 post_engine(self.tab, event);
             }
+            let transition_raw = transition_bits(request.transition_type());
+            if is_user_navigation_away(transition_raw, user_gesture != 0, is_redirect != 0) {
+                post_engine(self.tab, EngineEvent::UserNavigation);
+            }
             if is_redirect == 0 {
                 self.blocks.page_started(host.as_deref());
             }
@@ -1962,7 +1981,7 @@ wrap_request_handler! {
                     url,
                     &method,
                     method.eq_ignore_ascii_case("GET") && request.post_data().is_some(),
-                    transition_bits(request.transition_type()),
+                    transition_raw,
                     is_redirect != 0,
                 );
             } else {
@@ -4410,6 +4429,23 @@ mod tests {
         std::fs::write(state_file(&root), b"invalid").unwrap();
         assert!(extension_folders(&root).is_err());
         assert!(enabled_extension_paths(&root).is_err());
+    }
+
+    #[test]
+    fn user_navigation_away_excludes_redirects_and_forms() {
+        let link = transition_bits(TransitionType::LINK);
+        let form = transition_bits(TransitionType::FORM_SUBMIT);
+        let client_redirect = link | transition_bits(TransitionType::CLIENT_REDIRECT_FLAG);
+        let server_redirect = link | transition_bits(TransitionType::SERVER_REDIRECT_FLAG);
+        let back_forward = link | transition_bits(TransitionType::FORWARD_BACK_FLAG);
+
+        assert!(is_user_navigation_away(link, true, false));
+        assert!(is_user_navigation_away(back_forward, true, false));
+        assert!(!is_user_navigation_away(link, false, false));
+        assert!(!is_user_navigation_away(link, true, true));
+        assert!(!is_user_navigation_away(client_redirect, true, false));
+        assert!(!is_user_navigation_away(server_redirect, true, false));
+        assert!(!is_user_navigation_away(form, true, false));
     }
 
     #[test]
