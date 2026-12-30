@@ -4,8 +4,11 @@ Guarded local Rust compile and lint check (cargo fmt --check + cargo check or ca
 
 .DESCRIPTION
 Runs fast local Rust checks without freezing Windows or filling C:\:
-- A local mutex serializes check and clippy across worktrees. Formatting runs before the
-  lock. While waiting, the script prints the holding PID and elapsed age.
+- A local mutex serializes check and clippy across worktrees in FIFO order. Formatting runs
+  before the lock. While waiting, the script prints queue position, elapsed wait time, the
+  holding PID/age/mode when it changes, and the -CloudIfBusy hint.
+- -WaitMinutes adjusts how long to wait for the mutex (default 30; 0 waits indefinitely).
+- -Short passes --message-format=short to check/clippy for compact compiler diagnostics.
 - Defaults to -Jobs 6 (capped at logical cores) and BelowNormal CPU priority for check/clippy
   (Normal priority for rustfmt). Uses sccache automatically when installed (set
   TACHYON_NO_SCCACHE=1 to bypass).
@@ -22,6 +25,7 @@ Runs fast local Rust checks without freezing Windows or filling C:\:
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Clippy
+powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Clippy -Short
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -AutoFmt -Clippy
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Fmt
 powershell -ExecutionPolicy Bypass -File tools\check-rust.ps1 -Clippy -CloudIfBusy
@@ -33,7 +37,9 @@ param(
     [switch]$AutoFmt,
     [switch]$FmtCheck,
     [switch]$NoFmt,
+    [switch]$Short,
     [switch]$CloudIfBusy,
+    [int]$WaitMinutes = 30,
     [int]$Jobs = 6,
     [switch]$DryRun
 )
@@ -124,6 +130,8 @@ function Invoke-CargoStep {
     $psi.FileName = $cargoPath
     $psi.WorkingDirectory = $repoRoot
     $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
     $quoted = $Args | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
     $psi.Arguments = ($quoted -join ' ')
     if ($SetTarget) {
@@ -140,6 +148,31 @@ function Invoke-CargoStep {
     try { $proc.PriorityClass = $priority } catch {
         # Short commands can finish before the priority assignment.
         if (-not $proc.HasExited) { Write-Warning "Could not set $Name priority to $priority. $_" }
+    }
+    # Forward both streams explicitly so redirected callers (including Git Bash) always see errors.
+    $outTask = $proc.StandardOutput.ReadLineAsync()
+    $errTask = $proc.StandardError.ReadLineAsync()
+    while ($null -ne $outTask -or $null -ne $errTask) {
+        $progressed = $false
+        if ($null -ne $outTask -and $outTask.IsCompleted) {
+            $line = $outTask.GetAwaiter().GetResult()
+            if ($null -eq $line) { $outTask = $null }
+            else {
+                [Console]::Out.WriteLine($line)
+                $outTask = $proc.StandardOutput.ReadLineAsync()
+            }
+            $progressed = $true
+        }
+        if ($null -ne $errTask -and $errTask.IsCompleted) {
+            $line = $errTask.GetAwaiter().GetResult()
+            if ($null -eq $line) { $errTask = $null }
+            else {
+                [Console]::Error.WriteLine($line)
+                $errTask = $proc.StandardError.ReadLineAsync()
+            }
+            $progressed = $true
+        }
+        if (-not $progressed) { Start-Sleep -Milliseconds 15 }
     }
     $proc.WaitForExit()
     $sw.Stop()
@@ -255,32 +288,77 @@ if ($env:OS -eq 'Windows_NT') {
 }
 
 $command = if ($Clippy) { 'clippy' } else { 'check' }
-$checkStep = @{ Name = "rust $command"; Args = @($command, '--all-targets', '-j', "$Jobs"); SetTarget = $true }
-if ($Clippy) { $checkStep.Args += @('--', '-D', 'warnings') }
+$checkArgs = @($command, '--all-targets', '-j', "$Jobs")
+if ($Short) { $checkArgs += '--message-format=short' }
+if ($Clippy) { $checkArgs += @('--', '-D', 'warnings') }
+$checkStep = @{ Name = "rust $command"; Args = $checkArgs; SetTarget = $true }
 if ($DryRun) { exit (Invoke-CargoStep @checkStep) }
 
-function Format-MutexWaitMessage {
+$queueDir = Join-Path $targetDir '.check-rust-queue'
+
+function Read-MutexHolder {
     param([string]$Path)
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        try {
-            $holder = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
-            if ($holder -and $holder.pid) {
-                $age = ''
-                $started = [datetimeoffset]::MinValue
-                if ($holder.startedUtc -and [datetimeoffset]::TryParse([string]$holder.startedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$started)) {
-                    $secs = [Math]::Max(0, ([datetimeoffset]::UtcNow - $started).TotalSeconds)
-                    $age = ", age $(Format-Duration $secs)"
-                }
-                $mode = if ($holder.mode) { ", $($holder.mode)" } else { '' }
-                return "Waiting for Local\TachyonRustCheck mutex (held by PID $($holder.pid)$age$mode)..."
-            }
-        } catch {}
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        return [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    } catch {
+        return $null
     }
-    return 'Waiting for Local\TachyonRustCheck mutex (held by another Tachyon Rust check)...'
+}
+
+function Format-MutexWaitMessage {
+    param(
+        [string]$Path,
+        [int]$Position = 0,
+        [int]$Total = 0,
+        [double]$ElapsedSeconds = 0
+    )
+    $meta = @()
+    if ($Position -gt 0 -and $Total -gt 0) { $meta += "queue $Position/$Total" }
+    if ($ElapsedSeconds -ge 1) { $meta += "waited $(Format-Duration $ElapsedSeconds)" }
+    $holder = Read-MutexHolder $Path
+    if ($holder -and $holder.pid) {
+        $age = ''
+        $started = [datetimeoffset]::MinValue
+        if ($holder.startedUtc -and [datetimeoffset]::TryParse([string]$holder.startedUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$started)) {
+            $secs = [Math]::Max(0, ([datetimeoffset]::UtcNow - $started).TotalSeconds)
+            $age = ", age $(Format-Duration $secs)"
+        }
+        $mode = if ($holder.mode) { ", $($holder.mode)" } else { '' }
+        $who = "held by PID $($holder.pid)$age$mode"
+    } else {
+        $who = 'held by another Tachyon Rust check'
+    }
+    $details = if ($meta.Count) { "$($meta -join ', '); $who" } else { $who }
+    return "Waiting for Local\TachyonRustCheck mutex ($details). Pass -CloudIfBusy to lint on GitHub instead."
+}
+
+function Get-QueuePosition {
+    param([string]$QueueDir, [string]$MyTicketName)
+    $live = [Collections.Generic.List[string]]::new()
+    foreach ($file in (Get-ChildItem -LiteralPath $QueueDir -Filter '*.ticket' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($file.Name -ceq $MyTicketName) {
+            $live.Add($file.Name)
+            continue
+        }
+        $keep = $true
+        if ($file.Name -match '^\d+-(\d+)\.ticket$') {
+            $otherPid = [int]$Matches[1]
+            if (-not (Get-Process -Id $otherPid -ErrorAction SilentlyContinue)) {
+                Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+                $keep = $false
+            }
+        }
+        if ($keep) { $live.Add($file.Name) }
+    }
+    $idx = $live.IndexOf($MyTicketName)
+    $pos = if ($idx -ge 0) { $idx + 1 } else { 1 }
+    return [pscustomobject]@{ Position = $pos; Total = [Math]::Max(1, $live.Count) }
 }
 
 $mutex = [Threading.Mutex]::new($false, 'Local\TachyonRustCheck')
 $acquired = $false
+$ticketPath = ''
 try {
     try {
         $acquired = $mutex.WaitOne(0)
@@ -288,16 +366,48 @@ try {
         $acquired = $true
     }
     if (-not $acquired) {
-        Write-Host (Format-MutexWaitMessage $holderPath) -ForegroundColor Yellow
-        try {
-            $acquired = $mutex.WaitOne([TimeSpan]::FromMinutes(15))
-        } catch [Threading.AbandonedMutexException] {
-            $acquired = $true
+        if (-not (Test-Path -LiteralPath $queueDir -PathType Container)) {
+            $null = New-Item -ItemType Directory -Force -Path $queueDir
+        }
+        $ticketName = '{0:D20}-{1}.ticket' -f [DateTime]::UtcNow.Ticks, $PID
+        $ticketPath = Join-Path $queueDir $ticketName
+        [IO.File]::WriteAllText($ticketPath, "$PID", [Text.UTF8Encoding]::new($false))
+        $waitSw = [Diagnostics.Stopwatch]::StartNew()
+        $lastHolderPid = -1
+        $lastPos = -1
+        $lastTotal = -1
+        $lastPrint = -30.0
+        while (-not $acquired) {
+            if ($WaitMinutes -gt 0 -and $waitSw.Elapsed.TotalMinutes -ge $WaitMinutes) { break }
+            $q = Get-QueuePosition -QueueDir $queueDir -MyTicketName $ticketName
+            $holder = Read-MutexHolder $holderPath
+            $holderPid = if ($holder -and $holder.pid) { [int]$holder.pid } else { 0 }
+            $elapsed = $waitSw.Elapsed.TotalSeconds
+            if ($holderPid -ne $lastHolderPid -or $q.Position -ne $lastPos -or $q.Total -ne $lastTotal -or ($elapsed - $lastPrint) -ge 30) {
+                Write-Host (Format-MutexWaitMessage $holderPath -Position $q.Position -Total $q.Total -ElapsedSeconds $elapsed) -ForegroundColor Yellow
+                $lastHolderPid = $holderPid
+                $lastPos = $q.Position
+                $lastTotal = $q.Total
+                $lastPrint = $elapsed
+            }
+            if ($q.Position -le 1) {
+                try {
+                    $acquired = $mutex.WaitOne(1500)
+                } catch [Threading.AbandonedMutexException] {
+                    $acquired = $true
+                }
+            } else {
+                Start-Sleep -Milliseconds 1000
+            }
         }
     }
     if (-not $acquired) {
-        Write-Host 'Timed out waiting for another Tachyon Rust check to finish.' -ForegroundColor Red
+        Write-Host "Timed out after $WaitMinutes min waiting for another Tachyon Rust check to finish. Pass -WaitMinutes 0 to wait indefinitely or -CloudIfBusy to lint on GitHub." -ForegroundColor Red
         exit 1
+    }
+    if ($ticketPath -and (Test-Path -LiteralPath $ticketPath -PathType Leaf)) {
+        Remove-Item -LiteralPath $ticketPath -Force -ErrorAction SilentlyContinue
+        $ticketPath = ''
     }
     try {
         if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
@@ -326,6 +436,9 @@ try {
     }
     exit $code
 } finally {
+    if ($ticketPath -and (Test-Path -LiteralPath $ticketPath -PathType Leaf)) {
+        Remove-Item -LiteralPath $ticketPath -Force -ErrorAction SilentlyContinue
+    }
     if ($acquired) {
         try {
             if (Test-Path -LiteralPath $holderPath -PathType Leaf) {

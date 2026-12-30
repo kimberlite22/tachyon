@@ -592,6 +592,10 @@ $autoFmtDry = (& (Join-Path $PSScriptRoot 'check-rust.ps1') -AutoFmt -DryRun 6>&
 if ($autoFmtDry -notmatch 'rust fmt \(Normal\)' -or $autoFmtDry -notmatch 'rust check \(BelowNormal\)') {
     throw "AutoFmt must run fmt then check in one pass: $autoFmtDry"
 }
+$shortDry = (& (Join-Path $PSScriptRoot 'check-rust.ps1') -NoFmt -Short -Clippy -DryRun 6>&1) -join "`n"
+if ($shortDry -notmatch 'clippy --all-targets.*--message-format=short -- -D warnings') {
+    throw "-Short must pass --message-format=short before --: $shortDry"
+}
 
 # CI exits with the last native exit code, which is the 1 of the merge that conflicted.
 $global:LASTEXITCODE = 0
