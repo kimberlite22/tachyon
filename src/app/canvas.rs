@@ -124,10 +124,7 @@ fn write(root: &Path, job: &Write, snapshot: &Value) -> Result<(), String> {
             Err(e) => Err(e.to_string()),
         };
     }
-    let saved = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let saved = crate::storage::unix_time().as_millis() as u64;
     let meta = json!({"id":job.id,"session":job.session,"title":snapshot["doc"]["title"],
         "previous_tab":job.tab,"saved":saved,"window":job.geometry});
     let mut bytes = meta.to_string().into_bytes();
