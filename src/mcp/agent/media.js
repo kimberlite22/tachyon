@@ -1,7 +1,7 @@
 // For an already-playing, normally audible tab CEF cannot attach a new
 // loopback until the next audio start. Tap the player's stream instead.
 // Don't change its output routing, volume, play state or current time.
-async ({start, seconds, selector, token}) => {
+async ({start, seconds, selector, token, watch}) => {
   const key = Symbol.for('tachyon.media.v1');
   const current = window[key];
   if (!start) {
@@ -13,7 +13,8 @@ async ({start, seconds, selector, token}) => {
     return btoa(binary);
   }
   if (current) throw Error('Player capture is already in progress');
-  const player = selector ? document.querySelector(selector) :
+  const target = selector && document.querySelector(selector);
+  const player = selector && (!watch || target instanceof HTMLMediaElement) ? target :
     [...document.querySelectorAll('audio,video')].find(el=>!el.paused);
   if (!player?.captureStream) throw Error('No live tab audio. Start playback, then retry listen.');
   // An element playing a MediaStream may return the site's actual tracks.

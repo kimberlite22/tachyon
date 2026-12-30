@@ -328,6 +328,33 @@ fn video_sampling_limits_each_frame() {
 }
 
 #[test]
+fn watch_preserves_images_when_no_audio_can_be_captured() {
+    let dispatch: Dispatcher = Arc::new(|call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End | Op::Status => Ok(json!({"mine":true})),
+            Op::Audio(Some(_)) => Ok(json!(false)),
+            Op::Cdp(method, _) if method == "Runtime.evaluate" => {
+                Ok(json!({"exceptionDetails":{"text":"audio blocked"}}))
+            }
+            Op::Cdp(method, _) if method == "Page.captureScreenshot" => Ok(json!({"data":"YQ=="})),
+            _ => panic!("unexpected command"),
+        }
+    });
+    let args = json!({"tab":1,"session":"test","seconds":1,"frames":1});
+    let reply = call("watch", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    let blocks = reply["content"].as_array().unwrap();
+    assert!(blocks.iter().any(|b| b["type"] == "image"));
+    assert!(!blocks.iter().any(|b| b["type"] == "audio"));
+    let summary: Value =
+        serde_json::from_str(blocks.last().unwrap()["text"].as_str().unwrap()).unwrap();
+    assert!(summary["audio_unavailable"].is_string());
+    assert_eq!(summary["frames_captured"], 1);
+    assert!(summary.get("silent").is_none());
+}
+
+#[test]
 fn video_frames_keep_partial_results_and_resume_only_missing_times() {
     let steps = Arc::new(Mutex::new(Vec::new()));
     let seen = steps.clone();

@@ -45,24 +45,22 @@ impl Job<'_> {
                 "({})({})",
                 include_str!("media.js"),
                 json!({
-                    "selector":args["selector"],"start":start,"seconds":seconds,"token":token
+                    "selector":args["selector"],"start":start,"seconds":seconds,"token":token,
+                    "watch":name == "watch"
                 })
             ))
         };
         // A live CEF stream may deliver only zeros when speakers are muted.
         // Keep a player tap for the same interval. Recapturing after the fact
         // would pair sound with the wrong video frames.
-        let native =
-            audio && args["selector"].is_null() && self.send(Op::Audio(Some(seconds)))? == true;
-        let tapped = if audio {
-            match player(true) {
-                Ok(_) => true,
-                Err(_) if native => false,
-                Err(e) => return Err(e),
-            }
-        } else {
-            false
-        };
+        // A watch selector crops the image. Only listen explicitly scopes sound.
+        let native = audio
+            && (name == "watch" || args["selector"].is_null())
+            && self.send(Op::Audio(Some(seconds)))? == true;
+        let tap = audio.then(|| player(true));
+        if let (false, "listen", Some(Err(reason))) = (native, name, &tap) {
+            return Err(reason.clone());
+        }
         let started = Instant::now();
         let end = Duration::from_secs(seconds);
         let mut next = 0;
@@ -113,9 +111,21 @@ impl Job<'_> {
         // Drain even on frame failure so the next capture can start immediately.
         if audio {
             let tab_sound = native.then(|| self.send(Op::Audio(None)));
-            let player_sound = tapped.then(|| player(false));
+            let player_sound = tap.map(|start| start.and_then(|_| player(false)));
             record?;
-            let (source, pcm, dropped_samples) = choose_sound(tab_sound, player_sound)?;
+            let (source, pcm, dropped_samples) = match choose_sound(tab_sound, player_sound) {
+                Ok(sound) => sound,
+                Err(reason) if name == "watch" && next > 0 => {
+                    out.push(text(json!({
+                        "requested_ms":requested_ms,
+                        "frames_requested":frames,
+                        "frames_captured":next,
+                        "audio_unavailable":reason,
+                    })));
+                    return Ok(());
+                }
+                Err(reason) => return Err(reason),
+            };
             let duration_ms = (pcm.len() / 32) as u64;
             let silent = pcm.iter().all(|b| *b == 0);
             let mut summary = json!({
