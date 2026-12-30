@@ -3801,10 +3801,7 @@ impl WebView {
                     if let Err(e) = result {
                         log!("CEF could not resume a page: {e}");
                     } else if let Some(cause) = cause {
-                        let unix_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
+                        let unix_ms = crate::storage::unix_time().as_millis() as u64;
                         post_engine(tab, EngineEvent::Resumed(Resume { unix_ms, cause }));
                     }
                 })),
