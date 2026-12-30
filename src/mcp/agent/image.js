@@ -35,5 +35,9 @@ async max => {
     info.title = title.slice(0, 200);
     if (title.length > 200) info.title_truncated = true;
   }
+  if (info.clip) {
+    // Give the compositor two painted frames after restyling so captures are not blank on macOS.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }
   return info;
 }

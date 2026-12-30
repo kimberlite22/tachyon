@@ -1442,15 +1442,19 @@ test('input from the user stops an image pass at once and keeps their view', asy
 
 test('direct image inspection reports the original size and fits the capture within the cap', async () => {
   class SVGSVGElement {}
+  let frames = 0;
   const img = {naturalWidth: 3200, naturalHeight: 1600, decode: async () => {}, style: {}};
   const inspect = document => runInNewContext('(' + source('image.js') + ')', {document, SVGSVGElement, location: {href: 'https://x.test/a.jpg'},
-    scrollX: 0, scrollY: 0, performance: {getEntriesByType: () => [{responseStatus: 200, encodedBodySize: 5000}]}})(1600);
+    scrollX: 0, scrollY: 0, requestAnimationFrame: fn => { frames++; queueMicrotask(fn); },
+    performance: {getEntriesByType: () => [{responseStatus: 200, encodedBodySize: 5000}]}})(1600);
   const photo = await inspect({contentType: 'image/jpeg', images: [img], body: {childElementCount: 1, style: {}}, documentElement: {}});
+  assert.equal(frames, 2);
   assert.deepEqual([photo.width, photo.height, photo.bytes], [3200, 1600, 5000]);
   assert.deepEqual({...photo.capture}, {width: 1600, height: 800, scale: 0.5});
   assert.deepEqual({...photo.clip}, {x: 0, y: 0, width: 1600, height: 800, scale: 1});
   assert.match(img.style.cssText, /width:1600px;height:800px/);
   const listing = await inspect({contentType: 'text/html', title: ' Item  page ', images: [], body: {childElementCount: 4}, documentElement: {}});
+  assert.equal(frames, 2);
   assert.equal(listing.title, 'Item page');
   assert.equal(listing.clip, undefined);
 });
