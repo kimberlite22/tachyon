@@ -338,15 +338,8 @@ jobs:
           fi
           python tools/package-desktop.py
           if [ "$(uname)" = Darwin ]; then
-            # The packager signs with the local Cargo version. Re-sign after stamping CI bundles.
-            for app in dist/Tachyon.app dist/Tachyon.app/Contents/Frameworks/Tachyon*.app; do
-              plutil -replace CFBundleVersion -string "$TACHYON_VERSION" "$app/Contents/Info.plist"
-              plutil -replace CFBundleShortVersionString -string "$TACHYON_VERSION" "$app/Contents/Info.plist"
-            done
-            codesign --force --deep --sign - dist/Tachyon.app
             tar -czf ${{ matrix.package }} -C dist .
           else
-            sed -i "s/^Version:.*/Version: $TACHYON_VERSION/" dist/DEBIAN/control
             desktop-file-validate dist/usr/share/applications/tachyon.desktop
             dpkg-deb --root-owner-group -Zxz -z6 --threads-max=2 --build dist ${{ matrix.package }}
           fi
@@ -400,8 +393,30 @@ jobs:
           name: tachyon-windows-x64-symbols
           path: release
 
-      - name: Publish main build
+      - name: Check whether main changed workflows since this commit
+        id: workflows
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [ "$main_sha" = "$GITHUB_SHA" ]; then
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(gh api "repos/$GITHUB_REPOSITORY/compare/${GITHUB_SHA}...${main_sha}" --jq '[.files[].filename | select(startswith(".github/workflows/"))] | join(", ")')"
+          if [ -n "$changed" ]; then
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+            msg="Skipping release publish for ${GITHUB_SHA:0:8}: main (${main_sha:0:8}) changed workflow files ($changed), so the Actions token cannot publish this commit. A newer build publishes instead."
+            echo "::notice::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish main build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.workflows.outputs.stale != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.windows.outputs.version }}
