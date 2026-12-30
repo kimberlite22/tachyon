@@ -628,13 +628,33 @@ impl Config {
         // Avoid retaining whole prior pages or starting unused Chromium services; FEATURES says
         // why for each, and Settings lists them.
         let off: Vec<&Feature> = FEATURES.iter().filter(|f| !self.turned_on(f)).collect();
-        let disabled: Vec<&str> = off.iter().flat_map(|f| f.disables).copied().collect();
-        let enabled: Vec<&str> = off
+        let mut disabled: Vec<String> = off
+            .iter()
+            .flat_map(|f| f.disables)
+            .map(|s| s.to_string())
+            .collect();
+        let mut enabled: Vec<String> = off
             .iter()
             .flat_map(|f| f.enables)
             .chain(ENABLES)
-            .copied()
+            .map(|s| s.to_string())
             .collect();
+        let mut extras = Vec::new();
+        for token in self.extra_browser_args.split_whitespace() {
+            if let Some(list) = token
+                .strip_prefix("--disable-features=")
+                .or_else(|| token.strip_prefix("-disable-features="))
+            {
+                merge_features(&mut disabled, list);
+            } else if let Some(list) = token
+                .strip_prefix("--enable-features=")
+                .or_else(|| token.strip_prefix("-enable-features="))
+            {
+                merge_features(&mut enabled, list);
+            } else {
+                extras.push(token);
+            }
+        }
         let mut args = vec![
             format!("--disable-features={}", disabled.join(",")),
             format!("--enable-features={}", enabled.join(",")),
@@ -660,11 +680,19 @@ impl Config {
             args.push("--enable-accelerated-video-decode".into());
             args.push("--num-raster-threads=1".into());
         }
-        let extra = self.extra_browser_args.trim();
-        if !extra.is_empty() {
-            args.push(extra.to_string());
+        if !extras.is_empty() {
+            args.extend(extras.into_iter().map(str::to_string));
         }
         args.join(" ")
+    }
+}
+
+fn merge_features(target: &mut Vec<String>, csv: &str) {
+    for raw in csv.split(',') {
+        let name = raw.trim();
+        if !name.is_empty() && !target.iter().any(|existing| existing == name) {
+            target.push(name.to_string());
+        }
     }
 }
 
@@ -805,6 +833,44 @@ mod tests {
             .unwrap();
         assert!(disabled.split(',').any(|f| f == "FedCm"));
         assert!(args.contains("--js-flags=--max-semi-space-size=8"));
+    }
+
+    #[test]
+    fn extra_browser_args_merge_feature_switches_without_replacing_defaults() {
+        let cfg = Config {
+            extra_browser_args: "--enable-features=CustomOne,UseEcoQoSForBackgroundProcess \
+                --disable-features=CustomOff,FedCm --lang=en-US --enable-features=CustomTwo"
+                .into(),
+            ..Config::default()
+        };
+        let args = cfg.browser_args();
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        let enable_flags: Vec<&str> = tokens
+            .iter()
+            .filter_map(|t| t.strip_prefix("--enable-features="))
+            .collect();
+        let disable_flags: Vec<&str> = tokens
+            .iter()
+            .filter_map(|t| t.strip_prefix("--disable-features="))
+            .collect();
+        assert_eq!(enable_flags.len(), 1);
+        assert_eq!(disable_flags.len(), 1);
+        let enabled: Vec<&str> = enable_flags[0].split(',').collect();
+        let disabled: Vec<&str> = disable_flags[0].split(',').collect();
+        assert!(enabled.contains(&"UseEcoQoSForBackgroundProcess"));
+        assert!(enabled.contains(&"CustomOne"));
+        assert!(enabled.contains(&"CustomTwo"));
+        assert_eq!(
+            enabled
+                .iter()
+                .filter(|&&f| f == "UseEcoQoSForBackgroundProcess")
+                .count(),
+            1
+        );
+        assert!(disabled.contains(&"FedCm"));
+        assert!(disabled.contains(&"CustomOff"));
+        assert_eq!(disabled.iter().filter(|&&f| f == "FedCm").count(), 1);
+        assert!(tokens.contains(&"--lang=en-US"));
     }
 
     #[test]
