@@ -85,6 +85,29 @@ test('a fresh session that never used the previous browser gets no stale browser
 // The packaged smoke test checks the real browser against the same names.
 const names = JSON.parse(fs.readFileSync(new URL('./catalog-names.json', import.meta.url), 'utf8'));
 
+test('download replies distinguish old receipts from reused IDs after a restart', async t => {
+  let records = [
+    {id:1,tab:2,state:'Completed',path:'finished.zip',url:'private',received:20,total:20},
+    {id:2,tab:2,state:'InProgress',path:'partial.zip',received:5,total:20}
+  ];
+  const fake = await fakeTachyon(t, request => request.method === 'tools/list'
+    ? {tools:[tool('downloads')]}
+    : {content:[{type:'text',text:JSON.stringify(records)}]});
+  const list = async id => {
+    await fake.handle({id,method:'tools/call',params:{name:'downloads',arguments:{}}});
+    return fake.messages.at(-1).result.content.map(b=>JSON.parse(b.text));
+  };
+  await list(1);
+  fake.endpoint = {...fake.endpoint,token:'second'};
+  records = [{id:1,tab:3,state:'InProgress',path:'new.zip'}];
+  const [live,history] = await list(2);
+  assert.deepEqual(live,records);
+  assert.deepEqual(history.previous_browser_downloads.map(d=>[d.path,d.outcome]),
+    [['finished.zip','Completed'],['partial.zip','unknown']]);
+  assert.equal(JSON.stringify(history).includes('private'),false);
+  assert.equal((await list(3)).some(b=>b.previous_browser_downloads),false);
+});
+
 test('long waits extend only the relevant calls and keep the original page timeout', () => {
   const request = (name,args) => ({method:'tools/call',params:{name,arguments:args}});
   assert.equal(callTimeout(request('request_approval',{timeout_seconds:180})),305000);

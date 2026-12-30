@@ -561,6 +561,37 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     return promise;
   }
 
+  // Transfers belong to the browser process. Remember only what this bridge
+  // actually saw, in memory, without URLs, cookies or request parameters.
+  let downloadGeneration;
+  const observed = new Map();
+  function noteDownloads(result, args) {
+    if (result?.isError || result?._meta?.['tachyon/sessionVerified'] === false) return;
+    let data;
+    try { data = JSON.parse(result.content[0].text); } catch { return; }
+    if (downloadGeneration !== link.generation) {
+      if (observed.size) {
+        result.content.push({type:'text',text:JSON.stringify({
+          previous_browser_downloads:[...observed.values()]
+        })});
+      }
+      observed.clear();
+      downloadGeneration = link.generation;
+    }
+    if (Array.isArray(data) && args.tab_id == null) observed.clear();
+    for (const item of Array.isArray(data) ? data : [data]) {
+      if (!Number.isSafeInteger(item?.id) || typeof item.state !== 'string') continue;
+      const previous = observed.get(item.id);
+      if (item.state === 'InProgress' && previous &&
+          (previous.last_state !== 'InProgress' || previous.received > item.received)) continue;
+      observed.set(item.id,{
+        previous_id:item.id,previous_tab:item.tab,path:item.path,last_state:item.state,
+        received:item.received,total:item.total,
+        outcome:item.state === 'InProgress' ? 'unknown' : item.state
+      });
+    }
+  }
+
   async function handle(message) {
     if (watchingMethods.includes(message.method)) link.watch();
     if (message.method === 'notifications/cancelled') return link.cancel(message.params?.requestId);
@@ -723,6 +754,9 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     }
     if (reply.error) return output(reply);
     if (sameEndpoint(endpoint,link.read())) lastSuccess = new Date().toISOString();
+    if (call && request.params.name === 'downloads' && sameEndpoint(endpoint,link.read())) {
+      noteDownloads(reply.result,request.params.arguments);
+    }
     if (call && request.params.name === 'tabs' && Array.isArray(reply.result?.content)) {
       const current = sameEndpoint(endpoint,link.read());
       reportChanges(reply.result.content,{connection:status(current ? 'connected' : 'changed_during_list',
