@@ -61,6 +61,32 @@ async (el, options) => {
   if (names.length > 8) report.declared_codecs_omitted = names.length - 8;
   if (message?.length > 300) report.error_message_truncated = true;
   if (phase === 'report') {
+    // Site tracks are separate from selectable HTML text tracks. Read only
+    // metadata for the current page. Caption URLs can carry credentials.
+    const url = new URL(location.href);
+    const post = /(^|\.)tiktok\.com$/.test(url.hostname) &&
+      url.pathname.match(/\/video\/(\d+)/)?.[1];
+    try {
+      if (initial.page_id && !initial.ad &&
+          (!initial.player_id || initial.player_id === initial.page_id)) {
+        const response = el.closest('#movie_player')?.getPlayerResponse?.() ?? globalThis.ytInitialPlayerResponse;
+        const tracks = response?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+        if (response?.videoDetails?.videoId === initial.page_id && Array.isArray(tracks)) {
+          report.page_captions = tracks.map(track=>({
+            source:'youtube',language:redact(track.languageCode),automatic:track.kind === 'asr'
+          }));
+        }
+      } else if (post) {
+        const data = document.querySelector('#__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent;
+        const item = data && JSON.parse(data)?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
+        const tracks = item?.video?.subtitleInfos;
+        if (item?.id === post && Array.isArray(tracks)) {
+          report.page_captions = tracks.map(track=>({
+            source:'tiktok',language:redact(track.LanguageCodeName ?? track.languageCodeName)
+          }));
+        }
+      }
+    } catch { report.page_captions_unreadable = true; }
     if (!initial.page_id) return report;
     const expander = document.querySelector('#description-inline-expander, ytd-text-inline-expander, #description');
     const expanded = expander?.querySelector('#expanded, .ytd-text-inline-expander[slot="expanded-content"]');

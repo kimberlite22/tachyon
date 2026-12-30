@@ -248,6 +248,29 @@ function playerFixture() {
   return {el,player,draws,labels,steps,canvas,read:options=>fn(el,options),park:()=>fn(null,{phase:'park'})};
 }
 
+test('site caption metadata follows the current page and never exposes track URLs', async () => {
+  const {player,el,read} = playerFixture();
+  const response = {videoDetails:{videoId:player.id},captions:{playerCaptionsTracklistRenderer:{
+    captionTracks:[{languageCode:'de',kind:'asr',baseUrl:'https://example.test/token'}]
+  }}};
+  player.getPlayerResponse = ()=>response;
+  assert.deepEqual(plain((await read({})).page_captions),[{source:'youtube',language:'de',automatic:true}]);
+  response.videoDetails.videoId = 'sample00002';
+  assert.equal((await read({})).page_captions,undefined);
+
+  const itemStruct = {id:'123',video:{subtitleInfos:[{LanguageCodeName:'en',Url:'private'}]}};
+  const media = runInNewContext('('+source('video.js')+')',{
+    URL,HTMLMediaElement:el.constructor,innerWidth:1000,innerHeight:500,
+    location:{href:'https://www.tiktok.com/@example/video/123'},
+    document:{querySelector:()=>({textContent:JSON.stringify({
+      __DEFAULT_SCOPE__:{'webapp.video-detail':{itemInfo:{itemStruct}}}
+    })})}
+  });
+  assert.deepEqual(plain((await media(el,{})).page_captions),[{source:'tiktok',language:'en'}]);
+  itemStruct.id = '234';
+  assert.equal((await media(el,{})).page_captions,undefined);
+});
+
 // Results come from another realm. Compare their JSON.
 const plain = value => JSON.parse(JSON.stringify(value));
 
