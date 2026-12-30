@@ -28,6 +28,7 @@ use std::rc::Weak;
 
 mod audio;
 mod auth;
+mod cdp_json;
 mod cert_error;
 #[cfg(test)]
 pub(crate) use cert_error::info_from_cef;
@@ -3805,9 +3806,7 @@ impl WebView {
             params,
             Some(Box::new(move |result| {
                 drop(lease);
-                done(
-                    result.and_then(|body| serde_json::from_str(&body).map_err(|e| e.to_string())),
-                );
+                done(result.and_then(cdp_json::parse));
             })),
         );
     }
@@ -3843,7 +3842,7 @@ impl WebView {
         let lease = AgentPumpLease::acquire();
         track_frame_call(&self.cdp, id, session, registration, move |result| {
             drop(lease);
-            done(result.and_then(|body| serde_json::from_str(&body).map_err(|e| e.to_string())))
+            done(result.and_then(cdp_json::parse))
         });
         let mut message =
             serde_json::json!({"id":id, "sessionId":session, "method":"Runtime.evaluate"});
