@@ -4,8 +4,7 @@
 1 24 "app.manifest"
 
 #ifndef VERSION_NUM
-#define VERSION_NUM 0,1,0,0
-#define VERSION_STR "0.1.0.0"
+#include "tachyon_version.h"
 #endif
 
 1 VERSIONINFO
