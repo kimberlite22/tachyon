@@ -297,6 +297,12 @@ static class Checks
             ShutdownLog.Write(1, 7, "connection_ended", true, null, folder.FullName);
             last = ShutdownLog.Read(1, folder.FullName)!;
             Require(last["sessionEnded"]!.GetValue<bool>() && last["sessionState"] == null && ShutdownLog.Read(2, folder.FullName) == null);
+            Require(LocalLink.ShutdownStage(false, false, false) == "connection_ended");
+            Require(LocalLink.ShutdownStage(false, true, true) == "connection_ended");
+            Require(LocalLink.ShutdownStage(false, true, false) == "connection_failed");
+            Require(LocalLink.ShutdownStage(false, true, null) == "connection_failed");
+            Require(LocalLink.ShutdownStage(true, false, true) == "connection_failed");
+            Require(LocalLink.ShutdownStage(true, true, true) == "connection_failed");
         }
         finally { folder.Delete(true); }
     }

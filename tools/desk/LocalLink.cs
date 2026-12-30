@@ -73,8 +73,9 @@ static class LocalLink
 
     internal static async Task<int> Run(Pair p)
     {
-        bool ready = false, failed = false;
+        bool ready = false, faulted = false, helperFailed = false;
         int session = 0;
+        string? stage = null;
         try
         {
             Desktop.RequireOperator(p);
@@ -137,22 +138,24 @@ static class LocalLink
             }
             stop.Cancel();
             await done;
-            failed = child.HasExited && child.ExitCode != 0;
-            return failed ? 1 : 0;
+            helperFailed = child.HasExited && child.ExitCode != 0;
         }
         catch (Exception e)
         {
-            failed = true;
+            faulted = true;
             if (!ready) Console.WriteLine(e.Message);
-            return 1;
         }
         finally
         {
             if (ready && session > 0)
-                await Report(p, session, failed ? "connection_failed" : "connection_ended", 5000);
-            else if (ready && failed)
-                ShutdownLog.Write(p.slot, session, "connection_failed", null, null);
+                stage = await Report(p, session, ended => ShutdownStage(faulted, helperFailed, ended), 5000);
+            else if (ready && (faulted || helperFailed))
+            {
+                stage = "connection_failed";
+                ShutdownLog.Write(p.slot, session, stage, null, null);
+            }
         }
+        return faulted || stage == "connection_failed" || (helperFailed && stage != "connection_ended") ? 1 : 0;
     }
 
     // Wait on the worker's process handle: no polling while the desktop runs.
@@ -170,9 +173,17 @@ static class LocalLink
         catch (Exception e) when (e is InvalidOperationException or Win32Exception or OperationCanceledException) { return false; }
     }
 
+    // A normal sign-out can close the RDP socket without Terminate. When the paired
+    // session is already gone from Windows and nothing faulted here, record a normal end.
+    internal static string ShutdownStage(bool faulted, bool helperFailed, bool? sessionEnded) =>
+        faulted || (helperFailed && sessionEnded != true) ? "connection_failed" : "connection_ended";
+
     // Whether the paired session really ended, from the read-only session list. A sign-out
     // takes a moment to leave the list, so a final report waits up to a few seconds.
-    static async Task Report(Pair p, int session, string stage, int waitMs)
+    static Task<string> Report(Pair p, int session, string stage, int waitMs) =>
+        Report(p, session, _ => stage, waitMs);
+
+    static async Task<string> Report(Pair p, int session, Func<bool?, string> stage, int waitMs)
     {
         try
         {
@@ -181,9 +192,17 @@ static class LocalLink
             while ((left = SessionList.Read().FirstOrDefault(s => s.Id == session && s.Sid == p.workerSid)) != null &&
                    Environment.TickCount64 < deadline)
                 await Task.Delay(250);
-            ShutdownLog.Write(p.slot, session, stage, left == null, left?.State);
+            bool ended = left == null;
+            string final = stage(ended);
+            ShutdownLog.Write(p.slot, session, final, ended, left?.State);
+            return final;
         }
-        catch (Win32Exception) { ShutdownLog.Write(p.slot, session, stage, null, null); }
+        catch (Win32Exception)
+        {
+            string final = stage(null);
+            ShutdownLog.Write(p.slot, session, final, null, null);
+            return final;
+        }
     }
 
     // The local link produces 16-bit PCM, at most stereo at 48 kHz.
