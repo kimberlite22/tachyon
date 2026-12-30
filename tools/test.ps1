@@ -241,7 +241,7 @@ if ($DownloadShots -and $checkRuns.Count -gt 1) { throw 'Use -DownloadShots with
 if ($checkRuns.Count -gt 1) {
     $badIds = @($checkRuns | Where-Object { $_ -notmatch '^\d+$' })
     if ($badIds.Count) { throw "Invalid run ID(s): $($badIds -join ', ')" }
-    $watchCode = Watch-CloudRuns -Repo $repo -RunIds $checkRuns -NoWait:$NoWait
+    $watchCode = Watch-CloudRuns -Repo $repo -RunIds $checkRuns -NoWait:$NoWait -OnCompletedBranch { param($b) Remove-RemoteBranch $b }
     exit $watchCode
 }
 if ($checkRuns.Count -eq 1) {
@@ -373,6 +373,14 @@ if ($suitesCsv -ne 'lint') {
 Show-MainBuildStatus -Repo $repo
 
 $needMacOS = $Only -contains 'macos'
+if ($DownloadShots -and -not $NewRun) {
+    $shotRun = Find-ShotsRunForTree -Repo $repo -Commit $commit -Tree $effectiveTree
+    if ($shotRun) {
+        Write-Host "Reusing screenshots from completed run $($shotRun.RunId) for tree $($effectiveTree.Substring(0, 12)): $($shotRun.Url)"
+        Save-TestShots -Repo $repo -RunId $shotRun.RunId -Directory $DownloadShots
+        exit 0
+    }
+}
 if (-not $NoCache -and -not $NewRun -and -not $needMacOS) {
     $existing = Find-ActiveRunForCommit -Repo $repo -Commit $commit -Tree $effectiveTree -Suites $suitesCsv -DispatchOnly:(-not $snapshot.Clean -or $Merged)
     if ($existing) {
@@ -395,6 +403,32 @@ if (-not $NoCache -and -not $NewRun -and -not $needMacOS) {
         }
     }
 }
+
+function Remove-StaleTestRunBranches {
+    param([string]$Repo, [double]$OlderThanHours = 24)
+    $refs = @(Invoke-Native git @('-C', $repoRoot, 'ls-remote', '--heads', 'origin', "$branchPrefix*"))
+    if ($LASTEXITCODE -ne 0 -or -not $refs.Count) { return }
+    $now = [datetimeoffset]::UtcNow
+    $removed = 0
+    $kept = 0
+    foreach ($line in $refs) {
+        if ($line -notmatch "refs/heads/($([regex]::Escape($branchPrefix))\S+)$") { continue }
+        $oldBranch = $Matches[1]
+        $ts = Get-TestRunBranchTime $oldBranch
+        if (-not $ts -or ($now - $ts).TotalHours -le $OlderThanHours) { continue }
+        $runJson = Invoke-Native gh @('run', 'list', '--repo', $Repo, '--workflow', $workflow, '--branch', $oldBranch, '--limit', '5', '--json', 'status')
+        if ($LASTEXITCODE -ne 0) { $kept++; continue }
+        $runs = @(if ($runJson) { ($runJson -join "`n") | ConvertFrom-Json })
+        $active = @($runs | Where-Object { $_ -and $_.status -ne 'completed' }).Count -gt 0
+        if ($active) { $kept++; continue }
+        Remove-RemoteBranch $oldBranch
+        $removed++
+    }
+    if ($removed -gt 0) { Write-Host "Cleaned up $removed stale $branchPrefix* branch(es) older than ${OlderThanHours}h." }
+    if ($kept -gt 0) { Write-Host "Note: $kept old $branchPrefix* branch(es) were kept (active or unreadable run)." -ForegroundColor Yellow }
+}
+
+Remove-StaleTestRunBranches -Repo $repo
 
 Write-Host "Pushing snapshot $($commit.Substring(0, 8)) to $branch..."
 & git -C $repoRoot push origin "${commit}:refs/heads/$branch" --quiet

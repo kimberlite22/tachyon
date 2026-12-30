@@ -906,7 +906,8 @@ function Watch-CloudRuns {
         [Parameter(Mandatory)][string[]]$RunIds,
         [switch]$NoWait,
         [int]$PollSeconds = 30,
-        [int]$MaxRateLimitWaitSeconds = 3600
+        [int]$MaxRateLimitWaitSeconds = 3600,
+        [scriptblock]$OnCompletedBranch = $null
     )
     $state = [ordered]@{}
     foreach ($id in $RunIds) {
@@ -914,6 +915,7 @@ function Watch-CloudRuns {
             Id = $id
             State = 'pending'
             JobsText = ''
+            HeadBranch = ''
             Completed = $false
             Conclusion = ''
             Incomplete = $false
@@ -949,6 +951,7 @@ function Watch-CloudRuns {
             }
             $jobs = @($run.jobs)
             $entry.Url = $run.url
+            if ($run.headBranch) { $entry.HeadBranch = "$($run.headBranch)" }
             $entry.JobsText = Format-JobState $jobs
             if ($run.status -eq 'completed') {
                 $entry.Completed = $true
@@ -1000,6 +1003,11 @@ function Watch-CloudRuns {
             Write-Host "Failed run $($entry.Id) ($($entry.Url)) (no-runner annotations not checked with -NoWait). Inspect with: tools\test.ps1 -CheckRun $($entry.Id)" -ForegroundColor Red
         } else {
             Write-Host "Failed run $($entry.Id) ($($entry.Url)). Inspect with: tools\test.ps1 -CheckRun $($entry.Id)" -ForegroundColor Red
+        }
+    }
+    if ($OnCompletedBranch) {
+        foreach ($entry in @($state.Values | Where-Object { $_.Completed -and $_.HeadBranch -and $_.HeadBranch.StartsWith('test-run/') })) {
+            & $OnCompletedBranch $entry.HeadBranch
         }
     }
     if ($openRuns.Count -gt 0) { return 2 }
@@ -1056,6 +1064,68 @@ function Invoke-Interruptible {
     } finally {
         if (!$ended) { & $OnInterrupt }
     }
+}
+
+# Finds a completed run for $Tree that still has an unexpired result-test artifact.
+function Find-ShotsRunForTree {
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [Parameter(Mandatory)][string]$Commit,
+        [Parameter(Mandatory)][string]$Tree,
+        [object[]]$Runs = $null
+    )
+    if ($Tree -cnotmatch '^[0-9a-f]{40}$') { return $null }
+    if ($null -eq $Runs) {
+        $res = Invoke-GitHubNative -Action 'looking for a completed run with screenshots' -MaxAttempts 2 -Arguments @(
+            'run', 'list', '--repo', $Repo, '--workflow', 'tests.yml',
+            '--status', 'success', '--limit', '20',
+            '--json', 'databaseId,event,headSha,status,conclusion,url,displayTitle'
+        )
+        if ($res.ExitCode -ne 0 -or -not $res.Output) { return $null }
+        $Runs = ($res.Output -join "`n") | ConvertFrom-Json
+    }
+    $treeAnyPrefix = Get-RunKeyPrefix -Tree $Tree
+    $candidates = @($Runs | Where-Object {
+        if (-not $_ -or $_.status -ne 'completed' -or $_.conclusion -ne 'success') { return $false }
+        if ($_.headSha -ceq $Commit) { return $true }
+        if ($treeAnyPrefix -and [string]$_.displayTitle -and ([string]$_.displayTitle).StartsWith($treeAnyPrefix, [StringComparison]::Ordinal)) { return $true }
+        return $false
+    })
+    foreach ($run in $candidates) {
+        $id = [string]$run.databaseId
+        if ($id -notmatch '^\d+$') { continue }
+        $artRaw = Invoke-Native gh @('api', "repos/$Repo/actions/runs/$id/artifacts")
+        if ($LASTEXITCODE -ne 0 -or -not $artRaw) { continue }
+        $arts = ($artRaw -join "`n") | ConvertFrom-Json
+        $hasShots = @($arts.artifacts | Where-Object { $_ -and $_.name -ceq 'result-test' -and -not $_.expired }).Count -gt 0
+        if (-not $hasShots) { continue }
+        $dir = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-shots-src-' + [guid]::NewGuid().ToString('N'))
+        try {
+            Invoke-Native gh @('run', 'download', $id, '--repo', $Repo, '--name', 'test-report', '--dir', $dir) | Out-Null
+            $srcPath = Join-Path $dir 'source.json'
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $srcPath -PathType Leaf)) { continue }
+            $src = [IO.File]::ReadAllText($srcPath) | ConvertFrom-Json
+            if ($src.tree -ceq $Tree) {
+                return [pscustomobject]@{ RunId = $id; Url = "$($run.url)" }
+            }
+        } finally {
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+        }
+    }
+    return $null
+}
+
+# Parses the UTC timestamp encoded in a test-run/* branch name, or returns $null.
+function Get-TestRunBranchTime {
+    param([string]$Branch)
+    if ($Branch -match '^test-run/.*(\d{8})-(\d{6})-[0-9a-f]{6}$') {
+        $raw = $Matches[1] + $Matches[2]
+        $parsed = [datetimeoffset]::MinValue
+        if ([datetimeoffset]::TryParseExact($raw, 'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) {
+            return $parsed
+        }
+    }
+    return $null
 }
 
 # Copies the screenshots the headless UI tests drew into $Directory.

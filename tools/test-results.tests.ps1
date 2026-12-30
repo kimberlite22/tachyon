@@ -454,6 +454,62 @@ function Invoke-Native($Exe, $Arguments) {
 $watchNoRunner = Watch-CloudRuns -Repo org/repo -RunIds @('101', '102') -PollSeconds 0 6>$null
 if ($watchNoRunner -ne 3) { throw "Expected exit 3 on multi-run no-runner outcome, got $watchNoRunner" }
 
+# Watch-CloudRuns deletes completed test-run/* branches and leaves non-test-run branches alone.
+$script:deletedBranches = @()
+function Get-CloudRunState($Repo, $RunId) {
+    if ($RunId -eq '301') {
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; headBranch = 'test-run/tachyon-20261226-100000-abcdef'; url = 'https://example/301'; attempt = 1; jobs = @() }
+    }
+    if ($RunId -eq '302') {
+        return [pscustomobject]@{ status = 'completed'; conclusion = 'success'; headBranch = 'main'; url = 'https://example/302'; attempt = 1; jobs = @() }
+    }
+    return [pscustomobject]@{ status = 'in_progress'; conclusion = ''; headBranch = 'test-run/tachyon-20261226-100001-123456'; url = 'https://example/303'; attempt = 1; jobs = @() }
+}
+$null = Watch-CloudRuns -Repo org/repo -RunIds @('301', '302', '303') -NoWait -PollSeconds 0 -OnCompletedBranch {
+    param($b) $script:deletedBranches += $b
+} 6>$null
+if (($script:deletedBranches -join ',') -cne 'test-run/tachyon-20261226-100000-abcdef') {
+    throw "Wrong deleted branches: $($script:deletedBranches -join ',')"
+}
+
+# Get-TestRunBranchTime parses UTC timestamps from snapshot branch names.
+$branchTs = Get-TestRunBranchTime 'test-run/tachyon-1234567890ab-lint-test-20261226-152210-df2eb7'
+if (-not $branchTs -or $branchTs.UtcDateTime.ToString('yyyy-MM-dd HH:mm:ss') -cne '2026-12-26 15:22:10') {
+    throw "Failed to parse branch timestamp: $branchTs"
+}
+if (Get-TestRunBranchTime 'test-run/custom-name') {
+    throw 'Unexpectedly parsed timestamp from branch without date suffix'
+}
+
+# Find-ShotsRunForTree reuses a completed run for the same tree with an unexpired result-test artifact.
+$shotTree = 'c' * 40
+$shotSha = 'd' * 40
+$shotRuns = @(
+    [pscustomobject]@{ databaseId = 401; event = 'workflow_dispatch'; headSha = ('e' * 40); status = 'completed'; conclusion = 'success'; url = 'https://example/401'; displayTitle = "tachyon-$($shotTree.Substring(0, 12))-lint-test-20261226-100000-abcdef" },
+    [pscustomobject]@{ databaseId = 402; event = 'push'; headSha = $shotSha; status = 'completed'; conclusion = 'success'; url = 'https://example/402'; displayTitle = 'main' }
+)
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    $joined = $Arguments -join ' '
+    if ($joined -match 'runs/401/artifacts') {
+        return '{"artifacts":[{"name":"result-test","expired":true}]}'
+    }
+    if ($joined -match 'runs/402/artifacts') {
+        return '{"artifacts":[{"name":"result-test","expired":false}]}'
+    }
+    if ($Arguments[0] -eq 'run' -and $Arguments[1] -eq 'download' -and $Arguments[2] -eq '402') {
+        $dir = $Arguments[-1]
+        $null = New-Item -ItemType Directory -Force -Path $dir
+        Set-Content (Join-Path $dir 'source.json') (@{ commit = $shotSha; tree = $shotTree } | ConvertTo-Json -Compress)
+        return ''
+    }
+    throw "Unexpected native call in Find-ShotsRunForTree test: $Exe $joined"
+}
+$pickedShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree -Runs $shotRuns
+if (-not $pickedShot -or $pickedShot.RunId -ne '402') {
+    throw "Wrong shot run reused: $($pickedShot | ConvertTo-Json -Compress)"
+}
+
 # -NoWait must not issue serial annotation queries or rate-limit lookups across multiple runs.
 $script:annotationCalls = 0
 $script:rateLimitCalls = 0
