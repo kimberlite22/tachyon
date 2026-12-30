@@ -9,6 +9,32 @@ const reader = name => '(input, ...args) => (' + source(name) + ')(input,' + sou
 const page = reader('page.js');
 const search = source('find.js');
 const address = source('address.js');
+
+test('capture tracks sample timing, independent of callback arrival time', async () => {
+  const node = {disconnect(){},connect(){}};
+  const track = {clone:()=>({stop(){}})};
+  class MediaStream { getAudioTracks() { return [track]; } }
+  class AudioContext {
+    sampleRate = 16000;
+    sinkId = {type:'none'};
+    createMediaStreamSource() { return {connect:()=>node}; }
+    createScriptProcessor() { return node; }
+    async close() {}
+    async resume() {}
+  }
+  const player = {paused:false,captureStream:()=>new MediaStream()};
+  const audio = runInNewContext('('+source('media.js')+')',{
+    window:{},AudioContext,MediaStream,setTimeout,clearTimeout,btoa,
+    document:{querySelectorAll:()=>[player]}
+  });
+  await audio({start:true,seconds:1,token:'a'});
+  const buffer = {getChannelData:()=>new Float32Array(1024)};
+  for (const sample of [0,1024,3072,3584])
+    node.onaudioprocess({playbackTime:sample/16000,inputBuffer:buffer,outputBuffer:buffer});
+  const result = await audio({start:false,token:'a'});
+  assert.equal(result.clock_gap_samples,1024);
+  assert.equal(result.clock_overlap_samples,512);
+});
 const ready = `args => (${source('ready.js')})(args, ${address})`;
 const view = source('view.js');
 
