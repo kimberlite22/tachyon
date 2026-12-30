@@ -1,0 +1,84 @@
+name: rerun-no-runner
+
+on:
+  workflow_run:
+    workflows: [tests, build]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: rerun-no-runner-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-unassigned:
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Rerun only jobs that never acquired a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys, time
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["RUN_ID"]
+          attempt = int(os.environ["RUN_ATTEMPT"])
+          workflow = os.environ["WORKFLOW_NAME"]
+
+          def api(path, method="GET"):
+              res = subprocess.run(
+                  ["gh", "api", "-X", method, path],
+                  text=True,
+                  capture_output=True,
+              )
+              if res.returncode != 0:
+                  print(f"gh api {method} {path} failed: {res.stderr.strip()}", file=sys.stderr)
+                  sys.exit(1)
+              return json.loads(res.stdout) if res.stdout.strip() else {}
+
+          jobs = api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", [])
+          bad = [
+              j for j in jobs
+              if j.get("conclusion") in ("cancelled", "failure")
+              and j.get("name") != "summary"
+          ]
+          if not bad:
+              print("No failed or cancelled check jobs found.")
+              sys.exit(0)
+
+          missed = []
+          for job in bad:
+              if job.get("runner_name") or job.get("steps"):
+                  print(f"Job '{job.get('name')}' ran on a runner or executed steps; not auto-rerunning.")
+                  sys.exit(0)
+              check_id = job.get("id")
+              notes = api(f"repos/{repo}/check-runs/{check_id}/annotations")
+              if not any("not acquired by Runner" in (n.get("message") or "") for n in notes):
+                  print(f"Job '{job.get('name')}' does not have the no-runner annotation; not auto-rerunning.")
+                  sys.exit(0)
+              missed.append(job.get("name"))
+
+          delay = {1: 60, 2: 180, 3: 360}.get(attempt, 360)
+          names = ", ".join(missed)
+          msg = (
+              f"Rerunning {workflow} run {run_id} (after attempt {attempt}) in {delay}s "
+              f"because no hosted runner picked up: {names}."
+          )
+          print(msg, flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(msg + "\n")
+          time.sleep(delay)
+          api(f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", method="POST")
+          print("Rerun requested.")
+          PY
