@@ -180,7 +180,10 @@ fn repeated_blocks(pcm: &[u8], samples: usize) -> usize {
     chunks
         .clone()
         .zip(chunks.skip(1))
-        .filter(|(a, b)| a == b && a.chunks_exact(2).any(|s| s != &a[..2]))
+        .filter(|(a, b)| {
+            let (values, _) = a.as_chunks::<2>();
+            a == b && values.iter().any(|v| *v != values[0])
+        })
         .count()
 }
 
