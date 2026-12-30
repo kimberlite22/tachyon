@@ -10,7 +10,7 @@ async ({start, seconds, selector, token, watch}) => {
     if (!data.length) throw Error('No audio received. Verify playback and media access.');
     let binary = '';
     for (let i=0; i<data.length; i+=16384) binary += String.fromCharCode(...data.subarray(i,i+16384));
-    return btoa(binary);
+    return {pcm:btoa(binary),clock_gap_samples:current.gaps,clock_overlap_samples:current.overlaps};
   }
   if (current) throw Error('Player capture is already in progress');
   const target = selector && document.querySelector(selector);
@@ -26,7 +26,8 @@ async ({start, seconds, selector, token, watch}) => {
   const stop = () => tracks.forEach(track=>track.stop());
   let ctx, node;
   const samples = new Int16Array(seconds*16000);
-  let length = 0, timer;
+  let length = 0, timer, expected;
+  const capture = {token,finish,gaps:0,overlaps:0};
   function finish() {
     clearTimeout(timer);
     if (node) { node.onaudioprocess = null; node.disconnect(); }
@@ -44,13 +45,23 @@ async ({start, seconds, selector, token, watch}) => {
     node = ctx.createScriptProcessor(1024,1,1);
     node.onaudioprocess = e => {
       const input = e.inputBuffer.getChannelData(0);
+      // Compare scheduled sample positions rather than callback arrival times:
+      // a busy page can deliver several continuous blocks together.
+      const offset = Math.round(e.playbackTime * ctx.sampleRate);
+      if (length < samples.length && Number.isFinite(offset)) {
+        if (expected !== undefined) {
+          capture.gaps += Math.max(0,offset-expected);
+          capture.overlaps += Math.max(0,expected-offset);
+        }
+        expected = offset + input.length;
+      }
       for (let i=0; i<input.length && length<samples.length; ++i)
         samples[length++] = Math.round(Math.max(-1,Math.min(1,input[i]))*32767);
       e.outputBuffer.getChannelData(0).fill(0);
     };
     const sink = ctx.sinkId?.type === 'none' ? ctx.destination : ctx.createMediaStreamDestination();
     source.connect(node).connect(sink);
-    window[key] = {token,finish};
+    window[key] = capture;
     timer = setTimeout(finish, (seconds+10)*1000);
     await ctx.resume();
     return true;

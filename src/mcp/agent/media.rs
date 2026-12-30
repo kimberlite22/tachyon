@@ -40,6 +40,7 @@ impl Job<'_> {
         }
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();
+        let player_clock = std::cell::Cell::new((0, 0));
         let player = |start: bool| {
             self.eval(&format!(
                 "({})({})",
@@ -49,6 +50,14 @@ impl Job<'_> {
                     "watch":name == "watch"
                 })
             ))
+            .inspect(|value| {
+                if !start {
+                    player_clock.set((
+                        value["clock_gap_samples"].as_u64().unwrap_or(0),
+                        value["clock_overlap_samples"].as_u64().unwrap_or(0),
+                    ));
+                }
+            })
         };
         let playback = |begin: bool| {
             self.eval(&format!(
@@ -163,6 +172,19 @@ impl Job<'_> {
                 "silent": silent,
                 "speaker_muted": speaker_muted,
             });
+            let block_samples = if source == "player" { 1024 } else { 512 };
+            let repeated = repeated_blocks(&pcm, block_samples);
+            if repeated > 0 {
+                summary["repeated_blocks"] = json!(repeated);
+                summary["block_samples"] = json!(block_samples);
+            }
+            if source == "player" {
+                let (gap, overlap) = player_clock.get();
+                if gap > 0 || overlap > 0 {
+                    summary["clock_gap_samples"] = json!(gap);
+                    summary["clock_overlap_samples"] = json!(overlap);
+                }
+            }
             if duration_ms + 500 < requested_ms {
                 summary["shortfall_ms"] = json!(requested_ms.saturating_sub(duration_ms));
             }
@@ -188,6 +210,20 @@ impl Job<'_> {
         }
         Ok(())
     }
+}
+
+// Identical adjacent blocks are evidence of repetition, not proof of its
+// cause. Silence and steady DC levels carry no information about continuity.
+fn repeated_blocks(pcm: &[u8], samples: usize) -> usize {
+    let chunks = pcm.chunks_exact(2 * samples);
+    chunks
+        .clone()
+        .zip(chunks.skip(1))
+        .filter(|(a, b)| {
+            let (values, _) = a.as_chunks::<2>();
+            a == b && values.iter().any(|v| *v != values[0])
+        })
+        .count()
 }
 
 fn decode_clip(value: Value) -> Result<(Vec<u8>, usize), String> {
@@ -225,6 +261,15 @@ fn choose_sound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn distinguishes_repeated_waveforms_from_constant_or_partial_blocks() {
+        let signal = [1, 0, 2, 0];
+        assert_eq!(repeated_blocks(&signal.repeat(3), 2), 2);
+        assert_eq!(repeated_blocks(&[0; 16], 2), 0);
+        assert_eq!(repeated_blocks(&[1, 0].repeat(8), 2), 0);
+        assert_eq!(repeated_blocks(&[1, 0, 2, 0, 1, 0], 2), 0);
+    }
+
     #[test]
     fn live_silent_loopback_uses_simultaneous_player_samples() {
         let clip = |b: [u8; 2]| Some(Ok(json!({"pcm": STANDARD.encode(b), "dropped_samples": 3})));
