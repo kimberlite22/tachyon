@@ -31,15 +31,14 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: tests-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
-
 jobs:
   tools:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'test') || contains(inputs.suites || 'lint,test', 'lint'))
+    concurrency:
+      group: tests-tools-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -126,6 +125,9 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint'))
+    concurrency:
+      group: tests-lint-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -168,6 +170,9 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'test'))
+    concurrency:
+      group: tests-test-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -207,6 +212,9 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint'))
+    concurrency:
+      group: tests-ubuntu-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -258,6 +266,9 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint') || contains(inputs.suites || 'lint,test', 'macos'))
+    concurrency:
+      group: tests-macos-gate-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -356,6 +367,9 @@ jobs:
     name: desktop (macos-latest)
     needs: [macos-gate]
     if: needs.macos-gate.outputs.run == 'true'
+    concurrency:
+      group: tests-macos-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: macos-latest
     timeout-minutes: 35
     steps:
@@ -420,3 +434,24 @@ jobs:
           name: test-report
           path: summary/
           retention-days: 7
+
+  # Checkout-free so check jobs stay read-only while snapshot branches never outlive their run.
+  cleanup-branch:
+    needs: [summary]
+    if: always() && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/test-run/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete throwaway test-run branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch="${GITHUB_REF#refs/heads/}"
+          if [[ "$branch" != test-run/* ]]; then exit 0; fi
+          out="$(gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" 2>&1)" && exit 0
+          if [[ "$out" == *"Reference does not exist"* || "$out" == *"HTTP 404"* || "$out" == *"HTTP 422"* ]]; then
+            exit 0
+          fi
+          echo "::warning::Could not delete $branch: $out"
