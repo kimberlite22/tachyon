@@ -2266,7 +2266,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     check_windows_page_input(process.pid, pages, activate, call, wait_for, state,
                                              root / "tachyon.log")
                     check_agent_downloads(process.pid, pages, call, wait_for, root)
-                    check_takeover_download(process.pid, pages, call, wait_for, root)
+                    check_takeover_download(process.pid, pages, call, wait_for, root, process=process)
         if sys.platform == "win32":
             subprocess.run(["pwsh", "-NoProfile", "-Command",
                             f"if (-not (Get-Process -Id {process.pid}).CloseMainWindow()) {{ exit 1 }}"],
@@ -3023,7 +3023,7 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
           flush=True)
 
 
-def check_takeover_download(pid, pages, call, wait_for, root):
+def check_takeover_download(pid, pages, call, wait_for, root, process=None):
     """Keep an agent transfer running across a trusted click and a personal download."""
     import threading
     finish = threading.Event()
@@ -3098,7 +3098,8 @@ def check_takeover_download(pid, pages, call, wait_for, root):
         assert owner("downloads") == [before], "Personal download reached agent history"
         return next((p for p in personal_candidates if p.is_file()), None)
     try:
-        personal = wait_for_save(process, "personal file saved", saved, pid, save_attempts, timeout=15, modal_timeout=90)
+        proc = process if process is not None else wait_for.args[0]
+        personal = wait_for_save(proc, "personal file saved", saved, pid, save_attempts, timeout=15, modal_timeout=90)
     except Exception:
         print("Takeover download paths", {"before": before, "candidates": [str(p) for p in personal_candidates]}, flush=True)
         try:
