@@ -510,6 +510,51 @@ if (-not $pickedShot -or $pickedShot.RunId -ne '402') {
     throw "Wrong shot run reused: $($pickedShot | ConvertTo-Json -Compress)"
 }
 
+# Test-BranchHasActiveRun paginates all runs for a branch and refuses deletion on incomplete history.
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    $script:NativeStderr = ''
+    $joined = $Arguments -join ' '
+    if ($joined -match 'branch=test-run%2Factive-page2&per_page=100&page=1') {
+        $p1 = @(1..100 | ForEach-Object { @{ id = $_; status = 'completed' } })
+        return (@{ total_count = 101; workflow_runs = $p1 } | ConvertTo-Json -Compress -Depth 4)
+    }
+    if ($joined -match 'branch=test-run%2Factive-page2&per_page=100&page=2') {
+        return '{"total_count":101,"workflow_runs":[{"id":999,"status":"queued"}]}'
+    }
+    if ($joined -match 'branch=test-run%2Fclean&per_page=100&page=1') {
+        $p1 = @(1..100 | ForEach-Object { @{ id = $_; status = 'completed' } })
+        return (@{ total_count = 101; workflow_runs = $p1 } | ConvertTo-Json -Compress -Depth 4)
+    }
+    if ($joined -match 'branch=test-run%2Fclean&per_page=100&page=2') {
+        return '{"total_count":101,"workflow_runs":[{"id":101,"status":"completed"}]}'
+    }
+    if ($joined -match 'branch=test-run%2Ftruncated&per_page=100&page=1') {
+        return '{"total_count":10,"workflow_runs":[{"id":1,"status":"completed"}]}'
+    }
+    if ($joined -match 'branch=test-run%2Ftruncated&per_page=100&page=2') {
+        return '{"total_count":10,"workflow_runs":[]}'
+    }
+    if ($joined -match 'branch=test-run%2Ferror-page2&per_page=100&page=1') {
+        $p1 = @(1..100 | ForEach-Object { @{ id = $_; status = 'completed' } })
+        return (@{ total_count = 101; workflow_runs = $p1 } | ConvertTo-Json -Compress -Depth 4)
+    }
+    if ($joined -match 'branch=test-run%2Ferror-page2&per_page=100&page=2') {
+        $global:LASTEXITCODE = 1
+        $script:NativeStderr = 'HTTP 503'
+        return ''
+    }
+    throw "Unexpected native call in Test-BranchHasActiveRun test: $Exe $joined"
+}
+$activeP2 = Test-BranchHasActiveRun -Repo org/repo -Branch 'test-run/active-page2'
+if ($activeP2.Status -ne 'active' -or $activeP2.RunId -ne '999') { throw "Missed active run on page 2: $($activeP2 | ConvertTo-Json -Compress)" }
+$cleanBranch = Test-BranchHasActiveRun -Repo org/repo -Branch 'test-run/clean'
+if ($cleanBranch.Status -ne 'none' -or $cleanBranch.CheckedRuns -ne 101) { throw "Wrong clean branch result: $($cleanBranch | ConvertTo-Json -Compress)" }
+$truncBranch = Test-BranchHasActiveRun -Repo org/repo -Branch 'test-run/truncated'
+if ($truncBranch.Status -ne 'unknown' -or $truncBranch.Reason -notmatch 'incomplete') { throw "Accepted truncated run history: $($truncBranch | ConvertTo-Json -Compress)" }
+$errBranch = Test-BranchHasActiveRun -Repo org/repo -Branch 'test-run/error-page2'
+if ($errBranch.Status -ne 'unknown') { throw "Accepted failed page 2 as clean: $($errBranch | ConvertTo-Json -Compress)" }
+
 # -NoWait must not issue serial annotation queries or rate-limit lookups across multiple runs.
 $script:annotationCalls = 0
 $script:rateLimitCalls = 0

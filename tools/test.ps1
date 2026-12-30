@@ -410,22 +410,29 @@ function Remove-StaleTestRunBranches {
     if ($LASTEXITCODE -ne 0 -or -not $refs.Count) { return }
     $now = [datetimeoffset]::UtcNow
     $removed = 0
-    $kept = 0
+    $keptReasons = [System.Collections.Generic.List[string]]::new()
     foreach ($line in $refs) {
         if ($line -notmatch "refs/heads/($([regex]::Escape($branchPrefix))\S+)$") { continue }
         $oldBranch = $Matches[1]
         $ts = Get-TestRunBranchTime $oldBranch
         if (-not $ts -or ($now - $ts).TotalHours -le $OlderThanHours) { continue }
-        $runJson = Invoke-Native gh @('run', 'list', '--repo', $Repo, '--workflow', $workflow, '--branch', $oldBranch, '--limit', '5', '--json', 'status')
-        if ($LASTEXITCODE -ne 0) { $kept++; continue }
-        $runs = @(if ($runJson) { ($runJson -join "`n") | ConvertFrom-Json })
-        $active = @($runs | Where-Object { $_ -and $_.status -ne 'completed' }).Count -gt 0
-        if ($active) { $kept++; continue }
+        $check = Test-BranchHasActiveRun -Repo $Repo -Branch $oldBranch
+        if ($check.Status -eq 'active') {
+            $keptReasons.Add("$oldBranch (active run $($check.RunId): $($check.RunStatus))")
+            continue
+        }
+        if ($check.Status -ne 'none') {
+            $keptReasons.Add("$oldBranch ($($check.Reason))")
+            continue
+        }
         Remove-RemoteBranch $oldBranch
         $removed++
     }
     if ($removed -gt 0) { Write-Host "Cleaned up $removed stale $branchPrefix* branch(es) older than ${OlderThanHours}h." }
-    if ($kept -gt 0) { Write-Host "Note: $kept old $branchPrefix* branch(es) were kept (active or unreadable run)." -ForegroundColor Yellow }
+    if ($keptReasons.Count -gt 0) {
+        Write-Host "Note: $($keptReasons.Count) old $branchPrefix* branch(es) were kept:" -ForegroundColor Yellow
+        foreach ($reason in $keptReasons) { Write-Host "  $reason" -ForegroundColor Yellow }
+    }
 }
 
 Remove-StaleTestRunBranches -Repo $repo
