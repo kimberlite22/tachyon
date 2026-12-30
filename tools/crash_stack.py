@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -81,13 +82,15 @@ def log(message):
 
 
 class Module:
-    def __init__(self, name, base, size, stamp, version, pdb):
+    def __init__(self, name, base, size, stamp, version, pdb, guid=None, age=None):
         self.name = name.replace("/", "\\").rsplit("\\", 1)[-1].lower()
         self.base = base
         self.size = size
         self.stamp = stamp
         self.version = version
         self.pdb = pdb
+        self.guid = guid
+        self.age = age
 
     def identity(self):
         return (self.stamp, self.size)
@@ -135,9 +138,13 @@ def read_modules(data, rva):
         version = f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
         cv_size, cv_rva = struct.unpack_from("<II", data, at + 24 + 52)
         pdb = None
+        guid = None
+        age = None
         if cv_size >= 24 and data[cv_rva : cv_rva + 4] == b"RSDS":
+            guid = data[cv_rva + 4 : cv_rva + 20]
+            age = struct.unpack_from("<I", data, cv_rva + 20)[0]
             pdb = data[cv_rva + 24 : cv_rva + cv_size].split(b"\0", 1)[0].decode("utf-8", "replace")
-        yield Module(read_string(data, name_rva), base, size, stamp, version, pdb)
+        yield Module(read_string(data, name_rva), base, size, stamp, version, pdb, guid=guid, age=age)
 
 
 def pe_identity(header):
@@ -163,9 +170,43 @@ def file_identity(path):
 # Reading files out of ZIPs on the web, a range at a time
 
 
-def http(url, headers=None):
+_CERTIFI_CONTEXT = None
+
+
+def _certifi_context():
+    global _CERTIFI_CONTEXT
+    if _CERTIFI_CONTEXT is not None:
+        return _CERTIFI_CONTEXT
+    try:
+        import certifi
+    except ImportError:
+        return None
+    _CERTIFI_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+    return _CERTIFI_CONTEXT
+
+
+def _is_cert_verify_error(error):
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(error, urllib.error.URLError):
+        return isinstance(error.reason, ssl.SSLCertVerificationError)
+    return False
+
+
+def http(url, headers=None, opener=None):
+    open_url = opener or urllib.request.urlopen
     request = urllib.request.Request(url, headers={"User-Agent": AGENT, **(headers or {})})
-    return urllib.request.urlopen(request, timeout=60)
+    if _CERTIFI_CONTEXT is not None:
+        return open_url(request, timeout=60, context=_CERTIFI_CONTEXT)
+    try:
+        return open_url(request, timeout=60)
+    except Exception as error:
+        if not _is_cert_verify_error(error):
+            raise
+        ctx = _certifi_context()
+        if ctx is None:
+            raise
+        return open_url(request, timeout=60, context=ctx)
 
 
 class RangeFile(io.RawIOBase):
@@ -174,9 +215,9 @@ class RangeFile(io.RawIOBase):
     def __init__(self, url, fetch=None):
         self.fetch = fetch or self._fetch
         self.origin = url
-        self.url, self.size = self._resolve()
         self.pos = 0
         self.stream, self.stream_pos = None, None
+        self.url, self.size = self._resolve()
 
     def _resolve(self):
         # GitHub redirects to a signed URL that expires after a few minutes.
@@ -425,8 +466,28 @@ def signatures_ok(paths):
     )
 
 
-def debugger(cache):
-    """cdb.exe, from the cache or taken out of Microsoft's WinDbg package."""
+def find_installed_cdb(candidates=None):
+    """Return an already-installed Windows Kits cdb.exe, or None."""
+    if candidates is None:
+        candidates = []
+        which = shutil.which("cdb.exe")
+        if which:
+            candidates.append(Path(which))
+        for env in ("ProgramFiles(x86)", "ProgramFiles"):
+            base = os.environ.get(env)
+            if base:
+                candidates.append(Path(base) / "Windows Kits" / "10" / "Debuggers" / "x64" / "cdb.exe")
+    for path in candidates:
+        if path and Path(path).is_file():
+            return Path(path)
+    return None
+
+
+def debugger(cache, installed=None):
+    """cdb.exe, from an installed Windows Kit, the cache, or Microsoft's WinDbg package."""
+    kit_cdb = find_installed_cdb(installed)
+    if kit_cdb is not None:
+        return kit_cdb
     root = cache / "debugger"
     ready = sorted(root.glob("*/complete"), key=lambda p: p.stat().st_mtime)
     if ready:
@@ -481,6 +542,86 @@ class Progress(io.RawIOBase):
 def cef_folder(cache, version):
     """Where CEF's PDBs for libcef `version` ("158.0.7.0") live."""
     return cache / "cef" / ".".join(version.split(".")[:3])
+
+
+def cef_symbol_mismatch_reason(version, codecs_path=None):
+    """Explain why Spotify's CEF symbols do not match Tachyon's build, or return None."""
+    path = Path(codecs_path) if codecs_path else Path(__file__).with_name("cef-codecs.json")
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    source = str(info.get("source") or "")
+    cef_ver = str(info.get("cef_version") or "")
+    if not source or "spotify" in source.lower() or not cef_ver:
+        return None
+    key = ".".join(version.split(".")[:3])
+    if key == cef_ver:
+        return (
+            f"Skipping Spotify CEF {key} symbols: Tachyon ships libcef.dll from {source}, "
+            "which does not publish Windows PDBs, and Spotify's archive for the same version "
+            "has a mismatched PDB GUID. Pass --force-cef-symbols to download anyway."
+        )
+    return None
+
+
+def pdb_guid_age(path):
+    """Return (guid_bytes, age) from an MSF 7.00 PDB Info Stream, or None."""
+    magic = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+    try:
+        with open(path, "rb") as f:
+            header = f.read(56)
+            if len(header) < 56 or not header.startswith(magic):
+                return None
+            block_size, _, num_blocks, dir_bytes, _, block_map_addr = struct.unpack_from("<IIIIII", header, 32)
+            if not block_size or not num_blocks or dir_bytes < 8:
+                return None
+            dir_blocks = (dir_bytes + block_size - 1) // block_size
+            f.seek(block_map_addr * block_size)
+            map_data = f.read(dir_blocks * 4)
+            if len(map_data) < dir_blocks * 4:
+                return None
+            dir_data = bytearray()
+            for blk in struct.unpack(f"<{dir_blocks}I", map_data):
+                f.seek(blk * block_size)
+                dir_data.extend(f.read(block_size))
+            dir_data = bytes(dir_data[:dir_bytes])
+            num_streams = struct.unpack_from("<I", dir_data, 0)[0]
+            if num_streams < 2 or 4 + num_streams * 4 > len(dir_data):
+                return None
+            sizes = struct.unpack_from(f"<{num_streams}I", dir_data, 4)
+            offset = 4 + num_streams * 4
+            s0_blocks = (sizes[0] + block_size - 1) // block_size if sizes[0] != 0xFFFFFFFF else 0
+            s1_size = sizes[1]
+            if s1_size == 0xFFFFFFFF or s1_size < 28:
+                return None
+            s1_blocks_offset = offset + s0_blocks * 4
+            s1_block_count = (s1_size + block_size - 1) // block_size
+            if s1_blocks_offset + s1_block_count * 4 > len(dir_data):
+                return None
+            s1_first_block = struct.unpack_from("<I", dir_data, s1_blocks_offset)[0]
+            f.seek(s1_first_block * block_size)
+            info = f.read(min(28, block_size))
+            if len(info) < 28:
+                return None
+            _, _, age = struct.unpack_from("<III", info, 0)
+            guid = info[12:28]
+            return guid, age
+    except OSError:
+        return None
+
+
+def cached_cef_matches(folder, libcef):
+    """True when cached libcef.dll.pdb exists and matches the dump's RSDS identity."""
+    if not (folder / "complete").is_file():
+        return False
+    pdb = folder / "libcef.dll.pdb"
+    if not pdb.is_file() or libcef is None or libcef.guid is None:
+        return True
+    ident = pdb_guid_age(pdb)
+    if ident is None:
+        return True
+    return ident == (libcef.guid, libcef.age)
 
 
 def cef_symbols(cache, version):
@@ -590,6 +731,7 @@ def main(argv=None):
     parser.add_argument("dump", nargs="?", help="default: the newest Tachyon dump")
     parser.add_argument("--threads", action="store_true", help="every thread, for hangs")
     parser.add_argument("--no-cef", action="store_true", help="skip CEF's 930 MB of symbols")
+    parser.add_argument("--force-cef-symbols", action="store_true", help="download Spotify CEF symbols even when cef-codecs.json uses anomalyco/cef-builds")
     parser.add_argument("--full-names", action="store_true", help="keep template arguments")
     parser.add_argument("--clean", action="store_true", help="delete everything this tool cached")
     args = parser.parse_args(argv)
@@ -638,9 +780,14 @@ def main(argv=None):
     print(f"Tachyon {version or 'unknown version'} ({release.tag if release else 'no release'}, {status})")
 
     libcef = dump.module("libcef.dll")
-    # Already fetched, CEF's symbols cost nothing and name the bootstrap's frames too.
-    if libcef and (cef_folder(cache, libcef.version) / "complete").is_file():
-        symbols.append(str(cef_folder(cache, libcef.version)))
+    # Already fetched, matching CEF symbols cost nothing and name the bootstrap's frames too.
+    if libcef:
+        folder = cef_folder(cache, libcef.version)
+        if (folder / "complete").is_file():
+            if cached_cef_matches(folder, libcef):
+                symbols.append(str(folder))
+            else:
+                log(f"Ignoring cached CEF symbols in {folder}: libcef.dll.pdb does not match the dump's GUID/age.")
     store = cache / "symbols"
     server = f"srv*{store}*{MS_SYMBOLS}"
     windows = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
@@ -649,15 +796,25 @@ def main(argv=None):
     text = run_cdb(cdb, dump_path, *paths(), args.threads)
     cef = stack_modules(text) & {m.split(".")[0] for m in CEF_MODULES}
     if cef and not args.no_cef:
-        before = paths()
-        for module in (dump.module(n) for n in CEF_MODULES):
-            if not module or module.name.split(".")[0] not in cef:
-                continue
-            add_image(module)
-        if libcef and str(cef_folder(cache, libcef.version)) not in symbols:
-            symbols.append(str(cef_symbols(cache, libcef.version)))
-        if paths() != before:
-            text = run_cdb(cdb, dump_path, *paths(), args.threads)
+        skip_reason = (
+            None if args.force_cef_symbols or not libcef else cef_symbol_mismatch_reason(libcef.version)
+        )
+        if skip_reason:
+            log(skip_reason)
+        else:
+            before = paths()
+            for module in (dump.module(n) for n in CEF_MODULES):
+                if not module or module.name.split(".")[0] not in cef:
+                    continue
+                add_image(module)
+            if libcef and str(cef_folder(cache, libcef.version)) not in symbols:
+                folder = cef_symbols(cache, libcef.version)
+                if cached_cef_matches(folder, libcef) or args.force_cef_symbols:
+                    symbols.append(str(folder))
+                else:
+                    log(f"Downloaded CEF symbols in {folder} do not match the dump's libcef.dll GUID/age.")
+            if paths() != before:
+                text = run_cdb(cdb, dump_path, *paths(), args.threads)
     print()
     print(text if args.full_names else "\n".join(map(shorten, text.splitlines())))
 
