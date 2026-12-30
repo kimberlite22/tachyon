@@ -47,7 +47,39 @@ jobs:
                   sys.exit(1)
               return json.loads(res.stdout) if res.stdout.strip() else {}
 
-          jobs = api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", [])
+          def api_paginate(path, list_key=None):
+              sep = "&" if "?" in path else "?"
+              items = []
+              page = 1
+              while True:
+                  data = api(f"{path}{sep}per_page=100&page={page}")
+                  if list_key is None:
+                      if not isinstance(data, list):
+                          print(f"Unexpected non-list response reading {path} page {page}.", file=sys.stderr)
+                          sys.exit(1)
+                      items.extend(data)
+                      if len(data) < 100:
+                          break
+                  else:
+                      page_items = data.get(list_key) or []
+                      total = data.get("total_count")
+                      items.extend(page_items)
+                      if total is not None and len(items) >= int(total):
+                          break
+                      if not page_items:
+                          if total is not None and len(items) < int(total):
+                              print(
+                                  f"Incomplete pagination reading {path}: received {len(items)} of {total} items.",
+                                  file=sys.stderr,
+                              )
+                              sys.exit(1)
+                          break
+                      if total is None and len(page_items) < 100:
+                          break
+                  page += 1
+              return items
+
+          jobs = api_paginate(f"repos/{repo}/actions/runs/{run_id}/jobs", list_key="jobs")
           bad = [
               j for j in jobs
               if j.get("conclusion") in ("cancelled", "failure")
@@ -63,7 +95,7 @@ jobs:
                   print(f"Job '{job.get('name')}' ran on a runner or executed steps; not auto-rerunning.")
                   sys.exit(0)
               check_id = job.get("id")
-              notes = api(f"repos/{repo}/check-runs/{check_id}/annotations")
+              notes = api_paginate(f"repos/{repo}/check-runs/{check_id}/annotations")
               if not any("not acquired by Runner" in (n.get("message") or "") for n in notes):
                   print(f"Job '{job.get('name')}' does not have the no-runner annotation; not auto-rerunning.")
                   sys.exit(0)
