@@ -36,8 +36,8 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'test') || contains(inputs.suites || 'lint,test', 'lint'))
-    concurrency: &check-concurrency
-      group: tests-${{ github.job }}-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+    concurrency:
+      group: tests-tools-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: windows-latest
     timeout-minutes: 20
@@ -125,7 +125,9 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint'))
-    concurrency: *check-concurrency
+    concurrency:
+      group: tests-lint-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -168,7 +170,9 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'test'))
-    concurrency: *check-concurrency
+    concurrency:
+      group: tests-test-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -208,7 +212,9 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint'))
-    concurrency: *check-concurrency
+    concurrency:
+      group: tests-ubuntu-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -260,7 +266,9 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       (github.event_name != 'workflow_dispatch' || contains(inputs.suites || 'lint,test', 'lint') || contains(inputs.suites || 'lint,test', 'macos'))
-    concurrency: *check-concurrency
+    concurrency:
+      group: tests-macos-gate-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -359,7 +367,9 @@ jobs:
     name: desktop (macos-latest)
     needs: [macos-gate]
     if: needs.macos-gate.outputs.run == 'true'
-    concurrency: *check-concurrency
+    concurrency:
+      group: tests-macos-${{ github.event.pull_request.number || inputs.concurrency_key || inputs.run_key || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.concurrency_key != '') }}
     runs-on: macos-latest
     timeout-minutes: 35
     steps:
