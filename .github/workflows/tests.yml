@@ -27,6 +27,10 @@ on:
         description: 'Optional branch-stable concurrency group key'
         required: false
         default: ''
+      cleanup_timeout_minutes:
+        description: 'Timeout in minutes for cleanup-branch (0 uses GitHub 360-minute max)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -440,11 +444,12 @@ jobs:
     needs: [summary]
     if: always() && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/test-run/')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ (inputs.cleanup_timeout_minutes == '0' || (!inputs.cleanup_timeout_minutes && vars.TACHYON_CLEANUP_TIMEOUT_MINUTES == '0')) && 360 || fromJSON(inputs.cleanup_timeout_minutes || vars.TACHYON_CLEANUP_TIMEOUT_MINUTES || '5') }}
     permissions:
       contents: write
     steps:
       - name: Delete throwaway test-run branch
+        id: delete
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -454,4 +459,18 @@ jobs:
           if [[ "$out" == *"Reference does not exist"* || "$out" == *"HTTP 404"* || "$out" == *"HTTP 422"* ]]; then
             exit 0
           fi
-          echo "::warning::Could not delete $branch: $out"
+          msg="Could not delete throwaway branch $branch: $out. Delete it manually with: git push origin --delete \"$branch\" (or gh api -X DELETE \"repos/$GITHUB_REPOSITORY/git/refs/heads/$branch\")."
+          echo "::warning::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report incomplete branch cleanup
+        if: (cancelled() || failure()) && steps.delete.outcome != 'success'
+        env:
+          DELETE_OUTCOME: ${{ steps.delete.outcome }}
+          EFFECTIVE_TIMEOUT: ${{ (inputs.cleanup_timeout_minutes == '0' || (!inputs.cleanup_timeout_minutes && vars.TACHYON_CLEANUP_TIMEOUT_MINUTES == '0')) && '360' || (inputs.cleanup_timeout_minutes || vars.TACHYON_CLEANUP_TIMEOUT_MINUTES || '5') }}
+        run: |
+          branch="${GITHUB_REF#refs/heads/}"
+          if [[ "$branch" != test-run/* ]]; then exit 0; fi
+          msg="Cleanup of throwaway branch $branch did not finish (outcome: $DELETE_OUTCOME, timeout-minutes: $EFFECTIVE_TIMEOUT). The branch may still exist; delete it manually with: git push origin --delete \"$branch\" (or gh api -X DELETE \"repos/$GITHUB_REPOSITORY/git/refs/heads/$branch\"; HTTP 404 or Reference does not exist means it is already gone). Adjust or disable the timeout with workflow_dispatch input cleanup_timeout_minutes or repository variable TACHYON_CLEANUP_TIMEOUT_MINUTES (0 uses GitHub's 360-minute max)."
+          echo "::warning::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
