@@ -12,6 +12,32 @@ const address = source('address.js');
 const ready = `args => (${source('ready.js')})(args, ${address})`;
 const view = source('view.js');
 
+test('watch reports stalls and covering dialogs without mixing different players', async () => {
+  class Player {
+    getBoundingClientRect() { return {x:0,y:0,width:400,height:300}; }
+  }
+  const player = Object.assign(new Player(),{currentTime:3,readyState:4,isConnected:true,currentSrc:'private-url'});
+  const watch = runInNewContext('('+source('playback.js')+')',{
+    window:{},HTMLMediaElement:Player,location:{href:'page'},innerWidth:640,innerHeight:480,
+    document:{querySelectorAll:()=>[player],elementFromPoint:()=>({closest:()=>({contains:()=>false})})}
+  });
+  const start = () => watch({token:'a',begin:true});
+  const end = () => watch({token:'a',begin:false});
+  assert.equal(await start(),true);
+  const stalled = await end();
+  assert.equal(stalled.advanced_seconds,0);
+  assert.equal(stalled.start.dialog_over_player,true);
+  await start();
+  player.currentTime = 6;
+  assert.equal((await end()).advanced_seconds,3);
+  await start();
+  player.currentSrc = 'different';
+  const changed = await end();
+  assert.equal(changed.changed,true);
+  assert.equal(changed.advanced_seconds,undefined);
+  assert.ok(!JSON.stringify(changed).includes('private-url'));
+});
+
 test('chart scales reject conflicting ticks, units, extrapolation and nonlinear intervals', async () => {
   const box = {checkVisibility:()=>true,getClientRects:()=>[{}],getBoundingClientRect:()=>({width:0,height:0})};
   function scale(labels) {

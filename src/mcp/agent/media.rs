@@ -50,6 +50,15 @@ impl Job<'_> {
                 })
             ))
         };
+        let playback = |begin: bool| {
+            self.eval(&format!(
+                "({})({})",
+                include_str!("playback.js"),
+                json!({"selector":args["selector"],"token":token,"begin":begin,
+                    "interval":seconds * 1000 / frames})
+            ))
+        };
+        let tracking = (name == "watch").then(|| playback(true));
         // A live CEF stream may deliver only zeros when speakers are muted.
         // Keep a player tap for the same interval. Recapturing after the fact
         // would pair sound with the wrong video frames.
@@ -108,10 +117,29 @@ impl Job<'_> {
             Ok(())
         })();
         let requested_ms = seconds * 1000;
+        let report = || {
+            let Some(start) = tracking else { return };
+            let mut details = json!({});
+            match start {
+                Ok(Value::Bool(true)) => {
+                    details["playback"] = playback(false).unwrap_or_else(|e| json!({"error":e}));
+                }
+                Err(error) => details["playback"] = json!({"error":error}),
+                _ => {}
+            }
+            if next < frames {
+                let missed: Vec<_> = (next..frames).map(|i| i * requested_ms / frames).collect();
+                details["missed_frame_offsets_ms"] = json!(missed);
+            }
+            if details.as_object().is_some_and(|o| !o.is_empty()) {
+                out.push(text(details));
+            }
+        };
         // Drain even on frame failure so the next capture can start immediately.
         if audio {
             let tab_sound = native.then(|| self.send(Op::Audio(None)));
             let player_sound = tap.map(|start| start.and_then(|_| player(false)));
+            report();
             record?;
             let (source, pcm, dropped_samples) = match choose_sound(tab_sound, player_sound) {
                 Ok(sound) => sound,
@@ -148,6 +176,7 @@ impl Job<'_> {
             out.push(text(summary));
             out.push(wav(&pcm, seconds)?);
         } else {
+            report();
             record?;
             if name == "watch" && next < frames {
                 out.push(text(json!({
