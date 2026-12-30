@@ -1115,6 +1115,49 @@ function Find-ShotsRunForTree {
     return $null
 }
 
+# Checks all workflow runs on $Branch across pages before a branch can be deleted.
+# Returns Status = 'active' (do not delete), 'unknown' (incomplete/unreadable, do not delete), or 'none'.
+function Test-BranchHasActiveRun {
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [Parameter(Mandatory)][string]$Branch
+    )
+    $encoded = [uri]::EscapeDataString($Branch)
+    $page = 1
+    $checked = 0
+    while ($true) {
+        $raw = Invoke-Native gh @('api', "repos/$Repo/actions/runs?branch=$encoded&per_page=100&page=$page")
+        if ($LASTEXITCODE -ne 0 -or -not $raw) {
+            $reason = if ($script:NativeStderr) { $script:NativeStderr } else { "empty response on page $page" }
+            return [pscustomobject]@{ Status = 'unknown'; Reason = "API error reading page $page ($reason)"; CheckedRuns = $checked }
+        }
+        try {
+            $data = ($raw -join "`n") | ConvertFrom-Json
+        } catch {
+            return [pscustomobject]@{ Status = 'unknown'; Reason = "invalid JSON on page $page ($($_.Exception.Message))"; CheckedRuns = $checked }
+        }
+        $runs = @($data.workflow_runs)
+        $checked += $runs.Count
+        foreach ($run in $runs) {
+            if ($run -and $run.status -ne 'completed') {
+                $runId = if ($null -ne $run.id) { [string]$run.id } else { [string]$run.databaseId }
+                return [pscustomobject]@{ Status = 'active'; RunId = $runId; RunStatus = [string]$run.status; CheckedRuns = $checked }
+            }
+        }
+        $total = if ($null -ne $data.PSObject.Properties['total_count'] -and $null -ne $data.total_count) { [int]$data.total_count } else { -1 }
+        if ($total -ge 0 -and $checked -ge $total) { break }
+        if ($runs.Count -eq 0) {
+            if ($total -gt $checked) {
+                return [pscustomobject]@{ Status = 'unknown'; Reason = "incomplete run history (read $checked of $total runs)"; CheckedRuns = $checked }
+            }
+            break
+        }
+        if ($total -lt 0 -and $runs.Count -lt 100) { break }
+        $page++
+    }
+    return [pscustomobject]@{ Status = 'none'; CheckedRuns = $checked }
+}
+
 # Parses the UTC timestamp encoded in a test-run/* branch name, or returns $null.
 function Get-TestRunBranchTime {
     param([string]$Branch)
