@@ -3004,13 +3004,10 @@ def check_takeover_download(pid, pages, call, wait_for, root):
     wait_for("personal navigation", lambda: current()["title"] == "Page 1")
     assert current()["important"]
     # Before takeover, the untouched agent tab saved directly to Downloads without Save As.
-    # After takeover, the personal download opens Save As, which on a fresh Windows profile
-    # may default to %USERPROFILE% rather than Downloads.
-    personal_candidates = []
-    for candidate in (Path(before["path"]).with_name("after-takeover.txt"), Path.home() / "after-takeover.txt"):
-        if candidate not in personal_candidates:
-            personal_candidates.append(candidate)
-    for candidate in personal_candidates:
+    # After takeover, the personal download opens Save As and should default to Downloads.
+    personal_target = Path(before["path"]).with_name("after-takeover.txt")
+    fallback_home = Path.home() / "after-takeover.txt"
+    for candidate in {personal_target, fallback_home}:
         assert not candidate.exists(), candidate
     call("execute_js", session="transfer", tab_id=tab, script="""
         const link = document.createElement('a');
@@ -3022,11 +3019,15 @@ def check_takeover_download(pid, pages, call, wait_for, root):
     def saved():
         confirm_save(pid, attempts=save_attempts)
         assert owner("downloads") == [before], "Personal download reached agent history"
-        return next((p for p in personal_candidates if p.is_file()), None)
+        if personal_target.is_file():
+            return personal_target
+        if fallback_home != personal_target and fallback_home.is_file():
+            raise AssertionError(f"Save As defaulted to {fallback_home} instead of {personal_target}")
+        return None
     try:
         personal = wait_for("personal file saved", saved, 15)
     except Exception:
-        print("Takeover download paths", {"before": before, "candidates": [str(p) for p in personal_candidates]}, flush=True)
+        print("Takeover download paths", {"before": before, "target": str(personal_target), "home": str(fallback_home)}, flush=True)
         try:
             dl_lines = [line for line in (root / "tachyon.log").read_text(encoding="utf-8", errors="replace").splitlines()
                         if "download " in line.lower()]

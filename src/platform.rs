@@ -22,7 +22,7 @@ pub use imp::{
 };
 
 #[cfg(windows)]
-pub use imp::{create_singleton_window, destroy_singleton_window};
+pub use imp::{create_singleton_window, destroy_singleton_window, save_file_dialog};
 
 pub use imp::open_file_dialog;
 
@@ -628,6 +628,92 @@ mod imp {
 
     pub fn ctrl_down() -> bool {
         unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
+    }
+
+    /// Remembers the last folder chosen in the Save As dialog for this process.
+    static LAST_SAVE_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+    /// Shows the native Windows Save As dialog (Common Item Dialog). Call from a worker thread
+    /// so the browser UI thread keeps running.
+    pub fn save_file_dialog(
+        owner: isize,
+        initial_dir: PathBuf,
+        suggested_name: String,
+    ) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+
+        let folder = LAST_SAVE_DIR
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|p| p.is_dir())
+            .unwrap_or(initial_dir);
+
+        unsafe {
+            let uninit = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let result = (|| -> Option<PathBuf> {
+                let dialog: IFileSaveDialog =
+                    CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+                let opts = dialog.GetOptions().ok()?;
+                let _ = dialog
+                    .SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+                let wide_dir: Vec<u16> = folder
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                if let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide_dir.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(&item);
+                }
+                let wide_name: Vec<u16> = suggested_name
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let _ = dialog.SetFileName(PCWSTR(wide_name.as_ptr()));
+                let hwnd = (owner != 0).then(|| {
+                    let raw = HWND(owner as *mut _);
+                    let root = GetAncestor(raw, GA_ROOT);
+                    if root.0.is_null() {
+                        raw
+                    } else {
+                        root
+                    }
+                });
+                dialog.Show(hwnd).ok()?;
+                let item = dialog.GetResult().ok()?;
+                let pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+                let mut len = 0usize;
+                while *pwstr.0.add(len) != 0 {
+                    len += 1;
+                }
+                let path = PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(
+                    pwstr.0, len,
+                )));
+                CoTaskMemFree(Some(pwstr.0.cast()));
+                if let Some(parent) = path.parent() {
+                    if let Ok(mut last) = LAST_SAVE_DIR.lock() {
+                        *last = Some(parent.to_path_buf());
+                    }
+                }
+                Some(path)
+            })();
+            if uninit {
+                CoUninitialize();
+            }
+            result
+        }
     }
 
     pub fn open_csv_dialog(owner: NativeWindow) -> Option<PathBuf> {
