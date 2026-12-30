@@ -53,6 +53,24 @@ fn main() {
 
     // The icon, version info and DPI/UTF-8 manifest are a Windows-only resource.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let out_dir =
+            std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+        let mut parts: Vec<u16> = version
+            .split('.')
+            .filter_map(|p| p.parse::<u16>().ok())
+            .collect();
+        parts.resize(4, 0);
+        let version_num = parts
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let version_str = format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]);
+        std::fs::write(
+            out_dir.join("tachyon_version.h"),
+            format!("#define VERSION_NUM {version_num}\n#define VERSION_STR \"{version_str}\"\n"),
+        )
+        .expect("writing Windows version header failed");
         println!("cargo:rerun-if-changed=assets/tachyon.rc");
         println!("cargo:rerun-if-changed=assets/app.manifest");
         println!("cargo:rerun-if-changed=assets/icon.ico");
