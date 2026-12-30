@@ -14,10 +14,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  retry-unassigned:
+  validate-timeout:
     if: github.event.workflow_run.conclusion != 'success'
+    permissions: {}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ vars.TACHYON_RERUN_TIMEOUT_MINUTES == '0' && 360 || fromJSON(vars.TACHYON_RERUN_TIMEOUT_MINUTES || '10') }}
+    outputs:
+      minutes: ${{ steps.timeout.outputs.minutes }}
+    steps:
+      - name: Validate the retry timeout
+        id: timeout
+        env:
+          TIMEOUT_MINUTES: ${{ vars.TACHYON_RERUN_TIMEOUT_MINUTES }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+
+          raw = os.environ["TIMEOUT_MINUTES"].strip() or "10"
+          if not raw.isascii() or not raw.isdecimal():
+              message = "Invalid TACHYON_RERUN_TIMEOUT_MINUTES. Expected a non-negative whole number of minutes. Clear it for 10 minutes or use 0 for the hosted runner maximum."
+              print(f"::warning::{message}")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print(message, file=summary)
+              sys.exit(1)
+          digits = raw.lstrip("0")
+          minutes = int(digits) if 0 < len(digits) <= 3 else 360
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"minutes={min(minutes, 360)}", file=output)
+          PY
+
+  retry-unassigned:
+    needs: validate-timeout
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(needs.validate-timeout.outputs.minutes) }}
     steps:
       - name: Rerun only jobs that never acquired a runner
         env:
@@ -180,14 +208,12 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
-          TIMEOUT_MINUTES: ${{ vars.TACHYON_RERUN_TIMEOUT_MINUTES }}
+          TIMEOUT_MINUTES: ${{ needs.validate-timeout.outputs.minutes }}
         run: |
-          timeout_hint="${TIMEOUT_MINUTES:-10}"
-          if [ "$timeout_hint" = "0" ]; then timeout_hint="360"; fi
           manual="gh run rerun $RUN_ID --failed"
           if [ "$WORKFLOW_NAME" = "tests" ]; then
             manual="tools\\test.ps1 -CheckRun $RUN_ID -Rerun or $manual"
           fi
-          msg="Automatic rerun of $WORKFLOW_NAME run $RUN_ID (after attempt $RUN_ATTEMPT) was cancelled or timed out (timeout-minutes: $timeout_hint) before finishing. Rerun manually with: $manual. Adjust the timeout with repository variable TACHYON_RERUN_TIMEOUT_MINUTES (0 uses GitHub's 360-minute max)."
+          msg="Automatic rerun of $WORKFLOW_NAME run $RUN_ID (after attempt $RUN_ATTEMPT) was cancelled or timed out (timeout-minutes: $TIMEOUT_MINUTES) before finishing. Rerun manually with: $manual. Adjust the timeout with repository variable TACHYON_RERUN_TIMEOUT_MINUTES (0 uses GitHub's 360-minute max)."
           echo "::warning::$msg"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
