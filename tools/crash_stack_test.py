@@ -2,9 +2,13 @@
 
 import datetime as dt
 import io
+import json
+import ssl
 import struct
 import tempfile
 import unittest
+import unittest.mock
+import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -32,7 +36,7 @@ def minidump(modules, pid, exception):
         return at
 
     names = [put(struct.pack("<I", len(n) * 2) + n.encode("utf-16-le")) for n, *_ in modules]
-    cvs = [put(b"RSDS" + bytes(20) + pdb.encode() + b"\0") for *_, pdb in modules]
+    cvs = [put(b"RSDS" + bytes(range(1, 17)) + struct.pack("<I", 1) + pdb.encode() + b"\0") for *_, pdb in modules]
     module_list = struct.pack("<I", len(modules))
     for (name, start, size, stamp, version, pdb), name_rva, cv_rva in zip(modules, names, cvs):
         a, b, c, d = map(int, version.split("."))
@@ -88,6 +92,8 @@ class DumpTest(unittest.TestCase):
         libcef = dump.module("libcef.dll")
         self.assertEqual(libcef.version, "158.0.7.0")
         self.assertEqual(libcef.pdb, "libcef.dll.pdb")
+        self.assertEqual(libcef.guid, bytes(range(1, 17)))
+        self.assertEqual(libcef.age, 1)
         self.assertEqual(libcef.identity(), (0x6B0E06C1, 0x12000000))
         self.assertEqual(
             cs.describe(dump),
@@ -127,6 +133,86 @@ class RemoteZipTest(unittest.TestCase):
             self.assertEqual(dest.stat().st_size, 4096 + (1 << 20))
         # Sequential reads share a response instead of one request per buffer.
         self.assertLess(served.requests, 30)
+
+    def test_close_does_not_fail_when_resolve_errors(self):
+        def failing_fetch(url, start, end):
+            raise urllib.error.URLError("expired cert")
+
+        with self.assertRaises(urllib.error.URLError):
+            cs.RangeFile("https://example.invalid/asset.zip", failing_fetch)
+
+
+class ResiliencyTest(unittest.TestCase):
+    def test_http_falls_back_to_certifi_on_ssl_verify_error(self):
+        old_ctx = cs._CERTIFI_CONTEXT
+        cs._CERTIFI_CONTEXT = None
+        calls = []
+
+        def fake_opener(request, timeout=60, context=None):
+            calls.append(context)
+            if context is None:
+                raise urllib.error.URLError(ssl.SSLCertVerificationError("certificate has expired"))
+            return io.BytesIO(b"ok")
+
+        try:
+            with unittest.mock.patch.object(cs, "_certifi_context", return_value="fake-ctx"):
+                resp = cs.http("https://example.invalid/data", opener=fake_opener)
+                self.assertEqual(resp.read(), b"ok")
+            self.assertEqual(calls, [None, "fake-ctx"])
+        finally:
+            cs._CERTIFI_CONTEXT = old_ctx
+
+    def test_debugger_reuses_installed_windows_kits_cdb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cdb = Path(tmp) / "cdb.exe"
+            cdb.write_bytes(b"")
+            found = cs.debugger(Path(tmp) / "empty-cache", installed=[cdb])
+            self.assertEqual(found, cdb)
+
+    def test_skips_spotify_symbols_for_anomalyco_cef_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codecs = Path(tmp) / "cef-codecs.json"
+            codecs.write_text(
+                json.dumps({"source": "https://github.com/anomalyco/cef-builds", "cef_version": "158.0.7"}),
+                encoding="utf-8",
+            )
+            reason = cs.cef_symbol_mismatch_reason("158.0.7.0", codecs_path=codecs)
+            self.assertIsNotNone(reason)
+            self.assertIn("anomalyco/cef-builds", reason)
+            self.assertIn("--force-cef-symbols", reason)
+            self.assertIsNone(cs.cef_symbol_mismatch_reason("157.0.1.0", codecs_path=codecs))
+
+            codecs.write_text(
+                json.dumps({"source": "https://cef-builds.spotifycdn.com", "cef_version": "158.0.7"}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(cs.cef_symbol_mismatch_reason("158.0.7.0", codecs_path=codecs))
+
+    def test_cached_cef_matches_checks_pdb_guid_and_age(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "complete").write_text("158.0.7", encoding="utf-8")
+            guid = bytes(range(1, 17))
+            # Minimal MSF 7.00 PDB with 2 streams (stream 1 = PDB Info Stream).
+            block = 512
+            blocks = [bytearray(block) for _ in range(4)]
+            magic = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+            blocks[0][:32] = magic
+            # stream dir is 20 bytes in block 2, block map is in block 1
+            struct.pack_into("<IIIIII", blocks[0], 32, block, 0, 4, 20, 0, 1)
+            struct.pack_into("<I", blocks[1], 0, 2)
+            # dir: num_streams=2, sizes=[0, 28], stream 1 block=[3]
+            struct.pack_into("<IIIII", blocks[2], 0, 2, 0, 28, 3, 0)
+            struct.pack_into("<III", blocks[3], 0, 20000404, 0, 7)
+            blocks[3][12:28] = guid
+            (folder / "libcef.dll.pdb").write_bytes(b"".join(blocks))
+
+            same = cs.Module("libcef.dll", 0, 1, 1, "158.0.7.0", "libcef.dll.pdb", guid=guid, age=7)
+            wrong_age = cs.Module("libcef.dll", 0, 1, 1, "158.0.7.0", "libcef.dll.pdb", guid=guid, age=8)
+            wrong_guid = cs.Module("libcef.dll", 0, 1, 1, "158.0.7.0", "libcef.dll.pdb", guid=bytes(16), age=7)
+            self.assertTrue(cs.cached_cef_matches(folder, same))
+            self.assertFalse(cs.cached_cef_matches(folder, wrong_age))
+            self.assertFalse(cs.cached_cef_matches(folder, wrong_guid))
 
 
 class LogTest(unittest.TestCase):
