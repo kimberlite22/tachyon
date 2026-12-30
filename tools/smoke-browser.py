@@ -747,6 +747,72 @@ def confirm_save(pid, attempts=None, retry_interval=SAVE_RETRY_INTERVAL_S, win=N
     return confirmed
 
 
+def wait_for_save(process, description, check, pid, save_attempts, *, timeout=15, modal_timeout=90, win=None, sleep=time.sleep, clock=time.monotonic):
+    """Wait for a saved file, keeping alive while Windows opens a modal dialog (owner disabled)."""
+    if win is None and sys.platform == "win32":
+        win = _Win32User()
+    owner = None
+    if win is not None:
+        try:
+            owner = main_window(pid)
+        except Exception:
+            owner = None
+    started = clock()
+    dialog_seen_at = None
+    logged_slow = False
+    while True:
+        if process.poll() is not None:
+            raise RuntimeError(f"Exited during {description}: {process.returncode:#x}")
+        if result := check():
+            return result
+        now = clock()
+        has_dialog = bool(save_attempts)
+        if not has_dialog and win is not None:
+            has_dialog = any(
+                win.owner_pid(h) == pid and win.is_visible(h) and win.class_name(h) == "#32770"
+                for h in win.iter_windows()
+            )
+        if has_dialog and dialog_seen_at is None:
+            dialog_seen_at = now
+        if dialog_seen_at is not None:
+            if now - dialog_seen_at >= timeout:
+                break
+        else:
+            owner_disabled = False
+            if win is not None and owner:
+                try:
+                    owner_disabled = not win.is_enabled(owner)
+                except Exception:
+                    owner_disabled = False
+            elapsed = now - started
+            if owner_disabled and elapsed < modal_timeout:
+                if not logged_slow and elapsed >= timeout:
+                    logged_slow = True
+                    print(f"Owner window {hex(owner)} is disabled with no Save As dialog yet after {elapsed:.1f}s; waiting up to {modal_timeout}s", flush=True)
+            elif elapsed >= timeout:
+                break
+        sleep(.2)
+    raise RuntimeError(f"Timeout waiting for {description}")
+
+
+def log_network_socket_diagnostics():
+    """Print Windows TCP socket state counts and dynamic port range for ERR_NO_BUFFER_SPACE debugging."""
+    if sys.platform != "win32":
+        return
+    try:
+        netstat = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, timeout=10)
+        states = {}
+        for line in netstat.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0].upper() == "TCP":
+                states[parts[3].upper()] = states.get(parts[3].upper(), 0) + 1
+        dyn = subprocess.run(["netsh", "int", "ipv4", "show", "dynamicport", "tcp"], capture_output=True, text=True, timeout=10)
+        print("TCP socket states", json.dumps(states, sort_keys=True), flush=True)
+        print("TCP dynamic ports", " | ".join(l.strip() for l in dyn.stdout.splitlines() if l.strip()), flush=True)
+    except Exception as err:
+        print(f"Socket diagnostics failed: {err}", flush=True)
+
+
 def check_canvas(call, state, wait_for, pid):
     """Exercise the native tool and its sandbox on the packaged browser."""
     def canvas(**args):
@@ -861,7 +927,15 @@ def check_canvas(call, state, wait_for, pid):
             wait_for("Canvas HTML export", saved, 12)
         except Exception:
             log_save_dialog_diagnostics(pid)
-            raise
+            if observed or save_attempts:
+                raise
+            print("Retrying Canvas #save click once after missing dialog/download", flush=True)
+            click("#save")
+            try:
+                wait_for("Canvas HTML export retry", saved, 12)
+            except Exception:
+                log_save_dialog_diagnostics(pid)
+                raise
         download = saved()
         exported = Path(download["path"]).read_text(encoding="utf-8")
         assert 'sandbox="allow-scripts"' in exported and "allow-same-origin" not in exported
@@ -2196,7 +2270,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     check_windows_page_input(process.pid, pages, activate, call, wait_for, state,
                                              root / "tachyon.log")
                     check_agent_downloads(process.pid, pages, call, wait_for, root)
-                    check_takeover_download(process.pid, pages, call, wait_for, root)
+                    check_takeover_download(process.pid, pages, call, wait_for, root, process=process)
         if sys.platform == "win32":
             subprocess.run(["pwsh", "-NoProfile", "-Command",
                             f"if (-not (Get-Process -Id {process.pid}).CloseMainWindow()) {{ exit 1 }}"],
@@ -2953,7 +3027,7 @@ def check_agent_downloads(pid, pages, call, wait_for, root):
           flush=True)
 
 
-def check_takeover_download(pid, pages, call, wait_for, root):
+def check_takeover_download(pid, pages, call, wait_for, root, process=None):
     """Keep an agent transfer running across a trusted click and a personal download."""
     import threading
     finish = threading.Event()
@@ -3028,7 +3102,8 @@ def check_takeover_download(pid, pages, call, wait_for, root):
         assert owner("downloads") == [before], "Personal download reached agent history"
         return next((p for p in personal_candidates if p.is_file()), None)
     try:
-        personal = wait_for("personal file saved", saved, 15)
+        proc = process if process is not None else wait_for.args[0]
+        personal = wait_for_save(proc, "personal file saved", saved, pid, save_attempts, timeout=15, modal_timeout=90)
     except Exception:
         print("Takeover download paths", {"before": before, "candidates": [str(p) for p in personal_candidates]}, flush=True)
         try:
@@ -3212,6 +3287,7 @@ def check_page_captures(root):
         info = json.loads(direct[0]["text"])
         assert info["type"] == "image/png" and (info["width"], info["height"]) == (400, 200), info
         assert info["http_status"] == 200 and "tab_left_open" not in info, info
+        direct_png = base64.b64decode(next(b for b in direct if b["type"] == "image")["data"])
         width, height, pixels = picture(direct)
         assert info["capture"] == {"width": 100, "height": 50, "scale": .25}, info
         # CDP clips in CSS pixels but returns a PNG in device pixels.
@@ -3219,7 +3295,11 @@ def check_page_captures(root):
         assert (width, height) != (400, 200), "Direct image was returned unscaled"
         assert abs(width - 100 * ratio) <= .5 and abs(height - 50 * ratio) <= .5, (width, height, ratio, info)
         share = sum(near(p, blue) for p in pixels) / len(pixels)
-        assert share > .9, ("blue share of the direct image", share, width, height, info)
+        if share <= .9:
+            out_path = Path("previews") / "failed-direct-image.png"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(direct_png)
+            raise AssertionError(("blue share of the direct image", share, width, height, info, str(out_path)))
         assert "HTTP 404" in refused("image", url=f"{origin}/nothing.png")
         assert [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]] == before
         print("Failed pages were reported and a direct image URL was inspected in a closed private tab",
@@ -3362,9 +3442,18 @@ def check_fill_and_visitor(root):
         ok("check", url=f"{origin}/accept")
         assert json.loads(ok("check", url=f"{origin}/home")[1]["text"])["title"] == "Home"
         before = [t["tab"] for t in json.loads(ok("tabs", mine=True)[0]["text"])["tabs"]]
-        visit = ok("check", url=f"{origin}/start?ref=secret", visitor=True, sections=".shelf",
-                   consent="#consent", signed_in="#avatar", signed_out="#signin", timeout=20000)
+        try:
+            visit = ok("check", url=f"{origin}/start?ref=secret", visitor=True, sections=".shelf",
+                       consent="#consent", signed_in="#avatar", signed_out="#signin", timeout=20000)
+        except Exception as err:
+            if "ERR_NO_BUFFER_SPACE" in str(err) or "-176" in str(err):
+                log_network_socket_diagnostics()
+            raise
         meta, page = json.loads(visit[0]["text"]), json.loads(visit[1]["text"])
+        if not page.get("visitor", {}).get("settled") and (
+            "ERR_NO_BUFFER_SPACE" in json.dumps(page) or "-176" in json.dumps(page)
+        ):
+            log_network_socket_diagnostics()
         assert "secret" not in json.dumps(visit), visit
         assert meta["closed"] is True and meta["private"] is True, meta
         visitor = page["visitor"]

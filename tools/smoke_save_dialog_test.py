@@ -201,6 +201,70 @@ class SaveDialogTests(unittest.TestCase):
         self.assertEqual(dialog["buttons"][0]["id"], 1)
         self.assertFalse(dialog["buttons"][0]["enabled"])
 
+    def test_wait_for_save_waits_longer_while_owner_disabled(self):
+        class FakeProc:
+            def poll(self):
+                return None
+
+        nodes = {0x400: {"top_level": True, "pid": 42, "class": "TachyonWindow", "title": "Tachyon", "visible": True, "enabled": False}}
+        win = FakeWin(nodes)
+        t = [0.0]
+        attempts = {}
+
+        def fake_sleep(dt):
+            t[0] += dt
+
+        checks = [0]
+
+        def check():
+            checks[0] += 1
+            if t[0] >= 20.0:
+                return "saved.txt"
+            return None
+
+        from unittest import mock
+
+        with mock.patch.object(smoke, "main_window", return_value=0x400), contextlib.redirect_stdout(io.StringIO()) as out:
+            result = smoke.wait_for_save(
+                FakeProc(),
+                "personal file saved",
+                check,
+                42,
+                attempts,
+                timeout=15,
+                modal_timeout=30,
+                win=win,
+                sleep=fake_sleep,
+                clock=lambda: t[0],
+            )
+        self.assertEqual(result, "saved.txt")
+        self.assertIn("owner window", out.getvalue().lower())
+
+    def test_wait_for_save_times_out_after_dialog_appears(self):
+        class FakeProc:
+            def poll(self):
+                return None
+
+        win = FakeWin(self._dialog_tree(pid=42))
+        t = [0.0]
+        from unittest import mock
+
+        with mock.patch.object(smoke, "main_window", return_value=0x400):
+            with self.assertRaises(RuntimeError):
+                smoke.wait_for_save(
+                    FakeProc(),
+                    "personal file saved",
+                    lambda: None,
+                    42,
+                    {0x100: {"count": 1}},
+                    timeout=15,
+                    modal_timeout=90,
+                    win=win,
+                    sleep=lambda dt: t.__setitem__(0, t[0] + dt),
+                    clock=lambda: t[0],
+                )
+        self.assertLess(t[0], 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()
