@@ -691,10 +691,45 @@ function Get-CloudRun {
 }
 
 # The REST jobs response includes the creation timestamps used for queue ages.
+# Paginates across all pages so runs with more than 100 jobs are not truncated silently.
 function Get-CloudJobs {
     param([string]$Repo, [string]$RunId)
-    $page = Invoke-CloudQuery @('api', "repos/$Repo/actions/runs/$RunId/jobs?per_page=100")
-    if ($page.jobs) { $page.jobs }
+    $all = [System.Collections.Generic.List[object]]::new()
+    $page = 1
+    while ($true) {
+        $path = if ($page -eq 1) {
+            "repos/$Repo/actions/runs/$RunId/jobs?per_page=100"
+        } else {
+            "repos/$Repo/actions/runs/$RunId/jobs?per_page=100&page=$page"
+        }
+        $resp = Invoke-CloudQuery @('api', $path)
+        if (-not $resp) {
+            if ($script:LastCloudRateLimit) {
+                if ($page -gt 1) {
+                    Write-Warning "Rate limited reading jobs for run $RunId on page $page after $($all.Count) job(s)."
+                }
+                return @()
+            }
+            if ($page -gt 1 -and $script:LastCloudError) {
+                Write-Warning "Could not read all jobs for run $RunId (stopped on page $page after $($all.Count) job(s)). $script:LastCloudError"
+            }
+            break
+        }
+        $pageJobs = @($resp.jobs | Where-Object { $_ })
+        foreach ($job in $pageJobs) { $all.Add($job) }
+        $total = if ($null -ne $resp.PSObject.Properties['total_count'] -and $null -ne $resp.total_count) { [int]$resp.total_count } else { -1 }
+        if ($total -ge 0 -and $all.Count -ge $total) { break }
+        if ($pageJobs.Count -eq 0) {
+            if ($total -gt $all.Count) {
+                $script:LastCloudError = "Incomplete pagination reading jobs for run ${RunId}: received $($all.Count) of $total jobs."
+                Write-Warning $script:LastCloudError
+            }
+            break
+        }
+        if ($total -lt 0 -and $pageJobs.Count -lt 100) { break }
+        $page++
+    }
+    return $all.ToArray()
 }
 
 function Wait-CloudRateLimit {
@@ -762,16 +797,35 @@ function Get-JobDiagnostics {
         $checkId = if ($job.check_run_url -match '/check-runs/(\d+)$') { $Matches[1] } else { $job.databaseId }
         $notes = @()
         if (!$limited -and "$checkId" -match '^\d+$' -and ($candidate -or !$CandidatesOnly)) {
+            $noteList = [System.Collections.Generic.List[object]]::new()
+            $annPage = 1
             try {
-                $json = Invoke-Native gh @('api', "repos/$Repo/check-runs/$checkId/annotations")
-                if ($LASTEXITCODE -ne 0) {
-                    $limited = Test-GitHubRateLimit $script:NativeStderr
-                    throw $script:NativeStderr
+                while ($true) {
+                    $json = Invoke-Native gh @('api', "repos/$Repo/check-runs/$checkId/annotations?per_page=100&page=$annPage")
+                    if ($LASTEXITCODE -ne 0) {
+                        $limited = Test-GitHubRateLimit $script:NativeStderr
+                        throw $script:NativeStderr
+                    }
+                    $parsed = if ($json) { ($json -join "`n") | ConvertFrom-Json } else { $null }
+                    # Iterate directly so PowerShell 5.1 does not nest a root JSON array inside @().
+                    $pageCount = 0
+                    foreach ($note in $parsed) {
+                        if ($null -ne $note) {
+                            $noteList.Add($note)
+                            $pageCount++
+                        }
+                    }
+                    if ($pageCount -lt 100) { break }
+                    $annPage++
                 }
-                $notes = ($json -join "`n") | ConvertFrom-Json
             } catch {
-                Write-Warning "Could not read annotations for $($job.name): $_"
+                if ($annPage -gt 1) {
+                    Write-Warning "Could not read annotations page $annPage for $($job.name) (kept $($noteList.Count)): $_"
+                } else {
+                    Write-Warning "Could not read annotations for $($job.name): $_"
+                }
             }
+            $notes = $noteList.ToArray()
         }
         $step = $job.steps | Where-Object { $_.conclusion -in 'failure','cancelled' } | Select-Object -First 1
         [pscustomobject]@{
