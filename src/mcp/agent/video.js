@@ -51,7 +51,15 @@ async (el, options) => {
   const codecs = (declared ?? '').match(/\b(?:avc[13]|mp4a|av01|vp0?9|opus|vorbis|hev1|hvc1)\b/gi) ?? [];
   const names = [...new Set(codecs)], message = redact(el.error?.message);
   const mse = globalThis.MediaSource?.isTypeSupported;
-  const report = {...initial,ready_state:el.readyState,network_state:el.networkState,
+  function readiness() {
+    const ranges = el.buffered;
+    const rect = el.getBoundingClientRect();
+    return {ready_state:el.readyState,network_state:el.networkState,seeking:el.seeking,
+      in_view:rect.width > 0 && rect.height > 0 && rect.x < innerWidth &&
+        rect.y < innerHeight && rect.x + rect.width > 0 && rect.y + rect.height > 0,
+      buffered:Array.from({length:ranges.length},(_,i)=>[ranges.start(i),ranges.end(i)])};
+  }
+  const report = {...initial,...readiness(),
     declared_codecs:names.slice(0,8),
     error_code:el.error?.code ?? null,
     error:el.error ? (['','aborted','network','decode','unsupported source'][el.error.code] || 'unknown') : null,
@@ -126,28 +134,49 @@ async (el, options) => {
       done = true;
       clearTimeout(timer);
       if (callback != null) el.cancelVideoFrameCallback(callback);
+      el.removeEventListener('seeked', pausedFrame);
+      el.removeEventListener('loadeddata', pausedFrame);
       resolve(result);
     }
-    const timer = setTimeout(()=>finish({missing:'frame timeout'}), options.frame_timeout_ms ?? 4000);
-    function decoded(_, frame) {
-      if (done) return;
+    const timer = setTimeout(()=>{
+      pausedFrame();
+      if (!done) finish({missing:'frame timeout',clock:el.currentTime,...readiness()});
+    }, options.frame_timeout_ms ?? 4000);
+    function draw(source, actual, method) {
       const info = identity(el);
       const stopped = changed(info);
       if (stopped || !el.paused) return finish({missing:stopped || 'playback resumed',stop:true});
-      if (el.seeking || el.readyState < 2 || !Number.isFinite(frame.mediaTime) ||
-          Math.abs(frame.mediaTime-time) > 0.1 || Math.abs(el.currentTime-time) > 0.1) {
-        callback = el.requestVideoFrameCallback(decoded);
-        return;
-      }
+      if (el.seeking || el.readyState < 2 || !Number.isFinite(actual) ||
+          Math.abs(actual-time) > 0.1 || Math.abs(el.currentTime-time) > 0.1) return;
       try {
-        // Draw during the matching callback so a later composited page cannot replace the sample.
         const scale = Math.min(width/el.videoWidth,height/el.videoHeight);
         const w = el.videoWidth*scale, h = el.videoHeight*scale;
-        g.drawImage(el,(width-w)/2,(height-h)/2,w,h);
-        return finish({actual:frame.mediaTime,clock:el.currentTime,...info});
-      } catch { return finish({missing:'frame unavailable'}); }
+        g.drawImage(source,(width-w)/2,(height-h)/2,w,h);
+        finish({actual,clock:el.currentTime,method,...info});
+      } catch { finish({missing:'frame unavailable'}); }
+    }
+    // A paused or offscreen player may never schedule another compositor
+    // callback. Check the decoded frame itself, never just the seek clock.
+    function pausedFrame() {
+      if (done || el.seeking || !el.paused || el.readyState < 2 ||
+          Math.abs(el.currentTime-time) > 0.1 || !globalThis.VideoFrame) return;
+      let frame;
+      try {
+        frame = new VideoFrame(el);
+        draw(frame, frame.timestamp / 1e6, 'paused');
+      } catch { /* A callback may still supply a readable frame. */ }
+      finally { frame?.close(); }
+    }
+    function decoded(_, frame) {
+      if (done) return;
+      draw(el, frame.mediaTime, 'callback');
+      if (!done) callback = el.requestVideoFrameCallback(decoded);
     }
     try {
+      if (el.currentTime === time) pausedFrame();
+      if (done) return;
+      el.addEventListener('seeked', pausedFrame);
+      el.addEventListener('loadeddata', pausedFrame);
       callback = el.requestVideoFrameCallback(decoded);
       el.currentTime = time;
     } catch { finish({missing:'seek rejected'}); }

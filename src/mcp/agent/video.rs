@@ -51,6 +51,8 @@ impl Job<'_> {
                 .iter()
                 .map(|t| json!({"requested":t,"missing":reason}))
                 .collect();
+            report["frames_requested"] = json!(times.len());
+            report["frames_captured"] = json!(0);
             report["missing"] = json!(times);
             out.push(text(report));
             return Err(reason);
@@ -141,6 +143,8 @@ impl Job<'_> {
         if let Some(reason) = stopped {
             report["stopped"] = json!(reason);
         }
+        report["frames_requested"] = json!(times.len());
+        report["frames_captured"] = json!(images.len());
         report["frames"] = json!(frames);
         out.push(text(report));
         out.extend(images);

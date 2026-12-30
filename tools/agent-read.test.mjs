@@ -210,12 +210,13 @@ test('choices are picked by ID first, then by exact label, and never post feedba
   assert.equal(posted.some(p=>'name' in p),false);
 });
 
-function playerFixture() {
+function playerFixture(VideoFrame) {
   const draws = [], labels = [], steps = [];
   let handler;
   const player = {id:'sample00001',ad:false,getVideoData(){return {video_id:this.id};},
     classList:{contains:()=>player.ad}};
-  class Video {
+  class Video extends EventTarget {
+    buffered = {length:1,start:()=>0,end:()=>5};
     closest() { return player; }
     querySelectorAll() { return [{src:this.currentSrc,type:'video/mp4; codecs="avc1.42E01E, mp4a.40.2"'}]; }
     canPlayType(type) { return type.includes('vp9') ? 'probably' : ''; }
@@ -226,7 +227,7 @@ function playerFixture() {
     set currentTime(t) {
       this.clock = t;
       steps.push(t);
-      if (t===3) return;
+      if (t===3) return queueMicrotask(()=>this.dispatchEvent(new Event('seeked')));
       if (t===4) player.id = 'sample00002';
       queueMicrotask(()=>{
         handler?.(0,{mediaTime:t-1});
@@ -242,6 +243,7 @@ function playerFixture() {
     toDataURL:()=> 'data:image/jpeg;base64,YQ=='
   };
   const fn = runInNewContext('('+source('video.js')+')',{
+    VideoFrame,innerWidth:1000,innerHeight:500,
     HTMLMediaElement:Video,HTMLVideoElement:Video,URL,location:{href:'https://www.youtube.com/watch?v=sample00001'},
     document:{createElement:()=>canvas,querySelector:()=>null,querySelectorAll:()=>[el]},setTimeout,clearTimeout,
   });
@@ -270,6 +272,27 @@ test('media reports the exact error with URLs removed together with playback sup
     'https://www.youtube.com/[redacted] key [redacted]');
 });
 
+test('paused video uses a timestamped frame without waiting for paint and rejects stale pixels', async () => {
+  let closed = 0, stale = false;
+  const {el,read,steps} = playerFixture(class {
+    constructor(video) { this.timestamp = (video.currentTime - (stale ? 1 : 0)) * 1e6; }
+    close() { ++closed; }
+  });
+  el.getBoundingClientRect = ()=>({x:0,y:-800,width:600,height:400});
+  const ready = await read({phase:'prepare'});
+  const frame = time => read({phase:'frame',time,expect:ready.expect,frame_timeout_ms:100});
+  assert.equal((await frame(el.currentTime)).actual,2.5);
+  assert.deepEqual(steps,[]);
+  assert.equal((await frame(3)).actual,3);
+  assert.equal(closed,2);
+  stale = true;
+  const miss = await frame(3);
+  assert.equal(miss.jpeg,undefined);
+  assert.equal(miss.in_view,false);
+  assert.deepEqual(plain(miss.buffered),[[0,5]]);
+  assert.ok(closed > 2);
+});
+
 test('video frames are taken one at a time with their own limits and put back afterwards', async () => {
   const {read,el,player,steps,draws,labels} = playerFixture();
   const ready = await read({phase:'prepare',video_id:'sample00001'});
@@ -284,7 +307,7 @@ test('video frames are taken one at a time with their own limits and put back af
   assert.equal(first.rect.x,12);
   assert.equal(first.jpeg,'YQ==');
   assert.equal(labels.at(-1),'0.990s');
-  assert.deepEqual(plain(await frame(3)),{missing:'frame timeout'});
+  assert.equal((await frame(3)).missing,'frame timeout');
   assert.deepEqual(plain(await frame(25)),{missing:'outside duration'});
   assert.equal((await frame(2)).actual,1.99);
   const moved = await frame(4);
