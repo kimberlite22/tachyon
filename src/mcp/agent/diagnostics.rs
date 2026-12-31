@@ -228,6 +228,38 @@ pub(super) fn report(mut result: Value, args: &Value) -> Value {
     result
 }
 
+/// Remove credentials and query strings in prose, including V8 stack frames.
+pub(super) fn clean(raw: &str) -> String {
+    let mut rest = raw;
+    let mut out = String::new();
+    while let Some(i) = rest.find("://") {
+        let start = rest[..i]
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map_or(0, |j| j + 1);
+        let end = i
+            + 3
+            + rest[i + 3..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | '\\')
+                })
+                .unwrap_or(rest.len() - i - 3);
+        out.push_str(&rest[..start]);
+        out.push_str(&redact_url(&rest[start..end]).unwrap_or_else(|| "[redacted]".into()));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(super) fn clean_fields(value: &mut Value) {
+    match value {
+        Value::String(s) if s.contains("://") => *s = clean(s),
+        Value::Array(values) => values.iter_mut().for_each(clean_fields),
+        Value::Object(fields) => fields.values_mut().for_each(clean_fields),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,37 +388,5 @@ mod tests {
         ] {
             assert!(catalog::validate_step("diagnostics", &bad).is_err());
         }
-    }
-}
-
-/// Remove credentials and query strings in prose, including V8 stack frames.
-pub(super) fn clean(raw: &str) -> String {
-    let mut rest = raw;
-    let mut out = String::new();
-    while let Some(i) = rest.find("://") {
-        let start = rest[..i]
-            .rfind(|c: char| !c.is_ascii_alphanumeric())
-            .map_or(0, |j| j + 1);
-        let end = i
-            + 3
-            + rest[i + 3..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | '\\')
-                })
-                .unwrap_or(rest.len() - i - 3);
-        out.push_str(&rest[..start]);
-        out.push_str(&redact_url(&rest[start..end]).unwrap_or_else(|| "[redacted]".into()));
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-pub(super) fn clean_fields(value: &mut Value) {
-    match value {
-        Value::String(s) if s.contains("://") => *s = clean(s),
-        Value::Array(values) => values.iter_mut().for_each(clean_fields),
-        Value::Object(fields) => fields.values_mut().for_each(clean_fields),
-        _ => {}
     }
 }

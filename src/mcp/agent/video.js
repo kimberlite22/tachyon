@@ -173,24 +173,34 @@ async (el, options) => {
     if (changed(identity(el))) { session.release(); return state(false); }
     const resume = options.allow_playback && options.was_playing;
     if (resume && !el.paused) { session.release(); return state(false); }
-    // A site may post its restart well after seeked. Relinquish this pause on
-    // real input, another seek, source replacement, or the next capture.
+    // Keep the hold through both seek completion and presentation of the restored frame.
     if (!resume) session.hold();
     el.pause();
     session.target = options.time;
     try {
       if (el.currentTime !== options.time || el.seeking) {
-        el.currentTime = options.time;
-        if (el.seeking) await new Promise(resolve => {
+        await new Promise((resolve,reject) => {
+          let callback, presented = false;
           const finish = () => {
             clearTimeout(timer);
-            el.removeEventListener('seeked', finish);
+            if (callback != null) el.cancelVideoFrameCallback(callback);
+            el.removeEventListener('seeked', check);
             session.cancel = null;
             resolve();
           };
-          const timer = setTimeout(finish, 2000);
+          const check = () => { if (!el.seeking && presented) finish(); };
+          const timer = setTimeout(finish, options.frame_timeout_ms ?? 4000);
           session.cancel = finish;
-          el.addEventListener('seeked', finish);
+          el.addEventListener('seeked', check);
+          try {
+            callback = el.requestVideoFrameCallback((_,frame) => {
+              if (Math.abs(frame.mediaTime - options.time) <= 0.1) {
+                presented = true;
+                check();
+              }
+            });
+            el.currentTime = options.time;
+          } catch (error) { reject(error); finish(); }
         });
       }
       if (session.taken || el.seeking || changed(identity(el)) ||
@@ -200,7 +210,8 @@ async (el, options) => {
         await Promise.race([el.play(),new Promise(resolve => setTimeout(resolve,1000))]);
       }
       return state(resume ? !el.paused : el.paused);
-    } catch { session.release(); return state(false); }
+    } catch { return state(false); }
+    finally { session.release(); }
   }
   if (phase !== 'frame') throw Error('Unknown video step');
   const time = options.time;

@@ -496,13 +496,16 @@ test('a video that was paused is paused again where it was, whatever its page do
   el.addEventListener('seeked',() => el.play());
   el.clock = 9;
   el.play();
-  const restore = () => read({phase:'restore',time:3,expect:ready.expect,allow_playback:true,was_playing:false});
+  const restore = () => read({phase:'restore',time:3,expect:ready.expect,allow_playback:true,was_playing:false,frame_timeout_ms:100});
   assert.deepEqual(plain(await restore()),{restored:true,playing:false});
   assert.equal(el.currentTime,3);
   assert.equal(steps.at(-1),3);
-  el.play();
-  assert.equal(el.paused,true);
+  assert.equal(listeners.size,0);
+  el.clock = 9;
+  await read({phase:'prepare',allow_playback:true});
+  const pending = restore();
   listeners.get('pointerdown')({isTrusted:true});
+  assert.deepEqual(plain(await pending),{restored:false,playing:true});
   assert.equal(listeners.size,0);
   el.play();
   assert.equal(el.paused,false);
@@ -529,11 +532,19 @@ test('default restoration pauses a site restart and in-flight user input cancels
   const {expect} = await read({phase:'prepare'});
   el.clock = 9;
   el.paused = false;
-  assert.equal((await read({phase:'restore',time:2.5,expect})).restored,true);
-  assert.equal(el.currentTime,2.5);
+  let present;
+  el.requestVideoFrameCallback = fn => { present = fn; return 42; };
+  const restoring = read({phase:'restore',time:2.5,expect});
+  await new Promise(resolve => setTimeout(resolve,200));
   el.paused = false;
   el.dispatchEvent(new Event('play'));
   assert.equal(el.paused,true);
+  present(0,{mediaTime:2.5});
+  assert.equal((await restoring).restored,true);
+  assert.equal(el.currentTime,2.5);
+  el.paused = false;
+  el.dispatchEvent(new Event('play'));
+  assert.equal(el.paused,false);
 });
 
 test('isolated input reporter includes subframes, wheel bursts and repeated keys', () => {
@@ -564,7 +575,7 @@ test('drag counts only what the page did after the press and cleans up', () => {
     takeRecords() { return []; }
     disconnect() { report = null; }
   }
-  const window = {};
+  const window = {navigation:new EventTarget()};
   let under = 'div';
   const drag = runInNewContext('('+source('drag.js')+')',{window,MutationObserver,
     document:{elementFromPoint:()=>under === 'shadow' ?
@@ -592,6 +603,13 @@ test('drag counts only what the page did after the press and cleans up', () => {
   assert.equal(listeners.size,0);
   assert.equal(report,null);
   assert.deepEqual(step('read'),{navigated:true});
+  for (const change of [() => window.navigation.dispatchEvent(new Event('currententrychange')),
+    () => listeners.get('load')({target:{localName:'iframe'}}), () => listeners.get('pagehide')()]) {
+    step('watch');
+    change();
+    assert.deepEqual(step('read'),{navigated:true});
+    assert.equal(listeners.size,0);
+  }
   for (under of ['iframe','shadow']) {
     step('watch','b');
     assert.equal(step('end','b').framed,true,under);
