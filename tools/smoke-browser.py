@@ -3812,7 +3812,7 @@ def check_video(root, user_page):
         red, blue = jpeg_pixels(blocks, call, tab)
         assert red[0] > 200 and red[2] < 50 and blue[2] > 200 and blue[0] < 50, (red, blue)
         assert report["playing"] is True and js(tab, "v.paused") is False, report
-        assert js(tab, "typeof window.__tachyonInteraction") == "undefined"
+        assert js(tab, "typeof window.__tachyonInteraction === 'undefined'") is True
         shot = call("watch", tab=tab, seconds=1, frames=1, audio=False, expected_url=page)
         assert any(b["type"] == "image" for b in shot), shot
         # Paused before the call, so paused again at its place, although the site restarts it.
