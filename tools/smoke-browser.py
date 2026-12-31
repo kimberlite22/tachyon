@@ -98,14 +98,19 @@ def credentials_for(root, thread):
 def http_call(endpoint, name, args, meta, timeout=12):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                        "params": {"name": name, "arguments": args, "_meta": meta}}).encode()
+    started = time.monotonic()
+    stage = "waiting for response headers"
     try:
         with urlopen(Request(endpoint, data=body, headers={"Content-Type": "application/json"}),
                      timeout=timeout) as response:
+            stage = "reading response body"
             reply = json.load(response)
     except Exception as error:
         if sys.platform == "linux" and name == "screenshot":
             subprocess.run(["xwininfo", "-root", "-tree"], timeout=4)
-        raise RuntimeError(f"{name} request failed ({type(error).__name__})") from None
+        elapsed = time.monotonic() - started
+        raise RuntimeError(f"{name} request failed ({type(error).__name__}) after {elapsed:.2f}s "
+                           f"{stage} (socket timeout {timeout}s)") from None
     if "error" in reply:
         raise RuntimeError(f"{name} protocol error: {reply['error']['message']}")
     result = reply["result"]
@@ -2313,6 +2318,24 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                     print(line)
 
 
+def cpu_open(call, session, stage, **args):
+    started = time.monotonic()
+    try:
+        return call(session, "open", **args)["tab"]
+    except Exception as error:
+        elapsed = time.monotonic() - started
+        # An unanswered open may still have created a tab. Never repeat it.
+        # Only record activity flags and IDs, never addresses or credentials.
+        try:
+            rows = call(session, "tabs", mine=True)["tabs"]
+            state = [{k: row[k] for k in ("tab", "loaded", "loading", "working", "action", "suspended")
+                      if k in row} for row in rows]
+        except Exception as probe:
+            state = f"status unavailable ({type(probe).__name__})"
+        raise RuntimeError(f"Renderer CPU {stage}, open elapsed {elapsed:.2f}s, "
+                           f"session tabs after failure: {state}") from error
+
+
 def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
 
     # Separate private contexts need different renderers despite identical
@@ -2335,9 +2358,10 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
         assert not any(k.startswith(("renderer_", "cpu_")) for k in row), row
 
     idle, first, second, media, batch_media, batch_go = [
-        agent(session, "open", url=pages[2], private=private, snapshot=False)["tab"]
-        for session, private in [("cpu", True), ("cpu", False), ("cpu", False), ("other", True),
-                                 ("other", True), ("other", True)]
+        cpu_open(agent, session, stage, url=pages[2], private=private, snapshot=False)
+        for stage, session, private in [("idle", "cpu", True), ("first", "cpu", False), ("second", "cpu", False),
+                                        ("media", "other", True), ("batch media", "other", True),
+                                        ("batch navigation", "other", True)]
     ]
 
     def sleeping():
@@ -2349,7 +2373,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
     assert set(own) == {idle, first, second} and own[idle]["renderer_pid"], own
     assert own[first]["renderer_shared_with_tabs"] == 1, own[first]
     # Bounded work on an agent page. Leave gaps for normal event handling.
-    busy = agent("cpu", "open", url=pages[2], private=True, activate=True, snapshot=False)["tab"]
+    busy = cpu_open(agent, "cpu", "busy", url=pages[2], private=True, activate=True, snapshot=False)
     burn = """
         const until = performance.now() + 5000;
         window.burn = setInterval(() => {
@@ -2420,7 +2444,7 @@ def check_renderer_cpu(call, pages, personal, wait_for, activate, pid):
 
     # Use the packaged window's real menu and address suggestions while the
     # original two pages share a renderer with the sleeping target tabs.
-    suggest, menu = [agent("cpu", "open", url=pages[2] + "?" + query, snapshot=False)["tab"]
+    suggest, menu = [cpu_open(agent, "cpu", query, url=pages[2] + "?" + query, snapshot=False)
                      for query in ("switchfixture", "menufixture")]
     call("activate_tab", session="cpu", tab_id=personal[0])
     wait_for("sleeping takeover tabs", lambda: all(details()[t]["suspended"] for t in (suggest, menu)), 70)
