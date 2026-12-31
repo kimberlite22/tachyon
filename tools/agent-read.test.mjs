@@ -469,6 +469,10 @@ test('allow_playback takes a matching frame from a playing video and leaves it r
   ahead = 0.5;
   assert.equal((await frame(2)).missing,'frame timeout','a frame from another moment never passes as this one');
   assert.deepEqual(plain(await frame(1,false)),{missing:'playback resumed',stop:true});
+  // The site can also start it in its own handler for the seek, ahead of this one.
+  el.paused = true;
+  el.addEventListener('seeked',() => { el.paused = false; });
+  assert.deepEqual(plain(await frame(3,false)),{missing:'playback resumed',stop:true});
   // Playing at the end: neither paused nor moved.
   const before = steps.length;
   const restore = options => read({phase:'restore',time:2.5,expect:ready.expect,...options});
