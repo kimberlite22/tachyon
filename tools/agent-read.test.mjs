@@ -347,6 +347,22 @@ test('media reports the exact error with URLs removed together with playback sup
     'https://www.youtube.com/[redacted] key [redacted]');
 });
 
+test('successful media reads remove signed paths before returning decoder errors', async () => {
+  const {el,read} = playerFixture();
+  el.textTracks = [];
+  const media = runInNewContext('('+source('page.js')+')',{
+    window:{},crypto:webcrypto,HTMLMediaElement:el.constructor,document:{querySelector:()=>el}
+  });
+  for (const url of ["https://example.test/clip(1).mp4?sig=SHORT", "https://example.test/d'Art.mp4?sig=SHORT",
+                     "clip(1).mp4?sig=SHORT", "blob:https://example.test/d'Art(1)?sig=SHORT"]) {
+    el.error = {code:3,message:'Playback failed ('+url+')'};
+    const report = await media({op:'media',args:{}},null,null,(_,options)=>read(options));
+    assert.equal(report.error_code,3);
+    assert.doesNotMatch(JSON.stringify(report),/SHORT|sig=/);
+    assert.match(report.error_message,/redacted/);
+  }
+});
+
 test('paused video uses a timestamped frame without waiting for paint and rejects stale pixels', async () => {
   let closed = 0, stale = false;
   const {el,read,steps} = playerFixture(class {
@@ -479,7 +495,7 @@ test('allow_playback takes a matching frame from a playing video and leaves it r
   assert.deepEqual(plain(await restore({allow_playback:true,was_playing:true})),{restored:false,playing:true});
   assert.equal(steps.length,before);
   // It played before and the pause held, so it plays again.
-  el.paused = true;
+  await read({phase:'prepare',allow_playback:true});
   assert.deepEqual(plain(await restore({allow_playback:true,was_playing:true})),{restored:true,playing:true});
   assert.equal(el.currentTime,2.5);
 });
@@ -510,6 +526,21 @@ test('a video that was paused is paused again where it was, whatever its page do
   assert.equal(listeners.size,0);
   el.play();
   assert.equal(el.paused,false);
+});
+
+test('late video work cannot seek or restore another capture on the same player', async () => {
+  const {el,read,steps} = playerFixture();
+  const first = await read({phase:'prepare',token:'first'});
+  const pending = read({phase:'frame',token:'first',expect:first.expect,time:3});
+  const next = await read({phase:'prepare',token:'next'});
+  assert.ok((await pending).stop);
+  assert.ok((await read({phase:'frame',token:'first',expect:first.expect,time:5})).stop);
+  assert.equal((await read({phase:'restore',token:'first',expect:first.expect,time:first.start})).restored,false);
+  assert.deepEqual(steps,[3]);
+  assert.ok((await read({phase:'frame',token:'next',expect:next.expect,time:7})).jpeg);
+  assert.equal((await read({phase:'restore',token:'next',expect:next.expect,time:2.5})).restored,true);
+  assert.equal(el.currentTime,2.5);
+  assert.equal(el[Symbol.for('tachyon.video.capture')],undefined);
 });
 
 test('default restoration pauses a site restart and in-flight user input cancels seeks', async () => {

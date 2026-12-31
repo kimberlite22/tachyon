@@ -30,11 +30,14 @@ async (el, options) => {
   // Never echo currentSrc. Decoder messages can name the signed media URL too:
   // keep only its origin, and drop long opaque tokens.
   const redact = s => s ? String(s)
-    .replace(/\b(?:[a-z][\w+.-]*:\/\/|blob:|data:)[^\s"'<>)]*/gi, u => {
+    .replace(/\b(?:[a-z][\w+.-]*:\/\/|blob:|data:)[^\s"<>]*/gi, (u, offset, text) => {
       let origin = null;
       try { origin = new URL(u).origin; } catch { /* Not a URL. */ }
-      return origin && origin !== 'null' ? origin + '/[redacted]' : u.split(':')[0] + ':[redacted]';
+      // Parentheses and apostrophes are valid inside a signed path.
+      const close = text[offset-1] === '(' && u.endsWith(')') ? ')' : '';
+      return (origin && origin !== 'null' ? origin + '/[redacted]' : u.split(':')[0] + ':[redacted]') + close;
     })
+    .replace(/(\.[\w-]+)[?#][^\s"<>]*/g, '$1[redacted]')
     .replace(/\b(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{32,}/g, '[redacted]') : null;
   // Compared within one call only. A short hash keeps a signed URL out of every result.
   const fingerprint = s => {
@@ -126,10 +129,14 @@ async (el, options) => {
   const key = Symbol.for('tachyon.video.capture');
   const inputs = ['pointerdown','keydown','wheel','touchstart','pagehide'];
   function guard() {
-    el[key]?.release();
+    // The request thread holds this tab's capture turn through restoration.
+    // Only an abandoned page operation can still own the previous guard.
+    el[key]?.stop();
     const session = {
-      taken:false, cancel:null, target:null,
+      token:options.token, taken:false, cancel:null, target:null, stop,
       release() {
+        if (el[key] !== session) return;
+        delete el[key];
         for (const name of inputs) globalThis.removeEventListener?.(name, input, true);
         el.removeEventListener('seeking', seek);
         el.removeEventListener('play', hold);
@@ -166,6 +173,8 @@ async (el, options) => {
     return {...report,expect,start,...(options.allow_playback && {was_playing})};
   }
   const session = el[key];
+  if (session && session.token !== options.token) return phase === 'restore' ? {restored:false} :
+    {missing:'capture superseded',stop:true};
   if (!session || session.taken) return phase === 'restore' ? {restored:false,taken:true} :
     {missing:'user interaction',stop:true};
   if (phase === 'restore') {

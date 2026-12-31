@@ -1124,13 +1124,24 @@ impl InputReports {
         {
             return;
         }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
-            * 1000.0
-            + 100.0;
-        params["timestamp"] = serde_json::json!(stamp / 1000.0);
+        // Raw DevTools accepts timestamps in seconds. Leave even invalid
+        // caller values intact for Chromium to validate. A caller-supplied
+        // past event cannot be distinguished from queued physical input.
+        let stamp = if let Some(value) = params.get("timestamp") {
+            let Some(seconds) = value.as_f64() else {
+                return;
+            };
+            seconds * 1000.0
+        } else {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64()
+                * 1000.0
+                + 100.0;
+            params["timestamp"] = serde_json::json!(ms / 1000.0);
+            ms
+        };
         let kind = match (method, params["type"].as_str()) {
             ("Input.dispatchMouseEvent", Some("mousePressed")) => match params["button"].as_str() {
                 Some("right") => "right",
@@ -1297,6 +1308,16 @@ impl CdpState {
         ) {
             self.document = next_document();
         }
+    }
+
+    fn begin_drag(&mut self, token: String) -> bool {
+        if self.drag_token.is_some() {
+            return false;
+        }
+        self.drag_document = Some(self.document);
+        self.drag_token = Some(token);
+        self.drag = Some(serde_json::Value::Null);
+        true
     }
 
     fn finish_drag(&mut self, token: &str) -> Option<bool> {
@@ -4133,11 +4154,11 @@ impl WebView {
         token: String,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) -> Option<i32> {
-        {
-            let mut state = self.cdp.borrow_mut();
-            state.drag_document = Some(state.document);
-            state.drag_token = Some(token);
-            state.drag = Some(serde_json::Value::Null);
+        // Request workers serialize drags. A late UI callback after a timeout
+        // must never replace a different owner's pending release.
+        if !self.cdp.borrow_mut().begin_drag(token) {
+            done(Err("The previous drag is still being released.".into()));
+            return None;
         }
         self.agent_cdp(
             "Input.setInterceptDrags",
@@ -4738,6 +4759,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raw_devtools_timestamps_survive_dispatch_tracking() {
+        let mut reports = InputReports::default();
+        for (method, kind) in [
+            ("Input.dispatchMouseEvent", "mousePressed"),
+            ("Input.dispatchMouseEvent", "mouseReleased"),
+            ("Input.dispatchKeyEvent", "rawKeyDown"),
+            ("Input.dispatchTouchEvent", "touchStart"),
+        ] {
+            for value in [
+                serde_json::json!(1234.125),
+                serde_json::json!(0),
+                serde_json::Value::Null,
+                serde_json::json!("invalid"),
+            ] {
+                let original = serde_json::json!({"type":kind,"timestamp":value});
+                let mut params = original.clone();
+                reports.begin(7, method, &mut params);
+                assert_eq!(params, original);
+                assert!(!reports.finish(7, false));
+            }
+        }
+    }
+
+    #[test]
     fn only_confirmed_matching_dispatches_consume_a_report() {
         let mut reports = InputReports::default();
         for (method, kind, event) in [
@@ -4815,9 +4860,12 @@ mod tests {
     fn drag_cleanup_requires_the_original_token() {
         let mut state = test_state();
         assert_eq!(state.finish_drag("refused"), None);
-        state.drag_token = Some("new".to_owned());
-        state.drag_document = Some(state.document);
+        assert!(state.begin_drag("new".to_owned()));
+        let payload = serde_json::json!({"items":[{"data":"drag in progress"}]});
+        state.drag = Some(payload.clone());
+        assert!(!state.begin_drag("late".to_owned()));
         assert_eq!(state.finish_drag("late"), None);
+        assert_eq!(state.drag, Some(payload));
         assert_eq!(state.drag_document, Some(state.document));
         state.page_event("Page.frameNavigated");
         assert_eq!(state.finish_drag("new"), Some(true));

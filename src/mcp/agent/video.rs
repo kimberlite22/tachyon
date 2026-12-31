@@ -34,8 +34,10 @@ impl Job<'_> {
             .as_u64()
             .unwrap_or(FRAME_DEFAULT_MS)
             .min(FRAME_LIMIT_MS);
+        let _turn = Turn::acquire(self, Operation::Video)?;
+        let token = super::super::generate_token();
         let step = |phase: &str, extra: Value| {
-            let mut options = json!({"phase":phase,"selector":args["selector"],
+            let mut options = json!({"phase":phase,"token":token,"selector":args["selector"],
                 "frame_width":args["frame_width"],"video_id":source["video_id"],
                 "allow_playback":args["allow_playback"] == true});
             if let (Some(options), Value::Object(extra)) = (options.as_object_mut(), extra) {

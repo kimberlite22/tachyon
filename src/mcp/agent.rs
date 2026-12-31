@@ -295,6 +295,51 @@ struct Job<'a> {
     deadline: Instant,
 }
 
+// Chromium has one pointer per view and the player has one playback clock.
+// Wait on the request thread through cleanup, including for perform steps.
+// Other tabs, status reads and takeover still run independently.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Operation {
+    Drag,
+    Video,
+}
+
+struct Turn(u64, Operation);
+
+static ACTIVE: std::sync::Mutex<std::collections::BTreeSet<(u64, Operation)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+
+impl Turn {
+    fn acquire(job: &Job<'_>, operation: Operation) -> Result<Self, String> {
+        let tab = job.tab.ok_or("Missing tab")?;
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut active, _) = AVAILABLE
+            .wait_timeout_while(
+                active,
+                job.deadline.saturating_duration_since(Instant::now()),
+                |busy| busy.contains(&(tab, operation)),
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        if !active.insert((tab, operation)) {
+            return Err(
+                "Operation timed out waiting for the previous operation on this tab".into(),
+            );
+        }
+        Ok(Self(tab, operation))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(self.0, self.1));
+        AVAILABLE.notify_all();
+    }
+}
+
 // An error reading the result of an input is different from an error locating
 // the target. Keep this outside the fallible step, including through Op::End.
 #[derive(Default)]

@@ -355,6 +355,77 @@ fn watch_preserves_images_when_no_audio_can_be_captured() {
 }
 
 #[test]
+fn drag_and_video_turns_are_scoped_to_the_tab_and_released_after_cleanup() {
+    let dispatch: Dispatcher = Arc::new(|_| panic!("waiting must not dispatch input"));
+    let job = |id| Job {
+        dispatch: &dispatch,
+        who: Identity::new("test", "test", ""),
+        tab: Some(id),
+        generation: None,
+        deadline: Instant::now(),
+    };
+    for kind in [Operation::Drag, Operation::Video] {
+        let hold = Turn::acquire(&job(72000), kind).unwrap();
+        let other_tab = Turn::acquire(&job(72001), kind).unwrap();
+        assert!(Turn::acquire(&job(72000), kind).is_err());
+        drop(hold);
+        assert!(Turn::acquire(&job(72000), kind).is_ok());
+        drop(other_tab);
+    }
+}
+
+#[test]
+fn overlapping_video_calls_use_distinct_tokens_through_restoration() {
+    let both = Arc::new(std::sync::Barrier::new(2));
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Begin(_) => {
+                both.wait();
+                Ok(json!({"mine":true}))
+            }
+            Op::End => Ok(json!({"mine":true})),
+            Op::PageEval(params, None) => {
+                let args = page_request(&params)["args"].take();
+                let phase = args["phase"].as_str().unwrap();
+                let token = args["token"].as_str().unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push((token.to_owned(), phase.to_owned()));
+                let result = match phase {
+                    "prepare" => json!({"start":0,"expect":{}}),
+                    "frame" => json!({"actual":2,"jpeg":"YQ=="}),
+                    "restore" => json!({"restored":true}),
+                    _ => panic!(),
+                };
+                Ok(json!({"result":{"value":result}}))
+            }
+            _ => panic!(),
+        }
+    });
+    let args = json!({"tab":72002,"session":"test","times":[2]});
+    let sample = || {
+        let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(r["isError"], false);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(sample);
+        sample();
+    });
+    let steps = steps.lock().unwrap();
+    assert_eq!(steps.len(), 6);
+    assert_ne!(steps[0].0, steps[3].0);
+    for run in steps.chunks_exact(3) {
+        assert_eq!(run[0].1, "prepare");
+        assert_eq!(run[1].1, "frame");
+        assert_eq!(run[2].1, "restore");
+        assert!(run.iter().all(|(token, _)| token == &run[0].0));
+    }
+}
+
+#[test]
 fn video_frames_keep_partial_results_and_resume_only_missing_times() {
     let steps = Arc::new(Mutex::new(Vec::new()));
     let seen = steps.clone();

@@ -77,6 +77,7 @@ fn reaction(seen: &Value, native: bool) -> (&'static str, Option<&'static str>) 
 
 impl Job<'_> {
     pub(super) fn drag(&self, args: &Value, progress: &mut Progress) -> ResultValue {
+        let _turn = Turn::acquire(self, Operation::Drag)?;
         let token = super::super::generate_token();
         let mut held = None;
         let result = self
