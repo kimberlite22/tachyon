@@ -3765,9 +3765,10 @@ def check_video(root, user_page):
         js(tab, "v.loop = true; v.addEventListener('seeked', () => v.play()); true")
         stopped = json.loads(call("video_frames", tab=tab, times=[0.5])[1]["text"])
         assert stopped["stopped"] == "playback resumed" and stopped["frames_captured"] == 0, stopped
-        blocks = call("video_frames", tab=tab, times=[0.5, 1.2], allow_playback=True)
+        # Other times than before: a player already paused at the right one needs no seek.
+        blocks = call("video_frames", tab=tab, times=[0.6, 1.3], allow_playback=True)
         report = json.loads(blocks[1]["text"])
-        for wanted, frame in zip([0.5, 1.2], report["frames"]):
+        for wanted, frame in zip([0.6, 1.3], report["frames"]):
             assert frame.get("method") == "playback" and abs(frame["actual"] - wanted) <= .1, report
         red, blue = jpeg_pixels(blocks, call, tab)
         assert red[0] > 200 and red[2] < 50 and blue[2] > 200 and blue[0] < 50, (red, blue)
