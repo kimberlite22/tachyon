@@ -554,13 +554,13 @@ test('isolated input reporter includes subframes, wheel bursts and repeated keys
     const listeners = {}, sent = [];
     const window = {__tachyonInteraction:payload=>sent.push(payload)};
     if (main) window.top = window;
-    runInNewContext(script,{window,devicePixelRatio:1,performance:{timeOrigin:1000},
+    runInNewContext(script,{window,devicePixelRatio:1,performance:{timeOrigin:1000,now:()=>80},Date:{now:()=>1083},
       addEventListener:(name,fn)=>{ listeners[name] = fn; }});
     const fire = (name,fields = {}) => listeners[name]({isTrusted:true,timeStamp:45,...fields});
     fire('pointerdown',{pointerType:'mouse'});
     fire('pointerdown',{pointerType:'touch'});
     fire('keydown',{isTrusted:false});
-    assert.deepEqual(sent.splice(0),['mouse:1045','touch:1045']);
+    assert.deepEqual(sent.splice(0),['mouse:1045:1048:35','touch:1045:1048:35']);
     for (let i = 0; i < 10; i++) { fire('wheel'); fire('keydown',{repeat:true}); }
     assert.equal(sent.length,20);
   }

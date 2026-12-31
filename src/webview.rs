@@ -258,6 +258,8 @@ pub enum EngineEvent {
 // Pointerdown includes touch and pen. A second touchstart listener would double report.
 const INPUT_WORLD: &str = "tachyon-input";
 const INPUT_SCRIPT: &str = r#"(() => {
+  if (window.__tachyonReportingInput) return;
+  window.__tachyonReportingInput = true;
   // The committed renderer can receive its binding after document creation.
   const send = payload => window.__tachyonInteraction?.(payload);
   for (const kind of ['pointerdown','keydown','wheel']) {
@@ -1165,9 +1167,10 @@ impl InputReports {
                 && d.kind == kind
                 && ((stamp - d.stamp).abs() <= 0.25
                     || (age.is_some_and(|ms| ms >= 31.0)
-                        && wall.is_some_and(|ms| (ms - d.stamp + 0.5).abs() <= 0.75)))
+                        && wall.is_some_and(|ms| (ms - d.stamp + 0.5).abs() <= 1.5)
+                        && (stamp - d.stamp).abs() <= 2.0))
         }) else {
-            if let Some(d) = self.0.iter().find(|d| !d.reported && d.kind == kind) {
+            if let Some(d) = self.0.iter().rev().find(|d| !d.reported && d.kind == kind) {
                 debug!(
                     "Unmatched input clock delta {:.2} ms, wall delta {:?} ms, age {:?} ms",
                     stamp - d.stamp,
@@ -4664,7 +4667,7 @@ mod tests {
             assert!(reports.human(&format!("{event}:{stamp}")));
             let stamp = begin(&mut reports);
             assert!(!reports.finish(7, true));
-            let shifted = format!("{event}:{}:{}", stamp + 8.0, stamp - 0.9);
+            let shifted = format!("{event}:{}:{}", stamp + 0.9, stamp - 1.5);
             assert!(reports.human(&format!("{shifted}:1")));
             assert!(!reports.human(&format!("{shifted}:34")));
             assert!(reports.human(&format!("{shifted}:34")));
