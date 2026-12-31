@@ -3252,7 +3252,7 @@ def check_drag(root, personal, activate):
             "tab": tab, "snapshot": False, "steps": 100, "from": {"selector": "#leave"}, "to": {"x": 250, "y": 150}})[3]
         assert reply.get("isError") and "Drag " in str(reply), str(reply)[:1500]
         ok("wait", tab=tab, ready={"url": "next.html"})
-        assert js("document.title") == "Next" and all(x < 200 for _, x in js("got")), js("got")
+        assert js("document.title === 'Next'") and all(x < 200 for _, x in js("got")), js("got")
         ok("close_tab", tab=tab)
 
         # Someone presses a key in the open tab during a drag. Another DevTools client stands in
