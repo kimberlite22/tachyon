@@ -178,6 +178,7 @@ def cdp_input(root, target, commands, timeout):
                     const reply = JSON.parse(event.data);
                     if (reply.id !== id) continue;
                     if (reply.error) throw Error(method + ': ' + reply.error.message);
+                    if (reply.result?.exceptionDetails) throw Error(JSON.stringify(reply.result.exceptionDetails));
                     break;
                 }
             }
@@ -3262,11 +3263,32 @@ def check_drag(root, personal, activate):
         with ThreadPoolExecutor(max_workers=1) as pool:
             running = pool.submit(native_exchange, root, "drag", "drag", {
                 "tab": tab, "snapshot": False, "steps": 600, "from": {"selector": "#knob"}, "to": {"x": 400, "y": 250}})
-            until = time.monotonic() + 10
-            while js("document.querySelector('#knob').offsetLeft") <= 12:
-                assert time.monotonic() < until and not running.done(), "The drag never moved"
-            cdp_input(root, {"url": page}, [("Input.dispatchKeyEvent", {"type": kind, "key": "a", "code": "KeyA",
-                      "windowsVirtualKeyCode": 65}) for kind in ("rawKeyDown", "keyUp")], 15)
+            # The observer must not start another agent action on the same tab.
+            moved = """new Promise((resolve, reject) => {
+                const knob = document.querySelector('#knob');
+                const observer = new MutationObserver(check);
+                const timer = setTimeout(() => {
+                    observer.disconnect();
+                    reject(Error('The drag never moved'));
+                }, 10000);
+                function check() {
+                    if (knob.offsetLeft <= 12) return;
+                    clearTimeout(timer);
+                    observer.disconnect();
+                    resolve(true);
+                }
+                observer.observe(knob, {attributes:true, attributeFilter:['style']});
+                check();
+            })"""
+            commands = [("Runtime.evaluate", {"expression": moved, "awaitPromise": True})]
+            commands.extend(("Input.dispatchKeyEvent", {"type": kind, "key": "a", "code": "KeyA",
+                             "windowsVirtualKeyCode": 65}) for kind in ("rawKeyDown", "keyUp"))
+            try:
+                cdp_input(root, {"url": page}, commands, 15)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                if running.done():
+                    raise AssertionError(str(running.result()[3])[:1500])
+                raise
             reply = running.result(timeout=20)[3]
         assert reply.get("isError") and "Stopped by the user" in str(reply), str(reply)[:1500]
         assert js("seen") == ["released"], "The button stayed down after the takeover"
