@@ -1861,6 +1861,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         check_proprietary_codecs(root, request)
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
         print("Native MCP: duplicate URLs, session isolation, reconnect and cleanup passed", flush=True)
+        check_drag(root, ids[2])
         check_page_captures(root)
         check_fill_and_visitor(root)
         if sys.platform == "win32":
@@ -3175,6 +3176,73 @@ def png_pixels(data):
     return width, height, pixels
 
 
+def check_drag(root, personal):
+    # Synthetic pages only: native drag and drop, a target that refuses it, a slider-like box
+    # that follows pointer events, and a box nothing listens to.
+    ok = partial(native_content, root, "drag")
+    page = """<!doctype html><title>Drag</title>
+        <style>body{margin:0;height:3000px}div{position:absolute;width:80px;height:60px;user-select:none}</style>
+        <div id="card" draggable="true" style="left:10px;top:20px">Card</div>
+        <div id="folder" style="left:300px;top:20px">Folder</div>
+        <div id="closed" style="left:300px;top:120px">Closed</div>
+        <div id="knob" style="left:10px;top:220px">Knob</div>
+        <div id="still" style="left:10px;top:320px">Still</div>
+        <div id="far" style="left:10px;top:2600px">Far</div>
+        <script>
+        window.seen = [];
+        const $ = id => document.getElementById(id), log = name => seen.push(name);
+        $('card').ondragstart = e => { e.dataTransfer.setData('text/plain', 'card-7'); log('dragstart'); };
+        $('card').ondragend = () => log('dragend');
+        $('folder').ondragenter = $('folder').ondragover = e => e.preventDefault();
+        $('folder').ondrop = e => { e.preventDefault(); log('drop ' + e.dataTransfer.getData('text/plain')); };
+        const knob = $('knob');
+        let grip = null;
+        knob.onpointerdown = e => { knob.setPointerCapture(e.pointerId); grip = e.clientX - knob.offsetLeft; };
+        knob.onpointermove = e => { if (grip != null) knob.style.left = e.clientX - grip + 'px'; };
+        knob.onpointerup = () => { grip = null; log('released'); };
+        </script>"""
+    site = root / "drag"
+    site.mkdir()
+    (site / "drag.html").write_text(page, encoding="utf-8")
+    with serve(partial(SimpleHTTPRequestHandler, directory=site)) as origin:
+        tab = json.loads(ok("open", url=f"{origin}/drag.html", label="Drag")[0]["text"])["tab"]
+
+        def js(script):
+            return json.loads(ok("evaluate", tab=tab, script=script)[1]["text"])
+
+        def drag(start, end, **args):
+            js("seen.length = 0; true")
+            result = json.loads(ok("drag", tab=tab, snapshot=False, **{"from": start, "to": end}, **args)[1]["text"])
+            return result, js("seen")
+
+        result, seen = drag({"selector": "#card"}, {"selector": "#folder"})
+        assert (result["drag"], result["reaction"]) == ("native", "dropped"), (result, seen)
+        assert seen == ["dragstart", "drop card-7", "dragend"], (result, seen)
+        result, seen = drag({"selector": "#card"}, {"selector": "#closed"}, steps=1)
+        assert (result["drag"], result["reaction"]) == ("native", "drop_refused"), (result, seen)
+        assert "did not accept" in result["notice"] and seen == ["dragstart", "dragend"], (result, seen)
+        result, seen = drag({"selector": "#knob"}, {"x": 250, "y": 250}, steps=20)
+        assert (result["drag"], result["reaction"], result["steps"]) == ("pointer", "changed", 20), (result, seen)
+        assert seen == ["released"] and js("document.querySelector('#knob').offsetLeft") == 210, (result, seen)
+        result, seen = drag({"selector": "#still"}, {"x": 250, "y": 350})
+        assert result["reaction"] == "none" and "did not react" in result["notice"] and not seen, (result, seen)
+        # Neither a page's own next drag nor the button state is left changed.
+        steps = [{"action": "drag", "from": {"selector": "#card"}, "to": {"selector": "#folder"}},
+                 {"action": "drag", "from": {"x": 220, "y": 250}, "to": {"x": 40, "y": 250}}]
+        js("seen.length = 0; true")
+        batch = [json.loads(b["text"]) for b in ok("perform", tab=tab, actions=steps, snapshot=False)[1:]]
+        assert [b["result"]["reaction"] for b in batch] == ["dropped", "changed"], batch
+        assert js("seen") == ["dragstart", "drop card-7", "dragend", "released"], batch
+        for target, args, message in [
+                (tab, {"from": {"selector": "#card"}, "to": {"selector": "#far"}}, "in the viewport at once"),
+                (personal, {"from": {"x": 5, "y": 5}, "to": {"x": 50, "y": 50}}, "tabs this session opened")]:
+            reply = native_exchange(root, "drag", "drag", {"tab": target, "snapshot": False, **args})[3]
+            assert reply.get("isError") and message in str(reply), str(reply)[:1500]
+        ok("close_tab", tab=tab)
+        print("Native and pointer drags landed, refused and ignored ones were reported, and the user's tab was refused",
+              flush=True)
+
+
 def check_page_captures(root):
     # Synthetic pages only: a cookie layer over a photo, a suggestion list over a
     # draft, lazy and loader-driven thumbnails, error pages and a direct image URL.
@@ -3692,6 +3760,28 @@ def check_video(root, user_page):
         assert red[0] > 200 and red[2] < 50 and blue[2] > 200 and blue[0] < 50, (red, blue)
         assert js(tab, "[v.paused, v.currentTime]") == [True, 0]
         print("Video frames came one at a time with actual timestamps and the player put back", flush=True)
+
+        # A site that starts its player again after every seek.
+        js(tab, "v.loop = true; v.addEventListener('seeked', () => v.play()); true")
+        stopped = json.loads(call("video_frames", tab=tab, times=[0.5])[1]["text"])
+        assert stopped["stopped"] == "playback resumed" and stopped["frames_captured"] == 0, stopped
+        blocks = call("video_frames", tab=tab, times=[0.5, 1.2], allow_playback=True)
+        report = json.loads(blocks[1]["text"])
+        for wanted, frame in zip([0.5, 1.2], report["frames"]):
+            assert frame.get("method") == "playback" and abs(frame["actual"] - wanted) <= .1, report
+        red, blue = jpeg_pixels(blocks, call, tab)
+        assert red[0] > 200 and red[2] < 50 and blue[2] > 200 and blue[0] < 50, (red, blue)
+        assert report["playing"] is True and js(tab, "v.paused") is False, report
+        shot = call("watch", tab=tab, seconds=1, frames=1, audio=False, expected_url=page)
+        assert any(b["type"] == "image" for b in shot), shot
+        reply = native_exchange(root, "video", "watch", {"tab": tab, "seconds": 1, "expected_url": page + "?v=other"})[3]
+        assert reply.get("isError") and "Nothing was captured" in str(reply), str(reply)[:1500]
+        assert not any(b["type"] in ("image", "audio") for b in reply["content"])
+        call("close_tab", tab=tab)
+        print("Frames came from a player the site keeps playing, and watch refused another address", flush=True)
+
+        tab = json.loads(call("open", url=page, label="Video")[0]["text"])["tab"]
+        duration = js(tab, "record()")
 
         assert js(tab, "playToEnd()") == ["", "Video 1", 0, True]
         place = json.loads(call("park", tab=tab)[1]["text"])

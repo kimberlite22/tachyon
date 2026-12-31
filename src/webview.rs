@@ -1094,6 +1094,8 @@ struct CdpState {
     /// The one outstanding request to this view's PDF frame: its callback key and CDP session.
     pdf_call: Option<(i32, Box<str>)>,
     dialog: Option<serde_json::Value>,
+    /// Set while an agent drags: null until the page starts a native drag, then its data.
+    drag: Option<serde_json::Value>,
     shared: Arc<SharedView>,
     // Per-view intent, independent of whether agent audio capture is enabled.
     speaker_muted: bool,
@@ -1124,6 +1126,7 @@ impl CdpState {
             canceled_cert_url: None,
             pdf_call: None,
             dialog: None,
+            drag: None,
             shared: Default::default(),
             speaker_muted: false,
             page_log: false,
@@ -1297,6 +1300,12 @@ wrap_dev_tools_message_observer! {
                 }
             } else if method == "Page.javascriptDialogClosed" {
                 self.state.borrow_mut().dialog=None;
+            } else if method == "Input.dragIntercepted" {
+                if let Some(drag) = self.state.borrow_mut().drag.as_mut() {
+                    *drag = serde_json::from_slice::<serde_json::Value>(params.unwrap_or_default())
+                        .map(|mut v| v["data"].take())
+                        .unwrap_or_default();
+                }
             }
             if let Some(events) = self.state.borrow_mut().events.as_mut() {
                 if let Some(event) = crate::mcp::agent::diagnostic(&method,params.unwrap_or_default()) {
@@ -3873,6 +3882,66 @@ impl WebView {
 
     pub fn dialog(&self) -> Option<serde_json::Value> {
         self.cdp.borrow().dialog.clone()
+    }
+
+    /// Chromium reports a native drag from now on instead of starting the system's own.
+    pub fn start_drag(
+        &self,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
+    ) -> Option<i32> {
+        self.cdp.borrow_mut().drag = Some(serde_json::Value::Null);
+        self.agent_cdp(
+            "Input.setInterceptDrags",
+            serde_json::json!({"enabled":true}),
+            done,
+        )
+    }
+
+    pub fn drag_data(&self) -> Option<serde_json::Value> {
+        self.cdp.borrow().drag.clone()
+    }
+
+    /// Lets go of a button still `held` there, then hands drags back to the page. The order
+    /// matters: a busy page could otherwise start a system drag from an earlier move.
+    pub fn end_drag(
+        &self,
+        held: Option<(f64, f64)>,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
+    ) {
+        let Some(data) = self.cdp.borrow_mut().drag.take() else {
+            return done(Ok(serde_json::Value::Null));
+        };
+        let off = serde_json::json!({"enabled":false});
+        let Some((x, y)) = held else {
+            self.agent_cdp("Input.setInterceptDrags", off, done);
+            return;
+        };
+        let (method, params) = if data.is_null() {
+            (
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
+            )
+        } else {
+            (
+                "Input.dispatchDragEvent",
+                serde_json::json!({"type":"dragCancel","x":x,"y":y,"data":data}),
+            )
+        };
+        let host = self.host();
+        let state = Rc::downgrade(&self.cdp);
+        self.agent_cdp(method, params, move |released| {
+            if let (Some(host), Some(state)) = (host, state.upgrade()) {
+                // A drag that began meanwhile still needs its own handover.
+                let idle = {
+                    let state = state.borrow();
+                    !state.closing && state.drag.is_none()
+                };
+                if idle {
+                    send_cdp(&host, &state, "Input.setInterceptDrags", off, None);
+                }
+            }
+            done(released);
+        });
     }
 
     pub fn events(&self, enabled: Option<bool>, clear: bool) -> serde_json::Value {

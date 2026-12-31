@@ -446,6 +446,93 @@ async function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
     {document,window,crypto:webcrypto,innerWidth:100,innerHeight:100,scrollX:0,scrollY:0,CSS:{escape:id=>id}});
 }
 
+test('allow_playback takes a matching frame from a playing video and leaves it running', async () => {
+  let ahead = 0;
+  const {el,read,steps} = playerFixture(class {
+    constructor(video) { this.timestamp = (video.currentTime + ahead) * 1e6; }
+    close() {}
+  });
+  el.play = async () => { el.paused = false; };
+  const ready = await read({phase:'prepare',allow_playback:true});
+  assert.equal(ready.was_playing,true);
+  assert.equal(el.paused,true);
+  // The site starts the player again after every seek.
+  el.paused = false;
+  const frame = (time,allow_playback=true) =>
+    read({phase:'frame',time,expect:ready.expect,frame_timeout_ms:100,allow_playback});
+  ahead = 0.04;
+  const taken = await frame(1);
+  assert.equal(taken.method,'playback');
+  assert.equal(taken.actual,1.04);
+  assert.equal(taken.jpeg,'YQ==');
+  assert.equal(el.paused,false);
+  ahead = 0.5;
+  assert.equal((await frame(2)).missing,'frame timeout','a frame from another moment never passes as this one');
+  assert.deepEqual(plain(await frame(1,false)),{missing:'playback resumed',stop:true});
+  // Playing at the end: neither paused nor moved.
+  const before = steps.length;
+  const restore = options => read({phase:'restore',time:2.5,expect:ready.expect,...options});
+  assert.deepEqual(plain(await restore({allow_playback:true,was_playing:true})),{restored:false,playing:true});
+  assert.equal(steps.length,before);
+  // It played before and the pause held, so it plays again.
+  el.paused = true;
+  assert.deepEqual(plain(await restore({allow_playback:true,was_playing:true})),{restored:true,playing:true});
+  assert.equal(el.currentTime,2.5);
+});
+
+test('drag counts only what the page did after the press and cleans up', () => {
+  const listeners = new Map();
+  let report;
+  class MutationObserver {
+    constructor(fn) { report = fn; }
+    observe() {}
+    takeRecords() { return []; }
+    disconnect() { report = null; }
+  }
+  const window = {};
+  let under = 'div';
+  const drag = runInNewContext('('+source('drag.js')+')',{window,MutationObserver,
+    document:{elementFromPoint:()=>({localName:under})},
+    addEventListener:(name,fn)=>listeners.set(name,fn),
+    removeEventListener:(name,fn)=>listeners.get(name) === fn && listeners.delete(name)});
+  const points = [{x:1,y:1},{x:2,y:2}];
+  const step = (phase,token='a') => plain(drag({phase,token,points}));
+  step('watch');
+  report([{}]);
+  step('pressed');
+  assert.deepEqual(step('read'),{started:false,dropped:false,changes:0,framed:false});
+  // The page may still cancel its dragstart after this listener ran.
+  const start = {isTrusted:true,defaultPrevented:false};
+  listeners.get('dragstart')(start);
+  assert.equal(step('read').started,true);
+  start.defaultPrevented = true;
+  assert.equal(step('read').started,false);
+  listeners.get('drop')({isTrusted:false});
+  assert.equal(step('read').dropped,false,'a drop the page made up is not a drop');
+  listeners.get('drop')({isTrusted:true});
+  report([{},{}]);
+  assert.deepEqual(step('end'),{started:false,dropped:true,changes:2,framed:false});
+  assert.equal(listeners.size,0);
+  assert.equal(report,null);
+  assert.deepEqual(step('read'),{navigated:true});
+  under = 'iframe';
+  step('watch','b');
+  assert.equal(step('end','b').framed,true);
+});
+
+test('drag ends keep the scroll position they were found at', async () => {
+  const scrolls = [];
+  const target = control({}, {scrollIntoView:opts=>scrolls.push(opts.block),
+    getBoundingClientRect:()=>({left:10,top:10,right:30,bottom:30,width:20,height:20})});
+  target.contains = node => node === target;
+  const doc = {querySelector:()=>target,elementFromPoint:()=>target};
+  for (const scroll of ['center','nearest','none'])
+    assert.deepEqual(plain(await inspect('point',doc,{selector:'a',scroll})),{x:20,y:20});
+  assert.deepEqual(scrolls,['center','nearest']);
+  await assert.rejects(inspect('point',doc,{x:100,y:5,scroll:'none'}),/outside the 100 by 100 viewport/);
+  assert.deepEqual(plain(await inspect('point',doc,{x:100,y:5})),{x:100,y:5});
+});
+
 test('ordinary text beside controls participates in snapshots and their change baselines',async()=>{
   const heading = control({}, {innerText:'First month free',localName:'h1',matches:()=>false});
   const price = control({}, {localName:'div',matches:()=>false,nodeType:1});

@@ -38,6 +38,24 @@ impl Job<'_> {
         if !(1..=30).contains(&seconds) || !(1..=12).contains(&frames) {
             return Err("Use 1-30 seconds and 1-12 frames".into());
         }
+        if let Some(expected) = args["expected_url"].as_str() {
+            let page = self.eval_sync(&format!(
+                "(expected => {{ let url = null; try {{ url = new URL(expected).href; }} catch {{ /* Not absolute. */ }} \
+                 return {{expected:url, actual:location.href}}; }})({})",
+                json!(expected)
+            ))?;
+            if page["expected"].is_null() {
+                return Err(
+                    "expected_url must be a full URL, such as https://example.com/watch?v=1".into(),
+                );
+            }
+            if page["expected"] != page["actual"] {
+                return Err(format!(
+                    "Nothing was captured. The page is at {}, not at expected_url.",
+                    page["actual"].as_str().unwrap_or("an unknown URL")
+                ));
+            }
+        }
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();
         let player_clock = std::cell::Cell::new((0, 0));

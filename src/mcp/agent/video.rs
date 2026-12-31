@@ -36,7 +36,8 @@ impl Job<'_> {
             .min(FRAME_LIMIT_MS);
         let step = |phase: &str, extra: Value| {
             let mut options = json!({"phase":phase,"selector":args["selector"],
-                "frame_width":args["frame_width"],"video_id":source["video_id"]});
+                "frame_width":args["frame_width"],"video_id":source["video_id"],
+                "allow_playback":args["allow_playback"] == true});
             if let (Some(options), Value::Object(extra)) = (options.as_object_mut(), extra) {
                 options.extend(extra);
             }
@@ -59,6 +60,7 @@ impl Job<'_> {
         }
         let expect = fields.remove("expect").unwrap_or_default();
         let start = fields.remove("start").filter(Value::is_number);
+        let was_playing = fields.remove("was_playing") == Some(json!(true));
         let (mut frames, mut images, mut size) = (Vec::new(), Vec::new(), 0);
         let mut stopped: Option<String> = None;
         let mut sought = false;
@@ -113,8 +115,16 @@ impl Job<'_> {
             frames.push(frame);
         }
         // A takeover leaves the player as the user has it now.
-        if let Some(start) = start.filter(|_| sought && stopped.as_deref() != Some(STOPPED)) {
-            if let Ok(Some(done)) = step("restore", json!({"time":start,"expect":expect})) {
+        if let Some(start) =
+            start.filter(|_| (sought || was_playing) && stopped.as_deref() != Some(STOPPED))
+        {
+            if let Ok(Some(done)) = step(
+                "restore",
+                json!({"time":start,"expect":expect,"was_playing":was_playing}),
+            ) {
+                if done["playing"].is_boolean() {
+                    report["playing"] = done["playing"].clone();
+                }
                 if done["restored"] == true {
                     report["restored_time"] = start;
                 }
@@ -141,6 +151,10 @@ impl Job<'_> {
             report["resume"] = resume;
         }
         if let Some(reason) = stopped {
+            if reason == "playback resumed" {
+                report["hint"] =
+                    json!("Set allow_playback=true to accept matching frames while it plays.");
+            }
             report["stopped"] = json!(reason);
         }
         report["frames_requested"] = json!(times.len());

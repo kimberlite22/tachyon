@@ -2718,3 +2718,238 @@ fn downloads_tool_validates_modes_and_dispatches_url_target_and_cancel() {
         serde_json::from_str(canceled["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(canceled["state"], "Completed");
 }
+
+/// A page for drag calls. `native` hands over a drag at the second move, and `stop_at` is the
+/// move at which the user takes over. Returns the calls in order, without page scripts.
+fn drag_page(
+    native: bool,
+    seen: Value,
+    stop_at: Option<usize>,
+) -> (Dispatcher, Arc<Mutex<Vec<String>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let calls = log.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        let mut calls = calls.lock().unwrap();
+        let count = |calls: &[String], what: &str| calls.iter().filter(|c| *c == what).count();
+        let entry = match &cmd.op {
+            Op::Begin(_) | Op::BeginBatch(_) | Op::End | Op::Status => {
+                return Ok(json!({"mine":true,"generation":1}))
+            }
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let request = page_request(params);
+                let value = if request["op"] == "point" {
+                    let x = if request["args"]["selector"] == "#a" {
+                        10
+                    } else {
+                        90
+                    };
+                    json!({"x":x,"y":20})
+                } else {
+                    seen.clone()
+                };
+                return Ok(json!({"result":{"value":value}}));
+            }
+            Op::DragData => {
+                let ready = native && count(&calls, "mouseMoved") > 2;
+                return Ok(if ready {
+                    json!({"items":[]})
+                } else {
+                    Value::Null
+                });
+            }
+            Op::DragStart => "start".to_owned(),
+            Op::DragEnd(held) => format!("end {held:?}"),
+            Op::Cdp(_, params) => params["type"].as_str().unwrap().to_owned(),
+            other => panic!("unexpected {other:?}"),
+        };
+        // The first move only brings the pointer to the start.
+        let stopped =
+            entry == "mouseMoved" && stop_at.is_some_and(|n| count(&calls, "mouseMoved") == n);
+        calls.push(entry);
+        if stopped {
+            Err(STOPPED.into())
+        } else {
+            Ok(json!({}))
+        }
+    });
+    (dispatch, log)
+}
+
+#[test]
+fn drag_drops_natively_or_releases_and_always_hands_drags_back() {
+    let args = json!({"session":"a","tab":3,"from":{"selector":"#a"},"to":{"selector":"#b"},
+        "steps":4,"snapshot":false});
+    let run = |native, seen, stop_at| {
+        let (dispatch, log) = drag_page(native, seen, stop_at);
+        let reply = call("drag", &args, &Value::Null, &dispatch).unwrap();
+        let log = log.lock().unwrap().clone();
+        (reply, log)
+    };
+    let answer = |reply: &Value| -> Value {
+        serde_json::from_str(reply["content"][1]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let (reply, log) = run(false, json!({"changes":2}), None);
+    let moves = ["mouseMoved"; 4];
+    let mut expected = vec!["start", "mouseMoved", "mousePressed"];
+    expected.extend(moves);
+    expected.extend(["mouseReleased", "end None"]);
+    assert_eq!(log, expected);
+    let result = answer(&reply);
+    assert_eq!(result["drag"], "pointer");
+    assert_eq!(result["reaction"], "changed");
+    assert!(result.get("notice").is_none());
+
+    let (reply, log) = run(true, json!({"started":true,"dropped":true}), None);
+    assert_eq!(
+        log,
+        [
+            "start",
+            "mouseMoved",
+            "mousePressed",
+            "mouseMoved",
+            "mouseMoved",
+            "dragEnter",
+            "dragOver",
+            "dragOver",
+            "dragOver",
+            "drop",
+            "end None"
+        ]
+    );
+    assert_eq!(answer(&reply)["reaction"], "dropped");
+
+    for (native, seen, reaction) in [
+        (false, json!({"changes":0}), "none"),
+        (true, json!({"started":true}), "drop_refused"),
+        (true, json!({"started":false}), "unknown"),
+        (false, json!({"changes":3,"framed":true}), "unknown"),
+    ] {
+        let result = answer(&run(native, seen, None).0);
+        assert_eq!(result["reaction"], reaction);
+        assert!(result["notice"].is_string(), "{result}");
+    }
+
+    // The user takes over at the second move of the drag: no drop at the target.
+    let (reply, log) = run(false, json!({"changes":2}), Some(2));
+    assert_eq!(reply["isError"], true);
+    assert!(reply.to_string().contains(STOPPED));
+    assert_eq!(log.last().unwrap(), "end Some((10.0, 20.0))");
+    assert!(!log.iter().any(|c| c == "mouseReleased" || c == "drop"));
+}
+
+#[test]
+fn a_refused_drag_presses_nothing() {
+    let pressed = Arc::new(Mutex::new(false));
+    let seen = pressed.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::DragStart => Err("not your tab".into()),
+            Op::Cdp(..) => {
+                *seen.lock().unwrap() = true;
+                Ok(json!({}))
+            }
+            _ => Ok(json!({"mine":false,"generation":1})),
+        }
+    });
+    let step = json!({"action":"drag","from":{"x":1,"y":2},"to":{"element":"e1"}});
+    let args = json!({"session":"a","tab":3,"actions":[step]});
+    let reply = call("perform", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(reply["isError"], true);
+    assert!(reply.to_string().contains("not your tab"));
+    assert!(!*pressed.lock().unwrap());
+    for bad in [
+        json!({"from":{"x":1},"to":{"x":1,"y":2}}),
+        json!({"from":{"selector":"a","element":"e1"},"to":{"x":1,"y":2}}),
+        json!({"from":{"selector":" "},"to":{"x":1,"y":2}}),
+        json!({"from":"#a","to":{"x":1,"y":2}}),
+        json!({"from":{"x":1,"y":2}}),
+        json!({"from":{"x":1,"y":2},"to":{"x":3,"y":4},"steps":0}),
+    ] {
+        assert!(catalog::validate_step("drag", &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn watch_captures_nothing_on_an_unexpected_page() {
+    let shots = Arc::new(Mutex::new(0));
+    let taken = shots.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End | Op::Status => Ok(json!({"mine":true})),
+            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
+                let script = params["expression"].as_str().unwrap();
+                Ok(if script.contains("location.href}") {
+                    let expected = if script.contains("?v=1") {
+                        "https://a.test/?v=1"
+                    } else {
+                        "https://a.test/?v=2"
+                    };
+                    json!({"result":{"value":{"expected":expected,"actual":"https://a.test/?v=2"}}})
+                } else {
+                    json!({"result":{"value":false}})
+                })
+            }
+            Op::Cdp(method, _) if method == "Page.captureScreenshot" => {
+                *taken.lock().unwrap() += 1;
+                Ok(json!({"data":"YQ=="}))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let watch = |url: &str| {
+        let args = json!({"tab":1,"session":"test","seconds":1,"frames":1,"audio":false,"expected_url":url});
+        call("watch", &args, &Value::Null, &dispatch).unwrap()
+    };
+    let refused = watch("https://a.test/?v=1");
+    assert_eq!(refused["isError"], true);
+    assert!(refused.to_string().contains("https://a.test/?v=2"));
+    assert_eq!(*shots.lock().unwrap(), 0);
+    assert_eq!(watch("https://a.test/?v=2")["isError"], false);
+    assert_eq!(*shots.lock().unwrap(), 1);
+}
+
+#[test]
+fn a_video_that_was_playing_is_left_playing_only_when_asked() {
+    let restores = Arc::new(Mutex::new(Vec::new()));
+    let seen = restores.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        let Op::PageEval(params, None) = cmd.op else {
+            return Ok(json!({"mine":true}));
+        };
+        let args = page_request(&params)["args"].take();
+        let allow = args["allow_playback"] == true;
+        let value = match args["phase"].as_str().unwrap() {
+            "prepare" if allow => json!({"start":1.0,"expect":{},"was_playing":true}),
+            "prepare" => json!({"start":1.0,"expect":{}}),
+            "frame" if allow => json!({"actual":2.0,"method":"playback","jpeg":"YQ=="}),
+            "frame" => json!({"missing":"playback resumed","stop":true}),
+            _ => {
+                seen.lock().unwrap().push(args["was_playing"].clone());
+                if allow {
+                    json!({"restored":false,"playing":true})
+                } else {
+                    json!({"restored":false})
+                }
+            }
+        };
+        Ok(json!({"result":{"value":value}}))
+    });
+    let report = |allow: bool| -> Value {
+        let args = json!({"tab":1,"session":"test","times":[2],"allow_playback":allow});
+        let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+        serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap()
+    };
+    let playing = report(true);
+    assert_eq!(playing["frames"][0]["method"], "playback");
+    assert_eq!(playing["playing"], true);
+    assert!(playing.get("was_playing").is_none() && playing.get("restored_time").is_none());
+    let paused = report(false);
+    assert_eq!(paused["stopped"], "playback resumed");
+    assert!(paused["hint"].is_string() && paused.get("playing").is_none());
+    assert_eq!(*restores.lock().unwrap(), [json!(true), json!(false)]);
+}
