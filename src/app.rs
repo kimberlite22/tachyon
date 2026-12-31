@@ -2336,16 +2336,130 @@ impl App {
             });
     }
 
-    /// The window's close button, or Alt+F4: closes this window and its tabs, which Ctrl+Shift+T
-    /// brings back one by one. The last window quits the browser, keeping the session.
+    /// Picks a surviving window for a migrated agent tab: a window that already holds tabs of its
+    /// group, else a non-Canvas window (preferring `fallback` and windows with a native handle),
+    /// else `fallback`.
+    fn migration_target(&self, tab: &Tab, fallback: WinId) -> WinId {
+        let is_canvas_only =
+            |s: &WindowSlot| !s.tabs.is_empty() && s.tabs.iter().all(|t| t.work.canvas);
+        let pick = |iter: &mut dyn Iterator<Item = &WindowSlot>| -> Option<WinId> {
+            iter.min_by_key(|s| (is_canvas_only(s), s.win != fallback, s.hwnd.is_none()))
+                .map(|s| s.win)
+        };
+        if !tab.loose && !tab.pinned {
+            let group = tab.group.as_str();
+            let mut matching = self
+                .parked
+                .iter()
+                .filter(|s| s.tabs.iter().any(|t| t.lane() == Lane::Group(group)));
+            if let Some(win) = pick(&mut matching) {
+                return win;
+            }
+        }
+        pick(&mut self.parked.iter()).unwrap_or(fallback)
+    }
+
+    /// Places an agent tab migrated from a closing window into this window's strip without
+    /// changing its active tab, group membership, or live page state.
+    fn adopt_migrated_tab(&mut self, mut tab: Tab) {
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        tab.strip_opener = tab
+            .strip_opener
+            .filter(|opener| self.index_of(*opener).is_some());
+        tab.opener_until_switch = false;
+        let at = if let Lane::Group(key) = tab.lane() {
+            self.run_of(key).map_or(self.tabs.len(), |run| run.end)
+        } else {
+            self.tabs.len()
+        };
+        let at = self.fit(at, &tab);
+        self.tabs.insert(at, tab);
+        if let Some(active_id) = active_id {
+            self.active = self.index_of(active_id).unwrap_or(0);
+        }
+        self.settle_tabs();
+        if let Some(active_id) = active_id {
+            self.active = self.index_of(active_id).unwrap_or(0);
+        }
+        self.session_dirty = true;
+    }
+
+    /// Moves agent tabs out of the closing window into surviving windows before the closing
+    /// window is torn down, reparenting their live views so active agent sessions never notice.
+    /// A window holding only Canvas tabs closes them instead of relocating them.
+    fn migrate_agent_tabs(&mut self) -> Vec<WinId> {
+        let Some(fallback) = self
+            .parked
+            .iter()
+            .map(|s| s.win)
+            .find(|&id| id == self.focused)
+            .or_else(|| self.parked.first().map(|s| s.win))
+        else {
+            return Vec::new();
+        };
+        if self.tabs.is_empty() || self.tabs.iter().all(|t| t.work.canvas) {
+            return Vec::new();
+        }
+        let closing = self.win;
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        let now = self.now_ms();
+        let mut remaining = Vec::with_capacity(self.tabs.len());
+        let mut migrated = Vec::new();
+        for mut tab in std::mem::take(&mut self.tabs) {
+            if !tab.agent {
+                remaining.push(tab);
+                continue;
+            }
+            let target = self.migration_target(&tab, fallback);
+            let target_hwnd = self
+                .parked
+                .iter()
+                .find(|s| s.win == target)
+                .and_then(|s| s.hwnd);
+            if let Some(view) = &tab.view {
+                view.set_visibility(tab.background_visibility());
+                if let Some(hwnd) = target_hwnd {
+                    if let Err(e) = view.set_parent(hwnd) {
+                        log!("tab {}: cannot migrate into window {target}: {e}", tab.id);
+                        remaining.push(tab);
+                        continue;
+                    }
+                }
+            }
+            if active_id == Some(tab.id) {
+                tab.last_active_ms = now;
+            }
+            log!("tab {}: migrated to window {target}", tab.id);
+            migrated.push((target, tab));
+        }
+        self.tabs = remaining;
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        let mut touched = Vec::new();
+        for (target, tab) in migrated {
+            if self.enter(target) {
+                self.adopt_migrated_tab(tab);
+                if !touched.contains(&target) {
+                    touched.push(target);
+                }
+            }
+        }
+        self.enter(closing);
+        touched
+    }
+
+    /// The window's close button, or Alt+F4: closes this window and its user tabs, which
+    /// Ctrl+Shift+T brings back one by one, while migrating agent tabs silently into a surviving
+    /// window. A Canvas-only window closes its Canvases, and the last window quits the browser.
     fn close_window(&mut self, reason: &str) {
         if self.parked.is_empty() {
             self.quit(reason);
             return;
         }
+        let closing = self.win;
+        let touched = self.migrate_agent_tabs();
+        let migrated = !touched.is_empty();
         log!(
-            "window {}: closed with {} tabs ({reason})",
-            self.win,
+            "window {closing}: closed with {} tabs ({reason})",
             self.tabs.len()
         );
         for (at, tab) in self.current.tabs.iter().enumerate() {
@@ -2355,6 +2469,18 @@ impl App {
             self.plugin_tab_closing(idx);
         }
         self.drop_window();
+        if migrated {
+            let home = self.win;
+            for win in touched {
+                if self.enter(win) {
+                    self.ensure_waiting_agent_views();
+                    self.layout_views();
+                    self.refresh_tabs();
+                }
+            }
+            self.enter(home);
+            self.update_power_throttling();
+        }
     }
 
     /// Takes the window in hand away, with whatever it still holds, while another window stays,
@@ -4033,6 +4159,9 @@ impl App {
                 self.tabs[idx].clear_exited_unresponsive();
                 // The tab may have moved to another window while its page was being made.
                 if let Some(hwnd) = self.hwnd {
+                    if idx != self.active {
+                        view.set_visibility(self.tabs[idx].background_visibility());
+                    }
                     if let Err(e) = view.set_parent(hwnd) {
                         log!(
                             "tab {id}: cannot attach new page to window {}: {e}",

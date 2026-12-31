@@ -1750,7 +1750,7 @@ fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
         format!("Tab {personal_id} not found")
     );
 
-    // Closing a whole window also records its agent tabs in closed_tabs (scoped to owner).
+    // Closing a window migrates its agent tabs into the surviving window while closing user tabs.
     let win2 = AppWindow::new().unwrap();
     app.init_window_ui(&win2);
     app.parked.push(WindowSlot::new(2, win2));
@@ -1761,23 +1761,38 @@ fn agent_tabs_come_back_in_place_to_their_agents_after_any_restart() {
         app.insert_agent_tab("https://win2-agent.test/".into(), research.clone(), None);
     let win2_agent = app.tabs[win2_agent_idx].id;
     app.close_window("test");
-    let win2_closed = app.missing_tab(win2_agent, Some(&research));
-    assert!(
-        win2_closed.starts_with(&format!("Tab {win2_agent} not found"))
-            && win2_closed.contains("already closed"),
-        "{win2_closed}"
-    );
-    assert_eq!(
-        app.missing_tab(win2_agent, Some(&other)),
-        format!("Tab {win2_agent} not found")
-    );
-    assert_eq!(
-        app.missing_tab(win2_agent, None),
-        format!("Tab {win2_agent} not found")
-    );
+    assert_eq!(app.window_of_tab(win2_agent), Some(FIRST_WINDOW));
+    assert!(app
+        .mcp_tab_index_for(Some(win2_agent), Some(&research))
+        .is_ok());
     assert_eq!(
         app.missing_tab(win2_personal, None),
         format!("Tab {win2_personal} not found")
+    );
+
+    // Closing a Canvas-only window closes its Canvas tab and records it in closed_tabs (scoped to owner).
+    let win3 = AppWindow::new().unwrap();
+    app.init_window_ui(&win3);
+    app.parked.push(WindowSlot::new(3, win3));
+    app.enter(3);
+    let canvas_idx =
+        app.insert_agent_tab("https://win3-canvas.test/".into(), research.clone(), None);
+    app.tabs[canvas_idx].work.canvas = true;
+    let canvas_id = app.tabs[canvas_idx].id;
+    app.close_window("test");
+    let canvas_closed = app.missing_tab(canvas_id, Some(&research));
+    assert!(
+        canvas_closed.starts_with(&format!("Tab {canvas_id} not found"))
+            && canvas_closed.contains("already closed"),
+        "{canvas_closed}"
+    );
+    assert_eq!(
+        app.missing_tab(canvas_id, Some(&other)),
+        format!("Tab {canvas_id} not found")
+    );
+    assert_eq!(
+        app.missing_tab(canvas_id, None),
+        format!("Tab {canvas_id} not found")
     );
     drop(app);
 
@@ -3444,4 +3459,132 @@ fn permission_edits_survive_restart_and_private_edits_never_reach_config() {
     assert!(Config::load(&path).0.site_permissions.is_empty());
     assert!(app.permission_rows(origin, false).is_empty());
     assert_eq!(app.permission_rows(origin, true).len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn closing_a_window_migrates_agent_tabs_silently() {
+    let _screen = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = test_app(dir.path(), Config::default(), false);
+    let alpha = mcp::agent::Identity::new("migrate-alpha", "Agent", "Alpha");
+    let beta = mcp::agent::Identity::new("migrate-beta", "Agent", "Beta");
+
+    // Window 1 has a user tab and an existing Alpha group tab; user stays on their own tab.
+    app.tabs[0].url = "https://main.test/".into();
+    let main_user_id = app.tabs[0].id;
+    let alpha_existing_idx =
+        app.insert_agent_tab("https://alpha-1.test/".into(), alpha.clone(), None);
+    let alpha_existing_id = app.tabs[alpha_existing_idx].id;
+    app.active = 0;
+
+    // Window 2 is a temporary window with a user tab, two Alpha tabs (one active, one loose),
+    // a pinned Beta tab, and a Beta grouped tab.
+    let add_window = |app: &mut App, id: WinId| {
+        let ui = AppWindow::new().unwrap();
+        app.init_window_ui(&ui);
+        app.parked.push(WindowSlot::new(id, ui));
+    };
+    add_window(&mut app, 2);
+    app.enter(2);
+    app.focused = 2;
+    let temp_user_idx = app.push_tab("https://temp.test/".into(), "Temp".into());
+    let temp_user_id = app.tabs[temp_user_idx].id;
+    let alpha_2_idx = app.insert_agent_tab("https://alpha-2.test/".into(), alpha.clone(), None);
+    let alpha_2_id = app.tabs[alpha_2_idx].id;
+    app.tabs[alpha_2_idx].last_active_ms = u64::MAX;
+    let alpha_loose_idx =
+        app.insert_agent_tab("https://alpha-loose.test/".into(), alpha.clone(), None);
+    let alpha_loose_id = app.tabs[alpha_loose_idx].id;
+    app.tabs[alpha_loose_idx].loose = true;
+    app.tabs[alpha_loose_idx].last_active_ms = 42;
+    let beta_pin_idx = app.insert_agent_tab("https://beta-pin.test/".into(), beta.clone(), None);
+    let beta_pin_id = app.tabs[beta_pin_idx].id;
+    app.tabs[beta_pin_idx].pinned = true;
+    let beta_2_idx = app.insert_agent_tab("https://beta-2.test/".into(), beta.clone(), None);
+    let beta_2_id = app.tabs[beta_2_idx].id;
+    // Make alpha_2 the active tab in the closing window so its idle clock resets on migration.
+    app.active = app.index_of(alpha_2_id).unwrap();
+
+    app.close_window("the window's close button");
+
+    assert_eq!(app.win, FIRST_WINDOW);
+    assert!(app.parked.is_empty());
+    // Surviving window kept the user's active tab untouched.
+    assert_eq!(app.tabs[app.active].id, main_user_id);
+    // Only the user tab closed (and was remembered for Ctrl+Shift+T); agent tabs migrated live.
+    assert!(app.window_of_tab(temp_user_id).is_none());
+    assert_eq!(app.closed.len(), 1);
+    assert_eq!(app.closed[0].0.url, "https://temp.test/");
+    assert!(app.closed_tabs.is_empty());
+    // Order: pinned agent tab first, user tab, Alpha group reunited, loose Alpha tab, Beta group.
+    let ids: Vec<_> = app.tabs.iter().map(|t| t.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            beta_pin_id,
+            main_user_id,
+            alpha_existing_id,
+            alpha_2_id,
+            alpha_loose_id,
+            beta_2_id,
+        ]
+    );
+    assert!(app.tabs[app.index_of(beta_pin_id).unwrap()].pinned);
+    assert!(app.tabs[app.index_of(alpha_loose_id).unwrap()].loose);
+    assert!(!app.tabs[app.index_of(alpha_2_id).unwrap()].loose);
+    assert_ne!(
+        app.tabs[app.index_of(alpha_2_id).unwrap()].last_active_ms,
+        u64::MAX
+    );
+    assert_eq!(
+        app.tabs[app.index_of(alpha_loose_id).unwrap()].last_active_ms,
+        42
+    );
+    assert_eq!(app.tabs_model.row_count(), app.tabs.len());
+    // Agents still resolve every migrated tab with the same ID.
+    assert!(app
+        .mcp_tab_index_for(Some(alpha_2_id), Some(&alpha))
+        .is_ok());
+    assert!(app.mcp_tab_index_for(Some(beta_2_id), Some(&beta)).is_ok());
+
+    // Closing a window containing only non-Canvas agent tabs migrates them all.
+    add_window(&mut app, 3);
+    app.enter(3);
+    app.focused = 3;
+    let solo_idx = app.insert_agent_tab("https://solo-agent.test/".into(), beta.clone(), None);
+    let solo_id = app.tabs[solo_idx].id;
+    app.close_window("Ctrl+Shift+W");
+    assert_eq!(app.win, FIRST_WINDOW);
+    assert_eq!(app.window_of_tab(solo_id), Some(FIRST_WINDOW));
+    assert_eq!(app.tabs[app.active].id, main_user_id);
+
+    // With three windows, a grouped tab reunites with its group's window and other agent tabs
+    // avoid landing in a Canvas-only window when a regular window is available.
+    add_window(&mut app, 4);
+    app.enter(4);
+    let canvas_idx = app.insert_agent_tab("https://canvas.test/".into(), alpha.clone(), None);
+    app.tabs[canvas_idx].work.canvas = true;
+
+    let gamma = mcp::agent::Identity::new("migrate-gamma", "Agent", "Gamma");
+    add_window(&mut app, 5);
+    app.enter(5);
+    let _gamma_win5_user = app.push_tab("https://win5.test/".into(), String::new());
+    let gamma_1_idx = app.insert_agent_tab("https://gamma-1.test/".into(), gamma.clone(), None);
+    let _gamma_1_id = app.tabs[gamma_1_idx].id;
+
+    add_window(&mut app, 6);
+    app.enter(6);
+    app.focused = 6;
+    let gamma_2_idx = app.insert_agent_tab("https://gamma-2.test/".into(), gamma.clone(), None);
+    let gamma_2_id = app.tabs[gamma_2_idx].id;
+    let delta = mcp::agent::Identity::new("migrate-delta", "Agent", "Delta");
+    let delta_idx = app.insert_agent_tab("https://delta-1.test/".into(), delta.clone(), None);
+    let delta_id = app.tabs[delta_idx].id;
+    // Put the Canvas-only window first in `parked` so fallback order alone would hit it.
+    app.parked.sort_by_key(|s| s.win != 4);
+    app.close_window("test");
+    assert_eq!(app.window_of_tab(gamma_2_id), Some(5));
+    assert_ne!(app.window_of_tab(delta_id), Some(4));
+    assert!(app.window_of_tab(delta_id).is_some());
 }
