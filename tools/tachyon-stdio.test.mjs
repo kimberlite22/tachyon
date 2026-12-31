@@ -437,6 +437,60 @@ test('Canvas wakes once per unread gesture without replaying writes or publishin
   assert.ok(!JSON.stringify(messages).includes('private value'));
 });
 
+
+test('overlapping Canvas waits recover independently and retain pending clicks on closure',
+  {timeout:10000}, async t=>{
+  const waits=new Map(), stopped=[];
+  let finish;
+  const closed=new Promise(resolve=>finish=resolve);
+  const {handle,messages}=await fakeTachyon(t, ({params},res)=>{
+    const {tab,wait_ms,after}=params.arguments;
+    const state={tab,viewport:[720,400],cursor:tab,health:{ready:true},revision:1};
+    if (wait_ms) {
+      const reads=waits.get(tab) ?? [];
+      reads.push(after);
+      waits.set(tab,reads);
+      if (reads.length===1) {
+        if (tab===1) return {isError:true,content:[{type:'text',text:'Browser did not respond within 70s'}]};
+        res.destroy();
+        return;
+      }
+      if (reads.length===2) {
+        const count=tab===1 ? 1 : 10;
+        state.cursor+=count;
+        state.events=Array.from({length:count},(_,i)=>({id:tab+i+1,name:'selection'}));
+      } else {
+        return {isError:true,content:[{type:'text',text:'Tab '+tab+' not found'}]};
+      }
+    }
+    return {content:[{type:'text',text:JSON.stringify(state)}]};
+  },{onMessage:message=>{
+    if (message.params?.data?.listening===false) {
+      stopped.push(message.params.data);
+      if (stopped.length===2) finish();
+    }
+  }});
+  await Promise.all([1,2].map(tab=>handle({id:tab,method:'tools/call',
+    params:{name:'canvas',arguments:{tab,follow:true}}})));
+  await closed;
+  assert.deepEqual(waits.get(1),[1,1,2]);
+  assert.deepEqual(waits.get(2),[2,2,12]);
+  const read=async id=>{
+    await handle({id,method:'tools/call',params:{name:'read',arguments:{tab:11}}});
+    return JSON.parse(messages.at(-1).result.content[0].text).canvas_feedback;
+  };
+  const notices=await read(3);
+  assert.equal(notices.length,2);
+  for (const {tab,events,listening,reason,missed,after} of notices) {
+    assert.equal(listening,false);
+    assert.equal(reason,'tab_closed');
+    assert.equal(after,tab);
+    assert.equal(missed,tab===1 ? undefined : 2);
+    assert.deepEqual(events.map(e=>e.id),tab===1 ? [2] : [5,6,7,8,9,10,11,12]);
+  }
+  assert.equal(await read(4),undefined);
+});
+
 test('successive canvas selections reach only the originating session, even with no log output',
   {timeout:10000}, async t=>{
   const waits=[];
