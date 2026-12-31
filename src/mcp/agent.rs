@@ -188,6 +188,7 @@ pub enum Op {
     DragData,
     /// Give drags back to the page, first letting go of a button still held at this point.
     DragEnd(String, Option<(f64, f64)>),
+    VideoEnd(String),
     Cdp(String, Value),
     /// The page's Chromium DevTools target ID, or null without a live page. Never wakes it.
     Target,
@@ -971,7 +972,7 @@ impl Op {
     pub(crate) fn runs_after_timeout(&self) -> bool {
         matches!(
             self,
-            Op::End | Op::Close | Op::PdfDetach(_) | Op::DragEnd(..)
+            Op::End | Op::Close | Op::PdfDetach(_) | Op::DragEnd(..) | Op::VideoEnd(_)
         ) || matches!(self, Op::Cdp(method, p) if method == "Input.dispatchKeyEvent" && p["type"] == "keyUp")
     }
 }

@@ -42,9 +42,9 @@ const TOOLS:&[Tool]=&[
     Tool{name:"wait",desc:"Wait for all supplied conditions. With no conditions, wait for page load.",fields:"tab text? selector? url? timeout? ready?"},
     Tool{name:"mute",desc:"Mute or unmute the tab for the user without changing player volume.",fields:"tab muted"},
     Tool{name:"listen",desc:"Capture playing audio as WAV. A selector limits capture to one player.",fields:"tab seconds? selector?"},
-    Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector? expected_url?"},
+    Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector?"},
     Tool{name:"media",desc:"Inspect playback, captions, player bounds, media ID, codecs and errors. Optionally play, pause, seek in seconds, set speed or select a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
-    Tool{name:"video_frames",desc:"Pause a finite video in the tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms? allow_playback?"},
+    Tool{name:"video_frames",desc:"Pause a finite video in the tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms?"},
     Tool{name:"park",desc:"Pause playback in the tab. Record the URL, media time and YouTube ID in list_pages. Set blank=true to unload it. Resume with go, then set seek on media.",fields:"tab blank?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the result. structuredContent separates the type, metadata and result, including null.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to collect up to 150 events or false to stop. Omit enabled to read 30 rows by default, up to 150. Set summary=true to group requests by host and outcome.",fields:"tab enabled? clear? summary? host? limit? offset?"},
@@ -101,7 +101,7 @@ fn kind(field: &str) -> &'static str {
         | "accept" | "enabled" | "clear" | "structured" | "mine" | "details" | "keep"
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
         | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" | "always_allow"
-        | "overwrite" | "allow_playback" => "boolean",
+        | "overwrite" => "boolean",
         "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" | "from"
         | "to" => "object",
         "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
@@ -221,12 +221,6 @@ fn describe(tool: &Tool) -> Value {
             "from" | "to" => json!({"$ref":"#/$defs/point"}),
             "steps" => {
                 json!({"type":"integer","minimum":1,"description":"Number of pointer moves between endpoints."})
-            }
-            "expected_url" => {
-                json!({"type":"string","description":"Check the full URL before and during capture. Stop on frame navigation. Omit to record the current page."})
-            }
-            "allow_playback" => {
-                json!({"type":"boolean","default":false,"description":"Accept matching frames during playback and report actual timestamps. Resume previously playing video and restore previously paused video paused."})
             }
             "page" => {
                 json!({"type":"integer","minimum":1,"description":"One-based PDF page number. Reads default to the first 10 pages."})
@@ -1026,13 +1020,6 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     }
     if name == "drag" {
         super::drag::check(args)?;
-    }
-    if args
-        .get("expected_url")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().is_empty())
-    {
-        return Err("Use a full URL for expected_url".into());
     }
     let target = args.get("selector").is_some() || args.get("element").is_some();
     if matches!(name, "click" | "hover")

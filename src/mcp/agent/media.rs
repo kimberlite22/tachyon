@@ -27,32 +27,6 @@ fn wav(pcm: &[u8], max_seconds: u64) -> ResultValue {
 }
 
 impl Job<'_> {
-    /// Where the tab is when that is not `expected`. The browser's own history answers, as a page
-    /// can replace anything a script would ask it. Queries can hold tokens and are left out.
-    fn moved_from(&self, expected: Option<&url::Url>) -> Result<Option<String>, String> {
-        let Some(expected) = expected else {
-            return Ok(None);
-        };
-        let history = self.cdp("Page.getNavigationHistory", json!({}))?;
-        let actual = history["currentIndex"]
-            .as_u64()
-            .and_then(|i| history["entries"][i as usize]["url"].as_str())
-            .ok_or("Cannot read the page address")?;
-        if url::Url::parse(actual).is_ok_and(|actual| actual == *expected) {
-            return Ok(None);
-        }
-        let shown = diagnostics::redact_url(actual);
-        Ok(Some(match shown {
-            Some(shown) if Some(&shown) == diagnostics::redact_url(expected.as_str()).as_ref() => {
-                format!(
-                    "The page is at {shown}, but its query or fragment differs from expected_url."
-                )
-            }
-            Some(shown) => format!("The page is at {shown}, not at expected_url."),
-            None => "The page is not at expected_url.".into(),
-        }))
-    }
-
     pub(super) fn observe(
         &self,
         name: &str,
@@ -64,32 +38,6 @@ impl Job<'_> {
         if !(1..=30).contains(&seconds) || !(1..=12).contains(&frames) {
             return Err("Use 1-30 seconds and 1-12 frames".into());
         }
-        let expected = args["expected_url"]
-            .as_str()
-            .map(url::Url::parse)
-            .transpose()
-            .map_err(|_| {
-                "expected_url must be a full URL, such as https://example.com/watch?v=1"
-            })?;
-        let document = || {
-            self.send(Op::Status)?["document"]
-                .as_u64()
-                .ok_or_else(|| "Cannot track the captured document".to_owned())
-        };
-        let initial = expected.as_ref().map(|_| document()).transpose()?;
-        if let Some(moved) = self.moved_from(expected.as_ref())? {
-            return Err(format!("Nothing was captured. {moved}"));
-        }
-        // The error ends the recording, and sound is only returned after a complete one.
-        let stay = || {
-            if let Some(moved) = self.moved_from(expected.as_ref())? {
-                return Err(format!("Capture stopped. {moved} Only frames taken before are returned, without sound."));
-            }
-            if initial.is_some() && Some(document()?) != initial {
-                return Err("Capture stopped. A frame navigated. Only earlier frames are returned, without sound.".to_owned());
-            }
-            Ok(())
-        };
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();
         let player_clock = std::cell::Cell::new((0, 0));
@@ -140,7 +88,6 @@ impl Job<'_> {
             while started.elapsed() < end {
                 // Check interruption between samples without blocking the UI thread.
                 let status = self.send(Op::Status)?;
-                stay()?;
                 if let Some(muted) = status["speaker_muted"].as_bool() {
                     speaker_muted = Some(muted);
                 }
@@ -158,8 +105,6 @@ impl Job<'_> {
                         params["captureBeyondViewport"] = json!(true);
                     }
                     let frame = self.cdp("Page.captureScreenshot", params)?;
-                    // The page can move on while the picture is taken.
-                    stay()?;
                     let data = frame["data"]
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -178,11 +123,11 @@ impl Job<'_> {
                     Duration::from_millis(100).min(end.saturating_sub(started.elapsed())),
                 );
             }
-            stay()
+            Ok(())
         })();
         let requested_ms = seconds * 1000;
         let report = || {
-            let start = tracking?;
+            let Some(start) = tracking else { return };
             let mut details = json!({});
             match start {
                 Ok(Value::Bool(true)) => {
@@ -195,19 +140,16 @@ impl Job<'_> {
                 let missed: Vec<_> = (next..frames).map(|i| i * requested_ms / frames).collect();
                 details["missed_frame_offsets_ms"] = json!(missed);
             }
-            details
-                .as_object()
-                .is_some_and(|o| !o.is_empty())
-                .then(|| text(details))
+            if details.as_object().is_some_and(|o| !o.is_empty()) {
+                out.push(text(details));
+            }
         };
         // Drain even on frame failure so the next capture can start immediately.
         if audio {
             let tab_sound = native.then(|| self.send(Op::Audio(None)));
             let player_sound = tap.map(|start| start.and_then(|_| player(false)));
-            let details = report();
+            report();
             record?;
-            stay()?;
-            out.extend(details);
             let (source, pcm, dropped_samples) = match choose_sound(tab_sound, player_sound) {
                 Ok(sound) => sound,
                 Err(reason) if name == "watch" && next > 0 => {
@@ -256,10 +198,8 @@ impl Job<'_> {
             out.push(text(summary));
             out.push(wav(&pcm, seconds)?);
         } else {
-            let details = report();
+            report();
             record?;
-            stay()?;
-            out.extend(details);
             if name == "watch" && next < frames {
                 out.push(text(json!({
                     "requested_ms": requested_ms,

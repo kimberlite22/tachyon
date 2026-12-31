@@ -375,6 +375,54 @@ fn drag_and_video_turns_are_scoped_to_the_tab_and_released_after_cleanup() {
 }
 
 #[test]
+fn video_without_time_for_a_sample_does_not_prepare() {
+    let dispatch: Dispatcher = Arc::new(|_| panic!("the player should remain untouched"));
+    let job = Job {
+        dispatch: &dispatch,
+        who: Identity::new("test", "test", ""),
+        tab: Some(72003),
+        generation: None,
+        deadline: Instant::now() + Duration::from_secs(3),
+    };
+    let mut out = Vec::new();
+    let resume = json!({"times":[1],"video_id":"sample00001"});
+    job.video_frames(&json!({"resume":resume}), &mut out)
+        .unwrap();
+    let report: Value = serde_json::from_str(out[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(report["frames_captured"], 0);
+    assert_eq!(report["resume"], resume);
+}
+
+#[test]
+fn a_lost_prepare_reply_still_releases_its_own_video_guard() {
+    let prepared = Arc::new(Mutex::new(None));
+    let observed = prepared.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        match cmd.op {
+            Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
+            Op::PageEval(params, None) => {
+                let request = page_request(&params);
+                assert_eq!(request["args"]["phase"], "prepare");
+                *observed.lock().unwrap() =
+                    Some(request["args"]["token"].as_str().unwrap().to_owned());
+                Err("Lost preparation response".into())
+            }
+            Op::VideoEnd(token) => {
+                assert_eq!(observed.lock().unwrap().take(), Some(token));
+                Ok(Value::Null)
+            }
+            _ => panic!(),
+        }
+    });
+    let args = json!({"tab":72004,"session":"test","times":[1]});
+    let reply = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+    assert_eq!(reply["isError"], true);
+    assert!(prepared.lock().unwrap().is_none());
+    assert!(Op::VideoEnd("test".into()).runs_after_timeout());
+}
+
+#[test]
 fn overlapping_video_calls_use_distinct_tokens_through_restoration() {
     let both = Arc::new(std::sync::Barrier::new(2));
     let steps = Arc::new(Mutex::new(Vec::new()));
@@ -387,6 +435,10 @@ fn overlapping_video_calls_use_distinct_tokens_through_restoration() {
                 Ok(json!({"mine":true}))
             }
             Op::End => Ok(json!({"mine":true})),
+            Op::VideoEnd(token) => {
+                seen.lock().unwrap().push((token, "release".to_owned()));
+                Ok(Value::Null)
+            }
             Op::PageEval(params, None) => {
                 let args = page_request(&params)["args"].take();
                 let phase = args["phase"].as_str().unwrap();
@@ -415,12 +467,13 @@ fn overlapping_video_calls_use_distinct_tokens_through_restoration() {
         sample();
     });
     let steps = steps.lock().unwrap();
-    assert_eq!(steps.len(), 6);
-    assert_ne!(steps[0].0, steps[3].0);
-    for run in steps.as_chunks::<3>().0 {
+    assert_eq!(steps.len(), 8);
+    assert_ne!(steps[0].0, steps[4].0);
+    for run in steps.as_chunks::<4>().0 {
         assert_eq!(run[0].1, "prepare");
         assert_eq!(run[1].1, "frame");
         assert_eq!(run[2].1, "restore");
+        assert_eq!(run[3].1, "release");
         assert!(run.iter().all(|(token, _)| token == &run[0].0));
     }
 }
@@ -432,6 +485,7 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
     let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(cmd) = call else { panic!() };
         let params = match cmd.op {
+            Op::VideoEnd(_) => return Ok(Value::Null),
             Op::Begin(_) | Op::End => return Ok(json!({"mine":true})),
             Op::PageEval(params, None) => params,
             _ => panic!("unexpected video command"),
@@ -490,6 +544,7 @@ fn a_refused_video_still_reports_its_error_and_playback_support() {
     let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
+            Op::VideoEnd(_) => Ok(Value::Null),
             Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
             Op::PageEval(params, None) => {
                 seen.lock().unwrap().push(video_step(&params).0);
@@ -2959,164 +3014,6 @@ fn a_refused_drag_presses_nothing() {
     ] {
         assert!(catalog::validate_step("drag", &bad).is_err(), "{bad}");
     }
-}
-
-/// Watches a page that is at `after` once `shots` pictures were taken, or once `reads` address
-/// reads were answered. Returns the reply and how many pictures were taken.
-fn watch_moving_page(
-    args: Value,
-    after: &'static str,
-    shots: usize,
-    reads: usize,
-) -> (Value, usize) {
-    let seen = Arc::new(Mutex::new((0, 0, false)));
-    let counts = seen.clone();
-    let dispatch: Dispatcher = Arc::new(move |call| {
-        let Call::Agent(cmd) = call else { panic!() };
-        let mut counts = counts.lock().unwrap();
-        match cmd.op {
-            Op::Begin(_) | Op::End | Op::Status => {
-                let changed = (after == "replace" && counts.0 > 0)
-                    || (matches!(after, "drain" | "last_report") && counts.2);
-                Ok(json!({"mine":true,"document":if changed {2} else {1}}))
-            }
-            Op::Audio(Some(_)) => Ok(json!(true)),
-            // Sound from the whole time, the other page included.
-            Op::Audio(None) => {
-                counts.2 = true;
-                Ok(json!({"pcm":"AQACAA==","dropped_samples":0}))
-            }
-            Op::Cdp(method, _) => match method.as_str() {
-                // A page can answer anything here, so its word must not count.
-                "Runtime.evaluate" if after == "last_report" => {
-                    if counts.0 == 0 {
-                        Ok(json!({"result":{"value":true}}))
-                    } else {
-                        counts.2 = true;
-                        Ok(json!({"result":{"value":"new-document-playback"}}))
-                    }
-                }
-                "Runtime.evaluate" => Ok(json!({"result":{"value":false}})),
-                "Page.getNavigationHistory" => {
-                    let moved = counts.0 >= shots || counts.1 >= reads;
-                    counts.1 += 1;
-                    let url = if moved {
-                        after
-                    } else {
-                        "https://a.test/watch?v=1"
-                    };
-                    Ok(
-                        json!({"currentIndex":1,"entries":[{"url":"about:blank"},{"url":url},{"url":"https://later.test/"}]}),
-                    )
-                }
-                "Page.captureScreenshot" => {
-                    counts.0 += 1;
-                    Ok(json!({"data":"YQ=="}))
-                }
-                other => panic!("unexpected {other}"),
-            },
-            other => panic!("unexpected {other:?}"),
-        }
-    });
-    let mut request = json!({"tab":1,"session":"test","seconds":1,"frames":2,
-        "expected_url":"HTTPS://a.test:443/watch?v=1"});
-    request
-        .as_object_mut()
-        .unwrap()
-        .extend(args.as_object().unwrap().clone());
-    let reply = call("watch", &request, &Value::Null, &dispatch).unwrap();
-    let taken = seen.lock().unwrap().0;
-    (reply, taken)
-}
-
-#[test]
-fn watch_returns_nothing_from_another_address() {
-    const NEVER: usize = usize::MAX;
-    let kinds = |reply: &Value, kind: &str| {
-        let blocks = reply["content"].as_array().unwrap();
-        blocks.iter().filter(|b| b["type"] == kind).count()
-    };
-    for audio in [false, true] {
-        let (reply, _) = watch_moving_page(json!({"audio":audio}), "last_report", NEVER, NEVER);
-        assert_eq!(reply["isError"], true, "{reply}");
-        assert_eq!(kinds(&reply, "audio"), 0);
-        assert!(!reply.to_string().contains("new-document-playback"));
-    }
-    let (stayed, _) = watch_moving_page(json!({}), "", NEVER, NEVER);
-    assert_eq!(stayed["isError"], false, "{stayed}");
-    assert_eq!((kinds(&stayed, "image"), kinds(&stayed, "audio")), (2, 1));
-
-    for (event, images) in [("replace", 0), ("drain", 2)] {
-        let (changed, _) = watch_moving_page(json!({}), event, NEVER, NEVER);
-        assert_eq!(changed["isError"], true);
-        assert_eq!(
-            (kinds(&changed, "image"), kinds(&changed, "audio")),
-            (images, 0)
-        );
-    }
-    let secret = "https://a.test/watch?v=2&token=secret#private";
-    let (before, taken) = watch_moving_page(json!({}), secret, 0, NEVER);
-    assert_eq!((before["isError"].clone(), taken), (json!(true), 0));
-    assert!(before.to_string().contains("Nothing was captured"));
-    assert!(before.to_string().contains("query or fragment differs"));
-
-    // Gone while the first picture was taken, so that picture is dropped too.
-    let (during, taken) = watch_moving_page(json!({}), secret, 1, NEVER);
-    assert_eq!(taken, 1);
-    assert_eq!((kinds(&during, "image"), kinds(&during, "audio")), (0, 0));
-    // Gone between the pictures: the first stays, the sound of both pages does not.
-    let (between, _) = watch_moving_page(json!({}), "https://b.test/x?token=secret", NEVER, 4);
-    assert_eq!((kinds(&between, "image"), kinds(&between, "audio")), (1, 0));
-    assert!(between.to_string().contains("https://b.test/x"));
-    for reply in [before, during, between] {
-        assert_eq!(reply["isError"], true);
-        assert!(!reply.to_string().contains("secret") && !reply.to_string().contains("private"));
-    }
-    let (bad, _) = watch_moving_page(json!({"expected_url":"a.test/watch"}), "", NEVER, NEVER);
-    assert!(bad.to_string().contains("must be a full URL"));
-}
-
-#[test]
-fn a_video_that_was_playing_is_left_playing_only_when_asked() {
-    let restores = Arc::new(Mutex::new(Vec::new()));
-    let seen = restores.clone();
-    let dispatch: Dispatcher = Arc::new(move |call| {
-        let Call::Agent(cmd) = call else { panic!() };
-        let Op::PageEval(params, None) = cmd.op else {
-            return Ok(json!({"mine":true}));
-        };
-        let args = page_request(&params)["args"].take();
-        let allow = args["allow_playback"] == true;
-        let value = match args["phase"].as_str().unwrap() {
-            "prepare" if allow => json!({"start":1.0,"expect":{},"was_playing":true}),
-            "prepare" => json!({"start":1.0,"expect":{}}),
-            "frame" if allow => json!({"actual":2.0,"method":"playback","jpeg":"YQ=="}),
-            "frame" => json!({"missing":"playback resumed","stop":true}),
-            _ => {
-                seen.lock().unwrap().push(args["was_playing"].clone());
-                if allow {
-                    json!({"restored":false,"playing":true})
-                } else {
-                    json!({"restored":false})
-                }
-            }
-        };
-        Ok(json!({"result":{"value":value}}))
-    });
-    let report = |allow: bool| -> Value {
-        let args = json!({"tab":1,"session":"test","times":[2],"allow_playback":allow});
-        let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
-        serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap()
-    };
-    let playing = report(true);
-    assert_eq!(playing["frames"][0]["method"], "playback");
-    assert_eq!(playing["playing"], true);
-    assert!(playing.get("was_playing").is_none() && playing.get("restored_time").is_none());
-    let paused = report(false);
-    assert!(paused["restore_error"].is_string());
-    assert_eq!(paused["stopped"], "playback resumed");
-    assert!(paused["hint"].is_string() && paused.get("playing").is_none());
-    assert_eq!(*restores.lock().unwrap(), [json!(true), json!(false)]);
 }
 
 #[test]

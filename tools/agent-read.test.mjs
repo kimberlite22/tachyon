@@ -294,12 +294,12 @@ function playerFixture(VideoFrame, globals = {}) {
     getContext:()=>({fillRect(){},drawImage:(_, ...args)=>draws.push(args),fillText:s=>labels.push(s)}),
     toDataURL:()=> 'data:image/jpeg;base64,YQ=='
   };
-  const fn = runInNewContext('('+source('video.js')+')',{
+  const [fn,release] = runInNewContext('[('+source('video.js')+'),('+source('video-release.js')+')]',{
     ...globals,VideoFrame,innerWidth:1000,innerHeight:500,
     HTMLMediaElement:Video,HTMLVideoElement:Video,URL,location:{href:'https://www.youtube.com/watch?v=sample00001'},
     document:{createElement:()=>canvas,querySelector:()=>null,querySelectorAll:()=>[el]},setTimeout,clearTimeout,
   });
-  return {el,player,draws,labels,steps,canvas,read:options=>fn(el,options),park:()=>fn(null,{phase:'park'})};
+  return {el,player,draws,labels,steps,canvas,release,read:options=>fn(el,options),park:()=>fn(null,{phase:'park'})};
 }
 
 test('site caption metadata follows the current page and never exposes track URLs', async () => {
@@ -354,7 +354,8 @@ test('successful media reads remove signed paths before returning decoder errors
     window:{},crypto:webcrypto,HTMLMediaElement:el.constructor,document:{querySelector:()=>el}
   });
   for (const url of ["https://example.test/clip(1).mp4?sig=SHORT", "https://example.test/d'Art.mp4?sig=SHORT",
-                     "clip(1).mp4?sig=SHORT", "blob:https://example.test/d'Art(1)?sig=SHORT"]) {
+                     "clip(1).mp4?sig=SHORT", "/stream?sig=SHORT", "/a/b#SHORT",
+                     "blob:https://example.test/d'Art(1)?sig=SHORT"]) {
     el.error = {code:3,message:'Playback failed ('+url+')'};
     const report = await media({op:'media',args:{}},null,null,(_,options)=>read(options));
     assert.equal(report.error_code,3);
@@ -462,44 +463,6 @@ async function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
     {document,window,crypto:webcrypto,innerWidth:100,innerHeight:100,scrollX:0,scrollY:0,CSS:{escape:id=>id}});
 }
 
-test('allow_playback takes a matching frame from a playing video and leaves it running', async () => {
-  let ahead = 0;
-  const {el,read,steps} = playerFixture(class {
-    constructor(video) { this.timestamp = (video.currentTime + ahead) * 1e6; }
-    close() {}
-  });
-  el.play = async () => { el.paused = false; };
-  const ready = await read({phase:'prepare',allow_playback:true});
-  assert.equal(ready.was_playing,true);
-  assert.equal(el.paused,true);
-  // The site starts the player again after every seek.
-  el.paused = false;
-  const frame = (time,allow_playback=true) =>
-    read({phase:'frame',time,expect:ready.expect,frame_timeout_ms:100,allow_playback});
-  ahead = 0.04;
-  const taken = await frame(1);
-  assert.equal(taken.method,'playback');
-  assert.equal(taken.actual,1.04);
-  assert.equal(taken.jpeg,'YQ==');
-  assert.equal(el.paused,false);
-  ahead = 0.5;
-  assert.equal((await frame(2)).missing,'frame timeout','a frame from another moment never passes as this one');
-  assert.deepEqual(plain(await frame(1,false)),{missing:'playback resumed',stop:true});
-  // The site can also start it in its own handler for the seek, ahead of this one.
-  el.paused = true;
-  el.addEventListener('seeked',() => { el.paused = false; });
-  assert.deepEqual(plain(await frame(3,false)),{missing:'playback resumed',stop:true});
-  // Playing at the end: neither paused nor moved.
-  const before = steps.length;
-  const restore = options => read({phase:'restore',time:2.5,expect:ready.expect,...options});
-  assert.deepEqual(plain(await restore({allow_playback:true,was_playing:true})),{restored:false,playing:true});
-  assert.equal(steps.length,before);
-  // It played before and the pause held, so it plays again.
-  await read({phase:'prepare',allow_playback:true});
-  assert.deepEqual(plain(await restore({allow_playback:true,was_playing:true})),{restored:true,playing:true});
-  assert.equal(el.currentTime,2.5);
-});
-
 test('a video that was paused is paused again where it was, whatever its page does', async () => {
   const listeners = new Map();
   const {el,read,steps} = playerFixture(undefined,{
@@ -507,25 +470,41 @@ test('a video that was paused is paused again where it was, whatever its page do
   el.play = () => { el.paused = false; el.dispatchEvent(new Event('play')); };
   el.clock = 3;
   el.paused = true;
-  const ready = await read({phase:'prepare',allow_playback:true});
-  assert.equal(ready.was_playing,false);
+  const ready = await read({phase:'prepare'});
   el.addEventListener('seeked',() => el.play());
   el.clock = 9;
   el.play();
-  const restore = () => read({phase:'restore',time:3,expect:ready.expect,allow_playback:true,was_playing:false,frame_timeout_ms:100});
+  const restore = () => read({phase:'restore',time:3,expect:ready.expect,frame_timeout_ms:100});
   // The fake emits seeked but never presents time 3.
-  assert.deepEqual(plain(await restore()),{restored:false,playing:false,presentation_timeout:true});
+  assert.deepEqual(plain(await restore()),{restored:false,presentation_timeout:true});
   assert.equal(el.currentTime,3);
   assert.equal(steps.at(-1),3);
   assert.equal(listeners.size,0);
   el.clock = 9;
-  await read({phase:'prepare',allow_playback:true});
+  await read({phase:'prepare'});
   const pending = restore();
   listeners.get('pointerdown')({isTrusted:true});
-  assert.deepEqual(plain(await pending),{restored:false,playing:true});
+  assert.deepEqual(plain(await pending),{restored:false});
   assert.equal(listeners.size,0);
   el.play();
   assert.equal(el.paused,false);
+});
+
+test('capture cleanup is scoped, safe after detachment and leaves the player alone', async () => {
+  const listeners = new Map();
+  const {el,read,release,steps} = playerFixture(undefined,{
+    addEventListener:(name,fn)=>listeners.set(name,fn), removeEventListener:name=>listeners.delete(name)});
+  await read({phase:'prepare',token:'active'});
+  release('old');
+  assert.ok(listeners.size);
+  el.isConnected=false;
+  el.paused=false;
+  release('active');
+  release('active');
+  assert.equal(listeners.size,0);
+  assert.equal(el[Symbol.for('tachyon.video.capture')],undefined);
+  assert.equal(el.paused,false);
+  assert.deepEqual(steps,[]);
 });
 
 test('late video work cannot seek or restore another capture on the same player', async () => {
@@ -550,7 +529,7 @@ test('default restoration pauses a site restart and in-flight user input cancels
       addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener:name=>listeners.delete(name)});
     el.paused = true;
     const {expect} = await read({phase:'prepare'});
-    const frame = read({phase:'frame',time:3,expect,allow_playback:true,frame_timeout_ms:800});
+    const frame = read({phase:'frame',time:3,expect,frame_timeout_ms:800});
     el.paused = false;
     el.clock = 11;
     if (name === 'seeking') el.dispatchEvent(new Event('seeking'));

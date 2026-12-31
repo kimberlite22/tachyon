@@ -1222,12 +1222,16 @@ impl InputReports {
         // Check at listener time, not when this message reaches the browser.
         // Even a perfectly matching report belongs to the user if the event
         // was already in the past. A stalled renderer thus fails safe.
+        let wall = wall + 0.5; // Date.now truncates to milliseconds.
         let Some(i) = self.0.iter().position(|d| {
-            !d.reported
-                && d.kind == kind
-                && age < -2.0
-                && (wall - d.stamp + 0.5).abs() <= 1.5
-                && (stamp - d.stamp).abs() <= 2.0
+            if d.reported || d.kind != kind || age >= -2.0 {
+                return false;
+            }
+            let a = (stamp - d.stamp).abs();
+            let b = (wall - d.stamp).abs();
+            // Windows can shift both clocks together by more than 2 ms.
+            // Only admit that extra skew when the two estimates agree.
+            (a <= 2.0 && b <= 1.5) || (a.max(b) <= 4.0 && (stamp - wall).abs() <= 1.0)
         }) else {
             if let Some(d) = self.0.iter().rev().find(|d| !d.reported && d.kind == kind) {
                 debug!(
@@ -4140,10 +4144,6 @@ impl WebView {
         }
     }
 
-    pub fn document(&self) -> u64 {
-        self.cdp.borrow().document
-    }
-
     pub fn dialog(&self) -> Option<serde_json::Value> {
         self.cdp.borrow().dialog.clone()
     }
@@ -4817,6 +4817,20 @@ mod tests {
             assert!(!reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
             assert!(reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
         }
+    }
+
+    #[test]
+    fn matching_clock_skew_does_not_admit_delayed_physical_input() {
+        let mut reports = InputReports::default();
+        let mut params = serde_json::json!({"type":"mousePressed","button":"left"});
+        reports.begin(7, "Input.dispatchMouseEvent", &mut params);
+        let stamp = params["timestamp"].as_f64().unwrap() * 1000.0;
+        let windows = format!("mouse:{}:{}", stamp - 2.03, stamp - 2.43);
+        assert!(reports.human(&format!("{windows}:34")));
+        assert!(reports.human(&format!("mouse:{}:{stamp}:-97.1", stamp - 2.03)));
+        assert!(!reports.human(&format!("{windows}:-97.1")));
+        assert!(!reports.finish(7, true));
+        assert!(reports.human(&format!("{windows}:-97.1")));
     }
 
     #[test]

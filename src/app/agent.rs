@@ -1099,6 +1099,22 @@ impl App {
             record_cancel(cancel, view, tab_id, id);
             return Ok(None);
         }
+        if let Op::VideoEnd(token) = op {
+            // A discarded view has no active player or listeners. Do not wake it.
+            let Some(view) = t.view.as_ref() else {
+                return Ok(Some(Value::Null));
+            };
+            let tx = answer.clone();
+            let code = format!(
+                "({})({})",
+                include_str!("../mcp/agent/video-release.js"),
+                json!(token)
+            );
+            view.execute_script(&code, move |v| {
+                let _ = tx.send(v.map(|_| Value::Null));
+            });
+            return Ok(None);
+        }
         if let Op::DragEnd(token, held) = op {
             // Cleanup only, so a takeover or timeout never leaves the button down.
             let tx = answer.clone();
@@ -1337,7 +1353,6 @@ impl App {
             Op::Status => {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating,
-                    "document":t.view.as_ref().map(WebView::document),
                     "http_status":t.http_status, "title":t.title,
                     "speaker_muted":t.view.as_ref().and_then(WebView::speaker_muted),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
