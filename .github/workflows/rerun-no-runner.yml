@@ -15,26 +15,43 @@ concurrency:
 
 jobs:
   retry-unassigned:
-    if: >-
-      github.event.workflow_run.conclusion != 'success' &&
-      github.event.workflow_run.run_attempt < 4
+    if: github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Rerun only jobs that never acquired a runner
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          WORKFLOW_NAME: ${{ github.event.workflow.name }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess, sys, time
+
+          MAX_RETRIES = 3
+          DELAYS_SECONDS = (60, 180, 360)
 
           repo = os.environ["GITHUB_REPOSITORY"]
           run_id = os.environ["RUN_ID"]
           attempt = int(os.environ["RUN_ATTEMPT"])
           workflow = os.environ["WORKFLOW_NAME"]
+          workflow_path = os.environ["WORKFLOW_PATH"]
+
+          def warn_and_summarize(msg, warn=True):
+              prefix = "::warning::" if warn else ""
+              print(f"{prefix}{msg}", flush=True)
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as summary:
+                      summary.write(msg + "\n")
+
+          def manual_command():
+              gh_cmd = f"gh run rerun {run_id} --failed"
+              if workflow_path == ".github/workflows/tests.yml" or workflow == "tests":
+                  return f"tools\\test.ps1 -CheckRun {run_id} -Rerun or {gh_cmd}"
+              return gh_cmd
 
           def api(path, method="GET"):
               res = subprocess.run(
@@ -55,7 +72,7 @@ jobs:
                   data = api(f"{path}{sep}per_page=100&page={page}")
                   if list_key is None:
                       if not isinstance(data, list):
-                          print(f"Unexpected non-list response reading {path} page {page}.", file=sys.stderr)
+                          warn_and_summarize(f"Unexpected non-list response reading {path} page {page}.")
                           sys.exit(1)
                       items.extend(data)
                       if len(data) < 100:
@@ -68,9 +85,8 @@ jobs:
                           break
                       if not page_items:
                           if total is not None and len(items) < int(total):
-                              print(
-                                  f"Incomplete pagination reading {path}: received {len(items)} of {total} items.",
-                                  file=sys.stderr,
+                              warn_and_summarize(
+                                  f"Incomplete pagination reading {path}: received {len(items)} of {total} items."
                               )
                               sys.exit(1)
                           break
@@ -101,16 +117,39 @@ jobs:
                   sys.exit(0)
               missed.append(job.get("name"))
 
-          delay = {1: 60, 2: 180, 3: 360}.get(attempt, 360)
           names = ", ".join(missed)
-          msg = (
+          if attempt > MAX_RETRIES:
+              warn_and_summarize(
+                  f"Stopped auto-rerunning {workflow} run {run_id} after attempt {attempt} "
+                  f"(reached {MAX_RETRIES} automatic retries). "
+                  f"No hosted runner picked up: {names}. "
+                  f"Rerun manually with: {manual_command()}."
+              )
+              sys.exit(0)
+
+          delay = DELAYS_SECONDS[min(attempt - 1, len(DELAYS_SECONDS) - 1)]
+          warn_and_summarize(
               f"Rerunning {workflow} run {run_id} (after attempt {attempt}) in {delay}s "
-              f"because no hosted runner picked up: {names}."
+              f"because no hosted runner picked up: {names}.",
+              warn=False,
           )
-          print(msg, flush=True)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write(msg + "\n")
           time.sleep(delay)
           api(f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", method="POST")
           print("Rerun requested.")
           PY
+
+      - name: Report interrupted rerun
+        if: cancelled()
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_NAME: ${{ github.event.workflow.name }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
+        run: |
+          manual="gh run rerun $RUN_ID --failed"
+          if [ "$WORKFLOW_PATH" = ".github/workflows/tests.yml" ] || [ "$WORKFLOW_NAME" = "tests" ]; then
+            manual="tools\\test.ps1 -CheckRun $RUN_ID -Rerun or $manual"
+          fi
+          msg="Automatic rerun of $WORKFLOW_NAME run $RUN_ID (after attempt $RUN_ATTEMPT) was cancelled or timed out (timeout-minutes: 15) before finishing. Rerun manually with: $manual."
+          echo "::warning::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
