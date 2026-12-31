@@ -71,15 +71,25 @@ impl Job<'_> {
             .map_err(|_| {
                 "expected_url must be a full URL, such as https://example.com/watch?v=1"
             })?;
+        let document = || {
+            self.send(Op::Status)?["document"]
+                .as_u64()
+                .ok_or_else(|| "Cannot track the captured document".to_owned())
+        };
+        let initial = expected.as_ref().map(|_| document()).transpose()?;
         if let Some(moved) = self.moved_from(expected.as_ref())? {
             return Err(format!("Nothing was captured. {moved}"));
         }
         // The error ends the recording, and sound is only returned after a complete one.
-        let stay = || match self.moved_from(expected.as_ref())? {
+        let stay = || {
+            match self.moved_from(expected.as_ref())? {
             Some(moved) => Err(format!(
                 "Capture stopped. {moved} Only frames taken before are returned, without sound."
             )),
+            None if initial.is_some() && Some(document()?) != initial => Err(
+                "Capture stopped. A frame navigated. Only earlier frames are returned, without sound.".into()),
             None => Ok(()),
+        }
         };
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();
@@ -196,6 +206,7 @@ impl Job<'_> {
             let player_sound = tap.map(|start| start.and_then(|_| player(false)));
             report();
             record?;
+            stay()?;
             let (source, pcm, dropped_samples) = match choose_sound(tab_sound, player_sound) {
                 Ok(sound) => sound,
                 Err(reason) if name == "watch" && next > 0 => {

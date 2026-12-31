@@ -4860,9 +4860,9 @@ impl App {
             }
             EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(id, n, error, kept),
             EngineEvent::CanvasFlushed(problem) => self.canvas_flushed(id, &problem),
-            EngineEvent::HumanInput(kind) => {
-                let agents = self.tabs[idx].work.takes_injected(kind);
-                if is_active && self.focused == self.win && !agents {
+            EngineEvent::AgentInput => self.tabs[idx].work.input_confirmed(),
+            EngineEvent::HumanInput => {
+                if is_active && self.focused == self.win {
                     if self.ui.get_zoom_open() {
                         self.dismiss_transient();
                     }

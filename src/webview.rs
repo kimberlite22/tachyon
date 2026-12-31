@@ -193,8 +193,8 @@ pub enum EngineEvent {
         can_forward: bool,
     },
     NewWindow(NewWindowRequest),
-    /// Trusted input on the page, by kind: a press, a key or a wheel, from the user or an agent.
-    HumanInput(&'static str),
+    HumanInput,
+    AgentInput,
     CanvasStore(String),
     CanvasSaved(u64, String, bool),
     /// A Canvas about to close handed over its last change, or this went wrong.
@@ -254,33 +254,32 @@ pub enum EngineEvent {
     CertError(CertErrorInfo),
 }
 
+// Only this isolated world has the binding. Page scripts cannot call or replace it.
+// Pointerdown includes touch and pen. A second touchstart listener would double report.
+const INPUT_SCRIPT: &str = r#"(() => {
+  const send = window.__tachyonInteraction;
+  for (const kind of ['pointerdown','keydown','wheel']) {
+    addEventListener(kind, event => {
+      if (!event.isTrusted) return;
+      const name = kind === 'pointerdown' ? event.pointerType : kind;
+      send(name + ':' + (performance.timeOrigin + event.timeStamp));
+    }, {capture:true, passive:true});
+  }
+  if (window !== window.top) return;
+  let ratio = devicePixelRatio;
+  addEventListener('resize', () => {
+    if (devicePixelRatio !== ratio) {
+      ratio = devicePixelRatio;
+      send('scale');
+    }
+  });
+})();"#;
+
 /// Send changes to residency guards before a tab switch can trigger eviction.
 const RESIDENCY_SCRIPT: &str = r#"(() => {
   if (window !== window.top) return;
   if (window.__tachyonWatching) { window.__tachyonWatching(); return; }
   window.__tachyonWatching = report;
-  // Chromium changes the page scale itself on Ctrl+wheel. The host reads
-  // the actual zoom level, including when a monitor change also resizes us.
-  let ratio = devicePixelRatio;
-  addEventListener('resize', () => {
-    if (devicePixelRatio !== ratio) {
-      ratio = devicePixelRatio;
-      window.__tachyonInteraction?.('scale');
-    }
-  });
-  // The host tells the user's input from an agent's by counting, so every press and key goes
-  // out. Only what comes in floods, wheels and held keys, is thinned.
-  let lastFlood = -Infinity;
-  for (const event of ['pointerdown','keydown','wheel','touchstart']) {
-    addEventListener(event, e => {
-      if (!e.isTrusted) return;
-      if (event === 'wheel' || e.repeat) {
-        if (performance.now() - lastFlood <= 200) return;
-        lastFlood = performance.now();
-      }
-      window.__tachyonInteraction?.(event);
-    }, {capture:true, passive:true});
-  }
   const playing = new Set();
   let audible = false;
   function mediaChanged(event) {
@@ -1083,7 +1082,99 @@ impl SharedView {
     }
 }
 
+#[derive(Default)]
+struct InputReports(Vec<Dispatch>);
+
+struct Dispatch {
+    id: i32,
+    kind: &'static str,
+    stamp: f64,
+    confirmed: bool,
+    reported: bool,
+    sent: Instant,
+}
+
+impl InputReports {
+    fn begin(&mut self, id: i32, method: &str, params: &mut serde_json::Value) {
+        let kind = match (method, params["type"].as_str()) {
+            ("Input.dispatchMouseEvent", Some("mousePressed")) => "mouse",
+            ("Input.dispatchMouseEvent", Some("mouseWheel")) => "wheel",
+            ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown")) => "keydown",
+            ("Input.dispatchTouchEvent", Some("touchStart")) => "touch",
+            _ => return,
+        };
+        self.expire();
+        // Keep the event clock distinct from a simultaneous physical press.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            * 1000.0
+            - 32.0;
+        params["timestamp"] = serde_json::json!(stamp / 1000.0);
+        self.0.push(Dispatch {
+            id,
+            kind,
+            stamp,
+            confirmed: false,
+            reported: false,
+            sent: Instant::now(),
+        });
+    }
+
+    fn expire(&mut self) {
+        self.0
+            .retain(|d| !d.confirmed || d.sent.elapsed() < Duration::from_secs(2));
+    }
+
+    // Some reports precede the acknowledgement. Hold only that exact report
+    // and release it as human on rejection or cancellation.
+    fn finish(&mut self, id: i32, success: bool) -> bool {
+        let Some(i) = self.0.iter().position(|d| d.id == id) else {
+            return false;
+        };
+        if !success || self.0[i].reported {
+            return self.0.swap_remove(i).reported && !success;
+        }
+        self.0[i].confirmed = true;
+        self.0[i].sent = Instant::now();
+        false
+    }
+
+    fn human(&mut self, payload: &str) -> bool {
+        self.expire();
+        let Some((kind, stamp)) = payload.split_once(':') else {
+            return true;
+        };
+        let Ok(stamp) = stamp.parse::<f64>() else {
+            return true;
+        };
+        // timeOrigin and timeStamp are independently rounded by Chromium.
+        let Some(i) = self
+            .0
+            .iter()
+            .position(|d| !d.reported && d.kind == kind && (stamp - d.stamp).abs() <= 0.25)
+        else {
+            return true;
+        };
+        if self.0[i].confirmed {
+            self.0.swap_remove(i);
+        } else {
+            self.0[i].reported = true;
+        }
+        false
+    }
+}
+
+fn next_document() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 struct CdpState {
+    inputs: InputReports,
+    document: u64,
+    drag_document: Option<u64>,
     tab: TabId,
     parent: NativeWindow,
     is_agent: bool,
@@ -1115,6 +1206,34 @@ struct CdpState {
 }
 
 impl CdpState {
+    fn finish_input(&mut self, id: i32, success: bool) {
+        if self.inputs.finish(id, success) {
+            post_engine(self.tab, EngineEvent::HumanInput);
+        }
+    }
+
+    fn page_event(&mut self, method: &str) {
+        if matches!(
+            method,
+            "Page.frameNavigated"
+                | "Page.navigatedWithinDocument"
+                | "Page.frameAttached"
+                | "Page.frameDetached"
+                | "Page.frameSubtreeWillBeDetached"
+                | "Page.documentOpened"
+                | "Inspector.targetCrashed"
+        ) {
+            self.document = next_document();
+        }
+    }
+
+    fn stale_drag(&self, method: &str) -> bool {
+        matches!(
+            method,
+            "Input.dispatchMouseEvent" | "Input.dispatchDragEvent"
+        ) && self.drag_document.is_some_and(|id| id != self.document)
+    }
+
     fn new(tab: TabId, parent: NativeWindow) -> Self {
         Self {
             tab,
@@ -1132,6 +1251,9 @@ impl CdpState {
             pdf_call: None,
             dialog: None,
             drag: None,
+            inputs: InputReports::default(),
+            document: next_document(),
+            drag_document: None,
             shared: Default::default(),
             speaker_muted: false,
             page_log: false,
@@ -1271,6 +1393,7 @@ wrap_dev_tools_message_observer! {
             success: ::std::os::raw::c_int,
             result: Option<&[u8]>,
         ) {
+            self.state.borrow_mut().finish_input(message_id, success != 0);
             let cb = self.state.borrow_mut().pending.remove(&message_id);
             let Some(cb) = cb else {
                 if success == 0 { debug!("CEF rejected CDP request {message_id}"); }
@@ -1298,6 +1421,7 @@ wrap_dev_tools_message_observer! {
         ) {
             let Some(method) = method else { return };
             let method = method.to_string();
+            self.state.borrow_mut().page_event(&method);
             if method == "Page.javascriptDialogOpening" {
                 if let Ok(v)=serde_json::from_slice::<serde_json::Value>(params.unwrap_or_default()){
                     let message:String=v["message"].as_str().unwrap_or_default().chars().take(500).collect();
@@ -1334,13 +1458,9 @@ wrap_dev_tools_message_observer! {
                     match v["name"].as_str() {
                         Some("__tachyonInteraction") if v["payload"] == "scale" => post_engine(tab, EngineEvent::ScaleChanged),
                         Some("__tachyonInteraction") => {
-                            let kind = match v["payload"].as_str() {
-                                Some("pointerdown") => "pointerdown",
-                                Some("keydown") => "keydown",
-                                Some("wheel") => "wheel",
-                                _ => "touchstart",
-                            };
-                            post_engine(tab, EngineEvent::HumanInput(kind));
+                            if self.state.borrow_mut().inputs.human(v["payload"].as_str().unwrap_or_default()) {
+                                post_engine(tab, EngineEvent::HumanInput);
+                            }
                         }
                         Some("__tachyonCanvasStore") => {
                             if let Some(payload)=v["payload"].as_str(){
@@ -1454,7 +1574,8 @@ fn fail_pending(state: &RefCell<CdpState>, reason: &str) -> usize {
         state.pending.drain().collect()
     };
     let count = pending.len();
-    for (_, cb) in pending {
+    for (id, cb) in pending {
+        state.borrow_mut().finish_input(id, false);
         cb(Err(reason.to_owned()));
     }
     count
@@ -1463,6 +1584,7 @@ fn fail_pending(state: &RefCell<CdpState>, reason: &str) -> usize {
 /// Drops a pending CDP callback without invoking it, releasing its pump lease
 /// and captured sender once the caller has already stopped waiting.
 fn cancel_cdp_in(state: &RefCell<CdpState>, id: i32) -> bool {
+    state.borrow_mut().finish_input(id, false);
     let removed = state.borrow_mut().pending.remove(&id);
     removed.is_some()
 }
@@ -1471,12 +1593,13 @@ fn send_cdp(
     host: &BrowserHost,
     state: &Rc<RefCell<CdpState>>,
     method: &str,
-    params: serde_json::Value,
+    mut params: serde_json::Value,
     done: Option<CdpCallback>,
 ) -> Option<i32> {
     let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
     let tracked = done.is_some();
     if let Some(cb) = done {
+        state.borrow_mut().inputs.begin(id, method, &mut params);
         state.borrow_mut().pending.insert(id, cb);
     }
     let msg = serde_json::json!({
@@ -1486,6 +1609,7 @@ fn send_cdp(
     })
     .to_string();
     if host.send_dev_tools_message(Some(msg.as_bytes())) == 0 {
+        state.borrow_mut().finish_input(id, false);
         let callback = state.borrow_mut().pending.remove(&id);
         if let Some(cb) = callback {
             cb(Err("Could not send CDP message to CEF browser".into()));
@@ -1588,6 +1712,11 @@ wrap_life_span_handler! {
                 // Where a tab's notification API sends what its pages ask for and show.
                 // DevTools panes are made for tab 0 and get none.
                 if self.tab != 0 {
+                    let world = "tachyon-input";
+                    send_cdp(&host,&self.cdp,"Runtime.addBinding",
+                        serde_json::json!({"name":"__tachyonInteraction","executionContextName":world}),None);
+                    send_cdp(&host,&self.cdp,"Page.addScriptToEvaluateOnNewDocument",
+                        serde_json::json!({"source":INPUT_SCRIPT,"worldName":world,"runImmediately":true}),None);
                     send_cdp(&host, &self.cdp, "Runtime.addBinding",
                         serde_json::json!({ "name": NOTIFY_BINDING }), None);
                 }
@@ -3438,12 +3567,7 @@ impl WebView {
             if self.cdp.borrow().speaker_muted {
                 restore_speaker_mute(&host);
             }
-            for name in [
-                "__tachyonUnsaved",
-                "__tachyonAudible",
-                "__tachyonInteraction",
-                NOTIFY_BINDING,
-            ] {
+            for name in ["__tachyonUnsaved", "__tachyonAudible", NOTIFY_BINDING] {
                 send_cdp(
                     &host,
                     &self.cdp,
@@ -3893,6 +4017,10 @@ impl WebView {
         }
     }
 
+    pub fn document(&self) -> u64 {
+        self.cdp.borrow().document
+    }
+
     pub fn dialog(&self) -> Option<serde_json::Value> {
         self.cdp.borrow().dialog.clone()
     }
@@ -3902,7 +4030,11 @@ impl WebView {
         &self,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) -> Option<i32> {
-        self.cdp.borrow_mut().drag = Some(serde_json::Value::Null);
+        {
+            let mut state = self.cdp.borrow_mut();
+            state.drag_document = Some(state.document);
+            state.drag = Some(serde_json::Value::Null);
+        }
         self.agent_cdp(
             "Input.setInterceptDrags",
             serde_json::json!({"enabled":true}),
@@ -3921,6 +4053,13 @@ impl WebView {
         held: Option<(f64, f64)>,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) {
+        let stale = {
+            let mut state = self.cdp.borrow_mut();
+            state
+                .drag_document
+                .take()
+                .is_some_and(|id| id != state.document)
+        };
         let Some(data) = self.cdp.borrow_mut().drag.take() else {
             return done(Ok(serde_json::Value::Null));
         };
@@ -3928,6 +4067,13 @@ impl WebView {
         let Some((x, y)) = held else {
             self.agent_cdp("Input.setInterceptDrags", off, done);
             return;
+        };
+        // Never send the old page's drag data or a click at its coordinates to a new page.
+        let (x, y) = if stale { (-1.0, -1.0) } else { (x, y) };
+        let data = if stale && !data.is_null() {
+            serde_json::json!({"items":[],"dragOperationsMask":0})
+        } else {
+            data
         };
         let (method, params) = if data.is_null() {
             (
@@ -3993,6 +4139,10 @@ impl WebView {
         params: serde_json::Value,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) -> Option<i32> {
+        if self.cdp.borrow().stale_drag(method) {
+            done(Err("Drag cancelled because a frame navigated.".into()));
+            return None;
+        }
         if method == "Page.stopLoading" {
             self.cancel_retry();
         } else if matches!(method, "Page.navigateToHistoryEntry" | "Page.reload")
@@ -4005,6 +4155,8 @@ impl WebView {
             return None;
         };
         let lease = AgentPumpLease::acquire();
+        let input = method.starts_with("Input.dispatch") || method == "Input.insertText";
+        let tab = self.cdp.borrow().tab;
         send_cdp(
             &host,
             &self.cdp,
@@ -4012,6 +4164,9 @@ impl WebView {
             params,
             Some(Box::new(move |result| {
                 drop(lease);
+                if input && result.is_ok() {
+                    post_engine(tab, EngineEvent::AgentInput);
+                }
                 done(result.and_then(cdp_json::parse));
             })),
         )
@@ -4449,6 +4604,54 @@ pub fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_matching_dispatches_consume_a_report() {
+        let mut reports = InputReports::default();
+        for (method, kind, event) in [
+            ("Input.dispatchMouseEvent", "mousePressed", "mouse"),
+            ("Input.dispatchMouseEvent", "mouseWheel", "wheel"),
+            ("Input.dispatchKeyEvent", "keyDown", "keydown"),
+            ("Input.dispatchTouchEvent", "touchStart", "touch"),
+        ] {
+            let begin = |reports: &mut InputReports| {
+                let mut params = serde_json::json!({"type":kind});
+                reports.begin(7, method, &mut params);
+                params["timestamp"].as_f64().unwrap() * 1000.0
+            };
+            let stamp = begin(&mut reports);
+            assert!(!reports.finish(7, false));
+            assert!(reports.human(&format!("{event}:{stamp}")));
+            let stamp = begin(&mut reports);
+            assert!(!reports.human(&format!("{event}:{stamp}")));
+            assert!(reports.finish(7, false));
+            let stamp = begin(&mut reports);
+            assert!(!reports.finish(7, true));
+            reports.0[0].sent -= Duration::from_millis(250);
+            assert!(reports.human(&format!("pen:{stamp}")));
+            assert!(reports.human(&format!("{event}:{}", stamp + 1.0)));
+            assert!(!reports.human(&format!("{event}:{stamp}")));
+            assert!(reports.human(&format!("{event}:{stamp}")));
+        }
+    }
+
+    #[test]
+    fn navigation_invalidates_capture_and_each_drag_dispatch() {
+        let mut state = test_state();
+        for event in [
+            "Page.frameNavigated",
+            "Page.navigatedWithinDocument",
+            "Page.frameAttached",
+            "Page.frameDetached",
+            "Page.documentOpened",
+        ] {
+            state.drag_document = Some(state.document);
+            assert!(!state.stale_drag("Input.dispatchMouseEvent"));
+            state.page_event(event);
+            assert!(state.stale_drag("Input.dispatchMouseEvent"));
+            assert!(state.stale_drag("Input.dispatchDragEvent"));
+        }
+    }
 
     fn test_state() -> CdpState {
         CdpState::new(1, NativeWindow(unsafe { std::mem::zeroed() }))

@@ -870,6 +870,19 @@ pub(crate) fn call_as(
     if info["important"] == true {
         info["notice"] = json!("The user interacted with this tab. Cleanup keeps it by default.");
     }
+    if !errors.is_empty() {
+        diagnostics::clean_fields(&mut info);
+        for block in &mut blocks {
+            if let Some(Value::String(line)) = block.get_mut("text") {
+                if let Ok(mut fields) = serde_json::from_str::<Value>(line) {
+                    diagnostics::clean_fields(&mut fields);
+                    *line = fields.to_string();
+                } else {
+                    *line = diagnostics::clean(line);
+                }
+            }
+        }
+    }
     let mut reply = json!({"isError":!errors.is_empty()});
     if let Some(value) = value {
         let kind = match value {
@@ -1043,7 +1056,7 @@ impl Job<'_> {
                 .as_str()
                 .or_else(|| exc["text"].as_str())
                 .unwrap_or("Script failed");
-            let raw = strip_anonymous_stack(raw);
+            let raw = diagnostics::clean(strip_anonymous_stack(raw));
             let more = raw.chars().count().saturating_sub(450);
             let shown: String = raw.chars().take(450).collect();
             return Err(if more == 0 {
@@ -1949,6 +1962,7 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
     // What the event loses here is gone, so count it beside what is kept.
     let cut = std::cell::Cell::new(0);
     let short = |raw: &str| {
+        let raw = diagnostics::clean(raw);
         cut.set(cut.get() + raw.chars().count().saturating_sub(512));
         raw.chars().take(512).collect::<String>()
     };
@@ -2006,5 +2020,6 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
     if arguments > 0 {
         event["arguments_omitted"] = json!(arguments);
     }
+    diagnostics::clean_fields(&mut event);
     Some(event)
 }

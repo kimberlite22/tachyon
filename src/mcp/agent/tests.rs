@@ -2898,16 +2898,23 @@ fn watch_moving_page(
     shots: usize,
     reads: usize,
 ) -> (Value, usize) {
-    let seen = Arc::new(Mutex::new((0, 0)));
+    let seen = Arc::new(Mutex::new((0, 0, false)));
     let counts = seen.clone();
     let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(cmd) = call else { panic!() };
         let mut counts = counts.lock().unwrap();
         match cmd.op {
-            Op::Begin(_) | Op::End | Op::Status => Ok(json!({"mine":true})),
+            Op::Begin(_) | Op::End | Op::Status => {
+                let changed =
+                    (after == "replace" && counts.0 > 0) || (after == "drain" && counts.2);
+                Ok(json!({"mine":true,"document":if changed {2} else {1}}))
+            }
             Op::Audio(Some(_)) => Ok(json!(true)),
             // Sound from the whole time, the other page included.
-            Op::Audio(None) => Ok(json!({"pcm":"AQACAA==","dropped_samples":0})),
+            Op::Audio(None) => {
+                counts.2 = true;
+                Ok(json!({"pcm":"AQACAA==","dropped_samples":0}))
+            }
             Op::Cdp(method, _) => match method.as_str() {
                 // A page can answer anything here, so its word must not count.
                 "Runtime.evaluate" => Ok(json!({"result":{"value":false}})),
@@ -2954,6 +2961,14 @@ fn watch_returns_nothing_from_another_address() {
     assert_eq!(stayed["isError"], false, "{stayed}");
     assert_eq!((kinds(&stayed, "image"), kinds(&stayed, "audio")), (2, 1));
 
+    for (event, images) in [("replace", 0), ("drain", 2)] {
+        let (changed, _) = watch_moving_page(json!({}), event, NEVER, NEVER);
+        assert_eq!(changed["isError"], true);
+        assert_eq!(
+            (kinds(&changed, "image"), kinds(&changed, "audio")),
+            (images, 0)
+        );
+    }
     let secret = "https://a.test/watch?v=2&token=secret#private";
     let (before, taken) = watch_moving_page(json!({}), secret, 0, NEVER);
     assert_eq!((before["isError"].clone(), taken), (json!(true), 0));
@@ -3013,7 +3028,29 @@ fn a_video_that_was_playing_is_left_playing_only_when_asked() {
     assert_eq!(playing["playing"], true);
     assert!(playing.get("was_playing").is_none() && playing.get("restored_time").is_none());
     let paused = report(false);
+    assert!(paused["restore_error"].is_string());
     assert_eq!(paused["stopped"], "playback resumed");
     assert!(paused["hint"].is_string() && paused.get("playing").is_none());
     assert_eq!(*restores.lock().unwrap(), [json!(true), json!(false)]);
+}
+
+#[test]
+fn signed_urls_stay_out_of_status_and_script_errors() {
+    let signed = "https://user:password@example.org/app.js?token=secret#frag";
+    let exc =
+        json!({"exception":{"description":format!("Error: failed\n    at run ({signed}:5:8)")}});
+    let error = Job::eval_result(json!({"exceptionDetails":exc})).unwrap_err();
+    let event = diagnostic(
+        "Runtime.exceptionThrown",
+        json!({"exceptionDetails":exc}).to_string().as_bytes(),
+    )
+    .unwrap();
+    let mut info = json!({"url":signed,"tool_errors":[error.clone()],"nested":{"url":signed}});
+    diagnostics::clean_fields(&mut info);
+    for value in [error, event.to_string(), status_block(&info).to_string()] {
+        assert!(value.contains("example.org/app.js"));
+        assert!(
+            !value.contains("secret") && !value.contains("password") && !value.contains("frag")
+        );
+    }
 }
