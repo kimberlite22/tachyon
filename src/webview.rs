@@ -193,7 +193,8 @@ pub enum EngineEvent {
         can_forward: bool,
     },
     NewWindow(NewWindowRequest),
-    HumanInput,
+    /// Trusted input on the page, by kind: a press, a key or a wheel, from the user or an agent.
+    HumanInput(&'static str),
     CanvasStore(String),
     CanvasSaved(u64, String, bool),
     /// A Canvas about to close handed over its last change, or this went wrong.
@@ -267,13 +268,17 @@ const RESIDENCY_SCRIPT: &str = r#"(() => {
       window.__tachyonInteraction?.('scale');
     }
   });
-  let lastInput = -Infinity;
+  // The host tells the user's input from an agent's by counting, so every press and key goes
+  // out. Only what comes in floods, wheels and held keys, is thinned.
+  let lastFlood = -Infinity;
   for (const event of ['pointerdown','keydown','wheel','touchstart']) {
     addEventListener(event, e => {
-      if (e.isTrusted && performance.now() - lastInput > 200) {
-        lastInput = performance.now();
-        window.__tachyonInteraction?.('1');
+      if (!e.isTrusted) return;
+      if (event === 'wheel' || e.repeat) {
+        if (performance.now() - lastFlood <= 200) return;
+        lastFlood = performance.now();
       }
+      window.__tachyonInteraction?.(event);
     }, {capture:true, passive:true});
   }
   const playing = new Set();
@@ -1328,7 +1333,15 @@ wrap_dev_tools_message_observer! {
                     let tab = self.state.borrow().tab;
                     match v["name"].as_str() {
                         Some("__tachyonInteraction") if v["payload"] == "scale" => post_engine(tab, EngineEvent::ScaleChanged),
-                        Some("__tachyonInteraction") => post_engine(tab, EngineEvent::HumanInput),
+                        Some("__tachyonInteraction") => {
+                            let kind = match v["payload"].as_str() {
+                                Some("pointerdown") => "pointerdown",
+                                Some("keydown") => "keydown",
+                                Some("wheel") => "wheel",
+                                _ => "touchstart",
+                            };
+                            post_engine(tab, EngineEvent::HumanInput(kind));
+                        }
                         Some("__tachyonCanvasStore") => {
                             if let Some(payload)=v["payload"].as_str(){
                                 post_engine(tab,EngineEvent::CanvasStore(payload.to_owned()));
@@ -3937,7 +3950,22 @@ impl WebView {
                     !state.closing && state.drag.is_none()
                 };
                 if idle {
-                    send_cdp(&host, &state, "Input.setInterceptDrags", off, None);
+                    let finish = move |off: Result<String, String>| {
+                        done(match (released, off) {
+                            (Ok(_), Err(e)) => Err(format!(
+                                "Drags in this tab may not start until it reloads: {e}"
+                            )),
+                            (released, _) => released,
+                        });
+                    };
+                    send_cdp(
+                        &host,
+                        &state,
+                        "Input.setInterceptDrags",
+                        off,
+                        Some(Box::new(finish)),
+                    );
+                    return;
                 }
             }
             done(released);

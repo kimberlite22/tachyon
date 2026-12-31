@@ -51,6 +51,7 @@ fn point(value: &Value) -> Result<Point, String> {
 
 /// What the page did, and a notice when that is nothing or cannot be told.
 fn reaction(seen: &Value, native: bool) -> (&'static str, Option<&'static str>) {
+    // Only after the drop: a page that leaves during the drag cancels it.
     if seen["navigated"] == true {
         ("navigated", None)
     } else if seen["dropped"] == true {
@@ -64,6 +65,11 @@ fn reaction(seen: &Value, native: bool) -> (&'static str, Option<&'static str>) 
         )
     } else if seen["changes"].as_u64().unwrap_or(0) > 0 {
         ("changed", None)
+    } else if seen["cancelled"] == true {
+        (
+            "drag_refused",
+            Some("The page cancelled the drag as it started, and nothing changed after that."),
+        )
     } else {
         ("none", Some("The page did not react: no drag started, and neither its elements nor its fields changed. Canvas drawings and shadow roots are not checked, so take a capture if the page uses them."))
     }
@@ -83,8 +89,8 @@ impl Job<'_> {
                 answer["cleanup_error"] = json!(e);
                 Ok(answer)
             }
-            (Err(e), Err(cleanup)) if held.is_some() && cleanup != e => {
-                Err(format!("{e} The mouse button may still be down: {cleanup}"))
+            (Err(e), Err(cleanup)) if cleanup != e => {
+                Err(format!("{e} Cleaning up after the drag failed: {cleanup}"))
             }
             (result, _) => result,
         }
@@ -106,6 +112,14 @@ impl Job<'_> {
                     "points":[{"x":from.0,"y":from.1},{"x":to.0,"y":to.1}]})
             ))
         };
+        // The drag belongs to the page it began on. The next one never gets its drop.
+        let same_page = || {
+            let seen = probe("read")?;
+            if seen["navigated"] == true {
+                return Err("the page navigated, so nothing was dropped.".to_owned());
+            }
+            Ok(seen)
+        };
         let mouse = |kind: &str, (x, y): Point| {
             let mut event = json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1});
             event["buttons"] = json!(u8::from(kind != "mouseReleased"));
@@ -126,6 +140,7 @@ impl Job<'_> {
         *held = Some(from);
         mouse("mousePressed", from)?;
         std::thread::sleep(HOLD);
+        same_page().map_err(|e| format!("Drag cancelled before it moved: {e}"))?;
         probe("pressed")?;
 
         let steps = args["steps"].as_u64().unwrap_or(DEFAULT_STEPS);
@@ -148,7 +163,8 @@ impl Job<'_> {
                     })
             } else {
                 native("dragOver", at, &data)
-            };
+            }
+            .and_then(|_| same_page());
             if let Err(e) = moved {
                 return Err(if e == STOPPED {
                     e
@@ -161,7 +177,9 @@ impl Job<'_> {
         std::thread::sleep(HOLD);
         // The renderer reports a drag just after the move that started it.
         if data.is_null() {
-            let started = probe("read")?["started"] == true;
+            let started = same_page()
+                .map_err(|e| format!("Drag cancelled before the drop: {e}"))?["started"]
+                == true;
             let until = Instant::now() + HANDOVER;
             loop {
                 data = self.send(Op::DragData)?;
@@ -181,6 +199,9 @@ impl Job<'_> {
         let is_native = !data.is_null();
         if is_native {
             native("dragOver", to, &data)?;
+        }
+        same_page().map_err(|e| format!("Drag cancelled before the drop: {e}"))?;
+        if is_native {
             native("drop", to, &data)?;
         } else {
             mouse("mouseReleased", to)?;

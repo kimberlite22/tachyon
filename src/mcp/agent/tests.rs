@@ -2720,11 +2720,12 @@ fn downloads_tool_validates_modes_and_dispatches_url_target_and_cancel() {
 }
 
 /// A page for drag calls. `native` hands over a drag at the second move, and `stop_at` is the
-/// move at which the user takes over. Returns the calls in order, without page scripts.
+/// move at which the user takes over. Once `leaves_at` calls were made, the page is another one. Returns the calls in order, without page scripts.
 fn drag_page(
     native: bool,
     seen: Value,
     stop_at: Option<usize>,
+    leaves_at: Option<usize>,
 ) -> (Dispatcher, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let calls = log.clone();
@@ -2745,6 +2746,8 @@ fn drag_page(
                         90
                     };
                     json!({"x":x,"y":20})
+                } else if leaves_at.is_some_and(|n| calls.len() >= n) {
+                    json!({"navigated":true})
                 } else {
                     seen.clone()
                 };
@@ -2781,7 +2784,7 @@ fn drag_drops_natively_or_releases_and_always_hands_drags_back() {
     let args = json!({"session":"a","tab":3,"from":{"selector":"#a"},"to":{"selector":"#b"},
         "steps":4,"snapshot":false});
     let run = |native, seen, stop_at| {
-        let (dispatch, log) = drag_page(native, seen, stop_at);
+        let (dispatch, log) = drag_page(native, seen, stop_at, None);
         let reply = call("drag", &args, &Value::Null, &dispatch).unwrap();
         let log = log.lock().unwrap().clone();
         (reply, log)
@@ -2824,6 +2827,7 @@ fn drag_drops_natively_or_releases_and_always_hands_drags_back() {
         (false, json!({"changes":0}), "none"),
         (true, json!({"started":true}), "drop_refused"),
         (true, json!({"started":false}), "unknown"),
+        (false, json!({"cancelled":true,"changes":0}), "drag_refused"),
         (false, json!({"changes":3,"framed":true}), "unknown"),
     ] {
         let result = answer(&run(native, seen, None).0);
@@ -2837,6 +2841,20 @@ fn drag_drops_natively_or_releases_and_always_hands_drags_back() {
     assert!(reply.to_string().contains(STOPPED));
     assert_eq!(log.last().unwrap(), "end Some((10.0, 20.0))");
     assert!(!log.iter().any(|c| c == "mouseReleased" || c == "drop"));
+
+    // The page leaves at any point from the press to just before the drop.
+    for (native, last) in [(false, 7), (true, 9)] {
+        for leaves_at in 3..=last {
+            let seen = json!({"started":native,"changes":2});
+            let (dispatch, log) = drag_page(native, seen, None, Some(leaves_at));
+            let reply = call("drag", &args, &Value::Null, &dispatch).unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(reply["isError"], true, "{leaves_at}: {log:?}");
+            assert!(reply.to_string().contains("navigated"), "{reply}");
+            assert_eq!(log.last().unwrap(), "end Some((10.0, 20.0))");
+            assert!(!log.iter().any(|c| c == "mouseReleased" || c == "drop"));
+        }
+    }
 }
 
 #[test]
@@ -2872,44 +2890,90 @@ fn a_refused_drag_presses_nothing() {
     }
 }
 
-#[test]
-fn watch_captures_nothing_on_an_unexpected_page() {
-    let shots = Arc::new(Mutex::new(0));
-    let taken = shots.clone();
+/// Watches a page that is at `after` once `shots` pictures were taken, or once `reads` address
+/// reads were answered. Returns the reply and how many pictures were taken.
+fn watch_moving_page(
+    args: Value,
+    after: &'static str,
+    shots: usize,
+    reads: usize,
+) -> (Value, usize) {
+    let seen = Arc::new(Mutex::new((0, 0)));
+    let counts = seen.clone();
     let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(cmd) = call else { panic!() };
+        let mut counts = counts.lock().unwrap();
         match cmd.op {
             Op::Begin(_) | Op::End | Op::Status => Ok(json!({"mine":true})),
-            Op::Cdp(method, params) if method == "Runtime.evaluate" => {
-                let script = params["expression"].as_str().unwrap();
-                Ok(if script.contains("location.href}") {
-                    let expected = if script.contains("?v=1") {
-                        "https://a.test/?v=1"
+            Op::Audio(Some(_)) => Ok(json!(true)),
+            // Sound from the whole time, the other page included.
+            Op::Audio(None) => Ok(json!({"pcm":"AQACAA==","dropped_samples":0})),
+            Op::Cdp(method, _) => match method.as_str() {
+                // A page can answer anything here, so its word must not count.
+                "Runtime.evaluate" => Ok(json!({"result":{"value":false}})),
+                "Page.getNavigationHistory" => {
+                    let moved = counts.0 >= shots || counts.1 >= reads;
+                    counts.1 += 1;
+                    let url = if moved {
+                        after
                     } else {
-                        "https://a.test/?v=2"
+                        "https://a.test/watch?v=1"
                     };
-                    json!({"result":{"value":{"expected":expected,"actual":"https://a.test/?v=2"}}})
-                } else {
-                    json!({"result":{"value":false}})
-                })
-            }
-            Op::Cdp(method, _) if method == "Page.captureScreenshot" => {
-                *taken.lock().unwrap() += 1;
-                Ok(json!({"data":"YQ=="}))
-            }
+                    Ok(
+                        json!({"currentIndex":1,"entries":[{"url":"about:blank"},{"url":url},{"url":"https://later.test/"}]}),
+                    )
+                }
+                "Page.captureScreenshot" => {
+                    counts.0 += 1;
+                    Ok(json!({"data":"YQ=="}))
+                }
+                other => panic!("unexpected {other}"),
+            },
             other => panic!("unexpected {other:?}"),
         }
     });
-    let watch = |url: &str| {
-        let args = json!({"tab":1,"session":"test","seconds":1,"frames":1,"audio":false,"expected_url":url});
-        call("watch", &args, &Value::Null, &dispatch).unwrap()
+    let mut request = json!({"tab":1,"session":"test","seconds":1,"frames":2,
+        "expected_url":"HTTPS://a.test:443/watch?v=1"});
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(args.as_object().unwrap().clone());
+    let reply = call("watch", &request, &Value::Null, &dispatch).unwrap();
+    let taken = seen.lock().unwrap().0;
+    (reply, taken)
+}
+
+#[test]
+fn watch_returns_nothing_from_another_address() {
+    const NEVER: usize = usize::MAX;
+    let kinds = |reply: &Value, kind: &str| {
+        let blocks = reply["content"].as_array().unwrap();
+        blocks.iter().filter(|b| b["type"] == kind).count()
     };
-    let refused = watch("https://a.test/?v=1");
-    assert_eq!(refused["isError"], true);
-    assert!(refused.to_string().contains("https://a.test/?v=2"));
-    assert_eq!(*shots.lock().unwrap(), 0);
-    assert_eq!(watch("https://a.test/?v=2")["isError"], false);
-    assert_eq!(*shots.lock().unwrap(), 1);
+    let (stayed, _) = watch_moving_page(json!({}), "", NEVER, NEVER);
+    assert_eq!(stayed["isError"], false, "{stayed}");
+    assert_eq!((kinds(&stayed, "image"), kinds(&stayed, "audio")), (2, 1));
+
+    let secret = "https://a.test/watch?v=2&token=secret#private";
+    let (before, taken) = watch_moving_page(json!({}), secret, 0, NEVER);
+    assert_eq!((before["isError"].clone(), taken), (json!(true), 0));
+    assert!(before.to_string().contains("Nothing was captured"));
+    assert!(before.to_string().contains("query or fragment differs"));
+
+    // Gone while the first picture was taken, so that picture is dropped too.
+    let (during, taken) = watch_moving_page(json!({}), secret, 1, NEVER);
+    assert_eq!(taken, 1);
+    assert_eq!((kinds(&during, "image"), kinds(&during, "audio")), (0, 0));
+    // Gone between the pictures: the first stays, the sound of both pages does not.
+    let (between, _) = watch_moving_page(json!({}), "https://b.test/x?token=secret", NEVER, 4);
+    assert_eq!((kinds(&between, "image"), kinds(&between, "audio")), (1, 0));
+    assert!(between.to_string().contains("https://b.test/x"));
+    for reply in [before, during, between] {
+        assert_eq!(reply["isError"], true);
+        assert!(!reply.to_string().contains("secret") && !reply.to_string().contains("private"));
+    }
+    let (bad, _) = watch_moving_page(json!({"expected_url":"a.test/watch"}), "", NEVER, NEVER);
+    assert!(bad.to_string().contains("must be a full URL"));
 }
 
 #[test]
