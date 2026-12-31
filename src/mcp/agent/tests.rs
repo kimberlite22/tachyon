@@ -417,7 +417,7 @@ fn overlapping_video_calls_use_distinct_tokens_through_restoration() {
     let steps = steps.lock().unwrap();
     assert_eq!(steps.len(), 6);
     assert_ne!(steps[0].0, steps[3].0);
-    for run in steps.chunks_exact(3) {
+    for run in steps.as_chunks::<3>().0 {
         assert_eq!(run[0].1, "prepare");
         assert_eq!(run[1].1, "frame");
         assert_eq!(run[2].1, "restore");
