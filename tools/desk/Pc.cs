@@ -55,6 +55,17 @@ sealed class PcGrant(string mode, string label, string scope)
     sealed record Ending(string Reason, string Outcome);
     Ending? ended;
     internal volatile bool NoticeShown;
+    Rectangle approvalBounds;
+    internal void RecordApproval(Rectangle bounds)
+    {
+        approvalBounds = bounds;
+        NoticeShown = true;
+    }
+
+    internal JsonObject? ApprovalLocation() => NoticeShown && !approvalBounds.IsEmpty
+        ? new JsonObject { ["x"] = approvalBounds.X, ["y"] = approvalBounds.Y,
+            ["width"] = approvalBounds.Width, ["height"] = approvalBounds.Height }
+        : null;
     internal string? Outcome => Volatile.Read(ref ended)?.Outcome;
     internal string TimeoutReason() => NoticeShown
         ? "PC approval was shown on the input desktop. No answer before timeout."
@@ -231,6 +242,8 @@ sealed class Pc : IDisposable
             result["approved"] ??= false;
             result["noticeShown"] = !rejected && lastRequest?.NoticeShown == true;
         }
+        if (!rejected && tool is ("request" or "status") && lastRequest?.ApprovalLocation() is { } location)
+            result["approvalScreenBounds"] = location;
         if (tool == "status")
         {
             var levels = new JsonObject();

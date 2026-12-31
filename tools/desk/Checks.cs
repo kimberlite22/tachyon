@@ -429,8 +429,10 @@ static class Checks
         Refuses(() => PcWindow.VerifyDesktop("Winlogon", "Winlogon"));
         Refuses(() => PcWindow.VerifyDesktop("Default", ""));
         var pending = PcGrant.Request("observe", "Test");
-        pending.NoticeShown = true;
+        Require(pending.ApprovalLocation() == null);
+        pending.RecordApproval(new System.Drawing.Rectangle(-200, 30, 180, 90));
         pending.End(pending.TimeoutReason(), "timedOut");
+        Require(pending.ApprovalLocation()!["x"]!.GetValue<int>() == -200 && pending.NoticeShown);
         pending.End("closed");
         Require(pending.Outcome == "timedOut" && !pending.Active);
         using (var idle = new Pc())
