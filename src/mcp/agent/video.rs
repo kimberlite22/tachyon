@@ -120,7 +120,7 @@ impl Job<'_> {
         {
             match step(
                 "restore",
-                json!({"time":start,"expect":expect,"was_playing":was_playing}),
+                json!({"time":start,"expect":expect,"was_playing":was_playing,"frame_timeout_ms":limit}),
             ) {
                 Ok(Some(done)) => {
                     if done["playing"].is_boolean() {

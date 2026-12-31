@@ -1906,6 +1906,8 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             transition_type: TransitionType,
         ) {
+            // Covers child frames in another renderer, even across a DevTools target swap.
+            self.cdp.borrow_mut().document = next_document();
             if frame.is_some_and(|f| f.is_main() != 0) {
                 permissions::cancel(&self.cdp);
                 // Chromium can reset the speaker at document commit. Do this
@@ -2127,6 +2129,10 @@ wrap_request_handler! {
             user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
+            // Stop a drag before the new renderer can receive any of its data.
+            if self.cdp.borrow().drag_document.is_some() {
+                self.cdp.borrow_mut().document = next_document();
+            }
             let Some(request) = request else {return 0;};
             if !frame.is_some_and(|f| f.is_main() != 0) {return 0;}
             let url = CefString::from(&request.url()).to_string();

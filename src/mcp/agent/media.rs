@@ -82,14 +82,13 @@ impl Job<'_> {
         }
         // The error ends the recording, and sound is only returned after a complete one.
         let stay = || {
-            match self.moved_from(expected.as_ref())? {
-            Some(moved) => Err(format!(
-                "Capture stopped. {moved} Only frames taken before are returned, without sound."
-            )),
-            None if initial.is_some() && Some(document()?) != initial => Err(
-                "Capture stopped. A frame navigated. Only earlier frames are returned, without sound.".into()),
-            None => Ok(()),
-        }
+            if let Some(moved) = self.moved_from(expected.as_ref())? {
+                return Err(format!("Capture stopped. {moved} Only frames taken before are returned, without sound."));
+            }
+            if initial.is_some() && Some(document()?) != initial {
+                return Err("Capture stopped. A frame navigated. Only earlier frames are returned, without sound.".to_owned());
+            }
+            Ok(())
         };
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();

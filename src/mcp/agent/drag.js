@@ -14,12 +14,16 @@
   const count = () => { changes++; };
   const observer = new MutationObserver(records => { changes += records.length; });
   // The latest event is kept, as the page decides about it only after this listener.
+  const invalidate = () => window[key]?.off();
   const listeners = {
+    pagehide: invalidate, popstate: invalidate, hashchange: invalidate,
+    load: event => { if (/^(iframe|frame)$/.test(event.target?.localName)) invalidate(); },
     dragstart: event => { if (event.isTrusted) start = event; },
     drop: event => { if (event.isTrusted) dropped = true; },
     input: count, change: count
   };
   for (const name in listeners) addEventListener(name, listeners[name], {capture:true, passive:true});
+  window.navigation?.addEventListener('currententrychange', invalidate);
   observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
   // Events inside an embedded page never reach this document.
   const framed = points.some(({x,y}) => {
@@ -40,6 +44,7 @@
       return {started:Boolean(start && !start.defaultPrevented), cancelled:Boolean(start?.defaultPrevented), dropped, changes, framed};
     },
     off() {
+      window.navigation?.removeEventListener('currententrychange', invalidate);
       observer.disconnect();
       for (const name in listeners) removeEventListener(name, listeners[name], {capture:true});
       delete window[key];

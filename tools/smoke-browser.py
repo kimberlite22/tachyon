@@ -3801,6 +3801,8 @@ def check_video(root, user_page):
         js(tab, "window.restarts = true; v.loop = true; v.addEventListener('seeked', () => restarts && v.play()); true")
         stopped = json.loads(call("video_frames", tab=tab, times=[0.5])[1]["text"])
         assert stopped["stopped"] == "playback resumed" and stopped["frames_captured"] == 0, stopped
+        assert js(tab, "v.paused") and stopped.get("restored_time") == 0, stopped
+        js(tab, "v.play().then(() => true)")
         # The first frame can be taken before the site starts the player again. By the second it plays.
         blocks = call("video_frames", tab=tab, times=[0.6, 1.3], allow_playback=True)
         report = json.loads(blocks[1]["text"])
