@@ -4,6 +4,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 
 // The name an agent is recorded under. An explicit TACHYON_AGENT wins over the client's own.
@@ -465,14 +466,58 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
     listening.set(tab,watch);
     const template={jsonrpc:'2.0',id:1,method:'tools/call',
       params:{name:'canvas',_meta:request.params._meta}};
+    const current = () => !link.signal.aborted && listening.get(tab)===watch;
+    function stopped(reason) {
+      const prior=unread.get(tab);
+      const hint={...prior?.hint,tab,cursor:watch.cursor,listening:false,reason};
+      delete hint.retrying;
+      unread.set(tab,{...prior,owner,hint});
+      link.canvasNotice(hint);
+    }
     async function listen() {
-      while (watch.until > Date.now() && !link.signal.aborted) {
+      let retry = 0;
+      while (current()) {
+        if (!sameEndpoint(link.read(),endpoint)) return stopped('browser_changed');
+        if (watch.until <= Date.now()) {
+          if (!watch.follow) return retry ? stopped('read_failed') : undefined;
+          watch.until=Date.now()+60000;
+        }
         const {cursor:after,until} = watch;
         const args = {tab,after,wait_ms:Math.max(1,Math.min(60000,until-Date.now()))};
-        const reply = await post(endpoint,{...template,params:{...template.params,arguments:args}},75000,link.signal);
-        if (link.signal.aborted || listening.get(tab)!==watch || !sameEndpoint(link.read(),endpoint)) return;
-        if (reply.error || reply.result?.isError) return; // closed or navigated away
-        const update = JSON.parse(reply.result.content[0].text);
+        let update;
+        try {
+          const reply = await post(endpoint,{...template,params:{...template.params,arguments:args}},75000,link.signal);
+          if (!current()) return;
+          if (!sameEndpoint(link.read(),endpoint)) return stopped('browser_changed');
+          if (reply.error || reply.result?.isError) {
+            const reason=reply.error?.message ?? reply.result?.content?.[0]?.text ?? '';
+            if (/^Tab [0-9]+ not found\b/.test(reason)) return stopped('tab_closed');
+            if (/^Use a (Canvas )?tab opened by this session/.test(reason) ||
+                reply.result?._meta?.['tachyon/sessionVerified']===false) return stopped('access_lost');
+          } else {
+            update=JSON.parse(reply.result.content[0].text);
+          }
+        } catch {
+          if (!current()) return;
+        }
+        // Only these read-only waits are safe to repeat after a lost response.
+        if (!Number.isSafeInteger(update?.cursor)) {
+          if (!retry) {
+            const prior=unread.get(tab);
+            const hint={...prior?.hint,tab,cursor:watch.cursor,retrying:true};
+            unread.set(tab,{...prior,owner,hint});
+            link.canvasNotice(hint);
+          }
+          retry = Math.min(5000, retry ? retry*2 : 250);
+          await delay(retry,undefined,{signal:link.signal});
+          continue;
+        }
+        if (retry && unread.get(tab)?.hint.retrying) {
+          const pending=unread.get(tab);
+          if (pending.events) delete pending.hint.retrying;
+          else unread.delete(tab);
+        }
+        retry=0;
         if (update.cursor > watch.cursor) {
           // Log notifications never contain control values, labels or drawings.
           // Detailed feedback goes only to the same owner's next tool result.
@@ -481,7 +526,10 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
           const next={owner,hint};
           if (update.health) {
             const events=(update.events || []).filter(e=>e.id>watch.cursor);
-            next.events=[...(prior?.events || []),...events].slice(-8);
+            const pending=[...(prior?.events || []),...events];
+            next.events=pending.slice(-8);
+            const missed=(prior?.hint.missed ?? 0)+Math.max(0,update.cursor-watch.cursor-events.length)+pending.length-next.events.length;
+            if (missed) hint.missed=missed;
             next.revision=update.revision;
             next.selection=update.selection;
           }
@@ -491,13 +539,15 @@ export function nativeHandler(link, cache, output, caller = identity(process.env
           watch.cursor=update.cursor;
           watch.until=Date.now()+60000;
         } else if (watch.until===until && update.cursor===after) {
-          if (!watch.follow || Date.now()+1000<until) return;
+          if (!watch.follow) return;
+          if (Date.now()+1000<until) await delay(250,undefined,{signal:link.signal});
           watch.until=Date.now()+60000;
         }
       }
     }
     listen().catch(error=>{
-      if (!link.signal.aborted && sameEndpoint(link.read(),endpoint)) {
+      if (current()) {
+        stopped('read_failed');
         process.stderr.write('Canvas notice unavailable: '+error.message+'\n');
       }
     }).finally(()=>{ if (listening.get(tab)===watch) listening.delete(tab); });
