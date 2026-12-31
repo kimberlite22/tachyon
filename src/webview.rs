@@ -264,7 +264,11 @@ const INPUT_SCRIPT: &str = r#"(() => {
     addEventListener(kind, event => {
       if (!event.isTrusted) return;
       const name = kind === 'pointerdown' ? event.pointerType : kind;
-      send(name + ':' + (performance.timeOrigin + event.timeStamp));
+      // Some Windows renderers use a different epoch for timeOrigin. Also
+      // project this event onto the current wall clock from its monotonic age.
+      const age = performance.now() - event.timeStamp;
+      send(name + ':' + (performance.timeOrigin + event.timeStamp) + ':' +
+        (Date.now() - age) + ':' + age);
     }, {capture:true, passive:true});
   }
   if (window !== window.top) return;
@@ -1145,18 +1149,32 @@ impl InputReports {
 
     fn human(&mut self, payload: &str) -> bool {
         self.expire();
-        let Some((kind, stamp)) = payload.split_once(':') else {
+        let Some((kind, times)) = payload.split_once(':') else {
             return true;
         };
-        let Ok(stamp) = stamp.parse::<f64>() else {
+        let mut times = times.split(':').filter_map(|s| s.parse::<f64>().ok());
+        let Some(stamp) = times.next() else {
             return true;
         };
-        // timeOrigin and timeStamp are independently rounded by Chromium.
-        let Some(i) = self
-            .0
-            .iter()
-            .position(|d| !d.reported && d.kind == kind && (stamp - d.stamp).abs() <= 0.25)
-        else {
+        let wall = times.next();
+        let age = times.next();
+        // Date.now truncates to milliseconds. Only consider its estimate for
+        // events old enough to have the deliberately backdated dispatch stamp.
+        let Some(i) = self.0.iter().position(|d| {
+            !d.reported
+                && d.kind == kind
+                && ((stamp - d.stamp).abs() <= 0.25
+                    || (age.is_some_and(|ms| ms >= 31.0)
+                        && wall.is_some_and(|ms| (ms - d.stamp + 0.5).abs() <= 0.75)))
+        }) else {
+            if let Some(d) = self.0.iter().find(|d| !d.reported && d.kind == kind) {
+                debug!(
+                    "Unmatched input clock delta {:.2} ms, wall delta {:?} ms, age {:?} ms",
+                    stamp - d.stamp,
+                    wall.map(|ms| ms - d.stamp),
+                    age
+                );
+            }
             return true;
         };
         if self.0[i].confirmed {
@@ -4644,6 +4662,12 @@ mod tests {
             let stamp = begin(&mut reports);
             assert!(!reports.finish(7, false));
             assert!(reports.human(&format!("{event}:{stamp}")));
+            let stamp = begin(&mut reports);
+            assert!(!reports.finish(7, true));
+            let shifted = format!("{event}:{}:{}", stamp + 8.0, stamp - 0.9);
+            assert!(reports.human(&format!("{shifted}:1")));
+            assert!(!reports.human(&format!("{shifted}:34")));
+            assert!(reports.human(&format!("{shifted}:34")));
             let stamp = begin(&mut reports);
             assert!(!reports.human(&format!("{event}:{stamp}")));
             assert!(reports.finish(7, false));
