@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json.Nodes;
 using System.Threading;
 using Microsoft.Win32;
+using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
@@ -31,11 +32,24 @@ static class PcPermissions
         mode is "observe" or "guide" or "steer" && read(mode) is "Always";
 }
 
+// Each visit to a window has its own single-use views. Going A -> B -> A never
+// makes a view from the first visit usable again, even at identical bounds.
+sealed class PcTarget(PcWindow window)
+{
+    internal PcWindow Window => window;
+    internal string Id { get; } = Guid.NewGuid().ToString("N")[..12];
+    internal PcView? View;
+
+    internal PcView? TakeView() => Interlocked.Exchange(ref View, null);
+}
+
 // A grant is private to one stdio connection and one visible notification.
-sealed class PcGrant(string mode, string label)
+sealed class PcGrant(string mode, string label, string scope)
 {
     internal string Mode => mode;
-    internal string WindowId { get; } = Guid.NewGuid().ToString("N")[..12];
+    internal string Scope => scope;
+    internal bool AllWindows => Scope == "all_windows";
+    internal bool Automatic(Func<string, bool> remembered) => !AllWindows && remembered(Mode);
     internal string Label => label;
     int approved;
     sealed record Ending(string Reason, string Outcome);
@@ -47,42 +61,82 @@ sealed class PcGrant(string mode, string label)
         : "PC approval timed out without a verified visible notice.";
     internal string? Ended => Volatile.Read(ref ended)?.Reason;
     internal bool Active => Volatile.Read(ref approved) != 0 && Ended == null;
+    PcTarget? target;
+    internal PcTarget? Target => Volatile.Read(ref target);
 
-    internal static PcGrant Request(string mode, string label)
+    internal static PcGrant Request(string mode, string label, string scope = "window")
     {
+        if (scope is not ("window" or "all_windows"))
+            throw new ArgumentException("Choose window or all_windows.");
         if (mode is not ("observe" or "guide" or "steer"))
             throw new ArgumentException("Choose observe, guide or steer.");
         if (string.IsNullOrWhiteSpace(label) || label.Length > 72 ||
             label.Any(c => !char.IsLetterOrDigit(c) && !" .,-_()'/?".Contains(c)))
             throw new ArgumentException("Describe the task in up to 72 letters, numbers, spaces or simple punctuation.");
-        return new PcGrant(mode, label);
+        return new PcGrant(mode, label, scope);
     }
 
-    internal void Allow(bool noticeVisible)
+    internal void Allow(bool noticeVisible, PcWindow? window)
     {
         if (!noticeVisible) throw new InvalidOperationException("The PC notification must be visible.");
+        if (!AllWindows && window == null) throw new InvalidOperationException("Bring an app window to the front.");
         if (Interlocked.CompareExchange(ref approved, 1, 0) != 0 || !Active)
             throw new InvalidOperationException(Ended ?? "This request was already approved.");
+        if (window != null) Volatile.Write(ref target, new PcTarget(window));
     }
 
-    internal void End(string reason, string? outcome = null) =>
+    internal void End(string reason, string? outcome = null)
+    {
         Interlocked.CompareExchange(ref ended, new Ending(reason, outcome ?? (Active ? "ended" : "unavailable")), null);
+        Interlocked.Exchange(ref target, null);
+    }
+
+    internal void FocusChanged(IntPtr next)
+    {
+        var old = Target;
+        if (!Active || old == null || old.Window.Handle == next) return;
+        if (AllWindows) Interlocked.CompareExchange(ref target, null, old);
+        else End("The shared window lost focus.");
+    }
+
+    internal PcTarget Select(PcWindow window)
+    {
+        Check("snapshot");
+        var selected = Target;
+        if (selected?.Window == window) return selected;
+        if (!AllWindows) throw new InvalidOperationException("The approved window changed.");
+        var current = new PcTarget(window);
+        Volatile.Write(ref target, current);
+        Check("snapshot");
+        return current;
+    }
+
+    internal void CheckTarget(PcTarget expected, bool inFront)
+    {
+        if (!Active) throw new InvalidOperationException(Ended ?? "PC sharing stopped.");
+        if (inFront && Target == expected) return;
+        if (!AllWindows) End("The shared window lost focus.");
+        Interlocked.CompareExchange(ref target, null, expected);
+        throw new InvalidOperationException(Ended ?? "Focus changed. Read the foreground window again.");
+    }
 
     internal static string? MinimumMode(string tool) => tool switch
     {
-        "snapshot" or "capture" => "observe",
+        "snapshot" or "capture" or "windows" => "observe",
         "highlight" => "guide",
-        "click" or "scroll" or "type" or "press" => "steer",
+        "click" or "scroll" or "type" or "press" or "focus" => "steer",
         _ => null
     };
 
-    bool Allows(string tool) => MinimumMode(tool) switch
+    internal static bool NeedsAllWindows(string tool) => tool is "windows" or "focus";
+
+    bool Allows(string tool) => (AllWindows || !NeedsAllWindows(tool)) && (MinimumMode(tool) switch
     {
         "observe" => true,
         "guide" => mode is "guide" or "steer",
         "steer" => mode == "steer",
         _ => false
-    };
+    });
 
     internal JsonArray WindowTools()
     {
@@ -95,6 +149,8 @@ sealed class PcGrant(string mode, string label)
     internal void Check(string tool)
     {
         if (!Active) throw new InvalidOperationException(Ended ?? "No active PC permission. Stop.");
+        if (NeedsAllWindows(tool) && !AllWindows)
+            throw new InvalidOperationException("This task covers one window. Switching or listing windows requires all_windows approval.");
         if (!Allows(tool)) throw new InvalidOperationException($"The approved {mode} mode does not allow pc_{tool}. Check pc_status for available tools.");
     }
 }
@@ -103,9 +159,10 @@ sealed class Pc : IDisposable
 {
     internal static readonly Dictionary<string, (string help, string fields)> Tools = new()
     {
-        ["request"] = ("Request access to the user's foreground window only when explicitly asked. Describe the task in up to 72 characters. " +
-            "The user has 45 seconds to approve unless automatic permission is enabled. Never approve it yourself. " +
-            "Access ends on loss of focus, takeover or release. Call pc_release when finished.", "mode label after?"),
+        ["request"] = ("Request PC access only when explicitly asked. The user has 45 seconds to approve unless window access is remembered. " +
+            "Never approve it yourself. Stop on takeover or denial. Call pc_release when finished.", "mode label scope? after?"),
+        ["windows"] = ("List eligible windows by title and ID during approved all-window access. Identify the foreground window.", ""),
+        ["focus"] = ("Switch to a window from pc_windows during approved all-window steering. Previous views expire.", "window after?"),
         ["status"] = ("Check the access mode, available tools and why access ended. Does not read the screen.", ""),
         ["snapshot"] = ("Inspect up to 240 accessibility elements in the approved window. Return IDs, labels up to 240 characters, positions and states.", ""),
         ["capture"] = ("Capture the approved window as a PNG, including any overlaps. Coordinates are relative to the image. Maximum 16 million pixels.", ""),
@@ -127,7 +184,7 @@ sealed class Pc : IDisposable
     {
         if (!args.ContainsKey("after")) return null;
         var after = args["after"]?.GetValue<string>();
-        if (tool is not ("request" or "click" or "scroll" or "type" or "press") ||
+        if (tool is not ("request" or "focus" or "click" or "scroll" or "type" or "press") ||
             after is not ("snapshot" or "capture"))
             throw new ArgumentException("Only a snapshot or capture may follow a request or input.");
         return after;
@@ -158,6 +215,7 @@ sealed class Pc : IDisposable
         JsonObject result;
         try { result = Execute(tool, args); }
         catch (Exception ex) { result = new JsonObject { ["error"] = ex.Message }; }
+        if (panel != null && !panel.Grant.Active) Dispose();
         // A rejected request that never reached Ask has no grant or notice
         // of its own. Leave any existing session intact for status/release.
         bool rejected = tool == "request" && ReferenceEquals(prior, lastRequest);
@@ -165,8 +223,9 @@ sealed class Pc : IDisposable
         result["active"] = active;
         result["permission"] = rejected ? "notRequested" : active ? "granted" : lastRequest?.Outcome ?? "none";
         result["mode"] = active ? panel!.Grant.Mode : null;
+        result["scope"] = active ? panel!.Grant.Scope : null;
         // An opaque identifier links observations without reading window titles.
-        result["approvedWindow"] = active ? panel!.Grant.WindowId : null;
+        result["approvedWindow"] = active ? panel!.Grant.Target?.Id : null;
         if (tool == "request")
         {
             result["approved"] ??= false;
@@ -178,11 +237,13 @@ sealed class Pc : IDisposable
             foreach (var name in Tools.Keys)
                 if (PcGrant.MinimumMode(name) is string mode) levels["pc_" + name] = mode;
             result["minimumMode"] = levels;
+            result["requiresAllWindows"] = new JsonArray(Tools.Keys.Where(PcGrant.NeedsAllWindows)
+                .Select(name => (JsonNode?)("pc_" + name)).ToArray());
         }
         return result;
     }
 
-    JsonObject Execute(string tool, JsonObject args)
+    JsonObject Execute(string tool, JsonObject args, PcWindow? expected = null)
     {
         string Read(string key) => args[key]?.GetValue<string>() ?? throw new ArgumentException("Missing " + key);
         if (!Tools.ContainsKey(tool)) throw new ArgumentException("Unknown PC tool.");
@@ -199,7 +260,8 @@ sealed class Pc : IDisposable
         if (tool == "request")
         {
             if (panel != null) throw new InvalidOperationException("Finish the current task first.");
-            var grant = PcGrant.Request(Read("mode"), Read("label"));
+            var grant = PcGrant.Request(Read("mode"), Read("label"),
+                args.ContainsKey("scope") ? Read("scope") : "window");
             reason = null;
             lastRequest = grant;
             try { PcWindow.Prepare(); panel = PcPanel.Ask(grant); }
@@ -209,31 +271,67 @@ sealed class Pc : IDisposable
         }
 
         var ui = panel ?? throw new InvalidOperationException(reason ?? "No PC permission. Stop.");
-        ui.Grant.Check(tool);
-        PcWindow.Prepare();
-        var window = ui.Target;
-        void Check(bool disposeOnFailure = true)
+        var grantForTask = ui.Grant;
+        // A timed-out provider can call this late. End only its own grant.
+        // The MCP thread owns panel disposal.
+        void CheckAccess()
         {
-            ui.Grant.Check(tool);
-            try { window.Check(); ui.CheckNotice(); }
+            grantForTask.Check(tool);
+            try { PcWindow.CheckDesktop(); ui.CheckNotice(); }
             catch (Exception e)
             {
-                ui.Grant.End(e.Message);
-                if (disposeOnFailure) Dispose();
+                grantForTask.End(e.Message);
                 throw;
             }
         }
+        PcWindow.SetDpi(new IntPtr(-4));
+        CheckAccess();
+        if (tool == "windows") return ui.Windows.Read(CheckAccess);
+        if (tool == "focus")
+        {
+            string requested = Read("window");
+            var destination = ui.Windows.Resolve(requested, PcWindow.Candidate);
+            if (!Shown(destination.Handle)) throw new InvalidOperationException("Window no longer visible. Read pc_windows again.");
+            PcWindow.CheckModifiers();
+            CheckAccess();
+            grantForTask.FocusChanged(IntPtr.Zero);
+            Activate(destination.Handle);
+            WaitForActivation(destination.Handle);
+            CheckAccess();
+            if (!destination.InFront || PcWindow.Candidate(destination.Handle) != destination)
+                throw new InvalidOperationException("Windows did not switch to that app. Read pc_windows again.");
+            var focused = grantForTask.Select(destination);
+            grantForTask.CheckTarget(focused, destination.InFront);
+            return WithView(new JsonObject { ["window"] = requested, ["verified"] = true },
+                after, name => Execute(name, new JsonObject(), destination));
+        }
+
+        bool reading = tool is "snapshot" or "capture";
+        var selected = grantForTask.Target;
+        if (reading && grantForTask.AllWindows)
+        {
+            var foreground = PcWindow.Current();
+            if (expected != null && foreground != expected)
+                throw new InvalidOperationException("Focus changed after switching windows.");
+            selected = grantForTask.Select(foreground);
+        }
+        if (selected == null)
+            throw new InvalidOperationException("Read pc_snapshot or pc_capture for the current window first.");
+        var window = selected.Window;
+        void Check()
+        {
+            CheckAccess();
+            grantForTask.CheckTarget(selected, window.InFront);
+        }
         Check();
-        var view = ui.TakeView();
-        if (tool is "snapshot" or "capture")
+        var view = selected.TakeView();
+        if (reading)
         {
             var next = new PcView(window.Bounds());
-            // A timed-out provider can return late. Its read-only checks must
-            // never dispose a later grant on this connection.
-            var reply = tool == "snapshot" ? next.Snapshot(window, () => Check(disposeOnFailure: false)) : next.Capture();
-            Check();
+            var reply = tool == "snapshot" ? next.Snapshot(window, Check) : next.Capture();
             next.Verify(next.Id, window.Bounds());
-            ui.Remember(next);
+            selected.View = next;
+            Check();
             return reply;
         }
         if (view == null) throw new InvalidOperationException("Read pc_snapshot or pc_capture first.");
@@ -249,7 +347,7 @@ sealed class Pc : IDisposable
         {
             var area = view.Area(args, true);
             Fresh();
-            ui.Highlight(area);
+            ui.Highlight(area, selected);
             return new JsonObject { ["highlighted"] = true };
         }
         PcWindow.CheckModifiers();
@@ -263,7 +361,7 @@ sealed class Pc : IDisposable
             var screen = PcWindow.ScreenBounds();
             Fresh();
             window.CheckPoint(point);
-            ui.Grant.Check(tool);
+            grantForTask.CheckTarget(selected, window.InFront);
             Input.Pointer(screen, point, button, delta);
         }
         else

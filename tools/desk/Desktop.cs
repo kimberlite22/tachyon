@@ -55,8 +55,6 @@ sealed class Turn
 
 sealed partial class Desktop(Pair pair)
 {
-    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
-    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
     static readonly int Session = Process.GetCurrentProcess().SessionId;

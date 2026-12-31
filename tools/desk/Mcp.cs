@@ -84,6 +84,8 @@ static class Mcp
                     ["description"] = "Open or reuse a background viewer. Off by default for quiet background reuse; set true to show one." },
                 "file" => new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 120, ["description"] = "Filename without a path." },
                 "mode" => JsonNode.Parse("""{"type":"string","enum":["observe","guide","steer"],"description":"Observe inspects the window. Guide adds highlighting. Steer also allows mouse and keyboard input."}"""),
+                "scope" => JsonNode.Parse("""{"type":"string","enum":["window","all_windows"],"default":"window","description":"Window access ends on focus loss. All windows requires approval for this task and follows focus across non-administrator apps. Read a fresh view after switching."}"""),
+                "window" when prefix == "pc_" => new JsonObject { ["type"] = "string", ["description"] = "Window ID from the latest pc_windows result." },
                 "view" => new JsonObject { ["type"] = "string", ["description"] = "Use the latest view ID from pc_snapshot, pc_capture or after for one action within 30 seconds." },
                 "after" => JsonNode.Parse("""{"type":"string","enum":["snapshot","capture"],"description":"Return a fresh snapshot or screenshot after the action."}"""),
                 _ => new JsonObject { ["type"] = IsInteger(key) ? "integer" : "string" }
