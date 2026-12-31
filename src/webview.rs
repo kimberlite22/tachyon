@@ -256,8 +256,10 @@ pub enum EngineEvent {
 
 // Only this isolated world has the binding. Page scripts cannot call or replace it.
 // Pointerdown includes touch and pen. A second touchstart listener would double report.
+const INPUT_WORLD: &str = "tachyon-input";
 const INPUT_SCRIPT: &str = r#"(() => {
-  const send = window.__tachyonInteraction;
+  // The committed renderer can receive its binding after document creation.
+  const send = payload => window.__tachyonInteraction?.(payload);
   for (const kind of ['pointerdown','keydown','wheel']) {
     addEventListener(kind, event => {
       if (!event.isTrusted) return;
@@ -1712,7 +1714,7 @@ wrap_life_span_handler! {
                 // Where a tab's notification API sends what its pages ask for and show.
                 // DevTools panes are made for tab 0 and get none.
                 if self.tab != 0 {
-                    let world = "tachyon-input";
+                    let world = INPUT_WORLD;
                     send_cdp(&host,&self.cdp,"Runtime.addBinding",
                         serde_json::json!({"name":"__tachyonInteraction","executionContextName":world}),None);
                     send_cdp(&host,&self.cdp,"Page.addScriptToEvaluateOnNewDocument",
@@ -3573,6 +3575,20 @@ impl WebView {
             if self.cdp.borrow().speaker_muted {
                 restore_speaker_mute(&host);
             }
+            // The startup script runs in each new document, but a renderer swap
+            // can discard its Runtime binding. Rebind in the same isolated
+            // world as the listeners, never in the page's own context.
+            send_cdp(
+                &host,
+                &self.cdp,
+                "Runtime.addBinding",
+                serde_json::json!({"name":"__tachyonInteraction","executionContextName":INPUT_WORLD}),
+                Some(Box::new(|result| {
+                    if let Err(e) = result {
+                        log!("Could not watch page input: {e}");
+                    }
+                })),
+            );
             for name in ["__tachyonUnsaved", "__tachyonAudible", NOTIFY_BINDING] {
                 send_cdp(
                     &host,
