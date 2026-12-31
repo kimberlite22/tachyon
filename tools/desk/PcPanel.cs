@@ -138,7 +138,7 @@ sealed class PcPanel : Form
             PcWindow.CheckDesktop();
             if (!approvalPainted || !ButtonVisible(Handle, card.Allow))
                 throw new InvalidOperationException("PC approval button could not be verified on screen.");
-            Grant.NoticeShown = true;
+            Grant.RecordApproval(Bounds);
         }
         catch (Exception ex) { End(ex.Message); }
     }
