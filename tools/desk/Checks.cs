@@ -424,6 +424,15 @@ static class Checks
     static void CheckPc()
     {
         CheckPcWindows();
+        Require(PcPanel.StopReason(0xff, false) == null && PcPanel.StopReason(0x200, true) == null);
+        var reasons = new[] { 0x312, 0x2b1, 0x7e, 0xff }.Select(m => PcPanel.StopReason(m, true)).ToArray();
+        Require(reasons.All(s => !string.IsNullOrEmpty(s)) && reasons.Distinct().Count() == reasons.Length);
+        var startup = PcGrant.Request("steer", "Check first capture");
+        startup.Allow(true, new PcWindow((IntPtr)1, 1, 1));
+        startup.FocusChanged((IntPtr)2);
+        var lostFocus = startup.Ended;
+        startup.End(reasons[0]!, "takeover");
+        Require(lostFocus != null && !reasons.Contains(lostFocus) && startup.Ended == lostFocus);
         PcWindow.VerifyDesktop("Default", "default");
         Refuses(() => PcWindow.VerifyDesktop("Default", "Hidden"));
         Refuses(() => PcWindow.VerifyDesktop("Winlogon", "Winlogon"));

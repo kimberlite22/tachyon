@@ -313,6 +313,15 @@ sealed class PcPanel : Form
         }
     }
 
+    internal static string? StopReason(int message, bool physical) => message switch
+    {
+        0x312 => "The user stopped PC sharing with the keyboard shortcut.",
+        0x2b1 => "The Windows session changed.",
+        0x7e => "The display configuration changed.",
+        0xff when physical => "Physical input stopped PC sharing.",
+        _ => null
+    };
+
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == 0x21) { m.Result = 3; return; } // MA_NOACTIVATE
@@ -322,9 +331,9 @@ sealed class PcPanel : Form
             physicalClick = physicalDown && HardwareClick();
             physicalDown = false;
         }
-        bool stop = m.Msg is 0x312 or 0x2b1 or 0x7e || (m.Msg == 0xff && input && PhysicalInput(m.LParam));
+        var stop = StopReason(m.Msg, m.Msg == 0xff && input && PhysicalInput(m.LParam));
         base.WndProc(ref m);
-        if (stop && !IsDisposed) End("The user reclaimed the PC or the desktop changed.", "takeover");
+        if (stop != null && !IsDisposed) End(stop, "takeover");
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)

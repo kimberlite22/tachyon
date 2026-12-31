@@ -226,6 +226,8 @@ sealed class Pc : IDisposable
         result["scope"] = active ? panel!.Grant.Scope : null;
         // An opaque identifier links observations without reading window titles.
         result["approvedWindow"] = active ? panel!.Grant.Target?.Id : null;
+        if (!rejected && !active && lastRequest?.Ended is string ended)
+            result["reason"] = ended;
         if (tool == "request")
         {
             result["approved"] ??= false;
