@@ -353,6 +353,16 @@ test('successful media reads remove signed paths before returning decoder errors
   const media = runInNewContext('('+source('page.js')+')',{
     window:{},crypto:webcrypto,HTMLMediaElement:el.constructor,document:{querySelector:()=>el}
   });
+  for (const message of ['Playback stalled? Retry later.', 'Buffering? status=waiting', 'Ready?']) {
+    el.error = {code:3,message};
+    const status = await media({op:'media',args:{}},null,null,(_,options)=>read(options));
+    assert.equal(status.error_message,message);
+    assert.equal(status.error,'decode');
+  }
+  el.error = {code:3,message:'Playback failed: stream?sig=SHORT status=waiting'};
+  const status = await media({op:'media',args:{}},null,null,(_,options)=>read(options));
+  assert.doesNotMatch(JSON.stringify(status),/SHORT|sig=/);
+  assert.match(status.error_message,/^Playback failed: stream.* status=waiting$/);
   for (const url of ["https://example.test/clip(1).mp4?sig=SHORT", "https://example.test/d'Art.mp4?sig=SHORT",
                      "clip(1).mp4?sig=SHORT", "/stream?sig=SHORT", "/a/b#SHORT",
                      "blob:https://example.test/d'Art(1)?sig=SHORT"]) {

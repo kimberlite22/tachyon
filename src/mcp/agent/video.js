@@ -38,6 +38,7 @@ async (el, options) => {
       return (origin && origin !== 'null' ? origin + '/[redacted]' : u.split(':')[0] + ':[redacted]') + close;
     })
     .replace(/(\/[^/\s"<>?#]*|\.[\w-]+)[?#][^\s"<>]*/g, '$1[redacted]')
+    .replace(/([\w~-])\?[\w.%+-]+=[^\s"<>]*/g, '$1[redacted]')
     .replace(/\b(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{32,}/g, '[redacted]') : null;
   // Compared within one call only. A short hash keeps a signed URL out of every result.
   const fingerprint = s => {
