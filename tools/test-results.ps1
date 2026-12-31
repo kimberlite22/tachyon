@@ -1159,7 +1159,8 @@ function Find-ShotsRunForTree {
         })
         foreach ($run in $candidates) {
             $id = if ($null -ne $run.databaseId) { [string]$run.databaseId } else { [string]$run.id }
-            $url = if ($null -ne $run.url) { [string]$run.url } else { [string]$run.html_url }
+            # REST runs carry both, and there url is the API address.
+            $url = if ($null -ne $run.html_url) { [string]$run.html_url } else { [string]$run.url }
             if ($id -notmatch '^\d+$') { continue }
             $hasShots = $false
             $artPage = 1
