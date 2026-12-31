@@ -591,6 +591,14 @@ fn sanitize_download_url(raw: &str) -> (Option<String>, Option<bool>) {
     (clean, redacted)
 }
 
+fn record_cancel(cancel: Option<&McpCancel>, view: &WebView, tab_id: TabId, cdp_id: Option<i32>) {
+    if let (Some(cancel), Some(id)) = (cancel, cdp_id) {
+        if !cancel.record(tab_id, id) {
+            view.cancel_cdp(id);
+        }
+    }
+}
+
 impl App {
     pub(super) fn refresh_agent_activity(&self, idx: usize) {
         let tab = &self.tabs[idx];
@@ -1082,9 +1090,7 @@ impl App {
                     let _ = tx.send(result.and(v));
                 },
             );
-            if let (Some(cancel), Some(id)) = (cancel, id) {
-                cancel.record(tab_id, id);
-            }
+            record_cancel(cancel, view, tab_id, id);
             return Ok(None);
         }
         if stopped {
@@ -1352,9 +1358,7 @@ impl App {
                         let _ = tx.send(v);
                     },
                 );
-                if let (Some(cancel), Some(id)) = (cancel, id) {
-                    cancel.record(tab_id, id);
-                }
+                record_cancel(cancel, view, tab_id, id);
                 return Ok(None);
             }
             // Answered by the browser process, so a frozen page stays asleep.
@@ -1367,9 +1371,7 @@ impl App {
                 let id = view.agent_cdp("Target.getTargetInfo", json!({}), move |reply| {
                     let _ = tx.send(reply.map(|r| json!(devtools::page_target(&r))));
                 });
-                if let (Some(cancel), Some(id)) = (cancel, id) {
-                    cancel.record(tab_id, id);
-                }
+                record_cancel(cancel, view, tab_id, id);
                 return Ok(None);
             }
             // Check the owner when the frame is taken, not before an earlier
@@ -1380,16 +1382,15 @@ impl App {
                 }
                 let tab_id = t.id;
                 let tx = answer.clone();
-                let id = self.mcp_live_view(idx)?.agent_cdp(
+                let view = self.mcp_live_view(idx)?;
+                let id = view.agent_cdp(
                     "Page.captureScreenshot",
                     json!({"format":"png","fromSurface":true,"captureBeyondViewport":false}),
                     move |v| {
                         let _ = tx.send(v);
                     },
                 );
-                if let (Some(cancel), Some(id)) = (cancel, id) {
-                    cancel.record(tab_id, id);
-                }
+                record_cancel(cancel, view, tab_id, id);
                 return Ok(None);
             }
             Op::Cdp(method, params) => {
@@ -1413,9 +1414,7 @@ impl App {
                 let id = view.agent_cdp(&method, params, move |v| {
                     let _ = tx.send(v);
                 });
-                if let (Some(cancel), Some(id)) = (cancel, id) {
-                    cancel.record(tab_id, id);
-                }
+                record_cancel(cancel, view, tab_id, id);
                 return Ok(None);
             }
             _ => unreachable!(),

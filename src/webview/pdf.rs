@@ -19,11 +19,30 @@ pub(super) struct Decoder {
     error: RefCell<Option<String>>,
 }
 
+fn finish_reply(
+    error: &RefCell<Option<String>>,
+    pending: &RefCell<Option<Pending>>,
+    result: Reply,
+) -> bool {
+    if error.borrow().is_some() {
+        return false;
+    }
+    if let Some(done) = pending.take() {
+        done(result);
+        return true;
+    }
+    false
+}
+
 impl Decoder {
     fn reply(&self, result: Reply) {
         if let Some(done) = self.pending.take() {
             done(result);
         }
+    }
+
+    fn reply_if_active(&self, result: Reply) -> bool {
+        finish_reply(&self.error, &self.pending, result)
     }
 
     fn stop(&self, reason: &str, kill: bool) {
@@ -42,13 +61,15 @@ impl Decoder {
                 log!("Stopped PDF decoder task {id}: {reason}");
             }
         }
-        self.view.take();
+        // Answer before dropping the helper view so Drop for WebView cannot
+        // deliver a generic close error ahead of the stored stop reason.
         // The byte relay waits on the PDF frame, whose renderer may never
         // answer. End it with the decoder, not at the dispatch timeout.
         if let Some(source) = self.source.upgrade() {
             fail_frame_call(&source, reason);
         }
         self.reply(Err(reason.into()));
+        self.view.take();
     }
 
     /// Frame requests for this session run only while the decoder can still end them.
@@ -242,7 +263,7 @@ impl WebView {
         params["expression"] = Value::String(script);
         view.agent_cdp("Runtime.evaluate", params, move |result| {
             if let Some(d) = weak.upgrade() {
-                d.reply(result);
+                d.reply_if_active(result);
             }
         });
         Ok(())
@@ -257,5 +278,38 @@ impl WebView {
         if let Some(d) = decoder {
             d.stop("PDF request cancelled", session.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_reply_ignores_late_callbacks_after_stop_reason_is_stored() {
+        let error = RefCell::new(None);
+        let received = Rc::new(RefCell::new(None));
+        let slot = received.clone();
+        let pending: RefCell<Option<Pending>> = RefCell::new(Some(Box::new(move |reply| {
+            *slot.borrow_mut() = Some(reply);
+        })));
+
+        error.replace(Some("PDF decoding timed out".into()));
+        assert!(!finish_reply(
+            &error,
+            &pending,
+            Err("Browser view closed before responding".into()),
+        ));
+        assert!(received.borrow().is_none());
+        assert!(pending.borrow().is_some());
+
+        error.replace(None);
+        assert!(finish_reply(&error, &pending, Ok(json!({"ok": true}))));
+        assert_eq!(*received.borrow(), Some(Ok(json!({"ok": true}))));
+        assert!(!finish_reply(
+            &error,
+            &pending,
+            Err("Browser view closed before responding".into()),
+        ));
     }
 }

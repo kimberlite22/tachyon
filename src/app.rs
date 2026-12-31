@@ -1068,18 +1068,51 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, vortex: &Vortex) {
 
 pub(super) type McpAnswer = std::sync::mpsc::Sender<Result<serde_json::Value, String>>;
 
-#[derive(Clone, Default)]
-pub(super) struct McpCancel(Arc<std::sync::Mutex<Option<(TabId, i32)>>>);
+enum CancelState {
+    Pending,
+    Recorded(TabId, i32),
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub(super) struct McpCancel(Arc<std::sync::Mutex<CancelState>>);
+
+impl Default for McpCancel {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(CancelState::Pending)))
+    }
+}
 
 impl McpCancel {
-    pub(super) fn record(&self, tab: TabId, cdp_id: i32) {
-        if let Ok(mut slot) = self.0.lock() {
-            *slot = Some((tab, cdp_id));
+    /// Returns false if the caller already timed out before dispatch began.
+    fn begin_dispatch(&self) -> bool {
+        let Ok(slot) = self.0.lock() else {
+            return true;
+        };
+        !matches!(*slot, CancelState::Cancelled)
+    }
+
+    /// Records the CDP call for timeout cleanup. Returns false if the caller
+    /// already timed out, in which case the UI thread must cancel it now.
+    pub(super) fn record(&self, tab: TabId, cdp_id: i32) -> bool {
+        let Ok(mut slot) = self.0.lock() else {
+            return true;
+        };
+        if matches!(*slot, CancelState::Pending) {
+            *slot = CancelState::Recorded(tab, cdp_id);
+            true
+        } else {
+            false
         }
     }
 
-    fn take(&self) -> Option<(TabId, i32)> {
-        self.0.lock().ok()?.take()
+    /// Marks the request cancelled and returns any already-recorded CDP call to drop.
+    fn cancel(&self) -> Option<(TabId, i32)> {
+        let mut slot = self.0.lock().ok()?;
+        match std::mem::replace(&mut *slot, CancelState::Cancelled) {
+            CancelState::Recorded(tab, cdp_id) => Some((tab, cdp_id)),
+            CancelState::Pending | CancelState::Cancelled => None,
+        }
     }
 }
 
@@ -1131,6 +1164,9 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     let dispatched_ui = dispatched.clone();
     let cancel_ui = cancel.clone();
     slint::invoke_from_event_loop(move || {
+        if !cancel_ui.begin_dispatch() {
+            return;
+        }
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
             Ok(mut app) => match app.as_mut() {
                 Some(app) => {
@@ -1153,11 +1189,11 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     // Long enough for a page to load and a script to run, short enough not to hang the model.
     let (result, timed_out) = wait_mcp_reply(&rx, Duration::from_secs(timeout), &dispatched);
     if timed_out {
-        if let Some((tab, cdp_id)) = cancel.take() {
+        if let Some((tab, cdp_id)) = cancel.cancel() {
             let _ = slint::invoke_from_event_loop(move || {
                 APP.with(|cell| {
-                    if let Ok(mut app) = cell.try_borrow_mut() {
-                        if let Some(app) = app.as_mut() {
+                    if let Ok(app) = cell.try_borrow() {
+                        if let Some(app) = app.as_ref() {
                             app.cancel_pending_cdp(tab, cdp_id);
                         }
                     }
@@ -7572,11 +7608,22 @@ mod mcp_dispatch_tests {
     }
 
     #[test]
-    fn mcp_cancel_returns_recorded_cdp_id_once() {
-        let cancel = McpCancel::default();
-        assert_eq!(cancel.take(), None);
-        cancel.record(7, 42);
-        assert_eq!(cancel.take(), Some((7, 42)));
-        assert_eq!(cancel.take(), None);
+    fn mcp_cancel_handles_pre_dispatch_mid_dispatch_and_post_record_timeouts() {
+        let pre = McpCancel::default();
+        assert_eq!(pre.cancel(), None);
+        assert!(!pre.begin_dispatch());
+        assert!(!pre.record(7, 42));
+        assert_eq!(pre.cancel(), None);
+
+        let mid = McpCancel::default();
+        assert!(mid.begin_dispatch());
+        assert_eq!(mid.cancel(), None);
+        assert!(!mid.record(7, 43));
+
+        let post = McpCancel::default();
+        assert!(post.begin_dispatch());
+        assert!(post.record(7, 44));
+        assert_eq!(post.cancel(), Some((7, 44)));
+        assert_eq!(post.cancel(), None);
     }
 }
