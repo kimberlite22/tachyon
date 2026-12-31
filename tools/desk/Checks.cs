@@ -303,6 +303,17 @@ static class Checks
         Pool.DescribeBuild(live);
         Require(live["differentWorkerBuild"]!.GetValue<bool>());
         var offline = Pool.Absent(desk, none, 91, null);
+        var noWorker = new JsonObject();
+        Pool.DescribeAvailability(noWorker, true);
+        Require(noWorker["newConnectionBlocked"]!.GetValue<bool>() &&
+            noWorker["foregroundAlternative"]!["requiresUserPermission"]!.GetValue<bool>() &&
+            !noWorker["foregroundAlternative"]!["isolated"]!.GetValue<bool>());
+        var spareWorker = new JsonObject { ["preferredRunningDesktop"] = 1 };
+        Pool.DescribeAvailability(spareWorker, true);
+        Require(spareWorker["foregroundAlternative"] == null);
+        var quiet = new JsonObject();
+        Pool.DescribeAvailability(quiet, false);
+        Require(quiet["newConnectionBlocked"] == null && quiet["foregroundAlternative"] == null);
         Require(offline["mode"]!.ToString() == "offline" && !offline["sessionAlive"]!.GetValue<bool>());
         var left = Pool.Absent(desk, sessions, 91, null);
         Require(left["mode"]!.ToString() == "worker_gone" && left["sessionAlive"]!.GetValue<bool>() &&
