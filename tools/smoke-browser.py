@@ -3187,7 +3187,7 @@ def check_drag(root, personal, activate):
         <div id="closed" style="left:300px;top:120px">Closed</div>
         <div id="knob" style="left:10px;top:220px">Knob</div>
         <div id="still" style="left:10px;top:320px">Still</div>
-        <div id="leave" style="left:10px;top:420px">Leave</div>
+        <div id="leave" style="left:150px;top:220px">Leave</div>
         <div id="far" style="left:10px;top:2600px">Far</div>
         <script>
         window.seen = [];
@@ -3245,9 +3245,11 @@ def check_drag(root, personal, activate):
                 (personal, {"from": {"x": 5, "y": 5}, "to": {"x": 50, "y": 50}}, "tabs this session opened")]:
             reply = native_exchange(root, "drag", "drag", {"tab": target, "snapshot": False, **args})[3]
             assert reply.get("isError") and message in str(reply), str(reply)[:1500]
+        # A fixed point never scrolls the page, and looking for the far box did.
+        js("scrollTo(0, 0); true")
         # The page leaves during the drag. The next one gets the release, away from the target.
         reply = native_exchange(root, "drag", "drag", {
-            "tab": tab, "snapshot": False, "steps": 100, "from": {"selector": "#leave"}, "to": {"x": 400, "y": 450}})[3]
+            "tab": tab, "snapshot": False, "steps": 100, "from": {"selector": "#leave"}, "to": {"x": 400, "y": 250}})[3]
         assert reply.get("isError") and "Drag " in str(reply), str(reply)[:1500]
         ok("wait", tab=tab, ready={"url": "next.html"})
         assert js("document.title") == "Next" and all(x < 200 for _, x in js("got")), js("got")
