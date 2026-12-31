@@ -619,10 +619,16 @@
     return {view:rows.join('\n'),...meta};
   }
   if (op === 'point') {
-    if (!target && a.x != null && a.y != null) return {x:a.x,y:a.y};
+    if (!target && a.x != null && a.y != null) {
+      if (a.scroll && !(a.x >= 0 && a.y >= 0 && a.x < innerWidth && a.y < innerHeight))
+        throw Error(`Point outside the ${innerWidth} by ${innerHeight} viewport`);
+      return {x:a.x,y:a.y};
+    }
     if (!target) throw Error('Specify an element, selector or x and y');
     if (target.matches(':disabled')) throw Error('Element disabled');
-    target.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+    // A drag places both of its ends before the press, so the second must not move the first away.
+    const scroll = a.scroll ?? 'center';
+    if (scroll !== 'none') target.scrollIntoView({block:scroll,inline:scroll,behavior:'instant'});
     const probe = rect => {
       if (!rect || ![rect.left,rect.right,rect.top,rect.bottom].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return null;
       const left = Math.max(0,rect.left), right = Math.min(innerWidth,rect.right);

@@ -7777,6 +7777,7 @@ mod mcp_dispatch_tests {
             mcp::agent::Op::End,
             mcp::agent::Op::Close,
             mcp::agent::Op::PdfDetach("pdf-1".into()),
+            mcp::agent::Op::DragEnd(Some((1.0, 2.0))),
             mcp::agent::Op::Cdp(
                 "Input.dispatchKeyEvent".into(),
                 serde_json::json!({"type": "keyUp"}),
