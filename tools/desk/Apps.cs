@@ -11,9 +11,7 @@ using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
-// An app counts as open only once a visible top-level window of it exists in this session.
-// A launcher's process ID proves nothing: many launchers hand off to another process and exit.
-sealed partial class Desktop
+static partial class WindowApi
 {
     delegate bool WindowVisitor(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visit, IntPtr data);
@@ -21,21 +19,38 @@ sealed partial class Desktop
     [DllImport("user32.dll", EntryPoint = "GetWindowTextW", CharSet = CharSet.Unicode)]
     static extern int GetWindowText(IntPtr window, char[] text, int max);
 
-    sealed record Seen(IntPtr Window, int Pid, string Process, string Title);
+    [DllImport("user32.dll", EntryPoint = "GetWindowTextLengthW", CharSet = CharSet.Unicode)]
+    static extern int GetWindowTextLength(IntPtr window);
+
+    internal static string WindowTitle(IntPtr window)
+    {
+        var text = new char[GetWindowTextLength(window) + 1];
+        int length = GetWindowText(window, text, text.Length);
+        return new string(text, 0, length);
+    }
+
+    internal static bool Shown(IntPtr window) =>
+        IsWindowVisible(window) && GetWindowRect(window, out var box) && box.Right > box.Left && box.Bottom > box.Top &&
+        (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) != 0 || cloaked == 0);
 
     // Visible, uncloaked, non-empty top-level windows on this session's desktop.
-    static List<IntPtr> ShownWindows()
+    internal static List<IntPtr> ShownWindows()
     {
         var shown = new List<IntPtr>();
         EnumWindows((window, _) =>
         {
-            if (IsWindowVisible(window) && GetWindowRect(window, out var box) && box.Right > box.Left && box.Bottom > box.Top &&
-                (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) != 0 || cloaked == 0))
-                shown.Add(window);
+            if (Shown(window)) shown.Add(window);
             return true;
         }, IntPtr.Zero);
         return shown;
     }
+}
+
+// An app counts as open only once a visible top-level window of it exists in this session.
+// A launcher's process ID proves nothing: many launchers hand off to another process and exit.
+sealed partial class Desktop
+{
+    sealed record Seen(IntPtr Window, int Pid, string Process, string Title);
 
     // An ApplicationFrameHost frame can own the app's CoreWindow.
     static uint AppProcess(IntPtr window)
@@ -53,9 +68,7 @@ sealed partial class Desktop
         {
             using var owner = Process.GetProcessById((int)pid);
             if (owner.SessionId != Session) return null;
-            var text = new char[256];
-            int length = GetWindowText(window, text, text.Length);
-            return new Seen(window, (int)pid, owner.ProcessName, length > 0 ? new string(text, 0, length) : "");
+            return new Seen(window, (int)pid, owner.ProcessName, WindowTitle(window));
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException) { return null; }
     }

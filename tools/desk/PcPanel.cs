@@ -26,17 +26,9 @@ sealed class PcPanel : Form
     Point pressed = new(-1, -1);
     Rectangle hovered;
     Form? marker;
-    PcView? view;
     float scale;
     internal PcGrant Grant { get; }
-    internal PcWindow Target { get; private set; } = null!;
-
-    internal PcView? TakeView() => Interlocked.Exchange(ref view, null);
-    internal void Remember(PcView next)
-    {
-        Interlocked.Exchange(ref view, next);
-        if (!Grant.Active) { TakeView(); throw new InvalidOperationException("PC sharing stopped."); }
-    }
+    internal PcWindowList Windows { get; } = new();
 
     internal static PcPanel Ask(PcGrant grant)
     {
@@ -50,7 +42,7 @@ sealed class PcPanel : Form
                 try
                 {
                     PcWindow.Prepare();
-                    using var panel = new PcPanel(grant, answer, PcPermissions.Always(grant.Mode));
+                    using var panel = new PcPanel(grant, answer, grant.Automatic(PcPermissions.Always));
                     Application.Run(panel);
                 }
                 finally { owner.ReleaseMutex(); }
@@ -78,11 +70,14 @@ sealed class PcPanel : Form
         Grant = grant;
         this.automatic = automatic;
         showingStop = automatic;
-        card = new PcCard(grant.Mode, grant.Label);
+        card = new PcCard(grant.Mode, grant.Label, grant.AllWindows);
         decision = answer;
         onFocus = (_, _, window, _, _, _, _) =>
         {
-            if (Grant.Active && window != Target.Handle) End("The shared window lost focus.");
+            if (!Grant.Active) return;
+            Grant.FocusChanged(window);
+            if (!Grant.Active) Close();
+            else marker?.Hide();
         };
         Text = "Tachyon PC access";
         BackColor = Color.Black;
@@ -213,7 +208,9 @@ sealed class PcPanel : Form
     {
         try
         {
-            Target = PcWindow.Current();
+            // A task spanning apps may begin while an ineligible window is in
+            // front. Only bind a window once it can actually be inspected.
+            var window = Grant.AllWindows ? null : PcWindow.Current();
             focusHook = SetWinEventHook(3, 3, IntPtr.Zero, onFocus, 0, 0, 0);
             if (focusHook == IntPtr.Zero) throw new InvalidOperationException("Cannot monitor the shared window.");
             if (Grant.Mode == "steer")
@@ -225,8 +222,10 @@ sealed class PcPanel : Form
             hovered = Rectangle.Empty;
             notice = Handle;
             Refresh();
-            Target.Check();
-            Grant.Allow(painted && NoticeVisible());
+            PcWindow.CheckDesktop();
+            if (window != null && !window.InFront)
+                throw new InvalidOperationException("The approved window lost focus.");
+            Grant.Allow(painted && NoticeVisible(), window);
             approvalTimeout.Stop();
             decision.TrySetResult(this);
         }
@@ -266,12 +265,13 @@ sealed class PcPanel : Form
         catch (InvalidOperationException) { /* Already closing on takeover. */ }
     }
 
-    internal void Highlight(Rectangle area)
+    internal void Highlight(Rectangle area, PcTarget target)
     {
         Invoke((Action)(() =>
         {
             Grant.Check("highlight");
-            Target.Check();
+            PcWindow.CheckDesktop();
+            Grant.CheckTarget(target, target.Window.InFront);
             MoveAside(area);
             marker ??= new Marker();
             var bounds = Rectangle.Inflate(area, 4, 4);
@@ -330,7 +330,6 @@ sealed class PcPanel : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         Grant.End("PC sharing stopped.");
-        TakeView();
         if (input) WatchInput(IntPtr.Zero);
         if (hotkey) UnregisterHotKey(Handle, 1);
         if (notifications) WTSUnRegisterSessionNotification(Handle);
@@ -390,10 +389,11 @@ sealed class PcPanel : Form
         {
             try
             {
-                foreach (bool auto in new[] { false, true })
+                foreach (var (scope, remembered) in new[] { ("window", false), ("window", true), ("all_windows", true) })
                 {
-                    var grant = PcGrant.Request("guide", "Check dismissal");
+                    var grant = PcGrant.Request("guide", "Check dismissal", scope);
                     var answer = new TaskCompletionSource<PcPanel>();
+                    bool auto = grant.Automatic(_ => remembered);
                     using var panel = new PcPanel(grant, answer, auto);
                     bool ready = false;
                     panel.Shown += (_, _) =>
@@ -408,6 +408,7 @@ sealed class PcPanel : Form
                     if (!ready || grant.Active || grant.Ended == null || answer.Task.IsCompleted)
                         throw new InvalidOperationException("Dismissal must prevent both manual and automatic grants.");
                 }
+                CheckActivation();
                 result.SetResult(true);
             }
             catch (Exception e) { result.SetException(e); }
@@ -416,5 +417,29 @@ sealed class PcPanel : Form
         thread.Start();
         if (!result.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult())
             throw new InvalidOperationException("The Windows permission panel did not dismiss safely.");
+    }
+
+    // Both windows belong to the check process on the hosted runner. They
+    // exercise native activation but must never be selectable as PC targets.
+    static void CheckActivation()
+    {
+        using var first = new Form { Text = "First window" };
+        using var second = new Form { Text = "Second window" };
+        first.Show();
+        second.Show();
+        first.WindowState = FormWindowState.Minimized;
+        Application.DoEvents();
+        var shown = ShownWindows();
+        foreach (var form in new[] { first, second })
+        {
+            var handle = form.Handle;
+            if (!shown.Contains(handle) || WindowTitle(handle) != form.Text || PcWindow.Candidate(handle) != null)
+                throw new InvalidOperationException("Window enumeration or self-exclusion failed.");
+            WindowApi.Activate(handle);
+            Application.DoEvents();
+            WaitForActivation(handle);
+            if (GetForegroundWindow() != handle || IsIconic(handle))
+                throw new InvalidOperationException("Windows did not activate the selected check window.");
+        }
     }
 }

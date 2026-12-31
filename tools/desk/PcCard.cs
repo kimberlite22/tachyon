@@ -28,7 +28,7 @@ sealed class PcCard : IDisposable
     readonly string heading;
     readonly string status;
 
-    internal PcCard(string mode, string label)
+    internal PcCard(string mode, string label, bool allWindows = false)
     {
         using var font = typeof(PcCard).Assembly.GetManifestResourceStream("TachyonInter.ttf")
             ?? throw new InvalidDataException("Missing Tachyon Inter.");
@@ -40,11 +40,12 @@ sealed class PcCard : IDisposable
         body = new Font(family, 13, FontStyle.Regular, GraphicsUnit.Pixel);
         primary = new Font(family, 13, FontStyle.Bold, GraphicsUnit.Pixel);
         kind = mode;
+        var scope = allWindows ? "all windows" : "this window";
         (heading, status) = mode switch
         {
-            "observe" => ("Agent wants to view this window", "Agent is viewing this window"),
-            "guide" => ("Agent wants to guide you", "Agent is guiding you"),
-            _ => ("Agent requests control", "Agent is controlling this window")
+            "observe" => ($"Agent wants to view {scope}", $"Agent can view {scope}"),
+            "guide" => ($"Agent wants to guide you in {scope}", $"Agent can guide you in {scope}"),
+            _ => ($"Agent wants to control {scope}", $"Agent can control {scope}")
         };
         // Keep space for the full title and task in both states. The text
         // column must not shift between Allow and Stop.
@@ -178,10 +179,11 @@ sealed class PcCard : IDisposable
     internal static void Preview(string folder)
     {
         Directory.CreateDirectory(folder);
+        foreach (bool allWindows in new[] { false, true })
         foreach (var (mode, task) in new[] { ("observe", "Check which microphone Discord uses during voice calls"),
             ("guide", "Select a microphone in Discord"), ("steer", "Fix the microphone input in Discord") })
         {
-            using var card = new PcCard(mode, task);
+            using var card = new PcCard(mode, task, allWindows);
             if (card.task.Replace('\n', ' ') != task || card.family.Name != "Tachyon Inter" || card.Deny.IntersectsWith(card.Allow) ||
                 card.ButtonAt(card.Allow.Location, false) != card.Allow || card.ButtonAt(card.Stop.Location, true) != card.Stop)
                 throw new InvalidDataException("Check the Desk font and button layout.");
@@ -199,7 +201,8 @@ sealed class PcCard : IDisposable
                 card.Paint(g, active, Rectangle.Empty, false);
                 g.ResetTransform();
             }
-            image.Save(Path.Combine(folder, $"pc-{mode}.png"), System.Drawing.Imaging.ImageFormat.Png);
+            string suffix = allWindows ? "-all" : "";
+            image.Save(Path.Combine(folder, $"pc-{mode}{suffix}.png"), System.Drawing.Imaging.ImageFormat.Png);
         }
     }
 }

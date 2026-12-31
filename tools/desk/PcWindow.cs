@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -22,7 +23,8 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, int length, out int used);
-    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out SafeAccessTokenHandle token);
+    [DllImport("kernel32.dll")] static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
     [DllImport("advapi32.dll")] static extern bool GetTokenInformation(SafeAccessTokenHandle token, int info, out int elevated, int size, out int used);
 
     internal static IntPtr SetDpi(IntPtr context)
@@ -71,28 +73,40 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
         finally { if (desktop != IntPtr.Zero) CloseDesktop(desktop); }
     }
 
-    internal static PcWindow Current()
+    internal static PcWindow Inspect(IntPtr handle)
     {
-        var handle = GetForegroundWindow();
         uint thread = GetWindowThreadProcessId(handle, out uint pid);
         if (handle == IntPtr.Zero || thread == 0 || pid == 0 || pid == Environment.ProcessId)
             throw new InvalidOperationException("Bring an app window to the front.");
         var window = new PcWindow(handle, pid, thread);
         using var target = Process.GetProcessById((int)pid);
-        if (target.SessionId != SessionList.ConsoleId() || !OpenProcessToken(target.Handle, 8, out var token))
+        using var process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process.IsInvalid || target.SessionId != SessionList.ConsoleId() || !OpenProcessToken(process, 8, out var token))
             throw new InvalidOperationException("Cannot verify this app.");
         using (token)
             if (!GetTokenInformation(token, 20, out int elevated, sizeof(int), out _) || elevated != 0)
                 throw new InvalidOperationException("Choose a non-administrator app.");
-        window.Check();
+        if (!window.Matches(handle)) throw new InvalidOperationException("The app window changed.");
         return window;
     }
 
-    internal void Check()
+    internal static PcWindow Current()
     {
-        CheckDesktop();
-        if (Handle != GetForegroundWindow() || ThreadId != GetWindowThreadProcessId(Handle, out uint pid) || ProcessId != pid)
-            throw new InvalidOperationException("The approved window lost focus. Permission ended.");
+        var window = Inspect(GetForegroundWindow());
+        if (!window.InFront) throw new InvalidOperationException("The foreground window changed.");
+        return window;
+    }
+
+    internal bool InFront => Matches(GetForegroundWindow()) && !IsIconic(Handle);
+
+    internal bool Matches(IntPtr handle) => Handle == handle &&
+        ThreadId == GetWindowThreadProcessId(Handle, out uint pid) && ProcessId == pid;
+
+    internal static PcWindow? Candidate(IntPtr handle)
+    {
+        try { return Inspect(handle); }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or
+            Win32Exception or UnauthorizedAccessException) { return null; }
     }
 
     internal static Rectangle ScreenBounds() => new(GetSystemMetrics(76), GetSystemMetrics(77),

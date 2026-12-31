@@ -8,7 +8,7 @@ using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
-static class WindowApi
+static partial class WindowApi
 {
     [StructLayout(LayoutKind.Sequential)]
     internal struct Rect { public int Left, Top, Right, Bottom; }
@@ -20,6 +20,24 @@ static class WindowApi
     [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] internal static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeout, out IntPtr result);
+
+    internal static void Activate(IntPtr window)
+    {
+        if (IsIconic(window)) ShowWindowAsync(window, 9);
+        SetForegroundWindow(window);
+    }
+
+    internal static void WaitForActivation(IntPtr window)
+    {
+        // WM_NULL, SMTO_BLOCK | SMTO_ABORTIFHUNG. Don't wait on a stalled window indefinitely.
+        if (GetForegroundWindow() != window || IsIconic(window))
+            SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 3, 750, out _);
+    }
 }
 
 sealed partial class Desktop
@@ -27,9 +45,6 @@ sealed partial class Desktop
     [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string? name);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
-        uint flags, uint timeout, out IntPtr result);
 
     // Foreground activation across input queues is asynchronous. Let the target
     // process its pending activation without holding the viewer's takeover lock.
@@ -45,12 +60,9 @@ sealed partial class Desktop
             using var target = Process.GetProcessById((int)pid);
             if (target.SessionId != Session) throw new InvalidOperationException("Window is outside this desktop.");
             observed = IntPtr.Zero;
-            if (IsIconic(window)) ShowWindowAsync(window, 9);
-            SetForegroundWindow(window);
+            Activate(window);
         }
-        // WM_NULL, SMTO_BLOCK | SMTO_ABORTIFHUNG. Don't wait on a stalled window indefinitely.
-        if (GetForegroundWindow() != window || IsIconic(window))
-            SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 3, 750, out _);
+        WaitForActivation(window);
         lock (gate)
         {
             turn.Check(client, revision);

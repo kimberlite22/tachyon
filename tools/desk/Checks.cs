@@ -351,8 +351,79 @@ static class Checks
     [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
     [DllImport("user32.dll")] static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
 
+    static void CheckPcWindows()
+    {
+        var first = new PcWindow(new IntPtr(10), 101, 1);
+        var other = new PcWindow(new IntPtr(20), 102, 2);
+        var bounds = new System.Drawing.Rectangle(0, 0, 800, 600);
+        Refuses(() => PcGrant.Request("steer", "Check windows", "invalid"));
+        var pinned = PcGrant.Request("steer", "Check a window");
+        Require(pinned.Automatic(_ => true));
+        Refuses(() => pinned.Allow(true, null));
+        pinned.Allow(true, first);
+        Refuses(() => pinned.Check("windows"));
+        Refuses(() => pinned.Check("focus"));
+        Refuses(() => pinned.Select(other));
+        pinned.FocusChanged(first.Handle);
+        Require(pinned.Target?.Window == first);
+        pinned.FocusChanged(other.Handle);
+        Require(!pinned.Active && pinned.Target == null);
+
+        foreach (var mode in new[] { "observe", "guide", "steer" })
+        {
+            var task = PcGrant.Request(mode, "Check windows", "all_windows");
+            Require(!task.Automatic(_ => true));
+            Refuses(() => task.Check("windows"));
+            Refuses(() => task.Allow(false, null));
+            task.Allow(true, null);
+            task.Check("windows");
+            if (mode == "steer") task.Check("focus");
+            else Refuses(() => task.Check("focus"));
+            var names = task.WindowTools().Select(t => t!.ToString()).ToArray();
+            Require(names.Contains("pc_windows") && names.Contains("pc_focus") == (mode == "steer"));
+
+            var old = task.Select(first);
+            old.View = new PcView(bounds);
+            task.FocusChanged(other.Handle);
+            Require(task.Active && task.Target == null);
+            var next = task.Select(other);
+            Require(next.TakeView() == null);
+            task.FocusChanged(first.Handle);
+            var back = task.Select(first);
+            Require(back.Id != old.Id && back.TakeView() == null);
+            // A delayed provider from either earlier visit must not revoke the new one.
+            Refuses(() => task.CheckTarget(old, true));
+            Refuses(() => task.CheckTarget(next, false));
+            task.CheckTarget(back, true);
+            var currentView = new PcView(bounds);
+            back.View = currentView;
+            Require(back.TakeView() == currentView && back.TakeView() == null);
+            // A missed or late focus notification must still prevent input.
+            Refuses(() => task.CheckTarget(back, false));
+            Require(task.Active && task.Target == null);
+            var destination = task.Select(other);
+            task.End("takeover", "takeover");
+            Refuses(() => task.CheckTarget(destination, true));
+            Refuses(() => task.Select(first));
+            Refuses(() => task.Check("windows"));
+            Require(task.Target == null && !task.Active);
+        }
+
+        var list = new PcWindowList();
+        string id = list.Add(first);
+        Require(list.Resolve(id, handle => handle == first.Handle ? first : null) == first);
+        Refuses(() => list.Resolve(id, _ => null));
+        Refuses(() => list.Resolve(id, _ => first with { ProcessId = other.ProcessId }));
+        Refuses(() => list.Resolve(id, _ => first with { ThreadId = other.ThreadId }));
+        Refuses(() => list.Resolve(first.Handle.ToString(), _ => first));
+        Refuses(() => new PcWindowList().Resolve(id, _ => first));
+        list.Clear();
+        Refuses(() => list.Resolve(id, _ => first));
+    }
+
     static void CheckPc()
     {
+        CheckPcWindows();
         PcWindow.VerifyDesktop("Default", "default");
         Refuses(() => PcWindow.VerifyDesktop("Default", "Hidden"));
         Refuses(() => PcWindow.VerifyDesktop("Winlogon", "Winlogon"));
@@ -383,14 +454,15 @@ static class Checks
         {
             var grant = PcGrant.Request(mode, "Check sound");
             Refuses(() => grant.Check("capture"));
-            Refuses(() => grant.Allow(false));
+            var window = new PcWindow(new IntPtr(1), 2, 3);
+            Refuses(() => grant.Allow(false, window));
             Require(!grant.Active);
-            grant.Allow(true);
-            Refuses(() => grant.Allow(true));
+            grant.Allow(true, window);
+            Refuses(() => grant.Allow(true, window));
             var allowed = grant.WindowTools().Select(t => t!.ToString()).ToArray();
             Require(allowed.Contains("pc_snapshot") && allowed.Contains("pc_capture"));
             Require(allowed.Contains("pc_highlight") == (mode != "observe"));
-            Require(allowed.Length == (mode == "observe" ? 2 : mode == "guide" ? 3 : 7));
+            Require(!allowed.Contains("pc_windows") && !allowed.Contains("pc_focus"));
             grant.Check("snapshot");
             grant.Check("capture");
             Refuses(() => grant.Check("open"));
@@ -405,13 +477,13 @@ static class Checks
             grant.End("takeover");
             grant.End("release");
             Require(!grant.Active && grant.Ended == "takeover" && grant.WindowTools().Count == 0);
-            Refuses(() => grant.Allow(true));
+            Refuses(() => grant.Allow(true, window));
             Refuses(() => grant.Check("snapshot"));
             Refuses(() => grant.Check("click"));
         }
         var denied = PcGrant.Request("steer", "Check audio");
         denied.End("denied");
-        Refuses(() => denied.Allow(true));
+        Refuses(() => denied.Allow(true, new PcWindow(new IntPtr(1), 2, 3)));
         var bounds = new System.Drawing.Rectangle(-1600, 100, 800, 700);
         var view = new PcView(bounds);
         Require(view.Result()["singleUse"]!.GetValue<bool>() && view.Result()["lifetimeMs"]!.GetValue<int>() == 30000);
@@ -435,7 +507,7 @@ static class Checks
         Pc.ValidateChord("Ctrl+F");
 
         JsonObject after = new() { ["after"] = "capture" };
-        foreach (var tool in new[] { "request", "click", "type", "press", "scroll" })
+        foreach (var tool in new[] { "request", "focus", "click", "type", "press", "scroll" })
             Require(Pc.ReadAfter(tool, after) == "capture");
         Refuses(() => Pc.ReadAfter("snapshot", after));
         Refuses(() => Pc.ReadAfter("request", new JsonObject { ["after"] = "press" }));
@@ -481,6 +553,12 @@ static class Checks
             Desktop.ValidateAction(step);
         }
         Require(Fields("pc_request")["label"]!["maxLength"]!.GetValue<int>() == 72);
+        var scope = Fields("pc_request")["scope"]!;
+        Require(PcGrant.Request("steer", "Check windows").Scope == scope["default"]!.ToString());
+        foreach (var option in scope["enum"]!.AsArray())
+            PcGrant.Request("steer", "Check windows", option!.ToString());
+        Require(Fields("pc_focus")["window"]!["type"]!.ToString() == "string" &&
+            Fields("desk_focus")["window"]!["type"]!.ToString() == "integer");
         foreach (var name in Pc.Tools.Keys)
         {
             Require(tools.Count(t => t!["name"]!.ToString() == "pc_" + name) == 1);
