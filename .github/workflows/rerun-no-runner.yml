@@ -14,55 +14,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate-timeout:
-    if: github.event.workflow_run.conclusion != 'success'
-    permissions: {}
-    runs-on: ubuntu-latest
-    outputs:
-      minutes: ${{ steps.timeout.outputs.minutes }}
-    steps:
-      - name: Validate the retry timeout
-        id: timeout
-        env:
-          TIMEOUT_MINUTES: ${{ vars.TACHYON_RERUN_TIMEOUT_MINUTES }}
-        run: |
-          python3 - <<'PY'
-          import os, sys
-
-          raw = os.environ["TIMEOUT_MINUTES"].strip() or "10"
-          if not raw.isascii() or not raw.isdecimal():
-              message = "Invalid TACHYON_RERUN_TIMEOUT_MINUTES. Expected a non-negative whole number of minutes. Clear it for 10 minutes or use 0 for the hosted runner maximum."
-              print(f"::warning::{message}")
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                  print(message, file=summary)
-              sys.exit(1)
-          digits = raw.lstrip("0")
-          minutes = int(digits) if 0 < len(digits) <= 3 else 360
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"minutes={min(minutes, 360)}", file=output)
-          PY
-
   retry-unassigned:
-    needs: validate-timeout
+    if: github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ fromJSON(needs.validate-timeout.outputs.minutes) }}
+    timeout-minutes: 15
     steps:
       - name: Rerun only jobs that never acquired a runner
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
-          MAX_RETRIES: ${{ vars.TACHYON_RERUN_MAX_ATTEMPTS }}
-          DELAYS_SECONDS: ${{ vars.TACHYON_RERUN_DELAYS_SECONDS }}
+          WORKFLOW_NAME: ${{ github.event.workflow.name }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess, sys, time
+
+          MAX_RETRIES = 3
+          DELAYS_SECONDS = (60, 180, 360)
 
           repo = os.environ["GITHUB_REPOSITORY"]
           run_id = os.environ["RUN_ID"]
           attempt = int(os.environ["RUN_ATTEMPT"])
           workflow = os.environ["WORKFLOW_NAME"]
+          workflow_path = os.environ["WORKFLOW_PATH"]
 
           def warn_and_summarize(msg, warn=True):
               prefix = "::warning::" if warn else ""
@@ -74,46 +49,9 @@ jobs:
 
           def manual_command():
               gh_cmd = f"gh run rerun {run_id} --failed"
-              if workflow == "tests":
+              if workflow_path == ".github/workflows/tests.yml" or workflow == "tests":
                   return f"tools\\test.ps1 -CheckRun {run_id} -Rerun or {gh_cmd}"
               return gh_cmd
-
-          def parse_config():
-              raw_max = (os.environ.get("MAX_RETRIES") or "").strip()
-              if not raw_max:
-                  max_retries = 3
-              else:
-                  try:
-                      max_retries = int(raw_max)
-                  except ValueError:
-                      warn_and_summarize(
-                          f"Invalid TACHYON_RERUN_MAX_ATTEMPTS='{raw_max}'. Expected a non-negative integer (0 disables the cap)."
-                      )
-                      sys.exit(1)
-                  if max_retries < 0:
-                      warn_and_summarize(
-                          f"Invalid TACHYON_RERUN_MAX_ATTEMPTS='{raw_max}'. Expected a non-negative integer (0 disables the cap)."
-                      )
-                      sys.exit(1)
-
-              raw_delays = (os.environ.get("DELAYS_SECONDS") or "").strip()
-              if not raw_delays:
-                  delays = [60, 180, 360]
-              else:
-                  parts = [p.strip() for p in raw_delays.split(",") if p.strip()]
-                  try:
-                      delays = [int(p) for p in parts]
-                  except ValueError:
-                      warn_and_summarize(
-                          f"Invalid TACHYON_RERUN_DELAYS_SECONDS='{raw_delays}'. Expected comma-separated non-negative integers."
-                      )
-                      sys.exit(1)
-                  if not delays or any(d < 0 for d in delays):
-                      warn_and_summarize(
-                          f"Invalid TACHYON_RERUN_DELAYS_SECONDS='{raw_delays}'. Expected comma-separated non-negative integers."
-                      )
-                      sys.exit(1)
-              return max_retries, delays
 
           def api(path, method="GET"):
               res = subprocess.run(
@@ -157,7 +95,6 @@ jobs:
                   page += 1
               return items
 
-          max_retries, delays = parse_config()
           jobs = api_paginate(f"repos/{repo}/actions/runs/{run_id}/jobs", list_key="jobs")
           bad = [
               j for j in jobs
@@ -181,17 +118,16 @@ jobs:
               missed.append(job.get("name"))
 
           names = ", ".join(missed)
-          if max_retries > 0 and attempt > max_retries:
+          if attempt > MAX_RETRIES:
               warn_and_summarize(
                   f"Stopped auto-rerunning {workflow} run {run_id} after attempt {attempt} "
-                  f"(reached TACHYON_RERUN_MAX_ATTEMPTS={max_retries} automatic retries). "
+                  f"(reached {MAX_RETRIES} automatic retries). "
                   f"No hosted runner picked up: {names}. "
-                  f"Rerun manually with: {manual_command()}. "
-                  f"Adjust or disable this cap with repository variable TACHYON_RERUN_MAX_ATTEMPTS (0 disables it)."
+                  f"Rerun manually with: {manual_command()}."
               )
               sys.exit(0)
 
-          delay = delays[min(attempt - 1, len(delays) - 1)]
+          delay = DELAYS_SECONDS[min(attempt - 1, len(DELAYS_SECONDS) - 1)]
           warn_and_summarize(
               f"Rerunning {workflow} run {run_id} (after attempt {attempt}) in {delay}s "
               f"because no hosted runner picked up: {names}.",
@@ -207,13 +143,13 @@ jobs:
         env:
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
-          TIMEOUT_MINUTES: ${{ needs.validate-timeout.outputs.minutes }}
+          WORKFLOW_NAME: ${{ github.event.workflow.name }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
         run: |
           manual="gh run rerun $RUN_ID --failed"
-          if [ "$WORKFLOW_NAME" = "tests" ]; then
+          if [ "$WORKFLOW_PATH" = ".github/workflows/tests.yml" ] || [ "$WORKFLOW_NAME" = "tests" ]; then
             manual="tools\\test.ps1 -CheckRun $RUN_ID -Rerun or $manual"
           fi
-          msg="Automatic rerun of $WORKFLOW_NAME run $RUN_ID (after attempt $RUN_ATTEMPT) was cancelled or timed out (timeout-minutes: $TIMEOUT_MINUTES) before finishing. Rerun manually with: $manual. Adjust the timeout with repository variable TACHYON_RERUN_TIMEOUT_MINUTES (0 uses GitHub's 360-minute max)."
+          msg="Automatic rerun of $WORKFLOW_NAME run $RUN_ID (after attempt $RUN_ATTEMPT) was cancelled or timed out (timeout-minutes: 15) before finishing. Rerun manually with: $manual."
           echo "::warning::$msg"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
