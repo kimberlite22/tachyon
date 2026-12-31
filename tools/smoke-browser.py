@@ -3830,7 +3830,8 @@ def check_video(root, user_page):
         kinds = [b["type"] for b in reply["content"]]
         assert reply.get("isError") and "Capture stopped" in str(reply["content"][0]), str(reply["content"][0])
         assert 1 <= kinds.count("image") <= 4 and "audio" not in kinds, kinds
-        assert "secret" not in json.dumps([b.get("text") for b in reply["content"]]), reply["content"][0]
+        # The tab's own status names its address in full, as for every tool. The error does not.
+        assert "secret" not in str(json.loads(reply["content"][0]["text"])["tool_errors"]), reply["content"][0]
         js(tab, "window.URL = class { constructor() { this.href = location.href; } }; true")
         reply = native_exchange(root, "video", "watch", {"tab": tab, "seconds": 1, "expected_url": page + "?v=other"})[3]
         assert reply.get("isError") and "Nothing was captured" in str(reply), str(reply)[:1500]
