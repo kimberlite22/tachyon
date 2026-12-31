@@ -193,7 +193,9 @@ async (el, options) => {
     // callback. Check the decoded frame itself, never just the seek clock.
     // While it plays the clock runs ahead, but the frame still carries its own time.
     function currentFrame() {
-      if (done || el.seeking || (!el.paused && !allow) || el.readyState < 2) return;
+      if (done) return;
+      if (!el.paused && !allow) return finish({missing:'playback resumed',stop:true});
+      if (el.seeking || el.readyState < 2) return;
       if (!el.paused && el.currentTime > time + 0.1 && Date.now() - sought > 500) seek();
       if (el.seeking || (el.paused && Math.abs(el.currentTime-time) > 0.1) || !globalThis.VideoFrame) return;
       let frame;
