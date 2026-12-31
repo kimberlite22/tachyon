@@ -800,7 +800,7 @@ pub(crate) fn call_as(
         .filter(Value::is_string);
     let closed = close_after_check.then(|| job.send(Op::Close));
     let mut errors = Vec::new();
-    let value = output.unwrap_or_else(|e| {
+    let mut value = output.unwrap_or_else(|e| {
         errors.push(e);
         None
     });
@@ -872,6 +872,9 @@ pub(crate) fn call_as(
     }
     if !errors.is_empty() {
         diagnostics::clean_fields(&mut info);
+        if let Some(result) = &mut value {
+            diagnostics::clean_fields(result);
+        }
         for block in &mut blocks {
             if let Some(Value::String(line)) = block.get_mut("text") {
                 if let Ok(mut fields) = serde_json::from_str::<Value>(line) {

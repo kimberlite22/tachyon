@@ -234,8 +234,9 @@ pub(super) fn clean(raw: &str) -> String {
     let mut out = String::new();
     while let Some(i) = rest.find("://") {
         let start = rest[..i]
-            .rfind(|c: char| !c.is_ascii_alphanumeric())
-            .map_or(0, |j| j + 1);
+            .char_indices()
+            .rfind(|(_, c)| !c.is_ascii_alphanumeric())
+            .map_or(0, |(j, c)| j + c.len_utf8());
         let end = i
             + 3
             + rest[i + 3..]
@@ -264,6 +265,12 @@ pub(super) fn clean_fields(value: &mut Value) {
 mod tests {
     use super::*;
     use crate::mcp::agent::{catalog, diagnostic};
+
+    #[test]
+    fn signed_address_after_unicode_keeps_the_intro() {
+        let line = clean("Résumé…https://user:pw@example.org/app.js?token=secret#frag");
+        assert_eq!(line, "Résumé…https://example.org/app.js");
+    }
 
     fn event(kind: &str, v: Value) -> Value {
         diagnostic(kind, &serde_json::to_vec(&v).unwrap()).unwrap()
