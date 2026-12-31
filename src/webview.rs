@@ -1423,14 +1423,37 @@ fn fail_frame_call(state: &RefCell<CdpState>, reason: &str) {
     }
 }
 
+/// Completes every pending CDP callback once without holding the `CdpState`
+/// borrow, so callbacks can clean up frame state or release leases safely.
+fn fail_pending(state: &RefCell<CdpState>, reason: &str) -> usize {
+    let pending: Vec<_> = {
+        let mut state = state.borrow_mut();
+        state.pdf_call = None;
+        state.pending.drain().collect()
+    };
+    let count = pending.len();
+    for (_, cb) in pending {
+        cb(Err(reason.to_owned()));
+    }
+    count
+}
+
+/// Drops a pending CDP callback without invoking it, releasing its pump lease
+/// and captured sender once the caller has already stopped waiting.
+fn cancel_cdp_in(state: &RefCell<CdpState>, id: i32) -> bool {
+    let removed = state.borrow_mut().pending.remove(&id);
+    removed.is_some()
+}
+
 fn send_cdp(
     host: &BrowserHost,
     state: &Rc<RefCell<CdpState>>,
     method: &str,
     params: serde_json::Value,
     done: Option<CdpCallback>,
-) {
+) -> Option<i32> {
     let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
+    let tracked = done.is_some();
     if let Some(cb) = done {
         state.borrow_mut().pending.insert(id, cb);
     }
@@ -1445,10 +1468,12 @@ fn send_cdp(
         if let Some(cb) = callback {
             cb(Err("Could not send CDP message to CEF browser".into()));
         }
+        None
     } else {
         // Agent requests and tab lifecycle changes should never wait for
         // the idle safety timer, even if Chromium sends no wake request.
         arm_pump(Instant::now());
+        tracked.then_some(id)
     }
 }
 
@@ -1629,6 +1654,7 @@ wrap_life_span_handler! {
                 }));
             }
             permissions::cancel(&self.cdp);
+            fail_pending(&self.cdp, "Browser tab closed before responding");
         }
     }
 }
@@ -3230,11 +3256,14 @@ impl Drop for WebView {
         let mut state = self.cdp.borrow_mut();
         state.unresponsive.clear();
         if state.closing {
+            drop(state);
+            fail_pending(&self.cdp, "Browser view closed before responding");
             return;
         }
         state.closing = true;
         drop(state);
         permissions::cancel(&self.cdp);
+        fail_pending(&self.cdp, "Browser view closed before responding");
         if let Some(host) = self.browser.host() {
             host.close_browser(1);
             arm_pump(Instant::now());
@@ -3857,12 +3886,16 @@ impl WebView {
         result
     }
 
+    pub fn cancel_cdp(&self, id: i32) -> bool {
+        cancel_cdp_in(&self.cdp, id)
+    }
+
     pub fn agent_cdp(
         &self,
         method: &str,
         params: serde_json::Value,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
-    ) {
+    ) -> Option<i32> {
         if method == "Page.stopLoading" {
             self.cancel_retry();
         } else if matches!(method, "Page.navigateToHistoryEntry" | "Page.reload")
@@ -3871,7 +3904,8 @@ impl WebView {
             self.cdp.borrow_mut().invalidate_pending_nav();
         }
         let Some(host) = self.host() else {
-            return done(Err("Browser host unavailable".into()));
+            done(Err("Browser host unavailable".into()));
+            return None;
         };
         let lease = AgentPumpLease::acquire();
         send_cdp(
@@ -3883,7 +3917,7 @@ impl WebView {
                 drop(lease);
                 done(result.and_then(cdp_json::parse));
             })),
-        );
+        )
     }
 
     pub fn evaluate_frame(
@@ -4425,6 +4459,100 @@ mod tests {
         callback(Ok("{}".into()));
         assert!(state.borrow().pdf_call.is_none());
         assert_eq!(replies.borrow()[1], Ok("{}".to_string()));
+    }
+
+    #[test]
+    fn fail_pending_drains_once_without_holding_borrow_and_drops_resources() {
+        struct DropFlag(Rc<Cell<bool>>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let state = Rc::new(RefCell::new(test_state()));
+        let main_dropped = Rc::new(Cell::new(false));
+        let main_reply = Rc::new(RefCell::new(None));
+        let state_in_cb = state.clone();
+        let reply_slot = main_reply.clone();
+        let guard = DropFlag(main_dropped.clone());
+        state.borrow_mut().pending.insert(
+            11,
+            Box::new(move |res| {
+                // Re-entering CdpState must not panic when pending drains.
+                assert!(state_in_cb.borrow_mut().pending.is_empty());
+                let _keep = guard;
+                *reply_slot.borrow_mut() = Some(res);
+            }),
+        );
+        let frame_reg = Rc::new(());
+        let frame_reply = Rc::new(RefCell::new(None));
+        let frame_slot = frame_reply.clone();
+        track_frame_call(&state, 12, "plugin", frame_reg.clone(), move |res| {
+            *frame_slot.borrow_mut() = Some(res);
+        });
+        assert_eq!(Rc::strong_count(&frame_reg), 2);
+
+        assert_eq!(
+            fail_pending(&state, "Browser tab closed before responding"),
+            2
+        );
+        assert_eq!(fail_pending(&state, "ignored"), 0);
+        assert!(state.borrow().pending.is_empty());
+        assert!(state.borrow().pdf_call.is_none());
+        assert!(main_dropped.get());
+        assert_eq!(Rc::strong_count(&frame_reg), 1);
+        assert_eq!(
+            *main_reply.borrow(),
+            Some(Err("Browser tab closed before responding".into()))
+        );
+        assert_eq!(
+            *frame_reply.borrow(),
+            Some(Err("Browser tab closed before responding".into()))
+        );
+    }
+
+    #[test]
+    fn cancel_cdp_drops_only_the_targeted_request_without_invoking_it() {
+        struct DropFlag(Rc<Cell<bool>>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let state = Rc::new(RefCell::new(test_state()));
+        let dropped_one = Rc::new(Cell::new(false));
+        let called_one = Rc::new(Cell::new(false));
+        let called_two = Rc::new(Cell::new(false));
+        let guard_one = DropFlag(dropped_one.clone());
+        let c1 = called_one.clone();
+        let c2 = called_two.clone();
+
+        state.borrow_mut().pending.insert(
+            21,
+            Box::new(move |_| {
+                let _keep = guard_one;
+                c1.set(true);
+            }),
+        );
+        state.borrow_mut().pending.insert(
+            22,
+            Box::new(move |res| {
+                assert_eq!(res, Ok("ok".into()));
+                c2.set(true);
+            }),
+        );
+
+        assert!(cancel_cdp_in(&state, 21));
+        assert!(!cancel_cdp_in(&state, 21));
+        assert!(!cancel_cdp_in(&state, 99));
+        assert!(dropped_one.get());
+        assert!(!called_one.get());
+
+        let sibling = state.borrow_mut().pending.remove(&22).unwrap();
+        sibling(Ok("ok".into()));
+        assert!(called_two.get());
     }
 
     #[test]

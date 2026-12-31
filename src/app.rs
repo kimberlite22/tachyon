@@ -1068,6 +1068,46 @@ fn wire_callbacks(ui: &AppWindow, win: WinId, vortex: &Vortex) {
 
 pub(super) type McpAnswer = std::sync::mpsc::Sender<Result<serde_json::Value, String>>;
 
+#[derive(Clone, Default)]
+pub(super) struct McpCancel(Arc<std::sync::Mutex<Option<(TabId, i32)>>>);
+
+impl McpCancel {
+    pub(super) fn record(&self, tab: TabId, cdp_id: i32) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some((tab, cdp_id));
+        }
+    }
+
+    fn take(&self) -> Option<(TabId, i32)> {
+        self.0.lock().ok()?.take()
+    }
+}
+
+fn wait_mcp_reply(
+    rx: &std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+    timeout: Duration,
+    dispatched: &std::sync::atomic::AtomicBool,
+) -> (Result<serde_json::Value, String>, bool) {
+    match rx.recv_timeout(timeout) {
+        Ok(reply) => (reply, false),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (
+            Err(format!(
+                "Browser did not respond within {}s",
+                timeout.as_secs()
+            )),
+            true,
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let message = if dispatched.load(std::sync::atomic::Ordering::Acquire) {
+                "Browser response channel closed before replying"
+            } else {
+                "Browser closed the request before dispatching it to the UI thread"
+            };
+            (Err(message.to_string()), false)
+        }
+    }
+}
+
 fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     let timeout = match &call {
         mcp::Call::Agent(mcp::agent::Command {
@@ -1086,6 +1126,10 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
         _ => 30,
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = McpCancel::default();
+    let dispatched_ui = dispatched.clone();
+    let cancel_ui = cancel.clone();
     slint::invoke_from_event_loop(move || {
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
             Ok(mut app) => match app.as_mut() {
@@ -1093,7 +1137,8 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
                     // Calls that name no tab act on the window the user is in.
                     let focused = app.focused;
                     app.enter(focused);
-                    app.dispatch_mcp_call(call, tx.clone());
+                    dispatched_ui.store(true, std::sync::atomic::Ordering::Release);
+                    app.dispatch_mcp_call(call, tx.clone(), Some(&cancel_ui));
                     true
                 }
                 None => false,
@@ -1106,8 +1151,21 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     })
     .map_err(|e| format!("Could not dispatch to browser UI thread: {e}"))?;
     // Long enough for a page to load and a script to run, short enough not to hang the model.
-    rx.recv_timeout(Duration::from_secs(timeout))
-        .map_err(|_| "Browser did not respond in time".to_string())?
+    let (result, timed_out) = wait_mcp_reply(&rx, Duration::from_secs(timeout), &dispatched);
+    if timed_out {
+        if let Some((tab, cdp_id)) = cancel.take() {
+            let _ = slint::invoke_from_event_loop(move || {
+                APP.with(|cell| {
+                    if let Ok(mut app) = cell.try_borrow_mut() {
+                        if let Some(app) = app.as_mut() {
+                            app.cancel_pending_cdp(tab, cdp_id);
+                        }
+                    }
+                });
+            });
+        }
+    }
+    result
 }
 
 /// An event as the log shows it: in full, or only its name when its fields are typed text or
@@ -6799,7 +6857,22 @@ impl App {
         self.tabs[i].check_session(owner)
     }
 
-    fn dispatch_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
+    fn cancel_pending_cdp(&self, tab_id: TabId, cdp_id: i32) {
+        if let Some(view) = self
+            .all_tabs()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.view.as_ref())
+        {
+            view.cancel_cdp(cdp_id);
+        }
+    }
+
+    fn dispatch_mcp_call(
+        &mut self,
+        call: mcp::Call,
+        answer: McpAnswer,
+        cancel: Option<&McpCancel>,
+    ) {
         let (owner, operation) = match &call {
             mcp::Call::As(who, inner) => (Some(who), inner.as_ref()),
             other => (None, other),
@@ -6808,10 +6881,20 @@ impl App {
             let _ = answer.send(Err(error));
             return;
         }
-        self.run_mcp_call(call, answer);
+        self.run_mcp_call_with_cancel(call, answer, cancel);
     }
 
+    #[cfg(test)]
     fn run_mcp_call(&mut self, call: mcp::Call, answer: McpAnswer) {
+        self.run_mcp_call_with_cancel(call, answer, None);
+    }
+
+    fn run_mcp_call_with_cancel(
+        &mut self,
+        call: mcp::Call,
+        answer: McpAnswer,
+        cancel: Option<&McpCancel>,
+    ) {
         use mcp::Call;
         // Even trace logs must not contain agent URLs, scripts or session tokens.
         debug!("mcp {}", describe(&call, false));
@@ -6824,7 +6907,7 @@ impl App {
         };
         match call {
             Call::As(..) => unreachable!(),
-            Call::Agent(cmd) => self.agent_command(cmd, answer),
+            Call::Agent(cmd) => self.agent_command(cmd, answer, cancel),
             Call::ListTabs => {
                 self.ensure_usage();
                 self.sample_tasks_until_ms = self.now_ms() + 6_000;
@@ -7440,5 +7523,60 @@ mod unresponsive_tests {
         tab.clear_exited_unresponsive();
         assert!(!tab.exited_unresponsive);
         assert!(tab.can_ensure_view());
+    }
+}
+
+#[cfg(test)]
+mod mcp_dispatch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn wait_mcp_reply_distinguishes_timeout_from_channel_closure() {
+        let dispatched = AtomicBool::new(false);
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (reply, timed_out) = wait_mcp_reply(&rx, Duration::from_secs(0), &dispatched);
+        assert!(timed_out);
+        assert_eq!(reply.unwrap_err(), "Browser did not respond within 0s");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        let (before, timed_out) = wait_mcp_reply(&rx, Duration::from_secs(70), &dispatched);
+        assert!(!timed_out);
+        let before = before.unwrap_err();
+        assert_eq!(
+            before,
+            "Browser closed the request before dispatching it to the UI thread"
+        );
+
+        dispatched.store(true, Ordering::Release);
+        let (after, timed_out) = wait_mcp_reply(&rx, Duration::from_secs(70), &dispatched);
+        assert!(!timed_out);
+        let after = after.unwrap_err();
+        assert_eq!(after, "Browser response channel closed before replying");
+        assert_ne!(before, "Browser did not respond within 70s");
+        assert_ne!(after, "Browser did not respond within 70s");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(serde_json::json!({"ok": true}))).unwrap();
+        let (ok, timed_out) = wait_mcp_reply(&rx, Duration::from_secs(70), &dispatched);
+        assert!(!timed_out);
+        assert_eq!(ok.unwrap(), serde_json::json!({"ok": true}));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("Tab closed".into())).unwrap();
+        let (err, timed_out) = wait_mcp_reply(&rx, Duration::from_secs(70), &dispatched);
+        assert!(!timed_out);
+        assert_eq!(err.unwrap_err(), "Tab closed");
+    }
+
+    #[test]
+    fn mcp_cancel_returns_recorded_cdp_id_once() {
+        let cancel = McpCancel::default();
+        assert_eq!(cancel.take(), None);
+        cancel.record(7, 42);
+        assert_eq!(cancel.take(), Some((7, 42)));
+        assert_eq!(cancel.take(), None);
     }
 }

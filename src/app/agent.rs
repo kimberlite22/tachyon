@@ -757,14 +757,24 @@ impl App {
         true
     }
 
-    pub(super) fn agent_command(&mut self, cmd: Command, answer: McpAnswer) {
-        let result = self.agent_op(cmd, &answer);
+    pub(super) fn agent_command(
+        &mut self,
+        cmd: Command,
+        answer: McpAnswer,
+        cancel: Option<&McpCancel>,
+    ) {
+        let result = self.agent_op(cmd, &answer, cancel);
         if let Some(result) = result.transpose() {
             let _ = answer.send(result);
         }
     }
 
-    fn agent_op(&mut self, cmd: Command, answer: &McpAnswer) -> Result<Option<Value>, String> {
+    fn agent_op(
+        &mut self,
+        cmd: Command,
+        answer: &McpAnswer,
+        cancel: Option<&McpCancel>,
+    ) -> Result<Option<Value>, String> {
         let Command {
             who,
             tab,
@@ -1061,16 +1071,20 @@ impl App {
             } else {
                 Ok(())
             };
+            let tab_id = t.id;
             let tx = answer.clone();
             let view = t.view.as_ref().ok_or("PDF frame closed")?;
             view.close_pdf_decoder(Some(&session));
-            view.agent_cdp(
+            let id = view.agent_cdp(
                 "Target.detachFromTarget",
                 json!({"sessionId":session}),
                 move |v| {
                     let _ = tx.send(result.and(v));
                 },
             );
+            if let (Some(cancel), Some(id)) = (cancel, id) {
+                cancel.record(tab_id, id);
+            }
             return Ok(None);
         }
         if stopped {
@@ -1320,9 +1334,10 @@ impl App {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
                 t.resume(ResumeCause::Agent);
+                let tab_id = t.id;
                 let view = t.view.as_ref().ok_or("Canvas unavailable")?;
                 let tx = answer.clone();
-                view.agent_cdp(
+                let id = view.agent_cdp(
                     "Runtime.evaluate",
                     json!({
                         "expression":expression, "returnByValue":true,
@@ -1337,17 +1352,24 @@ impl App {
                         let _ = tx.send(v);
                     },
                 );
+                if let (Some(cancel), Some(id)) = (cancel, id) {
+                    cancel.record(tab_id, id);
+                }
                 return Ok(None);
             }
             // Answered by the browser process, so a frozen page stays asleep.
             Op::Target => {
+                let tab_id = t.id;
                 let Some(view) = &t.view else {
                     return Ok(Some(Value::Null));
                 };
                 let tx = answer.clone();
-                view.agent_cdp("Target.getTargetInfo", json!({}), move |reply| {
+                let id = view.agent_cdp("Target.getTargetInfo", json!({}), move |reply| {
                     let _ = tx.send(reply.map(|r| json!(devtools::page_target(&r))));
                 });
+                if let (Some(cancel), Some(id)) = (cancel, id) {
+                    cancel.record(tab_id, id);
+                }
                 return Ok(None);
             }
             // Check the owner when the frame is taken, not before an earlier
@@ -1356,14 +1378,18 @@ impl App {
                 if !(t.work.canvas && t.work.mine(&who)) {
                     return Err("Use a Canvas tab opened by this session".into());
                 }
+                let tab_id = t.id;
                 let tx = answer.clone();
-                self.mcp_live_view(idx)?.agent_cdp(
+                let id = self.mcp_live_view(idx)?.agent_cdp(
                     "Page.captureScreenshot",
                     json!({"format":"png","fromSurface":true,"captureBeyondViewport":false}),
                     move |v| {
                         let _ = tx.send(v);
                     },
                 );
+                if let (Some(cancel), Some(id)) = (cancel, id) {
+                    cancel.record(tab_id, id);
+                }
                 return Ok(None);
             }
             Op::Cdp(method, params) => {
@@ -1377,15 +1403,19 @@ impl App {
                 }
                 // Check the actual host immediately before inputs, navigation
                 // and scripts, even on a long-lived or re-created page.
+                let tab_id = t.id;
                 let (muted, agent) = (t.muted, t.agent);
                 let view = self.mcp_live_view(idx)?;
                 if muted && view.speaker_muted() != Some(true) {
                     view.set_muted(true, agent)?;
                 }
                 let tx = answer.clone();
-                view.agent_cdp(&method, params, move |v| {
+                let id = view.agent_cdp(&method, params, move |v| {
                     let _ = tx.send(v);
                 });
+                if let (Some(cancel), Some(id)) = (cancel, id) {
+                    cancel.record(tab_id, id);
+                }
                 return Ok(None);
             }
             _ => unreachable!(),
