@@ -535,7 +535,7 @@ function Invoke-Native($Exe, $Arguments) {
     }
     if ($joined -match 'workflows/tests\.yml/runs\?status=success&per_page=100&page=2') {
         $old = [datetimeoffset]::UtcNow.AddDays(-10).ToString('o')
-        return (@{ total_count = 101; workflow_runs = @(@{ id = 501; head_sha = $shotSha; status = 'completed'; conclusion = 'success'; html_url = 'https://example/501'; display_title = 'main'; created_at = $old }) } | ConvertTo-Json -Compress -Depth 4)
+        return (@{ total_count = 101; workflow_runs = @(@{ id = 501; head_sha = $shotSha; status = 'completed'; conclusion = 'success'; html_url = 'https://example/501'; url = 'https://api.example/501'; display_title = 'main'; created_at = $old }) } | ConvertTo-Json -Compress -Depth 4)
     }
     throw "Unexpected native call in paginated Find-ShotsRunForTree test: $Exe $joined"
 }
@@ -545,7 +545,7 @@ if ($agedOut -notmatch '-ShotsMaxAgeDays 0' -or $agedOut -notmatch '-CheckRun') 
     throw "Expected incomplete-search guidance when stopped by MaxAgeDays: $agedOut"
 }
 $allShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree -MaxAgeDays 0
-if (-not $allShot -or $allShot.RunId -ne '501') {
+if (-not $allShot -or $allShot.RunId -ne '501' -or $allShot.Url -ne 'https://example/501') {
     throw "Expected MaxAgeDays=0 to find run on page 2 with artifact on page 2: $($allShot | ConvertTo-Json -Compress)"
 }
 

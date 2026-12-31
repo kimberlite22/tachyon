@@ -31,6 +31,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"image",desc:"Inspect one public image URL in a temporary private tab. Return its type, dimensions, HTTP status and capture, then close the tab.",fields:"url max_size? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport coordinates. Optionally wait for the result with ready.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
     Tool{name:"hover",desc:"Hover an element or viewport position.",fields:"tab selector? element? x? y? snapshot?"},
+    Tool{name:"drag",desc:"Drag between two element IDs, CSS selectors or viewport points in an agent tab opened by this session.",fields:"tab from to steps? snapshot?"},
     Tool{name:"chart",desc:"Read an SVG chart's axes, series and data points. Distinguishes exact and estimated values.",fields:"tab selector? element? plot? x_ticks? y_ticks? points? report? ready? timeout?"},
     Tool{name:"chart_hover",desc:"Sample chart tooltips at specified positions on SVG or canvas charts.",fields:"tab selector? element? plot? x_ticks? count? positions? x_values? y? tooltip? tooltip_x? report? ready? timeout?"},
     Tool{name:"fill",desc:"Replace an editable field's contents. A hidden field can switch to one unambiguous match. Otherwise, report up to 8 candidates without typing. Set verify=true to check the edit.",fields:"tab selector? element? text snapshot? ready? timeout? verify?"},
@@ -41,9 +42,9 @@ const TOOLS:&[Tool]=&[
     Tool{name:"wait",desc:"Wait for all supplied conditions. With no conditions, wait for page load.",fields:"tab text? selector? url? timeout? ready?"},
     Tool{name:"mute",desc:"Mute or unmute the tab for the user without changing player volume.",fields:"tab muted"},
     Tool{name:"listen",desc:"Capture playing audio as WAV. A selector limits capture to one player.",fields:"tab seconds? selector?"},
-    Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector?"},
+    Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector? expected_url?"},
     Tool{name:"media",desc:"Inspect playback, captions, player bounds, media ID, codecs and errors. Optionally play, pause, seek in seconds, set speed or select a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
-    Tool{name:"video_frames",desc:"Pause a finite video in the tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms?"},
+    Tool{name:"video_frames",desc:"Capture up to 8 timestamped JPEGs from a finite video. Each frame gets 4 seconds by default, up to 8. Restore the original time paused by default. With allow_playback, leave previously playing video running. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms? allow_playback?"},
     Tool{name:"park",desc:"Pause playback in the tab. Record the URL, media time and YouTube ID in list_pages. Set blank=true to unload it. Resume with go, then set seek on media.",fields:"tab blank?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the result. structuredContent separates the type, metadata and result, including null.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to collect up to 150 events or false to stop. Omit enabled to read 30 rows by default, up to 150. Set summary=true to group requests by host and outcome.",fields:"tab enabled? clear? summary? host? limit? offset?"},
@@ -93,15 +94,16 @@ fn kind(field: &str) -> &'static str {
         "max_matches" | "timeout_seconds" | "seconds" | "frames" | "tab" | "wait_for"
         | "cancel" | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms" | "context"
         | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count" | "max_size"
-        | "cpu_seconds" => "integer",
+        | "cpu_seconds" | "steps" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "keep_canvas" | "keep_review" | "keep_user_modified" | "recent" | "crop" | "audio"
         | "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
         | "accept" | "enabled" | "clear" | "structured" | "mine" | "details" | "keep"
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
         | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" | "always_allow"
-        | "overwrite" => "boolean",
-        "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
+        | "overwrite" | "allow_playback" => "boolean",
+        "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" | "from"
+        | "to" => "object",
         "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
         | "on" => "array",
         _ => "string",
@@ -215,6 +217,16 @@ fn describe(tool: &Tool) -> Value {
             }
             "frame_timeout_ms" => {
                 json!({"type":"integer","minimum":100,"maximum":super::video::FRAME_LIMIT_MS,"default":super::video::FRAME_DEFAULT_MS,"description":"Wait for each frame on its own."})
+            }
+            "from" | "to" => json!({"$ref":"#/$defs/point"}),
+            "steps" => {
+                json!({"type":"integer","minimum":1,"description":"Number of pointer moves between endpoints."})
+            }
+            "expected_url" => {
+                json!({"type":"string","description":"Check the full URL before and during capture. Stop on frame navigation. Omit to record the current page."})
+            }
+            "allow_playback" => {
+                json!({"type":"boolean","default":false,"description":"Accept matching frames during playback and report actual timestamps. Resume previously playing video and restore previously paused video paused."})
             }
             "page" => {
                 json!({"type":"integer","minimum":1,"description":"One-based PDF page number. Reads default to the first 10 pages."})
@@ -499,7 +511,16 @@ fn describe(tool: &Tool) -> Value {
             _ => json!({"type":kind(key)}),
         };
     }
-    json!({"name":tool.name,"description":tool.desc,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+    let mut schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    if tool.name == "drag" {
+        let one = |properties: Value, required: Value| json!({"type":"object","additionalProperties":false,"properties":properties,"required":required});
+        schema["$defs"] = json!({"point":{"oneOf":[
+            one(json!({"element":{"type":"string"}}), json!(["element"])),
+            one(json!({"selector":{"type":"string"}}), json!(["selector"])),
+            one(json!({"x":{"type":"number"},"y":{"type":"number"}}), json!(["x","y"])),
+        ]}});
+    }
+    json!({"name":tool.name,"description":tool.desc,"inputSchema":schema})
 }
 
 fn preview_schema() -> Value {
@@ -1002,6 +1023,16 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
                     .into(),
             );
         }
+    }
+    if name == "drag" {
+        super::drag::check(args)?;
+    }
+    if args
+        .get("expected_url")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err("Use a full URL for expected_url".into());
     }
     let target = args.get("selector").is_some() || args.get("element").is_some();
     if matches!(name, "click" | "hover")

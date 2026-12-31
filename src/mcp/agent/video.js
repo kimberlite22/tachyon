@@ -123,6 +123,36 @@ async (el, options) => {
       return 'source changed';
     return null;
   }
+  const key = Symbol.for('tachyon.video.capture');
+  const inputs = ['pointerdown','keydown','wheel','touchstart','pagehide'];
+  function guard() {
+    el[key]?.release();
+    const session = {
+      taken:false, cancel:null, target:null,
+      release() {
+        for (const name of inputs) globalThis.removeEventListener?.(name, input, true);
+        el.removeEventListener('seeking', seek);
+        el.removeEventListener('play', hold);
+        el.removeEventListener('emptied', stop);
+      },
+      hold() { el.addEventListener('play', hold); }
+    };
+    function hold() { if (!session.taken) el.pause(); }
+    function stop() {
+      session.taken = true;
+      session.release();
+      session.cancel?.();
+    }
+    function input(event) { if (event.isTrusted) stop(); }
+    function seek() {
+      if (session.target == null || Math.abs(el.currentTime - session.target) > 0.1) stop();
+    }
+    for (const name of inputs) globalThis.addEventListener?.(name, input, true);
+    el.addEventListener('seeking', seek);
+    el.addEventListener('emptied', stop);
+    el[key] = session;
+    return session;
+  }
   if (phase === 'prepare') {
     // A failed player still reports its error and playback support with the refusal.
     const unavailable = !(el instanceof HTMLVideoElement) ? 'Choose a video element' :
@@ -130,19 +160,63 @@ async (el, options) => {
       !Number.isFinite(el.duration) || el.duration <= 0 ? 'Choose a loaded, finite video' :
       !el.requestVideoFrameCallback ? 'Decoded frame timestamps are unavailable' : changed(initial);
     if (unavailable) return {...report,unavailable};
-    const start = el.currentTime;
+    const start = el.currentTime, was_playing = !el.paused;
+    guard();
     el.pause();
-    return {...report,expect,start};
+    return {...report,expect,start,...(options.allow_playback && {was_playing})};
   }
+  const session = el[key];
+  if (!session || session.taken) return phase === 'restore' ? {restored:false,taken:true} :
+    {missing:'user interaction',stop:true};
   if (phase === 'restore') {
-    // Leave the player where it was, not at a sampled time near the end.
-    if (changed(identity(el)) || !el.paused) return {restored:false};
-    if (el.currentTime !== options.time) el.currentTime = options.time;
-    return {restored:true};
+    const state = restored => ({restored,...(options.allow_playback && {playing:!el.paused})});
+    if (changed(identity(el))) { session.release(); return state(false); }
+    const resume = options.allow_playback && options.was_playing;
+    if (resume && !el.paused) { session.release(); return state(false); }
+    // Keep the hold through both seek completion and presentation of the restored frame.
+    if (!resume) session.hold();
+    el.pause();
+    session.target = options.time;
+    try {
+      if (el.currentTime !== options.time || el.seeking) {
+        await new Promise((resolve,reject) => {
+          let callback, presented = false;
+          const finish = () => {
+            clearTimeout(timer);
+            if (callback != null) el.cancelVideoFrameCallback(callback);
+            el.removeEventListener('seeked', check);
+            session.cancel = null;
+            resolve();
+          };
+          const check = () => { if (!el.seeking && presented) finish(); };
+          const timer = setTimeout(finish, options.frame_timeout_ms ?? 4000);
+          session.cancel = finish;
+          el.addEventListener('seeked', check);
+          try {
+            callback = el.requestVideoFrameCallback((_,frame) => {
+              if (Math.abs(frame.mediaTime - options.time) <= 0.1) {
+                presented = true;
+                check();
+              }
+            });
+            el.currentTime = options.time;
+          } catch (error) { reject(error); finish(); }
+        });
+      }
+      if (session.taken || el.seeking || changed(identity(el)) ||
+          Math.abs(el.currentTime - options.time) > 0.1) return state(false);
+      if (resume) {
+        session.release();
+        await Promise.race([el.play(),new Promise(resolve => setTimeout(resolve,1000))]);
+      }
+      return state(resume ? !el.paused : el.paused);
+    } catch { return state(false); }
+    finally { session.release(); }
   }
   if (phase !== 'frame') throw Error('Unknown video step');
   const time = options.time;
-  const stop = changed(identity(el)) || (!el.paused && 'playback resumed');
+  const allow = options.allow_playback === true;
+  const stop = changed(identity(el)) || (!el.paused && !allow && 'playback resumed');
   if (stop) return {missing:stop,stop:true};
   if (time >= expect.duration) return {missing:'outside duration'};
   const width = options.frame_width ?? 320;
@@ -155,37 +229,43 @@ async (el, options) => {
   g.fillRect(0,0,canvas.width,canvas.height);
   const sample = await new Promise(resolve => {
     let callback, done = false;
+    const events = ['seeked','loadeddata',...(allow ? ['timeupdate'] : [])];
     function finish(result) {
       if (done) return;
       done = true;
+      session.cancel = null;
       clearTimeout(timer);
       if (callback != null) el.cancelVideoFrameCallback(callback);
-      el.removeEventListener('seeked', pausedFrame);
-      el.removeEventListener('loadeddata', pausedFrame);
+      for (const event of events) el.removeEventListener(event, currentFrame);
       resolve(result);
     }
+    session.cancel = () => finish({missing:'user interaction',stop:true});
     const timer = setTimeout(()=>{
-      pausedFrame();
+      currentFrame();
       if (!done) finish({missing:'frame timeout',clock:el.currentTime,...readiness()});
     }, options.frame_timeout_ms ?? 4000);
     function draw(source, actual, method) {
       const info = identity(el);
       const stopped = changed(info);
-      if (stopped || !el.paused) return finish({missing:stopped || 'playback resumed',stop:true});
+      const playing = !el.paused;
+      if (stopped || (playing && !allow)) return finish({missing:stopped || 'playback resumed',stop:true});
       if (el.seeking || el.readyState < 2 || !Number.isFinite(actual) ||
-          Math.abs(actual-time) > 0.1 || Math.abs(el.currentTime-time) > 0.1) return;
+          Math.abs(actual-time) > 0.1 || (!playing && Math.abs(el.currentTime-time) > 0.1)) return;
       try {
         const scale = Math.min(width/el.videoWidth,height/el.videoHeight);
         const w = el.videoWidth*scale, h = el.videoHeight*scale;
         g.drawImage(source,(width-w)/2,(height-h)/2,w,h);
-        finish({actual,clock:el.currentTime,method,...info});
+        finish({actual,clock:el.currentTime,method:playing ? 'playback' : method,...info});
       } catch { finish({missing:'frame unavailable'}); }
     }
     // A paused or offscreen player may never schedule another compositor
     // callback. Check the decoded frame itself, never just the seek clock.
-    function pausedFrame() {
-      if (done || el.seeking || !el.paused || el.readyState < 2 ||
-          Math.abs(el.currentTime-time) > 0.1 || !globalThis.VideoFrame) return;
+    // While it plays the clock runs ahead, but the frame still carries its own time.
+    function currentFrame() {
+      if (done) return;
+      if (!el.paused && !allow) return finish({missing:'playback resumed',stop:true});
+      if (el.seeking || el.readyState < 2) return;
+      if (el.seeking || (el.paused && Math.abs(el.currentTime-time) > 0.1) || !globalThis.VideoFrame) return;
       let frame;
       try {
         frame = new VideoFrame(el);
@@ -193,18 +273,24 @@ async (el, options) => {
       } catch { /* A callback may still supply a readable frame. */ }
       finally { frame?.close(); }
     }
+    function seek() {
+      if (session.taken || done) return;
+      session.target = time;
+      el.currentTime = time;
+    }
     function decoded(_, frame) {
       if (done) return;
-      draw(el, frame.mediaTime, 'callback');
+      // A playing video can already show a later picture than this callback describes.
+      if (!el.paused) currentFrame();
+      if (!done && (el.paused || !globalThis.VideoFrame)) draw(el, frame.mediaTime, 'callback');
       if (!done) callback = el.requestVideoFrameCallback(decoded);
     }
     try {
-      if (el.currentTime === time) pausedFrame();
+      if (el.currentTime === time) currentFrame();
       if (done) return;
-      el.addEventListener('seeked', pausedFrame);
-      el.addEventListener('loadeddata', pausedFrame);
+      for (const event of events) el.addEventListener(event, currentFrame);
       callback = el.requestVideoFrameCallback(decoded);
-      el.currentTime = time;
+      seek();
     } catch { finish({missing:'seek rejected'}); }
   });
   if (sample.missing) return sample;
