@@ -121,21 +121,23 @@ impl Job<'_> {
             Ok(seen)
         };
         let mouse = |kind: &str, (x, y): Point| {
+            same_page()?;
             let mut event = json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1});
             event["buttons"] = json!(u8::from(kind != "mouseReleased"));
             self.cdp("Input.dispatchMouseEvent", event)
         };
         let native = |kind: &str, (x, y): Point, data: &Value| {
+            same_page()?;
             self.cdp(
                 "Input.dispatchDragEvent",
                 json!({"type":kind,"x":x,"y":y,"data":data}),
             )
         };
+        probe("watch")?;
         self.cdp(
             "Input.dispatchMouseEvent",
             json!({"type":"mouseMoved","x":from.0,"y":from.1}),
         )?;
-        probe("watch")?;
         progress.delivery = Some("unknown");
         *held = Some(from);
         mouse("mousePressed", from)?;

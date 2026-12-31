@@ -74,8 +74,6 @@ pub(super) struct Activity {
     idle_since: Option<Instant>,
     pub user_kept: bool,
     input: Option<Instant>,
-    /// Agent input that its page has yet to report, by kind.
-    injected: Vec<(Instant, &'static str)>,
     started: Option<Instant>,
     actor: Option<Identity>,
     action: String,
@@ -109,9 +107,8 @@ impl Tab {
     }
 }
 
-/// How long a page may take to report an agent's input.
+/// Keep autofill from opening for agent input. Never used for takeover.
 const INJECTED: Duration = Duration::from_millis(120);
-const ANY_INPUT: &str = "any";
 
 impl Activity {
     /// An agent's `tab` as the session keeps it for the next run.
@@ -306,7 +303,6 @@ impl Activity {
         self.running = 0;
         self.page_work = PageWork::Inspect;
         self.input = None;
-        self.injected.clear();
         self.action.clear();
         self.boost_cancels.release_all();
     }
@@ -315,35 +311,8 @@ impl Activity {
         self.input.is_some_and(|t| t.elapsed() < INJECTED)
     }
 
-    /// Notes what the page will report as input because of this call, so that the user's own
-    /// press right beside it still counts as theirs.
-    fn note_input(&mut self, method: &str, params: &Value) {
-        if !method.starts_with("Input.") {
-            return;
-        }
-        let kind = match (method, params["type"].as_str().unwrap_or_default()) {
-            ("Input.dispatchDragEvent", _) | ("Input.dispatchMouseEvent", "mouseMoved") => return,
-            ("Input.dispatchMouseEvent", "mousePressed") => Some("pointerdown"),
-            ("Input.dispatchMouseEvent", "mouseWheel") => Some("wheel"),
-            ("Input.dispatchKeyEvent", "keyDown" | "rawKeyDown") => Some("keydown"),
-            ("Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText", _) => None,
-            // Touch, gestures and the like report several kinds.
-            _ => Some(ANY_INPUT),
-        };
-        let now = Instant::now();
-        self.input = Some(now);
-        self.injected.retain(|(at, _)| at.elapsed() < INJECTED);
-        self.injected.extend(kind.map(|kind| (now, kind)));
-    }
-
-    /// Whether an agent caused this input. Each press or key of an agent accounts for one report.
-    pub(super) fn takes_injected(&mut self, kind: &str) -> bool {
-        self.injected.retain(|(at, _)| at.elapsed() < INJECTED);
-        if let Some(i) = self.injected.iter().position(|(_, k)| *k == kind) {
-            self.injected.remove(i);
-            return true;
-        }
-        self.injected.iter().any(|(_, k)| *k == ANY_INPUT)
+    pub(super) fn input_confirmed(&mut self) {
+        self.input = Some(Instant::now());
     }
 
     fn begin(&mut self, who: Identity, action: String) {
@@ -1369,6 +1338,7 @@ impl App {
             Op::Status => {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating,
+                    "document":t.view.as_ref().map(WebView::document),
                     "http_status":t.http_status, "title":t.title,
                     "speaker_muted":t.view.as_ref().and_then(WebView::speaker_muted),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
@@ -1467,7 +1437,6 @@ impl App {
                         t.work.note_requested_url(url);
                     }
                 }
-                t.work.note_input(&method, &params);
                 // Check the actual host immediately before inputs, navigation
                 // and scripts, even on a long-lived or re-created page.
                 let tab_id = t.id;
@@ -1797,35 +1766,6 @@ mod tests {
         tab.work.interrupt();
         assert_eq!(tab.agent_state(), AgentState::Idle);
         assert!(tab.background_visibility() == PageVisibility::Background);
-    }
-
-    #[test]
-    fn a_press_beside_the_agents_own_is_the_users() {
-        let mut work = Activity::default();
-        let mouse = |kind: &str| json!({"type":kind});
-        work.note_input("Input.dispatchMouseEvent", &mouse("mousePressed"));
-        assert!(work.takes_injected("pointerdown"));
-        assert!(!work.takes_injected("pointerdown"), "one press, one report");
-        // Moves of a drag, a release and inserted text report nothing.
-        for (method, kind) in [
-            ("Input.dispatchMouseEvent", "mouseMoved"),
-            ("Input.dispatchDragEvent", "dragOver"),
-            ("Input.dispatchMouseEvent", "mouseReleased"),
-            ("Input.dispatchKeyEvent", "keyUp"),
-            ("Input.insertText", ""),
-            ("Runtime.evaluate", ""),
-        ] {
-            work.note_input(method, &mouse(kind));
-            assert!(!work.takes_injected("pointerdown") && !work.takes_injected("keydown"));
-        }
-        work.note_input("Input.dispatchKeyEvent", &mouse("keyDown"));
-        assert!(!work.takes_injected("pointerdown"));
-        assert!(work.takes_injected("keydown"));
-        // A touch reports more than one kind.
-        work.note_input("Input.dispatchTouchEvent", &mouse("touchStart"));
-        assert!(work.takes_injected("pointerdown") && work.takes_injected("touchstart"));
-        work.interrupt();
-        assert!(!work.takes_injected("touchstart"));
     }
 
     #[test]

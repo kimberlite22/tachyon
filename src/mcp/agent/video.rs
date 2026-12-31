@@ -118,16 +118,23 @@ impl Job<'_> {
         if let Some(start) =
             start.filter(|_| (sought || was_playing) && stopped.as_deref() != Some(STOPPED))
         {
-            if let Ok(Some(done)) = step(
+            match step(
                 "restore",
                 json!({"time":start,"expect":expect,"was_playing":was_playing}),
             ) {
-                if done["playing"].is_boolean() {
-                    report["playing"] = done["playing"].clone();
+                Ok(Some(done)) => {
+                    if done["playing"].is_boolean() {
+                        report["playing"] = done["playing"].clone();
+                    }
+                    if done["restored"] == true {
+                        report["restored_time"] = start;
+                    } else if !(was_playing && done["playing"] == true) {
+                        report["restore_error"] =
+                            json!("Could not restore the original player state");
+                    }
                 }
-                if done["restored"] == true {
-                    report["restored_time"] = start;
-                }
+                Ok(None) => report["restore_error"] = json!(STOPPED),
+                Err(reason) => report["restore_error"] = json!(reason),
             }
         }
         let missing = |retry: bool| {

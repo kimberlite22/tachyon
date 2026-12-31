@@ -500,34 +500,59 @@ test('a video that was paused is paused again where it was, whatever its page do
   assert.deepEqual(plain(await restore()),{restored:true,playing:false});
   assert.equal(el.currentTime,3);
   assert.equal(steps.at(-1),3);
+  el.play();
+  assert.equal(el.paused,true);
+  listeners.get('pointerdown')({isTrusted:true});
   assert.equal(listeners.size,0);
-  // The hold ends with the restore, and at once when the user presses play.
   el.play();
   assert.equal(el.paused,false);
-  el.clock = 9;
-  const pending = restore();
-  listeners.get('pointerdown')({isTrusted:true});
-  assert.deepEqual(plain(await pending),{restored:false,playing:true});
 });
 
-test('every press and key reaches the host, only floods are thinned', () => {
+test('default restoration pauses a site restart and in-flight user input cancels seeks', async () => {
+  for (const name of ['pointerdown','wheel','keydown','touchstart','seeking']) {
+    const listeners = new Map();
+    const {el,read,steps} = playerFixture(undefined,{
+      addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener:name=>listeners.delete(name)});
+    el.paused = true;
+    const {expect} = await read({phase:'prepare'});
+    const frame = read({phase:'frame',time:3,expect,allow_playback:true,frame_timeout_ms:800});
+    el.paused = false;
+    el.clock = 11;
+    if (name === 'seeking') el.dispatchEvent(new Event('seeking'));
+    else listeners.get(name)?.({isTrusted:true});
+    assert.equal((await frame).missing,'user interaction');
+    assert.equal((await read({phase:'restore',time:2.5,expect})).restored,false);
+    assert.deepEqual(steps,[3]);
+    assert.equal(el.paused,false);
+  }
+  const {el,read} = playerFixture();
+  const {expect} = await read({phase:'prepare'});
+  el.clock = 9;
+  el.paused = false;
+  assert.equal((await read({phase:'restore',time:2.5,expect})).restored,true);
+  assert.equal(el.currentTime,2.5);
+  el.paused = false;
+  el.dispatchEvent(new Event('play'));
+  assert.equal(el.paused,true);
+});
+
+test('isolated input reporter includes subframes, wheel bursts and repeated keys', () => {
   const rust = readFileSync(new URL('../src/webview.rs', import.meta.url), 'utf8');
-  const script = rust.match(/const RESIDENCY_SCRIPT: &str = r#"([\s\S]*?)"#;/)[1];
-  const listeners = {}, sent = [];
-  let now = 1000;
-  const window = {__tachyonInteraction:kind=>sent.push(kind)};
-  window.top = window;
-  runInNewContext(script,{window,devicePixelRatio:1,performance:{now:()=>now},document:{addEventListener(){}},
-    addEventListener:(name,fn)=>{ listeners[name] ??= fn; }});
-  const fire = (name,fields = {}) => listeners[name]({isTrusted:true,...fields});
-  fire('pointerdown');
-  now += 1;
-  fire('pointerdown');
-  fire('keydown');
-  fire('keydown',{isTrusted:false});
-  assert.deepEqual(sent.splice(0),['pointerdown','pointerdown','keydown']);
-  for (let i = 0; i < 10; i++) { fire('wheel'); fire('keydown',{repeat:true}); now += 10; }
-  assert.equal(sent.length,1);
+  const script = rust.match(/const INPUT_SCRIPT: &str = r#"([\s\S]*?)"#;/)[1];
+  for (const main of [false,true]) {
+    const listeners = {}, sent = [];
+    const window = {__tachyonInteraction:payload=>sent.push(payload)};
+    if (main) window.top = window;
+    runInNewContext(script,{window,devicePixelRatio:1,performance:{timeOrigin:1000},
+      addEventListener:(name,fn)=>{ listeners[name] = fn; }});
+    const fire = (name,fields = {}) => listeners[name]({isTrusted:true,timeStamp:45,...fields});
+    fire('pointerdown',{pointerType:'mouse'});
+    fire('pointerdown',{pointerType:'touch'});
+    fire('keydown',{isTrusted:false});
+    assert.deepEqual(sent.splice(0),['mouse:1045','touch:1045']);
+    for (let i = 0; i < 10; i++) { fire('wheel'); fire('keydown',{repeat:true}); }
+    assert.equal(sent.length,20);
+  }
 });
 
 test('drag counts only what the page did after the press and cleans up', () => {

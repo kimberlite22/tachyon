@@ -123,6 +123,36 @@ async (el, options) => {
       return 'source changed';
     return null;
   }
+  const key = Symbol.for('tachyon.video.capture');
+  const inputs = ['pointerdown','keydown','wheel','touchstart','pagehide'];
+  function guard() {
+    el[key]?.release();
+    const session = {
+      taken:false, cancel:null, target:null,
+      release() {
+        for (const name of inputs) globalThis.removeEventListener?.(name, input, true);
+        el.removeEventListener('seeking', seek);
+        el.removeEventListener('play', hold);
+        el.removeEventListener('emptied', stop);
+      },
+      hold() { el.addEventListener('play', hold); }
+    };
+    function hold() { if (!session.taken) el.pause(); }
+    function stop() {
+      session.taken = true;
+      session.release();
+      session.cancel?.();
+    }
+    function input(event) { if (event.isTrusted) stop(); }
+    function seek() {
+      if (session.target == null || Math.abs(el.currentTime - session.target) > 0.1) stop();
+    }
+    for (const name of inputs) globalThis.addEventListener?.(name, input, true);
+    el.addEventListener('seeking', seek);
+    el.addEventListener('emptied', stop);
+    el[key] = session;
+    return session;
+  }
   if (phase === 'prepare') {
     // A failed player still reports its error and playback support with the refusal.
     const unavailable = !(el instanceof HTMLVideoElement) ? 'Choose a video element' :
@@ -131,41 +161,46 @@ async (el, options) => {
       !el.requestVideoFrameCallback ? 'Decoded frame timestamps are unavailable' : changed(initial);
     if (unavailable) return {...report,unavailable};
     const start = el.currentTime, was_playing = !el.paused;
+    guard();
     el.pause();
     return {...report,expect,start,...(options.allow_playback && {was_playing})};
   }
+  const session = el[key];
+  if (!session || session.taken) return phase === 'restore' ? {restored:false,taken:true} :
+    {missing:'user interaction',stop:true};
   if (phase === 'restore') {
-    // Leave the player where it was, not at a sampled time near the end.
     const state = restored => ({restored,...(options.allow_playback && {playing:!el.paused})});
-    if (changed(identity(el))) return state(false);
-    if (options.allow_playback && !options.was_playing) {
-      // It was paused before, so only its page can have started it, and may again after the seek.
-      // The user's own press or key ends this at once.
-      let taken = false;
-      const hold = () => { if (!taken) el.pause(); };
-      const release = event => { if (event.isTrusted) taken = true; };
-      const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
-      el.addEventListener('play', hold);
-      for (const name of ['pointerdown','keydown']) addEventListener(name, release, true);
-      el.pause();
-      if (el.currentTime !== options.time) {
-        const sought = new Promise(resolve => el.addEventListener('seeked', resolve, {once:true}));
+    if (changed(identity(el))) { session.release(); return state(false); }
+    const resume = options.allow_playback && options.was_playing;
+    if (resume && !el.paused) { session.release(); return state(false); }
+    // A site may post its restart well after seeked. Relinquish this pause on
+    // real input, another seek, source replacement, or the next capture.
+    if (!resume) session.hold();
+    el.pause();
+    session.target = options.time;
+    try {
+      if (el.currentTime !== options.time || el.seeking) {
         el.currentTime = options.time;
-        await Promise.race([sought,wait(1000)]);
-        await wait(150);
+        if (el.seeking) await new Promise(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            el.removeEventListener('seeked', finish);
+            session.cancel = null;
+            resolve();
+          };
+          const timer = setTimeout(finish, 2000);
+          session.cancel = finish;
+          el.addEventListener('seeked', finish);
+        });
       }
-      el.removeEventListener('play', hold);
-      for (const name of ['pointerdown','keydown']) removeEventListener(name, release, true);
-      return state(el.paused && Math.abs(el.currentTime - options.time) <= 0.1);
-    }
-    if (!el.paused) return state(false);
-    if (el.currentTime !== options.time) el.currentTime = options.time;
-    if (options.was_playing) {
-      // play() can stay pending while data loads. The state below says whether it plays.
-      const wait = new Promise(resolve => setTimeout(resolve,1000));
-      try { await Promise.race([el.play(),wait]); } catch { /* The site or browser refused. */ }
-    }
-    return state(true);
+      if (session.taken || el.seeking || changed(identity(el)) ||
+          Math.abs(el.currentTime - options.time) > 0.1) return state(false);
+      if (resume) {
+        session.release();
+        await Promise.race([el.play(),new Promise(resolve => setTimeout(resolve,1000))]);
+      }
+      return state(resume ? !el.paused : el.paused);
+    } catch { session.release(); return state(false); }
   }
   if (phase !== 'frame') throw Error('Unknown video step');
   const time = options.time;
@@ -182,16 +217,18 @@ async (el, options) => {
   g.fillStyle = '#171719';
   g.fillRect(0,0,canvas.width,canvas.height);
   const sample = await new Promise(resolve => {
-    let callback, done = false, sought = 0;
+    let callback, done = false;
     const events = ['seeked','loadeddata',...(allow ? ['timeupdate'] : [])];
     function finish(result) {
       if (done) return;
       done = true;
+      session.cancel = null;
       clearTimeout(timer);
       if (callback != null) el.cancelVideoFrameCallback(callback);
       for (const event of events) el.removeEventListener(event, currentFrame);
       resolve(result);
     }
+    session.cancel = () => finish({missing:'user interaction',stop:true});
     const timer = setTimeout(()=>{
       currentFrame();
       if (!done) finish({missing:'frame timeout',clock:el.currentTime,...readiness()});
@@ -217,7 +254,6 @@ async (el, options) => {
       if (done) return;
       if (!el.paused && !allow) return finish({missing:'playback resumed',stop:true});
       if (el.seeking || el.readyState < 2) return;
-      if (!el.paused && el.currentTime > time + 0.1 && Date.now() - sought > 500) seek();
       if (el.seeking || (el.paused && Math.abs(el.currentTime-time) > 0.1) || !globalThis.VideoFrame) return;
       let frame;
       try {
@@ -227,7 +263,8 @@ async (el, options) => {
       finally { frame?.close(); }
     }
     function seek() {
-      sought = Date.now();
+      if (session.taken || done) return;
+      session.target = time;
       el.currentTime = time;
     }
     function decoded(_, frame) {
