@@ -439,12 +439,68 @@ jobs:
           path: summary/
           retention-days: 7
 
+  validate-cleanup-timeout:
+    if: always() && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/test-run/')
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      minutes: ${{ steps.timeout.outputs.minutes }}
+    steps:
+      - name: Validate cleanup-branch timeout
+        id: timeout
+        env:
+          INPUT_TIMEOUT: ${{ inputs.cleanup_timeout_minutes }}
+          VAR_TIMEOUT: ${{ vars.TACHYON_CLEANUP_TIMEOUT_MINUTES }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+
+          input_raw = os.environ.get("INPUT_TIMEOUT", "").strip()
+          var_raw = os.environ.get("VAR_TIMEOUT", "").strip()
+          if input_raw:
+              source = "workflow_dispatch input cleanup_timeout_minutes"
+              raw = input_raw
+          elif var_raw:
+              source = "repository variable TACHYON_CLEANUP_TIMEOUT_MINUTES"
+              raw = var_raw
+          else:
+              source = "default"
+              raw = "5"
+          if not raw.isascii() or not raw.isdecimal():
+              branch = os.environ["GITHUB_REF"].removeprefix("refs/heads/")
+              repo = os.environ["GITHUB_REPOSITORY"]
+              message = (
+                  f"Invalid {source}. Expected a non-negative whole number of minutes. "
+                  f"Clear it for 5 minutes or use 0 for GitHub's 360-minute max. "
+                  f"The throwaway branch {branch} may still exist; delete it manually with: "
+                  f'git push origin --delete "{branch}" (or gh api -X DELETE "repos/{repo}/git/refs/heads/{branch}").'
+              )
+              print(f"::warning::{message}")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print(message, file=summary)
+              sys.exit(1)
+          digits = raw.lstrip("0")
+          if not digits:
+              minutes = 360
+          elif len(digits) > 3 or int(digits) > 360:
+              minutes = 360
+              note = f"{source} exceeds GitHub's 360-minute maximum; using 360 minutes."
+              print(f"::warning::{note}")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print(note, file=summary)
+          else:
+              minutes = int(digits)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"minutes={minutes}", file=output)
+          PY
+
   # Checkout-free so check jobs stay read-only while snapshot branches never outlive their run.
   cleanup-branch:
-    needs: [summary]
-    if: always() && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/test-run/')
+    needs: [summary, validate-cleanup-timeout]
+    if: always() && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/test-run/') && needs.validate-cleanup-timeout.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (inputs.cleanup_timeout_minutes == '0' || (!inputs.cleanup_timeout_minutes && vars.TACHYON_CLEANUP_TIMEOUT_MINUTES == '0')) && 360 || fromJSON(inputs.cleanup_timeout_minutes || vars.TACHYON_CLEANUP_TIMEOUT_MINUTES || '5') }}
+    timeout-minutes: ${{ fromJSON(needs.validate-cleanup-timeout.outputs.minutes) }}
     permissions:
       contents: write
     steps:
@@ -467,7 +523,7 @@ jobs:
         if: (cancelled() || failure()) && steps.delete.outcome != 'success'
         env:
           DELETE_OUTCOME: ${{ steps.delete.outcome }}
-          EFFECTIVE_TIMEOUT: ${{ (inputs.cleanup_timeout_minutes == '0' || (!inputs.cleanup_timeout_minutes && vars.TACHYON_CLEANUP_TIMEOUT_MINUTES == '0')) && '360' || (inputs.cleanup_timeout_minutes || vars.TACHYON_CLEANUP_TIMEOUT_MINUTES || '5') }}
+          EFFECTIVE_TIMEOUT: ${{ needs.validate-cleanup-timeout.outputs.minutes }}
         run: |
           branch="${GITHUB_REF#refs/heads/}"
           if [[ "$branch" != test-run/* ]]; then exit 0; fi
