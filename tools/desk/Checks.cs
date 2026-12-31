@@ -423,6 +423,17 @@ static class Checks
 
     static void CheckPc()
     {
+        var image = new Mcp.Stamp(100, 1, 1);
+        var connection = new JsonObject { ["active"] = true };
+        Mcp.DescribeConnection(connection, image, image);
+        Require(connection["reconnectRequired"] == null &&
+            connection["pcToolCount"]!.GetValue<int>() == Pc.Tools.Count);
+        Mcp.DescribeConnection(connection, image, image with { Written = 2 });
+        Require(connection["reconnectRequired"]!.GetValue<bool>() &&
+            connection["reconnectWouldEndPcAccess"]!.GetValue<bool>() && connection["active"]!.GetValue<bool>());
+        var unavailable = new JsonObject();
+        Mcp.DescribeConnection(unavailable, image, null);
+        Require(unavailable["installationState"]!.ToString() == "unknown");
         CheckPcWindows();
         PcWindow.VerifyDesktop("Default", "default");
         Refuses(() => PcWindow.VerifyDesktop("Default", "Hidden"));

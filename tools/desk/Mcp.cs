@@ -225,7 +225,11 @@ static class Mcp
             string name = p?["name"]?.ToString() ?? "";
             var args = p?["arguments"]?.AsObject() ?? new JsonObject();
             if (name.StartsWith("pc_", StringComparison.Ordinal) && pc != null)
-                return Content(pc.Call(name[3..], args));
+            {
+                var result = pc.Call(name[3..], args);
+                if (name == "pc_status") DescribeConnection(result, startedWith, ExecutableStamp());
+                return Content(result);
+            }
             if (!name.StartsWith("desk_", StringComparison.Ordinal) || !Tools.ContainsKey(name[5..]))
                 throw new InvalidDataException("Unknown desktop tool.");
             string tool = name[5..];
@@ -287,8 +291,40 @@ static class Mcp
         }
     }
 
+    // Installation replaces the executable atomically. A loaded companion and
+    // its grants stay attached to the original connection until it closes.
+    internal readonly record struct Stamp(long Length, long Written, long Created);
+    static Stamp? startedWith;
+
+    static Stamp? ExecutableStamp()
+    {
+        try
+        {
+            if (Environment.ProcessPath is not string path) return null;
+            var file = new FileInfo(path);
+            return new Stamp(file.Length, file.LastWriteTimeUtc.Ticks, file.CreationTimeUtc.Ticks);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    internal static void DescribeConnection(JsonObject result, Stamp? start, Stamp? installed)
+    {
+        result["companionBuild"] = Pool.Build;
+        result["pcToolCount"] = Pc.Tools.Count;
+        if (start == null || installed == null)
+            result["installationState"] = "unknown";
+        else if (start != installed)
+        {
+            result["installationState"] = "changed";
+            result["reconnectRequired"] = true;
+            result["reconnectWouldEndPcAccess"] = result["active"]?.GetValue<bool>() == true;
+        }
+        else result["installationState"] = "unchanged";
+    }
+
     internal static int Run()
     {
+        startedWith = ExecutableStamp();
         string client = Guid.NewGuid().ToString("N");
         string agent = "Agent";
         var pool = new Pool();
