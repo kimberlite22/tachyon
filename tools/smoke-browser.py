@@ -1861,7 +1861,7 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
         check_proprietary_codecs(root, request)
         assert next(t for t in state()["tabs"] if t["active"])["tab_id"] == ids[2]
         print("Native MCP: duplicate URLs, session isolation, reconnect and cleanup passed", flush=True)
-        check_drag(root, ids[2])
+        check_drag(root, ids[2], partial(call, "activate_tab", tab_id=ids[2]))
         check_page_captures(root)
         check_fill_and_visitor(root)
         if sys.platform == "win32":
@@ -3176,7 +3176,7 @@ def png_pixels(data):
     return width, height, pixels
 
 
-def check_drag(root, personal):
+def check_drag(root, personal, activate):
     # Synthetic pages only: native drag and drop, a target that refuses it, a slider-like box
     # that follows pointer events, and a box nothing listens to.
     ok = partial(native_content, root, "drag")
@@ -3187,6 +3187,7 @@ def check_drag(root, personal):
         <div id="closed" style="left:300px;top:120px">Closed</div>
         <div id="knob" style="left:10px;top:220px">Knob</div>
         <div id="still" style="left:10px;top:320px">Still</div>
+        <div id="leave" style="left:10px;top:420px">Leave</div>
         <div id="far" style="left:10px;top:2600px">Far</div>
         <script>
         window.seen = [];
@@ -3200,10 +3201,16 @@ def check_drag(root, personal):
         knob.onpointerdown = e => { knob.setPointerCapture(e.pointerId); grip = e.clientX - knob.offsetLeft; };
         knob.onpointermove = e => { if (grip != null) knob.style.left = e.clientX - grip + 'px'; };
         knob.onpointerup = () => { grip = null; log('released'); };
+        $('leave').onpointerdown = () => setTimeout(() => location.href = 'next.html', 300);
         </script>"""
     site = root / "drag"
     site.mkdir()
     (site / "drag.html").write_text(page, encoding="utf-8")
+    (site / "next.html").write_text("""<!doctype html><title>Next</title><body style="height:900px"><script>
+        window.got = [];
+        for (const name of ['mousedown', 'mouseup', 'click', 'drop'])
+          addEventListener(name, e => got.push([name, e.clientX]), true);
+        </script>""", encoding="utf-8")
     with serve(partial(SimpleHTTPRequestHandler, directory=site)) as origin:
         tab = json.loads(ok("open", url=f"{origin}/drag.html", label="Drag")[0]["text"])["tab"]
 
@@ -3238,7 +3245,34 @@ def check_drag(root, personal):
                 (personal, {"from": {"x": 5, "y": 5}, "to": {"x": 50, "y": 50}}, "tabs this session opened")]:
             reply = native_exchange(root, "drag", "drag", {"tab": target, "snapshot": False, **args})[3]
             assert reply.get("isError") and message in str(reply), str(reply)[:1500]
+        # The page leaves during the drag. The next one gets the release, away from the target.
+        reply = native_exchange(root, "drag", "drag", {
+            "tab": tab, "snapshot": False, "steps": 100, "from": {"selector": "#leave"}, "to": {"x": 400, "y": 450}})[3]
+        assert reply.get("isError") and "Drag " in str(reply), str(reply)[:1500]
+        ok("wait", tab=tab, ready={"url": "next.html"})
+        assert js("document.title") == "Next" and all(x < 200 for _, x in js("got")), js("got")
         ok("close_tab", tab=tab)
+
+        # Someone presses a key in the open tab during a drag. Another DevTools client stands in
+        # for them: its input is as trusted as a person's and not known as the agent's.
+        page = f"{origin}/drag.html?taken"
+        tab = json.loads(ok("open", url=page, label="Drag", activate=True)[0]["text"])["tab"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(native_exchange, root, "drag", "drag", {
+                "tab": tab, "snapshot": False, "steps": 600, "from": {"selector": "#knob"}, "to": {"x": 400, "y": 250}})
+            until = time.monotonic() + 10
+            while js("document.querySelector('#knob').offsetLeft") <= 12:
+                assert time.monotonic() < until and not running.done(), "The drag never moved"
+            cdp_input(root, {"url": page}, [("Input.dispatchKeyEvent", {"type": kind, "key": "a", "code": "KeyA",
+                      "windowsVirtualKeyCode": 65}) for kind in ("rawKeyDown", "keyUp")], 15)
+            reply = running.result(timeout=20)[3]
+        assert reply.get("isError") and "Stopped by the user" in str(reply), str(reply)[:1500]
+        assert js("seen") == ["released"], "The button stayed down after the takeover"
+        assert js("document.querySelector('#knob').offsetLeft") < 300
+        assert js("Symbol.for('tachyon.drag.v1') in window") is False
+        activate()
+        ok("close_tab", tab=tab, force=True)
+        print("A drag ended with its page and with the user's key, and let go of the button", flush=True)
         print("Native and pointer drags landed, refused and ignored ones were reported, and the user's tab was refused",
               flush=True)
 
@@ -3762,7 +3796,7 @@ def check_video(root, user_page):
         print("Video frames came one at a time with actual timestamps and the player put back", flush=True)
 
         # A site that starts its player again after every seek.
-        js(tab, "v.loop = true; v.addEventListener('seeked', () => v.play()); true")
+        js(tab, "window.restarts = true; v.loop = true; v.addEventListener('seeked', () => restarts && v.play()); true")
         stopped = json.loads(call("video_frames", tab=tab, times=[0.5])[1]["text"])
         assert stopped["stopped"] == "playback resumed" and stopped["frames_captured"] == 0, stopped
         # The first frame can be taken before the site starts the player again. By the second it plays.
@@ -3776,6 +3810,26 @@ def check_video(root, user_page):
         assert report["playing"] is True and js(tab, "v.paused") is False, report
         shot = call("watch", tab=tab, seconds=1, frames=1, audio=False, expected_url=page)
         assert any(b["type"] == "image" for b in shot), shot
+        # Paused before the call, so paused again at its place, although the site restarts it.
+        js(tab, """(async () => {
+            restarts = false;
+            v.pause();
+            await new Promise(r => { v.addEventListener('seeked', r, {once: true}); v.currentTime = 0.2; });
+            restarts = true;
+            return true;
+        })()""")
+        report = json.loads(call("video_frames", tab=tab, times=[0.7], allow_playback=True)[1]["text"])
+        assert report["frames_captured"] == 1 and report["playing"] is False, report
+        paused, place = js(tab, "[v.paused, v.currentTime]")
+        assert paused and abs(place - 0.2) <= .1, (paused, place, report)
+        # The page moves on during the capture. What it says about addresses does not matter.
+        js(tab, "setTimeout(() => history.pushState({}, '', '?v=moved&token=secret'), 2500); true")
+        reply = native_exchange(root, "video", "watch", {"tab": tab, "seconds": 6, "frames": 6, "expected_url": page})[3]
+        kinds = [b["type"] for b in reply["content"]]
+        assert reply.get("isError") and "Capture stopped" in str(reply["content"][0]), str(reply["content"][0])
+        assert 1 <= kinds.count("image") <= 4 and "audio" not in kinds, kinds
+        assert "secret" not in json.dumps([b.get("text") for b in reply["content"]]), reply["content"][0]
+        js(tab, "window.URL = class { constructor() { this.href = location.href; } }; true")
         reply = native_exchange(root, "video", "watch", {"tab": tab, "seconds": 1, "expected_url": page + "?v=other"})[3]
         assert reply.get("isError") and "Nothing was captured" in str(reply), str(reply)[:1500]
         assert not any(b["type"] in ("image", "audio") for b in reply["content"])

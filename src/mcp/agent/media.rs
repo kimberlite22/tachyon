@@ -27,6 +27,32 @@ fn wav(pcm: &[u8], max_seconds: u64) -> ResultValue {
 }
 
 impl Job<'_> {
+    /// Where the tab is when that is not `expected`. The browser's own history answers, as a page
+    /// can replace anything a script would ask it. Queries can hold tokens and are left out.
+    fn moved_from(&self, expected: Option<&url::Url>) -> Result<Option<String>, String> {
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let history = self.cdp("Page.getNavigationHistory", json!({}))?;
+        let actual = history["currentIndex"]
+            .as_u64()
+            .and_then(|i| history["entries"][i as usize]["url"].as_str())
+            .ok_or("Cannot read the page address")?;
+        if url::Url::parse(actual).is_ok_and(|actual| actual == *expected) {
+            return Ok(None);
+        }
+        let shown = diagnostics::redact_url(actual);
+        Ok(Some(match shown {
+            Some(shown) if Some(&shown) == diagnostics::redact_url(expected.as_str()).as_ref() => {
+                format!(
+                    "The page is at {shown}, but its query or fragment differs from expected_url."
+                )
+            }
+            Some(shown) => format!("The page is at {shown}, not at expected_url."),
+            None => "The page is not at expected_url.".into(),
+        }))
+    }
+
     pub(super) fn observe(
         &self,
         name: &str,
@@ -38,24 +64,23 @@ impl Job<'_> {
         if !(1..=30).contains(&seconds) || !(1..=12).contains(&frames) {
             return Err("Use 1-30 seconds and 1-12 frames".into());
         }
-        if let Some(expected) = args["expected_url"].as_str() {
-            let page = self.eval_sync(&format!(
-                "(expected => {{ let url = null; try {{ url = new URL(expected).href; }} catch {{ /* Not absolute. */ }} \
-                 return {{expected:url, actual:location.href}}; }})({})",
-                json!(expected)
-            ))?;
-            if page["expected"].is_null() {
-                return Err(
-                    "expected_url must be a full URL, such as https://example.com/watch?v=1".into(),
-                );
-            }
-            if page["expected"] != page["actual"] {
-                return Err(format!(
-                    "Nothing was captured. The page is at {}, not at expected_url.",
-                    page["actual"].as_str().unwrap_or("an unknown URL")
-                ));
-            }
+        let expected = args["expected_url"]
+            .as_str()
+            .map(url::Url::parse)
+            .transpose()
+            .map_err(|_| {
+                "expected_url must be a full URL, such as https://example.com/watch?v=1"
+            })?;
+        if let Some(moved) = self.moved_from(expected.as_ref())? {
+            return Err(format!("Nothing was captured. {moved}"));
         }
+        // The error ends the recording, and sound is only returned after a complete one.
+        let stay = || match self.moved_from(expected.as_ref())? {
+            Some(moved) => Err(format!(
+                "Capture stopped. {moved} Only frames taken before are returned, without sound."
+            )),
+            None => Ok(()),
+        };
         let audio = name == "listen" || args["audio"] != false;
         let token = super::super::generate_token();
         let player_clock = std::cell::Cell::new((0, 0));
@@ -106,6 +131,7 @@ impl Job<'_> {
             while started.elapsed() < end {
                 // Check interruption between samples without blocking the UI thread.
                 let status = self.send(Op::Status)?;
+                stay()?;
                 if let Some(muted) = status["speaker_muted"].as_bool() {
                     speaker_muted = Some(muted);
                 }
@@ -123,6 +149,8 @@ impl Job<'_> {
                         params["captureBeyondViewport"] = json!(true);
                     }
                     let frame = self.cdp("Page.captureScreenshot", params)?;
+                    // The page can move on while the picture is taken.
+                    stay()?;
                     let data = frame["data"]
                         .as_str()
                         .filter(|s| !s.is_empty())
@@ -141,7 +169,7 @@ impl Job<'_> {
                     Duration::from_millis(100).min(end.saturating_sub(started.elapsed())),
                 );
             }
-            Ok(())
+            stay()
         })();
         let requested_ms = seconds * 1000;
         let report = || {

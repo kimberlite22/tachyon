@@ -22,15 +22,22 @@
   for (const name in listeners) addEventListener(name, listeners[name], {capture:true, passive:true});
   observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
   // Events inside an embedded page never reach this document.
-  const framed = points.some(({x,y}) =>
-    /^(?:iframe|frame|object|embed|fencedframe)$/.test(document.elementFromPoint(x,y)?.localName ?? ''));
+  const framed = points.some(({x,y}) => {
+    let hit = document.elementFromPoint(x,y);
+    while (hit?.shadowRoot) {
+      const deeper = hit.shadowRoot.elementFromPoint(x,y);
+      if (!deeper || deeper === hit) break;
+      hit = deeper;
+    }
+    return /^(?:iframe|frame|object|embed|fencedframe)$/.test(hit?.localName ?? '');
+  });
   window[key] = {
     token,
     // What a hover or the press itself changed is no answer to the drag.
     reset() { observer.takeRecords(); changes = 0; return true; },
     read() {
       changes += observer.takeRecords().length;
-      return {started:Boolean(start && !start.defaultPrevented), dropped, changes, framed};
+      return {started:Boolean(start && !start.defaultPrevented), cancelled:Boolean(start?.defaultPrevented), dropped, changes, framed};
     },
     off() {
       observer.disconnect();

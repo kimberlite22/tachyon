@@ -137,7 +137,28 @@ async (el, options) => {
   if (phase === 'restore') {
     // Leave the player where it was, not at a sampled time near the end.
     const state = restored => ({restored,...(options.allow_playback && {playing:!el.paused})});
-    if (changed(identity(el)) || !el.paused) return state(false);
+    if (changed(identity(el))) return state(false);
+    if (options.allow_playback && !options.was_playing) {
+      // It was paused before, so only its page can have started it, and may again after the seek.
+      // The user's own press or key ends this at once.
+      let taken = false;
+      const hold = () => { if (!taken) el.pause(); };
+      const release = event => { if (event.isTrusted) taken = true; };
+      const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+      el.addEventListener('play', hold);
+      for (const name of ['pointerdown','keydown']) addEventListener(name, release, true);
+      el.pause();
+      if (el.currentTime !== options.time) {
+        const sought = new Promise(resolve => el.addEventListener('seeked', resolve, {once:true}));
+        el.currentTime = options.time;
+        await Promise.race([sought,wait(1000)]);
+        await wait(150);
+      }
+      el.removeEventListener('play', hold);
+      for (const name of ['pointerdown','keydown']) removeEventListener(name, release, true);
+      return state(el.paused && Math.abs(el.currentTime - options.time) <= 0.1);
+    }
+    if (!el.paused) return state(false);
     if (el.currentTime !== options.time) el.currentTime = options.time;
     if (options.was_playing) {
       // play() can stay pending while data loads. The state below says whether it plays.
