@@ -178,27 +178,32 @@ async (el, options) => {
     el.pause();
     session.target = options.time;
     try {
+      let confirmed = true;
       if (el.currentTime !== options.time || el.seeking) {
-        await new Promise((resolve,reject) => {
+        confirmed = await new Promise((resolve,reject) => {
           let callback, presented = false;
           const finish = () => {
             clearTimeout(timer);
             if (callback != null) el.cancelVideoFrameCallback(callback);
             el.removeEventListener('seeked', check);
             session.cancel = null;
-            resolve();
+            resolve(presented && !el.seeking && !session.taken);
           };
           const check = () => { if (!el.seeking && presented) finish(); };
           const timer = setTimeout(finish, options.frame_timeout_ms ?? 4000);
           session.cancel = finish;
           el.addEventListener('seeked', check);
           try {
-            callback = el.requestVideoFrameCallback((_,frame) => {
+            const observe = (_, frame) => {
+              if (session.taken || session.cancel !== finish) return;
               if (Math.abs(frame.mediaTime - options.time) <= 0.1) {
                 presented = true;
                 check();
+              } else {
+                callback = el.requestVideoFrameCallback(observe);
               }
-            });
+            };
+            callback = el.requestVideoFrameCallback(observe);
             el.currentTime = options.time;
           } catch (error) { reject(error); finish(); }
         });
@@ -209,6 +214,7 @@ async (el, options) => {
         session.release();
         await Promise.race([el.play(),new Promise(resolve => setTimeout(resolve,1000))]);
       }
+      if (!confirmed) return {...state(false), presentation_timeout:true};
       return state(resume ? !el.paused : el.paused);
     } catch { return state(false); }
     finally { session.release(); }

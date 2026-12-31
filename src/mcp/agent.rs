@@ -183,11 +183,11 @@ pub enum Op {
     PdfEval(String, String),
     PdfDetach(String),
     /// Have Chromium hand over a native drag in this session's own tab instead of starting it.
-    DragStart,
+    DragStart(String),
     /// The native drag handed over since [`Op::DragStart`], or null.
     DragData,
     /// Give drags back to the page, first letting go of a button still held at this point.
-    DragEnd(Option<(f64, f64)>),
+    DragEnd(String, Option<(f64, f64)>),
     Cdp(String, Value),
     /// The page's Chromium DevTools target ID, or null without a live page. Never wakes it.
     Target,
@@ -926,7 +926,7 @@ impl Op {
     pub(crate) fn runs_after_timeout(&self) -> bool {
         matches!(
             self,
-            Op::End | Op::Close | Op::PdfDetach(_) | Op::DragEnd(_)
+            Op::End | Op::Close | Op::PdfDetach(_) | Op::DragEnd(..)
         ) || matches!(self, Op::Cdp(method, p) if method == "Input.dispatchKeyEvent" && p["type"] == "keyUp")
     }
 }

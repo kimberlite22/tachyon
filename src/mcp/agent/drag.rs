@@ -77,13 +77,13 @@ fn reaction(seen: &Value, native: bool) -> (&'static str, Option<&'static str>) 
 
 impl Job<'_> {
     pub(super) fn drag(&self, args: &Value, progress: &mut Progress) -> ResultValue {
+        let token = super::super::generate_token();
         let mut held = None;
         let result = self
-            .send(Op::DragStart)
-            .and_then(|_| self.drag_held(args, progress, &mut held));
-        // Runs after a timeout or takeover too. Letting go where the drag began drops nothing
-        // at the target.
-        let released = self.send(Op::DragEnd(held));
+            .send(Op::DragStart(token.clone()))
+            .and_then(|_| self.drag_held(args, progress, &mut held, &token));
+        // The view cleans up this drag only, even after timeout or takeover.
+        let released = self.send(Op::DragEnd(token, held));
         match (result, released) {
             (Ok(mut answer), Err(e)) => {
                 answer["cleanup_error"] = json!(e);
@@ -101,9 +101,9 @@ impl Job<'_> {
         args: &Value,
         progress: &mut Progress,
         held: &mut Option<Point>,
+        token: &str,
     ) -> ResultValue {
         let (from, to) = self.drag_ends(args)?;
-        let token = super::super::generate_token();
         let probe = |phase: &str| {
             self.eval_sync(&format!(
                 "({})({})",
@@ -112,7 +112,7 @@ impl Job<'_> {
                     "points":[{"x":from.0,"y":from.1},{"x":to.0,"y":to.1}]})
             ))
         };
-        // The drag belongs to the page it began on. The next one never gets its drop.
+        // Check the page observer as well as the browser's document generation.
         let same_page = || {
             let seen = probe("read")?;
             if seen["navigated"] == true {

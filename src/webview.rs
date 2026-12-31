@@ -265,7 +265,16 @@ const INPUT_SCRIPT: &str = r#"(() => {
   for (const kind of ['pointerdown','keydown','wheel']) {
     addEventListener(kind, event => {
       if (!event.isTrusted) return;
-      const name = kind === 'pointerdown' ? event.pointerType : kind;
+      // Never send key text, character codes or locations.
+      let name = kind === 'pointerdown' ? event.pointerType : kind;
+      if (name === 'mouse' && event.button > 0) {
+        name = event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'extra';
+      } else if (kind === 'keydown' && event.repeat) {
+        name = 'repeat';
+      } else if (kind === 'wheel') {
+        if (event.deltaY) name = event.deltaY > 0 ? 'down' : 'up';
+        else if (event.deltaX) name = event.deltaX > 0 ? 'forward' : 'backward';
+      }
       // Some Windows renderers use a different epoch for timeOrigin. Also
       // project this event onto the current wall clock from its monotonic age.
       const age = performance.now() - event.timeStamp;
@@ -1104,22 +1113,57 @@ struct Dispatch {
 
 impl InputReports {
     fn begin(&mut self, id: i32, method: &str, params: &mut serde_json::Value) {
-        let kind = match (method, params["type"].as_str()) {
-            ("Input.dispatchMouseEvent", Some("mousePressed")) => "mouse",
-            ("Input.dispatchMouseEvent", Some("mouseWheel")) => "wheel",
-            ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown")) => "keydown",
-            ("Input.dispatchTouchEvent", Some("touchStart")) => "touch",
-            _ => return,
-        };
-        self.expire();
-        // Keep the event clock distinct from a simultaneous physical press.
+        // A queued hardware event can have exactly the same timestamp and
+        // button as a backdated dispatch. Put the synthetic stream slightly
+        // ahead of the renderer's clock instead. Shift releases and motion
+        // with presses so gesture intervals and ordering are preserved.
+        if !matches!(
+            method,
+            "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.dispatchTouchEvent"
+        ) || !params.is_object()
+        {
+            return;
+        }
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64()
             * 1000.0
-            - 32.0;
+            + 100.0;
         params["timestamp"] = serde_json::json!(stamp / 1000.0);
+        let kind = match (method, params["type"].as_str()) {
+            ("Input.dispatchMouseEvent", Some("mousePressed")) => match params["button"].as_str() {
+                Some("right") => "right",
+                Some("middle") => "middle",
+                Some("left") | None => "mouse",
+                _ => return,
+            },
+            ("Input.dispatchMouseEvent", Some("mouseWheel")) => {
+                let x = params["deltaX"].as_f64().unwrap_or_default();
+                let y = params["deltaY"].as_f64().unwrap_or_default();
+                if y > 0.0 {
+                    "down"
+                } else if y < 0.0 {
+                    "up"
+                } else if x > 0.0 {
+                    "forward"
+                } else if x < 0.0 {
+                    "backward"
+                } else {
+                    "wheel"
+                }
+            }
+            ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown")) => {
+                if params["autoRepeat"] == true {
+                    "repeat"
+                } else {
+                    "keydown"
+                }
+            }
+            ("Input.dispatchTouchEvent", Some("touchStart")) => "touch",
+            _ => return,
+        };
+        self.expire();
         self.0.push(Dispatch {
             id,
             kind,
@@ -1154,27 +1198,31 @@ impl InputReports {
         let Some((kind, times)) = payload.split_once(':') else {
             return true;
         };
-        let mut times = times.split(':').filter_map(|s| s.parse::<f64>().ok());
-        let Some(stamp) = times.next() else {
+        let mut times = times
+            .split(':')
+            .map(|s| s.parse::<f64>().ok().filter(|n| n.is_finite()));
+        let Some(Some(stamp)) = times.next() else {
             return true;
         };
-        let wall = times.next();
-        let age = times.next();
-        // Date.now truncates to milliseconds. Only consider its estimate for
-        // events old enough to have the deliberately backdated dispatch stamp.
+        let (Some(Some(wall)), Some(Some(age)), None) = (times.next(), times.next(), times.next())
+        else {
+            return true;
+        };
+        // Check at listener time, not when this message reaches the browser.
+        // Even a perfectly matching report belongs to the user if the event
+        // was already in the past. A stalled renderer thus fails safe.
         let Some(i) = self.0.iter().position(|d| {
             !d.reported
                 && d.kind == kind
-                && ((stamp - d.stamp).abs() <= 0.25
-                    || (age.is_some_and(|ms| ms >= 31.0)
-                        && wall.is_some_and(|ms| (ms - d.stamp + 0.5).abs() <= 1.5)
-                        && (stamp - d.stamp).abs() <= 2.0))
+                && age < -2.0
+                && (wall - d.stamp + 0.5).abs() <= 1.5
+                && (stamp - d.stamp).abs() <= 2.0
         }) else {
             if let Some(d) = self.0.iter().rev().find(|d| !d.reported && d.kind == kind) {
                 debug!(
                     "Unmatched input clock delta {:.2} ms, wall delta {:?} ms, age {:?} ms",
                     stamp - d.stamp,
-                    wall.map(|ms| ms - d.stamp),
+                    wall - d.stamp,
                     age
                 );
             }
@@ -1198,6 +1246,7 @@ struct CdpState {
     inputs: InputReports,
     document: u64,
     drag_document: Option<u64>,
+    drag_token: Option<String>,
     tab: TabId,
     parent: NativeWindow,
     is_agent: bool,
@@ -1250,6 +1299,14 @@ impl CdpState {
         }
     }
 
+    fn finish_drag(&mut self, token: &str) -> Option<bool> {
+        if self.drag_token.as_deref() != Some(token) {
+            return None;
+        }
+        self.drag_token = None;
+        Some(self.drag_document.take() != Some(self.document))
+    }
+
     fn stale_drag(&self, method: &str) -> bool {
         matches!(
             method,
@@ -1277,6 +1334,7 @@ impl CdpState {
             inputs: InputReports::default(),
             document: next_document(),
             drag_document: None,
+            drag_token: None,
             shared: Default::default(),
             speaker_muted: false,
             page_log: false,
@@ -2152,7 +2210,8 @@ wrap_request_handler! {
             user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
-            // Stop a drag before the new renderer can receive any of its data.
+            // Invalidate further sends as soon as navigation starts. Input
+            // already accepted by Chromium cannot be recalled here.
             if self.cdp.borrow().drag_document.is_some() {
                 self.cdp.borrow_mut().document = next_document();
             }
@@ -4071,11 +4130,13 @@ impl WebView {
     /// Chromium reports a native drag from now on instead of starting the system's own.
     pub fn start_drag(
         &self,
+        token: String,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) -> Option<i32> {
         {
             let mut state = self.cdp.borrow_mut();
             state.drag_document = Some(state.document);
+            state.drag_token = Some(token);
             state.drag = Some(serde_json::Value::Null);
         }
         self.agent_cdp(
@@ -4089,34 +4150,40 @@ impl WebView {
         self.cdp.borrow().drag.clone()
     }
 
-    /// Lets go of a button still `held` there, then hands drags back to the page. The order
+    /// Releases a held button away from page content, then hands drags back to the page. The order
     /// matters: a busy page could otherwise start a system drag from an earlier move.
     pub fn end_drag(
         &self,
+        token: &str,
         held: Option<(f64, f64)>,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) {
-        let stale = {
-            let mut state = self.cdp.borrow_mut();
-            state
-                .drag_document
-                .take()
-                .is_some_and(|id| id != state.document)
+        let stale = self.cdp.borrow_mut().finish_drag(token);
+        let Some(stale) = stale else {
+            return done(Ok(serde_json::Value::Null));
         };
+        if !stale {
+            let code = format!(
+                "(() => {{const d=window[Symbol.for('tachyon.drag.v1')]; if(d?.token==={}) d.off()}})()",
+                serde_json::json!(token)
+            );
+            self.execute_script(&code, |_| {});
+        }
         let Some(data) = self.cdp.borrow_mut().drag.take() else {
             return done(Ok(serde_json::Value::Null));
         };
         let off = serde_json::json!({"enabled":false});
-        let Some((x, y)) = held else {
+        if held.is_none() {
             self.agent_cdp("Input.setInterceptDrags", off, done);
             return;
-        };
-        // Never send the old page's drag data or a click at its coordinates to a new page.
-        let (x, y) = if stale { (-1.0, -1.0) } else { (x, y) };
-        let data = if stale && !data.is_null() {
-            serde_json::json!({"items":[],"dragOperationsMask":0})
-        } else {
+        }
+        // Cancellation needs no source content or page coordinates, even if a
+        // navigation commits between the last browser check and dispatch.
+        let (x, y) = (-1.0, -1.0);
+        let data = if data.is_null() {
             data
+        } else {
+            serde_json::json!({"items":[],"dragOperationsMask":0})
         };
         let (method, params) = if data.is_null() {
             (
@@ -4199,6 +4266,18 @@ impl WebView {
         };
         let lease = AgentPumpLease::acquire();
         let input = method.starts_with("Input.dispatch") || method == "Input.insertText";
+        // CDP input has no document parameter. A navigation while the final
+        // input is outstanding makes its delivery uncertain even on success.
+        let drop_document = if (method == "Input.dispatchDragEvent" && params["type"] == "drop")
+            || (method == "Input.dispatchMouseEvent" && params["type"] == "mouseReleased")
+        {
+            self.cdp
+                .borrow()
+                .drag_document
+                .map(|id| (Rc::downgrade(&self.cdp), id))
+        } else {
+            None
+        };
         let tab = self.cdp.borrow().tab;
         send_cdp(
             &host,
@@ -4209,6 +4288,16 @@ impl WebView {
                 drop(lease);
                 if input && result.is_ok() {
                     post_engine(tab, EngineEvent::AgentInput);
+                    if let Some((view, document)) = drop_document {
+                        if view
+                            .upgrade()
+                            .is_none_or(|v| v.borrow().document != document)
+                        {
+                            return done(Err(
+                                "A frame navigated during the drop. Delivery is uncertain.".into(),
+                            ));
+                        }
+                    }
                 }
                 done(result.and_then(cdp_json::parse));
             })),
@@ -4664,24 +4753,75 @@ mod tests {
             };
             let stamp = begin(&mut reports);
             assert!(!reports.finish(7, false));
-            assert!(reports.human(&format!("{event}:{stamp}")));
+            assert!(reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
             let stamp = begin(&mut reports);
             assert!(!reports.finish(7, true));
             let shifted = format!("{event}:{}:{}", stamp + 0.9, stamp - 1.5);
             assert!(reports.human(&format!("{shifted}:1")));
-            assert!(!reports.human(&format!("{shifted}:34")));
             assert!(reports.human(&format!("{shifted}:34")));
+            assert!(!reports.human(&format!("{shifted}:-98")));
+            assert!(reports.human(&format!("{shifted}:-98")));
             let stamp = begin(&mut reports);
-            assert!(!reports.human(&format!("{event}:{stamp}")));
+            assert!(!reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
             assert!(reports.finish(7, false));
             let stamp = begin(&mut reports);
             assert!(!reports.finish(7, true));
             reports.0[0].sent -= Duration::from_millis(250);
             assert!(reports.human(&format!("pen:{stamp}")));
             assert!(reports.human(&format!("{event}:{}", stamp + 1.0)));
-            assert!(!reports.human(&format!("{event}:{stamp}")));
-            assert!(reports.human(&format!("{event}:{stamp}")));
+            assert!(!reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
+            assert!(reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
         }
+    }
+
+    #[test]
+    fn unrelated_physical_input_does_not_consume_a_late_dispatch() {
+        for (method, mut p, actual, physical) in [
+            (
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mousePressed","button":"left"}),
+                "mouse",
+                "right",
+            ),
+            (
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mouseWheel","deltaY":50}),
+                "down",
+                "up",
+            ),
+            (
+                "Input.dispatchKeyEvent",
+                serde_json::json!({"type":"keyDown"}),
+                "keydown",
+                "repeat",
+            ),
+        ] {
+            let mut reports = InputReports::default();
+            reports.begin(7, method, &mut p);
+            let stamp = p["timestamp"].as_f64().unwrap() * 1000.0;
+            assert!(reports.human(&format!("{actual}:{stamp}:{stamp}:1")));
+            assert!(reports.human(&format!("{physical}:{stamp}:{stamp}:-98")));
+            assert!(reports.human(&format!("{actual}:{stamp}:{stamp}:34")));
+            assert!(reports.human(&format!("{physical}:{}:{stamp}:34", stamp + 1.0)));
+            assert!(!reports.finish(7, true));
+            assert!(reports.human(&format!("{actual}:{stamp}:{stamp}:34")));
+            assert!(reports.human(&format!("{actual}:{stamp}:{}:-98", stamp + 8.0)));
+            assert!(!reports.human(&format!("{actual}:{stamp}:{stamp}:-98")));
+            assert!(reports.human(&format!("{actual}:{stamp}:{stamp}:-98")));
+        }
+    }
+
+    #[test]
+    fn drag_cleanup_requires_the_original_token() {
+        let mut state = test_state();
+        assert_eq!(state.finish_drag("refused"), None);
+        state.drag_token = Some("new".to_owned());
+        state.drag_document = Some(state.document);
+        assert_eq!(state.finish_drag("late"), None);
+        assert_eq!(state.drag_document, Some(state.document));
+        state.page_event("Page.frameNavigated");
+        assert_eq!(state.finish_drag("new"), Some(true));
+        assert_eq!(state.finish_drag("new"), None);
     }
 
     #[test]

@@ -2761,8 +2761,8 @@ fn drag_page(
                     Value::Null
                 });
             }
-            Op::DragStart => "start".to_owned(),
-            Op::DragEnd(held) => format!("end {held:?}"),
+            Op::DragStart(_) => "start".to_owned(),
+            Op::DragEnd(_, held) => format!("end {held:?}"),
             Op::Cdp(_, params) => params["type"].as_str().unwrap().to_owned(),
             other => panic!("unexpected {other:?}"),
         };
@@ -2864,7 +2864,7 @@ fn a_refused_drag_presses_nothing() {
     let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
-            Op::DragStart => Err("not your tab".into()),
+            Op::DragStart(_) => Err("not your tab".into()),
             Op::Cdp(..) => {
                 *seen.lock().unwrap() = true;
                 Ok(json!({}))
@@ -2905,8 +2905,8 @@ fn watch_moving_page(
         let mut counts = counts.lock().unwrap();
         match cmd.op {
             Op::Begin(_) | Op::End | Op::Status => {
-                let changed =
-                    (after == "replace" && counts.0 > 0) || (after == "drain" && counts.2);
+                let changed = (after == "replace" && counts.0 > 0)
+                    || (matches!(after, "drain" | "last_report") && counts.2);
                 Ok(json!({"mine":true,"document":if changed {2} else {1}}))
             }
             Op::Audio(Some(_)) => Ok(json!(true)),
@@ -2917,6 +2917,14 @@ fn watch_moving_page(
             }
             Op::Cdp(method, _) => match method.as_str() {
                 // A page can answer anything here, so its word must not count.
+                "Runtime.evaluate" if after == "last_report" => {
+                    if counts.0 == 0 {
+                        Ok(json!({"result":{"value":true}}))
+                    } else {
+                        counts.2 = true;
+                        Ok(json!({"result":{"value":"new-document-playback"}}))
+                    }
+                }
                 "Runtime.evaluate" => Ok(json!({"result":{"value":false}})),
                 "Page.getNavigationHistory" => {
                     let moved = counts.0 >= shots || counts.1 >= reads;
@@ -2957,6 +2965,12 @@ fn watch_returns_nothing_from_another_address() {
         let blocks = reply["content"].as_array().unwrap();
         blocks.iter().filter(|b| b["type"] == kind).count()
     };
+    for audio in [false, true] {
+        let (reply, _) = watch_moving_page(json!({"audio":audio}), "last_report", NEVER, NEVER);
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert_eq!(kinds(&reply, "audio"), 0);
+        assert!(!reply.to_string().contains("new-document-playback"));
+    }
     let (stayed, _) = watch_moving_page(json!({}), "", NEVER, NEVER);
     assert_eq!(stayed["isError"], false, "{stayed}");
     assert_eq!((kinds(&stayed, "image"), kinds(&stayed, "audio")), (2, 1));

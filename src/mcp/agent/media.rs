@@ -182,7 +182,7 @@ impl Job<'_> {
         })();
         let requested_ms = seconds * 1000;
         let report = || {
-            let Some(start) = tracking else { return };
+            let start = tracking?;
             let mut details = json!({});
             match start {
                 Ok(Value::Bool(true)) => {
@@ -195,17 +195,19 @@ impl Job<'_> {
                 let missed: Vec<_> = (next..frames).map(|i| i * requested_ms / frames).collect();
                 details["missed_frame_offsets_ms"] = json!(missed);
             }
-            if details.as_object().is_some_and(|o| !o.is_empty()) {
-                out.push(text(details));
-            }
+            details
+                .as_object()
+                .is_some_and(|o| !o.is_empty())
+                .then(|| text(details))
         };
         // Drain even on frame failure so the next capture can start immediately.
         if audio {
             let tab_sound = native.then(|| self.send(Op::Audio(None)));
             let player_sound = tap.map(|start| start.and_then(|_| player(false)));
-            report();
+            let details = report();
             record?;
             stay()?;
+            out.extend(details);
             let (source, pcm, dropped_samples) = match choose_sound(tab_sound, player_sound) {
                 Ok(sound) => sound,
                 Err(reason) if name == "watch" && next > 0 => {
@@ -254,8 +256,10 @@ impl Job<'_> {
             out.push(text(summary));
             out.push(wav(&pcm, seconds)?);
         } else {
-            report();
+            let details = report();
             record?;
+            stay()?;
+            out.extend(details);
             if name == "watch" && next < frames {
                 out.push(text(json!({
                     "requested_ms": requested_ms,

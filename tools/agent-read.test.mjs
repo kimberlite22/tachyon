@@ -497,7 +497,8 @@ test('a video that was paused is paused again where it was, whatever its page do
   el.clock = 9;
   el.play();
   const restore = () => read({phase:'restore',time:3,expect:ready.expect,allow_playback:true,was_playing:false,frame_timeout_ms:100});
-  assert.deepEqual(plain(await restore()),{restored:true,playing:false});
+  // The fake emits seeked but never presents time 3.
+  assert.deepEqual(plain(await restore()),{restored:false,playing:false,presentation_timeout:true});
   assert.equal(el.currentTime,3);
   assert.equal(steps.at(-1),3);
   assert.equal(listeners.size,0);
@@ -532,13 +533,15 @@ test('default restoration pauses a site restart and in-flight user input cancels
   const {expect} = await read({phase:'prepare'});
   el.clock = 9;
   el.paused = false;
-  let present;
-  el.requestVideoFrameCallback = fn => { present = fn; return 42; };
+  let present, registrations = 0;
+  el.requestVideoFrameCallback = fn => { present = fn; return ++registrations; };
   const restoring = read({phase:'restore',time:2.5,expect});
   await new Promise(resolve => setTimeout(resolve,200));
   el.paused = false;
   el.dispatchEvent(new Event('play'));
   assert.equal(el.paused,true);
+  present(0,{mediaTime:4});
+  assert.equal(registrations,2);
   present(0,{mediaTime:2.5});
   assert.equal((await restoring).restored,true);
   assert.equal(el.currentTime,2.5);
@@ -561,6 +564,10 @@ test('isolated input reporter includes subframes, wheel bursts and repeated keys
     fire('pointerdown',{pointerType:'touch'});
     fire('keydown',{isTrusted:false});
     assert.deepEqual(sent.splice(0),['mouse:1045:1048:35','touch:1045:1048:35']);
+    fire('pointerdown',{pointerType:'mouse',button:2});
+    fire('wheel',{deltaY:-5});
+    fire('keydown',{repeat:true});
+    assert.deepEqual(sent.splice(0),['right:1045:1048:35','up:1045:1048:35','repeat:1045:1048:35']);
     for (let i = 0; i < 10; i++) { fire('wheel'); fire('keydown',{repeat:true}); }
     assert.equal(sent.length,20);
   }

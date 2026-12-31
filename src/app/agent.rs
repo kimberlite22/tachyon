@@ -1099,12 +1099,11 @@ impl App {
             record_cancel(cancel, view, tab_id, id);
             return Ok(None);
         }
-        if let Op::DragEnd(held) = op {
+        if let Op::DragEnd(token, held) = op {
             // Cleanup only, so a takeover or timeout never leaves the button down.
             let tx = answer.clone();
             let view = t.view.as_ref().ok_or("The page closed during the drag")?;
-            view.execute_script("window[Symbol.for('tachyon.drag.v1')]?.off()", |_| {});
-            view.end_drag(held, move |v| {
+            view.end_drag(&token, held, move |v| {
                 let _ = tx.send(v);
             });
             return Ok(None);
@@ -1349,14 +1348,14 @@ impl App {
             Op::Audio(max_seconds) => {
                 return self.mcp_live_view(idx)?.audio_clip(max_seconds).map(Some)
             }
-            Op::DragStart => {
+            Op::DragStart(token) => {
                 if !(t.agent && t.work.mine(&who)) {
                     return Err("drag works only in tabs this session opened. Open the page with open, then drag there.".into());
                 }
                 let tab_id = t.id;
                 let tx = answer.clone();
                 let view = self.mcp_live_view(idx)?;
-                let id = view.start_drag(move |v| {
+                let id = view.start_drag(token, move |v| {
                     let _ = tx.send(v);
                 });
                 record_cancel(cancel, view, tab_id, id);

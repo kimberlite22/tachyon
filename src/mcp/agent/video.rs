@@ -126,7 +126,10 @@ impl Job<'_> {
                     if done["playing"].is_boolean() {
                         report["playing"] = done["playing"].clone();
                     }
-                    if done["restored"] == true {
+                    if done["presentation_timeout"] == true {
+                        report["restore_error"] =
+                            json!("The original video frame was not confirmed before timeout.");
+                    } else if done["restored"] == true {
                         report["restored_time"] = start;
                     } else if !(was_playing && done["playing"] == true) {
                         report["restore_error"] =

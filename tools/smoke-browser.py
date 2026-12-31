@@ -172,6 +172,7 @@ def cdp_input(root, target, commands, timeout):
         try {
             let id = 0;
             for (const [method, params] of JSON.parse(commands)) {
+                if (params.timestamp === "queued") params.timestamp = (Date.now() - 34) / 1000;
                 ws.send(JSON.stringify({id: ++id, method, params}));
                 while (true) {
                     const [event] = await once(ws, 'message');
@@ -3296,6 +3297,28 @@ def check_drag(root, personal, activate):
         assert js("Symbol.for('tachyon.drag.v1') in window") is False
         activate()
         ok("close_tab", tab=tab, force=True)
+        # A second client delivers delayed input of the same kind as a real
+        # agent dispatch. Agent input alone must leave the tab unclaimed.
+        for kind, method, events in [
+                ("wheel", "Input.dispatchMouseEvent",
+                 [{"type": "mouseWheel", "x": 100, "y": 120, "deltaX": 0, "deltaY": 30}]),
+                ("key", "Input.dispatchKeyEvent",
+                 [{"type": t, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65}
+                  for t in ("rawKeyDown", "keyUp")])]:
+            page = f"{origin}/drag.html?queued-{kind}"
+            tab = json.loads(ok("open", url=page, label="Delayed input", activate=True)[0]["text"])["tab"]
+
+            def taken():
+                listing = json.loads(ok("tabs", mine=True, details=True)[0]["text"])
+                return next(row for row in listing["tabs"] if row["tab"] == tab).get("important", False)
+
+            for event in events:
+                ok("devtools", tab=tab, method=method, params=event)
+            assert not taken(), kind
+            cdp_input(root, {"url": page}, [(method, dict(event, timestamp="queued")) for event in events], 15)
+            assert taken(), kind
+            activate()
+            ok("close_tab", tab=tab, force=True)
         print("A drag ended with its page and with the user's key, and let go of the button", flush=True)
         print("Native and pointer drags landed, refused and ignored ones were reported, and the user's tab was refused",
               flush=True)
