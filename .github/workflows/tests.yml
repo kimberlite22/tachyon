@@ -389,7 +389,7 @@ jobs:
 
   summary:
     needs: [tools, lint, test, desktop-ubuntu, macos-gate, desktop-macos]
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
