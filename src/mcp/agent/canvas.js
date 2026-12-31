@@ -13,7 +13,7 @@ function mount(url, toolbar, colors, content, token) {
   let frame = document.querySelector('iframe'), health;
   const pause = el('pause'), save = el('save');
   let shown, pending, paused = false, revision = 0, cursor = 0;
-  let port, busy = false, problem = '', loads = 0;
+  let port, busy = false, problem = '', readIssue = '', loads = 0;
   const events = [], listeners = new Set();
 
   function source(doc, live) {
@@ -27,7 +27,7 @@ function mount(url, toolbar, colors, content, token) {
   }
 
   function render() {
-    const issue=saveIssue || problem || firstIssue(health);
+    const issue=saveIssue || problem || readIssue || firstIssue(health);
     const state=issue?'Check':pending?'Pending':paused?'Paused':busy || !health?.ready?'Loading':
       listeners.size?'Listening':'Live';
     el('state').textContent=state;
@@ -263,6 +263,7 @@ function mount(url, toolbar, colors, content, token) {
         };
         frame.remove();
         frame = candidate;
+        readIssue = '';
         loads++;
         frame.removeAttribute('style');
         frame.removeAttribute('inert');
@@ -307,7 +308,10 @@ function mount(url, toolbar, colors, content, token) {
     const active = port;
     if (!active) return;
     const report = await query();
-    if (port===active) health = report;
+    if (port===active) {
+      health = report;
+      readIssue = '';
+    }
   }
 
   // Convert content-relative rectangles to coordinates for click and capture.
@@ -320,7 +324,7 @@ function mount(url, toolbar, colors, content, token) {
         visible:x+width>0 && y+height>0 && x<b.width && y<b.height};
     });
     return {...health,controls:place(health?.controls),choices:place(health?.choices),
-      ready:!!health?.ready && !problem && !busy};
+      ready:!!health?.ready && !problem && !readIssue && !busy};
   }
 
   // Replayed patches are capped. Report what is left so an agent can split
@@ -522,14 +526,15 @@ function mount(url, toolbar, colors, content, token) {
     const last=events.at(-1);
     const inkOnly=wait && last?.id===after+1 && (last.points || last.name==='undo');
     if (!busy && !html && !changes && !saved && !inkOnly) {
-      try { await inspect(); } catch(e) {problem=e.message}
+      const active=port;
+      try { await inspect(); } catch(e) {if (port===active) readIssue=e.message}
     }
     render();
     return {revision, paused, pending: Boolean(pending), cursor,
       kept,selection:selectedArea(),health:review(),chosen,patch_budget:budget(),
       viewport: [frame.clientWidth, frame.clientHeight],
       missed: Math.max(0, cursor - events.length - after),
-      events: events.filter(e => e.id > after), error: problem || firstIssue(health) || saveIssue || undefined};
+      events: events.filter(e => e.id > after), error: problem || readIssue || firstIssue(health) || saveIssue || undefined};
   };
 
   // Measure a capture without scrolling, resizing or recording anything. The

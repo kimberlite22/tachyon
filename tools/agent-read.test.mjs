@@ -10,6 +10,49 @@ const page = reader('page.js');
 const search = source('find.js');
 const address = source('address.js');
 
+test('a responsive Canvas clears a transient read failure without losing edits or other errors', async () => {
+  const window={}, handlers=new Map();
+  let slow=false;
+  const port={
+    addEventListener(_,fn){this.receive=fn;},
+    removeEventListener(){},
+    postMessage({id,patch}){
+      if (slow) return;
+      this.receive({data:{id,error:patch?'edit failed':undefined,result:{ready:true}}});
+    }
+  };
+  const node=()=>({
+    classList:{toggle(){}},querySelector:node,setAttribute(){},toggleAttribute(){},
+    getBoundingClientRect:()=>({}),replaceChildren(){},remove(){},removeAttribute(){},
+    cloneNode:()=>({...node(),style:{},contentWindow:{}}),
+    after(frame){
+      handlers.get('message')({source:frame.contentWindow,data:{canvasReady:{ready:true}},ports:[port]});
+    }
+  });
+  const document={head:{append(){}},body:{},getElementById:node,querySelector:node,createElement:node};
+  const mount=runInNewContext('('+source('canvas.js')+')',{
+    window,document,location:{href:'canvas'},TextEncoder,
+    addEventListener:(name,fn)=>handlers.set(name,fn),removeEventListener:name=>handlers.delete(name),
+    setTimeout:fn=>setTimeout(fn,0),clearTimeout
+  });
+  mount('canvas','',{},'','');
+  const read=window.__tachyonCanvas;
+  await read({title:'Choices',html:'<main>'+ 'x'.repeat(1600000)+'</main>'});
+  port.onmessage({data:{name:'answer',value:'one'}});
+  slow=true;
+  const failed=await read({after:0});
+  assert.ok(failed.error);
+  assert.equal(failed.health.ready,false);
+  assert.equal(failed.events[0].value,'one');
+  slow=false;
+  const recovered=await read({after:failed.cursor});
+  assert.equal(recovered.error,undefined);
+  assert.equal(recovered.health.ready,true);
+  assert.equal(recovered.events.length,0);
+  await assert.rejects(read({patch:{slot:'change'}}));
+  assert.equal((await read({})).error,'edit failed');
+});
+
 test('capture tracks sample timing, independent of callback arrival time', async () => {
   const node = {disconnect(){},connect(){}};
   const track = {clone:()=>({stop(){}})};
