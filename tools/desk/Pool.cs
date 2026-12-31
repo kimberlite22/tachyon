@@ -28,6 +28,18 @@ sealed class Pool
             state["workerBuildUnknown"] = true;
     }
 
+    internal static void DescribeAvailability(JsonObject state, bool running)
+    {
+        state["robloxRunning"] = running;
+        if (!running) return;
+        state["newConnectionBlocked"] = true;
+        if (state["preferredRunningDesktop"] == null && state["claimed"]?.GetValue<bool>() != true)
+            state["foregroundAlternative"] = new JsonObject
+            {
+                ["tool"] = "pc_request", ["isolated"] = false, ["requiresUserPermission"] = true
+            };
+    }
+
     static void DescribeDesktop(JsonObject state, Pair pair)
     {
         state["desktop"] = pair.slot;
@@ -198,7 +210,7 @@ sealed class Pool
                 var other = SessionList.Unpaired(all, sessions, SessionList.ConsoleId());
                 if (other.Length > 0) result["otherSessions"] = new JsonArray(other.Select(s => (JsonNode?)SessionList.Describe(s)).ToArray());
             }
-            try { result["robloxRunning"] = LocalLink.RobloxRunning(); }
+            try { DescribeAvailability(result, LocalLink.RobloxRunning()); }
             catch (Exception e) { result["processCheckError"] = e.Message; }
             return result;
         }
