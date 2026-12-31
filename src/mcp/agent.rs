@@ -898,12 +898,17 @@ pub(crate) fn call_as(
     Ok(reply)
 }
 
+impl Op {
+    /// Cleanup operations run even after the caller has timed out.
+    pub(crate) fn runs_after_timeout(&self) -> bool {
+        matches!(self, Op::End | Op::Close | Op::PdfDetach(_))
+            || matches!(self, Op::Cdp(method, p) if method == "Input.dispatchKeyEvent" && p["type"] == "keyUp")
+    }
+}
+
 impl Job<'_> {
     fn send(&self, op: Op) -> ResultValue {
-        if !matches!(op, Op::End | Op::Close | Op::PdfDetach(_))
-            && !matches!(&op, Op::Cdp(method,p) if method=="Input.dispatchKeyEvent" && p["type"]=="keyUp")
-            && Instant::now() >= self.deadline
-        {
+        if !op.runs_after_timeout() && Instant::now() >= self.deadline {
             return Err("Operation timed out".into());
         }
         self.dispatch_op(op, false)

@@ -218,6 +218,8 @@ pub enum Event {
     PluginTabsOpened,
     /// A plugin's process ended: its ID, which start of it, and how.
     PluginExited(String, u64, crate::plugins::Exit),
+    /// Drop a timed-out MCP request's pending CDP callback once `APP` is free.
+    CancelPendingCdp(TabId, i32),
     /// The user clicked or closed a site's Windows notification.
     Toast(crate::notifications::toast::Feedback),
     Tick,
@@ -1141,6 +1143,14 @@ fn wait_mcp_reply(
     }
 }
 
+fn call_runs_after_timeout(call: &mcp::Call) -> bool {
+    matches!(call, mcp::Call::Agent(cmd) if cmd.op.runs_after_timeout())
+}
+
+fn mcp_cancel_for(call: &mcp::Call) -> Option<McpCancel> {
+    (!call_runs_after_timeout(call)).then(McpCancel::default)
+}
+
 fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     let timeout = match &call {
         mcp::Call::Agent(mcp::agent::Command {
@@ -1160,11 +1170,11 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cancel = McpCancel::default();
+    let cancel = mcp_cancel_for(&call);
     let dispatched_ui = dispatched.clone();
     let cancel_ui = cancel.clone();
     slint::invoke_from_event_loop(move || {
-        if !cancel_ui.begin_dispatch() {
+        if cancel_ui.as_ref().is_some_and(|c| !c.begin_dispatch()) {
             return;
         }
         let answered = APP.with(|cell| match cell.try_borrow_mut() {
@@ -1174,7 +1184,7 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
                     let focused = app.focused;
                     app.enter(focused);
                     dispatched_ui.store(true, std::sync::atomic::Ordering::Release);
-                    app.dispatch_mcp_call(call, tx.clone(), Some(&cancel_ui));
+                    app.dispatch_mcp_call(call, tx.clone(), cancel_ui.as_ref());
                     true
                 }
                 None => false,
@@ -1189,15 +1199,10 @@ fn mcp_dispatch(call: mcp::Call) -> Result<serde_json::Value, String> {
     // Long enough for a page to load and a script to run, short enough not to hang the model.
     let (result, timed_out) = wait_mcp_reply(&rx, Duration::from_secs(timeout), &dispatched);
     if timed_out {
-        if let Some((tab, cdp_id)) = cancel.cancel() {
+        if let Some((tab, cdp_id)) = cancel.and_then(|c| c.cancel()) {
+            // Queue through process_queue so cleanup retries if APP is currently borrowed.
             let _ = slint::invoke_from_event_loop(move || {
-                APP.with(|cell| {
-                    if let Ok(app) = cell.try_borrow() {
-                        if let Some(app) = app.as_ref() {
-                            app.cancel_pending_cdp(tab, cdp_id);
-                        }
-                    }
-                });
+                post(Event::CancelPendingCdp(tab, cdp_id));
             });
         }
     }
@@ -2105,6 +2110,7 @@ impl App {
             Event::LoadPlugins => self.load_plugins(),
             Event::PluginTabsOpened => self.flush_opened_tabs(),
             Event::PluginExited(id, generation, exit) => self.plugin_exited(id, generation, exit),
+            Event::CancelPendingCdp(tab, cdp_id) => self.cancel_pending_cdp(tab, cdp_id),
             Event::Toast(feedback) => self.on_toast(feedback),
             Event::Tick => self.tick(),
         }
@@ -7625,5 +7631,48 @@ mod mcp_dispatch_tests {
         assert!(post.record(7, 44));
         assert_eq!(post.cancel(), Some((7, 44)));
         assert_eq!(post.cancel(), None);
+    }
+
+    #[test]
+    fn cleanup_ops_are_not_skipped_or_cancelled_after_timeout() {
+        let cmd = |op| {
+            mcp::Call::Agent(mcp::agent::Command {
+                who: mcp::agent::Identity::new("s1", "Agent", ""),
+                tab: Some(7),
+                generation: Some(1),
+                op,
+                include_notices: false,
+            })
+        };
+        for op in [
+            mcp::agent::Op::End,
+            mcp::agent::Op::Close,
+            mcp::agent::Op::PdfDetach("pdf-1".into()),
+            mcp::agent::Op::Cdp(
+                "Input.dispatchKeyEvent".into(),
+                serde_json::json!({"type": "keyUp"}),
+            ),
+        ] {
+            let call = cmd(op);
+            assert!(
+                call_runs_after_timeout(&call),
+                "expected timeout exemption for {call:?}"
+            );
+            assert!(mcp_cancel_for(&call).is_none());
+        }
+        for op in [
+            mcp::agent::Op::CanvasRead("1".into()),
+            mcp::agent::Op::Begin("click".into()),
+            mcp::agent::Op::Cdp(
+                "Input.dispatchKeyEvent".into(),
+                serde_json::json!({"type": "keyDown"}),
+            ),
+        ] {
+            let call = cmd(op);
+            assert!(!call_runs_after_timeout(&call));
+            let cancel = mcp_cancel_for(&call).expect("non-exempt op must be cancellable");
+            assert_eq!(cancel.cancel(), None);
+            assert!(!cancel.begin_dispatch());
+        }
     }
 }
