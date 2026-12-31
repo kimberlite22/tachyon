@@ -564,6 +564,24 @@ if ($script:listErrShot -or $listErrOut -notmatch 'stopped early' -or $listErrOu
     throw "Expected warning on run-list failure: $listErrOut"
 }
 
+# Find-ShotsRunForTree warns instead of counting phantom entries when artifacts or workflow_runs is missing/null.
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    $script:NativeStderr = ''
+    $joined = $Arguments -join ' '
+    if ($joined -match 'runs/402/artifacts') { return '{"total_count":1,"artifacts":null}' }
+    if ($joined -match 'workflows/tests\.yml/runs') { return '{"total_count":1}' }
+    throw "Unexpected native call in null-payload Find-ShotsRunForTree test: $Exe $joined"
+}
+$nullArtOut = (& { $script:nullArtShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree -Runs @($shotRuns[1]) } 6>&1) -join "`n"
+if ($script:nullArtShot -or $nullArtOut -notmatch '402') {
+    throw "Expected warning naming candidate 402 on null artifacts: $nullArtOut"
+}
+$nullRunsOut = (& { $script:nullRunsShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree } 6>&1) -join "`n"
+if ($script:nullRunsShot -or $nullRunsOut -notmatch 'missing workflow_runs' -or $nullRunsOut -notmatch '0 run\(s\)') {
+    throw "Expected warning with 0 runs on missing workflow_runs: $nullRunsOut"
+}
+
 # Test-BranchHasActiveRun paginates all runs for a branch and refuses deletion on incomplete history.
 function Invoke-Native($Exe, $Arguments) {
     $global:LASTEXITCODE = 0

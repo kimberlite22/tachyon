@@ -1177,7 +1177,11 @@ function Find-ShotsRunForTree {
                     $artComplete = $false
                     break
                 }
-                $pageArts = @($arts.artifacts)
+                if ($null -eq $arts -or $null -eq $arts.PSObject.Properties['artifacts'] -or $null -eq $arts.artifacts) {
+                    $artComplete = $false
+                    break
+                }
+                $pageArts = @($arts.artifacts | Where-Object { $null -ne $_ })
                 $seenArts += $pageArts.Count
                 if (@($pageArts | Where-Object { $_ -and $_.name -ceq 'result-test' -and -not $_.expired }).Count -gt 0) {
                     $hasShots = $true
@@ -1232,7 +1236,11 @@ function Find-ShotsRunForTree {
                 $runListError = "invalid JSON reading page $page ($($_.Exception.Message))"
                 break
             }
-            $pageRuns = @($data.workflow_runs)
+            if ($null -eq $data -or $null -eq $data.PSObject.Properties['workflow_runs'] -or $null -eq $data.workflow_runs) {
+                $runListError = "unexpected response reading page $page (missing workflow_runs)"
+                break
+            }
+            $pageRuns = @($data.workflow_runs | Where-Object { $null -ne $_ })
             $seenRuns += $pageRuns.Count
             $totalRuns = if ($null -ne $data.PSObject.Properties['total_count'] -and $null -ne $data.total_count) { [int]$data.total_count } else { -1 }
             if ($pageRuns.Count -gt 0) {
