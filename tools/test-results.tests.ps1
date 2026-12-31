@@ -510,6 +510,78 @@ if (-not $pickedShot -or $pickedShot.RunId -ne '402') {
     throw "Wrong shot run reused: $($pickedShot | ConvertTo-Json -Compress)"
 }
 
+# Find-ShotsRunForTree paginates artifacts past page 1 and paginates runs past the first 20/100.
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    $script:NativeStderr = ''
+    $joined = $Arguments -join ' '
+    if ($joined -match 'runs/501/artifacts\?per_page=100&page=1') {
+        $filler = @(1..100 | ForEach-Object { @{ name = "other-$_"; expired = $false } })
+        return (@{ total_count = 101; artifacts = $filler } | ConvertTo-Json -Compress -Depth 4)
+    }
+    if ($joined -match 'runs/501/artifacts\?per_page=100&page=2') {
+        return '{"total_count":101,"artifacts":[{"name":"result-test","expired":false}]}'
+    }
+    if ($Arguments[0] -eq 'run' -and $Arguments[1] -eq 'download' -and $Arguments[2] -eq '501') {
+        $dir = $Arguments[-1]
+        $null = New-Item -ItemType Directory -Force -Path $dir
+        Set-Content (Join-Path $dir 'source.json') (@{ commit = $shotSha; tree = $shotTree } | ConvertTo-Json -Compress)
+        return ''
+    }
+    if ($joined -match 'workflows/tests\.yml/runs\?status=success&per_page=100&page=1') {
+        $recent = [datetimeoffset]::UtcNow.AddDays(-1).ToString('o')
+        $page1 = @(1..100 | ForEach-Object { @{ id = 1000 + $_; head_sha = ('0' * 40); status = 'completed'; conclusion = 'success'; html_url = "https://example/$_"; display_title = 'other'; created_at = $recent } })
+        return (@{ total_count = 101; workflow_runs = $page1 } | ConvertTo-Json -Compress -Depth 4)
+    }
+    if ($joined -match 'workflows/tests\.yml/runs\?status=success&per_page=100&page=2') {
+        $old = [datetimeoffset]::UtcNow.AddDays(-10).ToString('o')
+        return (@{ total_count = 101; workflow_runs = @(@{ id = 501; head_sha = $shotSha; status = 'completed'; conclusion = 'success'; html_url = 'https://example/501'; display_title = 'main'; created_at = $old }) } | ConvertTo-Json -Compress -Depth 4)
+    }
+    throw "Unexpected native call in paginated Find-ShotsRunForTree test: $Exe $joined"
+}
+$agedOut = (& { $script:agedShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree -MaxAgeDays 7 } 6>&1) -join "`n"
+if ($script:agedShot) { throw "Expected 10-day-old run to stop at MaxAgeDays=7" }
+if ($agedOut -notmatch '-ShotsMaxAgeDays 0' -or $agedOut -notmatch '-CheckRun') {
+    throw "Expected incomplete-search guidance when stopped by MaxAgeDays: $agedOut"
+}
+$allShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree -MaxAgeDays 0
+if (-not $allShot -or $allShot.RunId -ne '501') {
+    throw "Expected MaxAgeDays=0 to find run on page 2 with artifact on page 2: $($allShot | ConvertTo-Json -Compress)"
+}
+
+# Find-ShotsRunForTree warns on incomplete artifact lookup and run-list errors.
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 1
+    $script:NativeStderr = 'HTTP 502 Bad Gateway'
+    return ''
+}
+$artErrOut = (& { $script:artErrShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree -Runs @($shotRuns[1]) } 6>&1) -join "`n"
+if ($script:artErrShot -or $artErrOut -notmatch '402' -or $artErrOut -notmatch '-CheckRun') {
+    throw "Expected warning naming candidate 402 on artifact failure: $artErrOut"
+}
+$listErrOut = (& { $script:listErrShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree } 6>&1) -join "`n"
+if ($script:listErrShot -or $listErrOut -notmatch 'stopped early' -or $listErrOut -notmatch '-CheckRun') {
+    throw "Expected warning on run-list failure: $listErrOut"
+}
+
+# Find-ShotsRunForTree warns instead of counting phantom entries when artifacts or workflow_runs is missing/null.
+function Invoke-Native($Exe, $Arguments) {
+    $global:LASTEXITCODE = 0
+    $script:NativeStderr = ''
+    $joined = $Arguments -join ' '
+    if ($joined -match 'runs/402/artifacts') { return '{"total_count":1,"artifacts":null}' }
+    if ($joined -match 'workflows/tests\.yml/runs') { return '{"total_count":1}' }
+    throw "Unexpected native call in null-payload Find-ShotsRunForTree test: $Exe $joined"
+}
+$nullArtOut = (& { $script:nullArtShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree -Runs @($shotRuns[1]) } 6>&1) -join "`n"
+if ($script:nullArtShot -or $nullArtOut -notmatch '402') {
+    throw "Expected warning naming candidate 402 on null artifacts: $nullArtOut"
+}
+$nullRunsOut = (& { $script:nullRunsShot = Find-ShotsRunForTree -Repo org/repo -Commit $shotSha -Tree $shotTree } 6>&1) -join "`n"
+if ($script:nullRunsShot -or $nullRunsOut -notmatch 'missing workflow_runs' -or $nullRunsOut -notmatch '0 run\(s\)') {
+    throw "Expected warning with 0 runs on missing workflow_runs: $nullRunsOut"
+}
+
 # Test-BranchHasActiveRun paginates all runs for a branch and refuses deletion on incomplete history.
 function Invoke-Native($Exe, $Arguments) {
     $global:LASTEXITCODE = 0

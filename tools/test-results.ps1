@@ -1121,50 +1121,160 @@ function Invoke-Interruptible {
 }
 
 # Finds a completed run for $Tree that still has an unexpired result-test artifact.
+# Paginates successful runs (stopping at $MaxAgeDays, or searching all history when 0) and
+# paginates each candidate's artifacts so nothing past the first page is missed silently.
 function Find-ShotsRunForTree {
     param(
         [Parameter(Mandatory)][string]$Repo,
         [Parameter(Mandatory)][string]$Commit,
         [Parameter(Mandatory)][string]$Tree,
-        [object[]]$Runs = $null
+        [object[]]$Runs = $null,
+        [int]$MaxAgeDays = 7
     )
-    if ($Tree -cnotmatch '^[0-9a-f]{40}$') { return $null }
-    if ($null -eq $Runs) {
-        $res = Invoke-GitHubNative -Action 'looking for a completed run with screenshots' -MaxAttempts 2 -Arguments @(
-            'run', 'list', '--repo', $Repo, '--workflow', 'tests.yml',
-            '--status', 'success', '--limit', '20',
-            '--json', 'databaseId,event,headSha,status,conclusion,url,displayTitle'
-        )
-        if ($res.ExitCode -ne 0 -or -not $res.Output) { return $null }
-        $Runs = ($res.Output -join "`n") | ConvertFrom-Json
+    if ($MaxAgeDays -lt 0) {
+        throw "MaxAgeDays must be 0 (search all history) or positive, got $MaxAgeDays."
     }
+    if ($Tree -cnotmatch '^[0-9a-f]{40}$') { return $null }
     $treeAnyPrefix = Get-RunKeyPrefix -Tree $Tree
-    $candidates = @($Runs | Where-Object {
-        if (-not $_ -or $_.status -ne 'completed' -or $_.conclusion -ne 'success') { return $false }
-        if ($_.headSha -ceq $Commit) { return $true }
-        if ($treeAnyPrefix -and [string]$_.displayTitle -and ([string]$_.displayTitle).StartsWith($treeAnyPrefix, [StringComparison]::Ordinal)) { return $true }
-        return $false
-    })
-    foreach ($run in $candidates) {
-        $id = [string]$run.databaseId
-        if ($id -notmatch '^\d+$') { continue }
-        $artRaw = Invoke-Native gh @('api', "repos/$Repo/actions/runs/$id/artifacts")
-        if ($LASTEXITCODE -ne 0 -or -not $artRaw) { continue }
-        $arts = ($artRaw -join "`n") | ConvertFrom-Json
-        $hasShots = @($arts.artifacts | Where-Object { $_ -and $_.name -ceq 'result-test' -and -not $_.expired }).Count -gt 0
-        if (-not $hasShots) { continue }
-        $dir = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-shots-src-' + [guid]::NewGuid().ToString('N'))
-        try {
-            Invoke-Native gh @('run', 'download', $id, '--repo', $Repo, '--name', 'test-report', '--dir', $dir) | Out-Null
-            $srcPath = Join-Path $dir 'source.json'
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $srcPath -PathType Leaf)) { continue }
-            $src = [IO.File]::ReadAllText($srcPath) | ConvertFrom-Json
-            if ($src.tree -ceq $Tree) {
-                return [pscustomobject]@{ RunId = $id; Url = "$($run.url)" }
+    $cutoff = if ($MaxAgeDays -gt 0) { [datetimeoffset]::UtcNow.AddDays(-$MaxAgeDays) } else { $null }
+    $seenRuns = 0
+    $stoppedByAge = $false
+    $runListError = ''
+    $failedArtifacts = [System.Collections.Generic.List[string]]::new()
+
+    function Test-ShotCandidates([object[]]$Batch) {
+        $candidates = @($Batch | Where-Object {
+            if (-not $_ -or $_.status -ne 'completed' -or $_.conclusion -ne 'success') { return $false }
+            if ($null -ne $cutoff -and $_.created_at) {
+                $created = [datetimeoffset]::MinValue
+                if ([datetimeoffset]::TryParse([string]$_.created_at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$created) -and $created -lt $cutoff) {
+                    return $false
+                }
             }
-        } finally {
-            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            $sha = if ($null -ne $_.headSha) { [string]$_.headSha } else { [string]$_.head_sha }
+            $title = if ($null -ne $_.displayTitle) { [string]$_.displayTitle } else { [string]$_.display_title }
+            if ($sha -ceq $Commit) { return $true }
+            if ($treeAnyPrefix -and $title -and $title.StartsWith($treeAnyPrefix, [StringComparison]::Ordinal)) { return $true }
+            return $false
+        })
+        foreach ($run in $candidates) {
+            $id = if ($null -ne $run.databaseId) { [string]$run.databaseId } else { [string]$run.id }
+            $url = if ($null -ne $run.url) { [string]$run.url } else { [string]$run.html_url }
+            if ($id -notmatch '^\d+$') { continue }
+            $hasShots = $false
+            $artPage = 1
+            $seenArts = 0
+            $artComplete = $true
+            while ($true) {
+                $artRaw = Invoke-Native gh @('api', "repos/$Repo/actions/runs/$id/artifacts?per_page=100&page=$artPage")
+                if ($LASTEXITCODE -ne 0 -or -not $artRaw) {
+                    $artComplete = $false
+                    break
+                }
+                try {
+                    $arts = ($artRaw -join "`n") | ConvertFrom-Json
+                } catch {
+                    $artComplete = $false
+                    break
+                }
+                if ($null -eq $arts -or $null -eq $arts.PSObject.Properties['artifacts'] -or $null -eq $arts.artifacts) {
+                    $artComplete = $false
+                    break
+                }
+                $pageArts = @($arts.artifacts | Where-Object { $null -ne $_ })
+                $seenArts += $pageArts.Count
+                if (@($pageArts | Where-Object { $_ -and $_.name -ceq 'result-test' -and -not $_.expired }).Count -gt 0) {
+                    $hasShots = $true
+                    break
+                }
+                $totalArts = if ($null -ne $arts.PSObject.Properties['total_count'] -and $null -ne $arts.total_count) { [int]$arts.total_count } else { -1 }
+                if ($totalArts -ge 0 -and $seenArts -ge $totalArts) { break }
+                if ($pageArts.Count -eq 0) {
+                    if ($totalArts -gt $seenArts) { $artComplete = $false }
+                    break
+                }
+                if ($totalArts -lt 0 -and $pageArts.Count -lt 100) { break }
+                $artPage++
+            }
+            if (-not $hasShots) {
+                if (-not $artComplete) { $failedArtifacts.Add($id) }
+                continue
+            }
+            $dir = Join-Path ([IO.Path]::GetTempPath()) ('tachyon-shots-src-' + [guid]::NewGuid().ToString('N'))
+            try {
+                Invoke-Native gh @('run', 'download', $id, '--repo', $Repo, '--name', 'test-report', '--dir', $dir) | Out-Null
+                $srcPath = Join-Path $dir 'source.json'
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $srcPath -PathType Leaf)) { continue }
+                $src = [IO.File]::ReadAllText($srcPath) | ConvertFrom-Json
+                if ($src.tree -ceq $Tree) {
+                    return [pscustomobject]@{ RunId = $id; Url = $url }
+                }
+            } finally {
+                if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            }
         }
+        return $null
+    }
+
+    if ($null -ne $Runs) {
+        $seenRuns = @($Runs).Count
+        $hit = Test-ShotCandidates $Runs
+        if ($hit) { return $hit }
+    } else {
+        $page = 1
+        while ($true) {
+            $res = Invoke-GitHubNative -Action 'looking for a completed run with screenshots' -MaxAttempts 2 -Arguments @(
+                'api', "repos/$Repo/actions/workflows/tests.yml/runs?status=success&per_page=100&page=$page"
+            )
+            if ($res.ExitCode -ne 0 -or -not $res.Output) {
+                $runListError = if ($res.RateLimitMessage) { $res.RateLimitMessage } elseif ($res.Stderr) { $res.Stderr } else { "empty response reading page $page" }
+                break
+            }
+            try {
+                $data = ($res.Output -join "`n") | ConvertFrom-Json
+            } catch {
+                $runListError = "invalid JSON reading page $page ($($_.Exception.Message))"
+                break
+            }
+            if ($null -eq $data -or $null -eq $data.PSObject.Properties['workflow_runs'] -or $null -eq $data.workflow_runs) {
+                $runListError = "unexpected response reading page $page (missing workflow_runs)"
+                break
+            }
+            $pageRuns = @($data.workflow_runs | Where-Object { $null -ne $_ })
+            $seenRuns += $pageRuns.Count
+            $totalRuns = if ($null -ne $data.PSObject.Properties['total_count'] -and $null -ne $data.total_count) { [int]$data.total_count } else { -1 }
+            if ($pageRuns.Count -gt 0) {
+                $hit = Test-ShotCandidates $pageRuns
+                if ($hit) { return $hit }
+                if ($null -ne $cutoff) {
+                    $lastRun = $pageRuns[-1]
+                    $lastCreated = [datetimeoffset]::MinValue
+                    if ($lastRun.created_at -and [datetimeoffset]::TryParse([string]$lastRun.created_at, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$lastCreated) -and $lastCreated -lt $cutoff) {
+                        $stoppedByAge = $true
+                        break
+                    }
+                }
+            }
+            if ($totalRuns -ge 0 -and $seenRuns -ge $totalRuns) { break }
+            if ($pageRuns.Count -eq 0) {
+                if ($totalRuns -gt $seenRuns) {
+                    $runListError = "incomplete run history (read $seenRuns of $totalRuns runs)"
+                }
+                break
+            }
+            if ($totalRuns -lt 0 -and $pageRuns.Count -lt 100) { break }
+            $page++
+        }
+    }
+
+    if ($runListError) {
+        Write-Host "Screenshot reuse search stopped early after checking $seenRuns run(s): $runListError. Pass -CheckRun <id> -DownloadShots <dir> for a known run." -ForegroundColor Yellow
+    }
+    if ($failedArtifacts.Count -gt 0) {
+        Write-Host "Could not fully inspect artifacts for candidate run(s): $($failedArtifacts -join ', '). Pass -CheckRun <id> -DownloadShots <dir> for a known run." -ForegroundColor Yellow
+    }
+    if ($stoppedByAge) {
+        Write-Host "No reusable screenshots found in $seenRuns successful run(s) from the last $MaxAgeDays day(s) (result-test retention is 7 days). Older runs were not checked; pass -ShotsMaxAgeDays 0 to search all history, or -CheckRun <id> -DownloadShots <dir> for a known run." -ForegroundColor Yellow
     }
     return $null
 }

@@ -64,6 +64,8 @@ param(
     [switch]$NoRetry,
     # Save the screenshots the headless UI tests drew into this folder.
     [string]$DownloadShots = '',
+    # With -DownloadShots: max age in days for reusable successful runs (0 searches all history).
+    [int]$ShotsMaxAgeDays = 7,
     # Test HEAD and your edits merged with origin/main instead of the branch alone.
     [switch]$Merged,
     # Look up a complete successful run for the clean current commit and identical checked-out files.
@@ -373,8 +375,9 @@ if ($suitesCsv -ne 'lint') {
 Show-MainBuildStatus -Repo $repo
 
 $needMacOS = $Only -contains 'macos'
+if ($ShotsMaxAgeDays -lt 0) { throw "-ShotsMaxAgeDays must be 0 (search all history) or positive, got $ShotsMaxAgeDays." }
 if ($DownloadShots -and -not $NewRun) {
-    $shotRun = Find-ShotsRunForTree -Repo $repo -Commit $commit -Tree $effectiveTree
+    $shotRun = Find-ShotsRunForTree -Repo $repo -Commit $commit -Tree $effectiveTree -MaxAgeDays $ShotsMaxAgeDays
     if ($shotRun) {
         Write-Host "Reusing screenshots from completed run $($shotRun.RunId) for tree $($effectiveTree.Substring(0, 12)): $($shotRun.Url)"
         Save-TestShots -Repo $repo -RunId $shotRun.RunId -Directory $DownloadShots
