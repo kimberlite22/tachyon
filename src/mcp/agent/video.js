@@ -226,15 +226,22 @@ async (el, options) => {
       let confirmed = true;
       if (el.currentTime !== options.time || el.seeking) {
         confirmed = await new Promise((resolve,reject) => {
-          let callback, presented = false;
+          let callback, settled, presented = false, seeked = false;
           const finish = () => {
             clearTimeout(timer);
+            clearTimeout(settled);
             if (callback != null) el.cancelVideoFrameCallback(callback);
             el.removeEventListener('seeked', check);
             session.cancel = null;
-            resolve(presented && !el.seeking && !session.taken);
+            resolve(presented && seeked && !el.seeking && !session.taken);
           };
-          const check = () => { if (!el.seeking && presented) finish(); };
+          const check = event => {
+            if (event) seeked = true;
+            // Presentation may precede the seeked task. Let its site listeners run
+            // before the final pause check, even if they registered after ours.
+            if (seeked && presented && !el.seeking && settled == null)
+              settled = setTimeout(finish,0);
+          };
           const timer = setTimeout(finish, options.frame_timeout_ms ?? 4000);
           session.cancel = finish;
           el.addEventListener('seeked', check);

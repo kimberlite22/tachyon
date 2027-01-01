@@ -327,6 +327,7 @@ function playerFixture(VideoFrame, globals = {}) {
       queueMicrotask(()=>{
         handler?.(0,{mediaTime:t-1});
         handler?.(0,{mediaTime:t-0.01});
+        this.dispatchEvent(new Event('seeked'));
       });
     }
     get currentTime() { return this.clock; }
@@ -576,13 +577,18 @@ test('paused restoration keeps the pause when play notification follows seeked',
     el.paused = false;
     setTimeout(()=>el.dispatchEvent(new Event('play')),0);
   });
-  const register = el.requestVideoFrameCallback.bind(el);
-  el.requestVideoFrameCallback = fn => register((now,metadata)=>{
-    fn(now,metadata);
-    if (metadata.mediaTime > 2) el.dispatchEvent(new Event('seeked'));
-  });
+  // Deliver seeked in a later task, after presentation with seeking already false.
+  const dispatch = el.dispatchEvent.bind(el);
+  let deliver;
+  const notified = new Promise(resolve=>{ deliver = resolve; });
+  el.dispatchEvent = event => {
+    if (event.type !== 'seeked') return dispatch(event);
+    setTimeout(()=>{ dispatch(event); deliver(); },0);
+    return true;
+  };
   el.clock = 1;
   const result = await read({phase:'restore',expect:ready.expect,time:ready.start,allow_playback:true});
+  await notified;
   assert.equal(result.restored,true);
   assert.equal(el.paused,true);
 });
