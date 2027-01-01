@@ -2,9 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
+use cef::rc::Rc as _;
 use cef::{
-    request_context_create_context, request_context_get_global_context, value_create, CefString,
-    ImplPreferenceManager, ImplRequestContext, ImplValue, RequestContext, RequestContextSettings,
+    request_context_create_context, request_context_get_global_context, value_create,
+    wrap_request_context_handler, CefString, ImplPreferenceManager, ImplRequestContext,
+    ImplRequestContextHandler, ImplValue, RequestContext, RequestContextHandler,
+    RequestContextSettings, WrapRequestContextHandler,
 };
 
 use crate::logging::log;
@@ -29,7 +32,8 @@ impl Profile {
         }
         // An empty cache path keeps private tabs in memory.
         let settings = RequestContextSettings::default();
-        let context = request_context_create_context(Some(&settings), None)
+        let mut handler = PrivateProfileHandler::new();
+        let context = request_context_create_context(Some(&settings), Some(&mut handler))
             .ok_or("Could not create an isolated browser profile")?;
         let mut global = request_context_get_global_context().ok_or("No default profile")?;
         if context.is_global() != 0
@@ -40,32 +44,54 @@ impl Profile {
         {
             return Err("Chromium could not isolate the requested profile.".into());
         }
-        disable_chromium_autofill(&context);
         Ok(Some(context))
+    }
+}
+
+// Private contexts can still be initializing when CreateContext returns.
+wrap_request_context_handler! {
+    struct PrivateProfileHandler;
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, context: Option<&mut RequestContext>) {
+            if let Some(context) = context {
+                disable_chromium_autofill(context);
+            } else {
+                log!("No private browser context for autofill preferences");
+            }
+        }
     }
 }
 
 /// Turns off Chromium's built-in autofill and password manager UI (which misbehaves in Alloy
 /// windows and locks its SQLite databases) so Tachyon's own autofill handles forms cleanly.
 pub(super) fn disable_chromium_autofill(context: &RequestContext) {
+    let Some(mut disabled) = value_create() else {
+        log!("Could not allocate Chromium autofill preference value");
+        return;
+    };
+    if disabled.set_bool(0) == 0 {
+        log!("Could not initialize Chromium autofill preference value");
+        return;
+    }
     for pref in [
         "credentials_enable_service",
         "credentials_enable_autosignin",
         "autofill.profile_enabled",
+        // This gates IBAN imports too. Alloy has no Chrome window for the save prompt.
         "autofill.credit_card_enabled",
-        "autofill.iban_enabled",
     ] {
-        let Some(mut val) = value_create() else {
-            continue;
-        };
-        val.set_bool(0);
-        let mut err = CefString::default();
-        if context.set_preference(Some(&CefString::from(pref)), Some(&mut val), Some(&mut err)) == 0
-        {
-            let msg = err.to_string();
-            if !msg.is_empty() {
-                log!("Could not disable Chromium autofill pref {pref}: {msg}");
-            }
+        // CEF requires a writable error string even on success. The Rust default
+        // passes a null pointer, which CEF rejects before it applies the value.
+        let mut error = CefString::from("");
+        let name = CefString::from(pref);
+        if context.set_preference(Some(&name), Some(&mut disabled), Some(&mut error)) == 0 {
+            let reason = error.to_string();
+            let reason = if reason.is_empty() {
+                "no error returned"
+            } else {
+                &reason
+            };
+            log!("Could not disable Chromium autofill pref {pref}: {reason}");
         }
     }
 }

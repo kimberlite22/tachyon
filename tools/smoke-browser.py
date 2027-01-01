@@ -2292,6 +2292,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                            check=True, timeout=5)
         assert process.wait(timeout=15) == 0
         assert not (root / "running.json").exists(), "a run that closed leaves no mark"
+        if not (benchmark or profile_case or agent_only):
+            # A successful POST alone doesn't prove Chromium skipped its save prompt.
+            prefs = json.loads((root / "cef" / "Default" / "Preferences").read_text(encoding="utf-8"))
+            assert prefs.get("autofill", {}).get("credit_card_enabled") is False, (
+                "Chromium payment autofill is still enabled after shutdown")
         if last_count is not None:
             copy, = [text for path in (root / "canvases").glob("*.json")
                      if "Sticky draft" in (text := path.read_text(encoding="utf-8")).split("\n", 1)[0]]
@@ -3488,6 +3493,18 @@ def check_fill_and_visitor(root):
     # a page redirect and two HTTP redirects, which the default profile skips.
     ok = partial(native_content, root, "visitor")
 
+    # Valid checksum, deliberately nonexistent all-zero bank and account.
+    # Chromium tries to offer to save an IBAN after the post, even when the
+    # server responds successfully. Alloy has no Chrome window for that prompt.
+    iban = "DE36000000000000000000"
+    bank_form = """<!doctype html><title>Bank details</title>
+        <form method="post" action="/bank">
+          <label>IBAN <input name="iban" id="iban"></label>
+          <label>BIC <input name="bic"></label>
+          <label>Account holder <input name="holder"></label>
+          <button type="submit">Confirm</button>
+        </form>"""
+
     def values(tab):
         return json.loads(ok("evaluate", tab=tab, script="[...document.querySelectorAll('#q')].map(f => f.value)")[1]["text"])
 
@@ -3549,10 +3566,19 @@ def check_fill_and_visitor(root):
                 self.reply(200, json.dumps(["Popular", "Recent", "Playlists"]), [], "application/json")
             elif path == "/search":
                 self.reply(200, search)
+            elif path == "/bank":
+                self.reply(200, bank_form)
             elif path == "/blank":
                 self.reply(200, "<!doctype html><title>Blank</title><body></body>")
             else:
                 self.reply(404, "<title>Missing</title>")
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/bank" and body == f"iban={iban}&bic=&holder=".encode():
+                self.reply(200, "<!doctype html><title>Received</title><p id='received'>Accepted</p>")
+            else:
+                self.reply(400, "<title>Unexpected submission</title>")
 
         def reply(self, status, body, headers=(), kind="text/html; charset=utf-8"):
             data = body.encode()
@@ -3611,6 +3637,16 @@ def check_fill_and_visitor(root):
         ok("close_tab", tab=tab)
         print("Password forms were captured, filled and left alone as expected", flush=True)
         print("Fill used the visible field behind a hidden copy and counted the settled results", flush=True)
+
+        for private in (False, True):
+            print(f"Submitting a synthetic IBAN (private={private})", flush=True)
+            tab = json.loads(ok("open", url=f"{origin}/bank", private=private)[0]["text"])["tab"]
+            ok("fill", tab=tab, selector="#iban", text=iban, verify=True, snapshot=False)
+            ok("click", tab=tab, selector="button", snapshot=False, ready={"selector": "#received"})
+            result = ok("evaluate", tab=tab, script="document.querySelector('#received').textContent")
+            assert result[1]["text"] == "Accepted", result
+            ok("close_tab", tab=tab)
+        print("IBAN forms submitted in regular and private tabs", flush=True)
 
         # The default profile has accepted cookies. A visitor still reaches consent.
         ok("check", url=f"{origin}/accept")
