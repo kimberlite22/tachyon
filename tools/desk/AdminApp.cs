@@ -5,14 +5,39 @@ using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
+
+// A standard worker may wait for an elevated operator to exit. Asking for
+// Process.EnableRaisingEvents on a PID would open it with full access.
+sealed class OwnerExit : WaitHandle
+{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeWaitHandle OpenProcess(uint access, bool inherit, int pid);
+    readonly RegisteredWaitHandle registration;
+
+    internal OwnerExit(int pid, Action exited)
+    {
+        const uint Synchronize = 0x00100000;
+        SafeWaitHandle = OpenProcess(Synchronize, false, pid);
+        if (SafeWaitHandle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        registration = ThreadPool.RegisterWaitForSingleObject(this, (_, _) => exited(), null, Timeout.Infinite, true);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) registration?.Unregister(null);
+        base.Dispose(disposing);
+    }
+}
 
 // The normal worker owns the lifetime of this request. A separate pipe is
 // used for each launch, and only the process returned by Windows can join it.
@@ -81,19 +106,21 @@ sealed class AdminApp
     async Task Run(Pair pair, int ownerPid)
     {
         var token = stop.Token;
+        string stage = "watch the requesting process";
         try
         {
-            using var owner = Process.GetProcessById(ownerPid);
-            owner.EnableRaisingEvents = true;
-            owner.Exited += (_, _) => Stop();
-            if (owner.HasExited) { progress = new("released"); return; }
+            using var owner = new OwnerExit(ownerPid, Stop);
+            if (owner.WaitOne(0)) { progress = new("released"); return; }
+            stage = "open the private approval viewer";
             Desktop.CheckSession(pair);
             using var viewer = new NamedPipeClientStream(".", pair.Name + "-approval", PipeDirection.InOut,
                 PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
             await viewer.ConnectAsync(2000, token);
+            using var endViewer = token.Register(viewer.Dispose);
             if (!Desktop.IsConsoleServer(viewer) || await Signal(viewer, token) != ApprovalViewer.Ready)
                 throw new InvalidOperationException("Approval viewer unavailable. Finish any PC sharing and use a matching Desk connection.");
             var closed = Signal(viewer, token);
+            stage = "prepare a private app connection";
             Guid ticket = Guid.NewGuid();
             using var pipe = NamedPipeServerStreamAcl.Create(Pipe(pair, ticket), PipeDirection.InOut, 1,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, pair.Permissions());
@@ -109,7 +136,9 @@ sealed class AdminApp
             Desktop.CheckSession(pair);
             token.ThrowIfCancellationRequested();
             progress = new("windowsApproval");
+            stage = "request Windows approval";
             using var helper = Process.Start(start) ?? throw new InvalidOperationException("Windows did not start the approval helper.");
+            stage = "verify the approval helper";
             var exit = helper.WaitForExitAsync(token);
             if (await Task.WhenAny(connection, closed, exit) != connection)
                 throw new InvalidOperationException("The approval window closed before the helper connected.");
@@ -118,6 +147,7 @@ sealed class AdminApp
                 throw new InvalidOperationException("The approval process did not match this Desk.");
             using var reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, true);
             using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true };
+            stage = "confirm the selected app";
             progress = new("appApproval");
             await writer.WriteLineAsync(path);
             var answer = reader.ReadLineAsync(token).AsTask();
@@ -134,6 +164,7 @@ sealed class AdminApp
             Desktop.CheckSession(pair);
             token.ThrowIfCancellationRequested();
             progress = new("starting");
+            stage = "start the approved app";
             await writer.WriteLineAsync("start");
             var launched = await reader.ReadLineAsync(token);
             if (!int.TryParse(launched, out int pid) || pid <= 0)
@@ -141,6 +172,7 @@ sealed class AdminApp
             responses = reader;
             requests = writer;
             progress = new("running", pid);
+            stage = "monitor the approved app";
             await exit;
             progress = new("exited");
         }
@@ -153,9 +185,9 @@ sealed class AdminApp
             progress = stop.IsCancellationRequested ? new("released") : new("failed", Detail: e switch
             {
                 TimeoutException => "The Desk connection has no approval viewer. Reconnect with the matching transport.",
-                Win32Exception w => $"Windows could not start the helper (error {w.NativeErrorCode}).",
+                Win32Exception w => $"Could not {stage} (Windows error {w.NativeErrorCode}).",
                 InvalidOperationException => e.Message,
-                _ => "The Desk approval connection closed."
+                _ => $"Could not {stage} ({e.GetType().Name})."
             });
         }
     }

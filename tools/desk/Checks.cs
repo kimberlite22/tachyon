@@ -466,6 +466,8 @@ static class Checks
 
     static void CheckBackgroundApproval()
     {
+        using var owner = new OwnerExit(Environment.ProcessId, () => { });
+        Require(!owner.WaitOne(0));
         var executable = Environment.ProcessPath!;
         var open = new JsonObject { ["tool"] = "open", ["app"] = "tool.exe" };
         Desktop.ValidateAction(open);
