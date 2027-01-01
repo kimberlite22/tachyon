@@ -479,6 +479,50 @@ fn overlapping_video_calls_use_distinct_tokens_through_restoration() {
 }
 
 #[test]
+fn a_video_that_was_playing_is_left_playing_only_when_asked() {
+    let restores = Arc::new(Mutex::new(Vec::new()));
+    let seen = restores.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        let Op::PageEval(params, None) = cmd.op else {
+            return Ok(json!({"mine":true}));
+        };
+        let args = page_request(&params)["args"].take();
+        let allow = args["allow_playback"] == true;
+        let value = match args["phase"].as_str().unwrap() {
+            "prepare" if allow => json!({"start":1.0,"expect":{},"was_playing":true}),
+            "prepare" => json!({"start":1.0,"expect":{}}),
+            "frame" if allow => json!({"actual":2.04,"method":"playback","jpeg":"YQ=="}),
+            "frame" => json!({"missing":"playback resumed","stop":true}),
+            _ => {
+                seen.lock().unwrap().push(args["was_playing"].clone());
+                if allow {
+                    json!({"restored":false,"playing":true})
+                } else {
+                    json!({"restored":false})
+                }
+            }
+        };
+        Ok(json!({"result":{"value":value}}))
+    });
+    let report = |allow: bool| -> Value {
+        let args = json!({"tab":1,"session":"test","times":[2],"allow_playback":allow});
+        let r = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+        serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap()
+    };
+    let playing = report(true);
+    assert_eq!(playing["frames"][0]["method"], "playback");
+    assert_eq!(playing["frames"][0]["actual"], 2.04);
+    assert_eq!(playing["playing"], true);
+    assert!(playing.get("was_playing").is_none() && playing.get("restored_time").is_none());
+    let paused = report(false);
+    assert!(paused["restore_error"].is_string());
+    assert_eq!(paused["stopped"], "playback resumed");
+    assert!(paused.get("playing").is_none());
+    assert_eq!(*restores.lock().unwrap(), [json!(true), json!(false)]);
+}
+
+#[test]
 fn video_frames_keep_partial_results_and_resume_only_missing_times() {
     let steps = Arc::new(Mutex::new(Vec::new()));
     let seen = steps.clone();

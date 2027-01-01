@@ -44,7 +44,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"listen",desc:"Capture playing audio as WAV. A selector limits capture to one player.",fields:"tab seconds? selector?"},
     Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector?"},
     Tool{name:"media",desc:"Inspect playback, captions, player bounds, media ID, codecs and errors. Optionally play, pause, seek in seconds, set speed or select a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
-    Tool{name:"video_frames",desc:"Pause a finite video in the tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms?"},
+    Tool{name:"video_frames",desc:"Pause a finite video in the tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms? allow_playback?"},
     Tool{name:"park",desc:"Pause playback in the tab. Record the URL, media time and YouTube ID in list_pages. Set blank=true to unload it. Resume with go, then set seek on media.",fields:"tab blank?"},
     Tool{name:"evaluate",desc:"Run JavaScript in the tab and await the result. structuredContent separates the type, metadata and result, including null.",fields:"tab script"},
     Tool{name:"diagnostics",desc:"Set enabled=true to collect up to 150 events or false to stop. Omit enabled to read 30 rows by default, up to 150. Set summary=true to group requests by host and outcome.",fields:"tab enabled? clear? summary? host? limit? offset?"},
@@ -101,7 +101,7 @@ fn kind(field: &str) -> &'static str {
         | "accept" | "enabled" | "clear" | "structured" | "mine" | "details" | "keep"
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
         | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" | "always_allow"
-        | "overwrite" => "boolean",
+        | "overwrite" | "allow_playback" => "boolean",
         "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" | "from"
         | "to" => "object",
         "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
@@ -214,6 +214,9 @@ fn describe(tool: &Tool) -> Value {
             }
             "frame_width" => {
                 json!({"type":"integer","minimum":120,"maximum":640,"default":320,"description":"Pixels per image in the sheet."})
+            }
+            "allow_playback" => {
+                json!({"type":"boolean","default":false,"description":"If the site resumes playback, accept a matching decoded frame while playing and report its actual timestamp. Leave a playing video running."})
             }
             "frame_timeout_ms" => {
                 json!({"type":"integer","minimum":100,"maximum":super::video::FRAME_LIMIT_MS,"default":super::video::FRAME_DEFAULT_MS,"description":"Wait for each frame on its own."})
