@@ -3644,7 +3644,7 @@ def check_fill_and_visitor(root):
             ok("fill", tab=tab, selector="#iban", text=iban, verify=True, snapshot=False)
             ok("click", tab=tab, selector="button", snapshot=False, ready={"selector": "#received"})
             result = ok("evaluate", tab=tab, script="document.querySelector('#received').textContent")
-            assert json.loads(result[1]["text"]) == "Accepted", result
+            assert result[1]["text"] == "Accepted", result
             ok("close_tab", tab=tab)
         print("IBAN forms submitted in regular and private tabs", flush=True)
 
