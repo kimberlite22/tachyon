@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Linq;
 using System.Text.Json.Nodes;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 using static TachyonDesk.WindowApi;
 
@@ -56,10 +57,20 @@ sealed class PcGrant(string mode, string label, string scope)
     Ending? ended;
     internal volatile bool NoticeShown;
     Rectangle approvalBounds;
-    internal void RecordApproval(Rectangle bounds)
+    internal readonly TaskCompletionSource<string> Placement = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal void RecordApproval(Rectangle bounds, Point allow, Rectangle? foreground)
     {
         approvalBounds = bounds;
         NoticeShown = true;
+        var relation = foreground switch
+        {
+            null => "Foreground window position unavailable.",
+            Rectangle area when area.Contains(bounds) => "Inside the foreground window bounds.",
+            Rectangle area when area.Contains(allow) => "Partly inside the foreground window bounds, including the Allow center.",
+            Rectangle area when area.IntersectsWith(bounds) => "Partly inside the foreground window bounds. Allow center is outside.",
+            _ => "Outside the foreground window bounds."
+        };
+        Placement.TrySetResult($"PC approval at screen ({bounds.X}, {bounds.Y}), {bounds.Width} x {bounds.Height} pixels. {relation}");
     }
 
     internal JsonObject? ApprovalLocation() => NoticeShown && !approvalBounds.IsEmpty
@@ -220,11 +231,11 @@ sealed class Pc : IDisposable
         }
     }
 
-    internal JsonObject Call(string tool, JsonObject args)
+    internal JsonObject Call(string tool, JsonObject args, Action<string>? report = null)
     {
         var prior = lastRequest;
         JsonObject result;
-        try { result = Execute(tool, args); }
+        try { result = Execute(tool, args, report: report); }
         catch (Exception ex) { result = new JsonObject { ["error"] = ex.Message }; }
         if (panel != null && !panel.Grant.Active) Dispose();
         // A rejected request that never reached Ask has no grant or notice
@@ -258,7 +269,7 @@ sealed class Pc : IDisposable
         return result;
     }
 
-    JsonObject Execute(string tool, JsonObject args, PcWindow? expected = null)
+    JsonObject Execute(string tool, JsonObject args, PcWindow? expected = null, Action<string>? report = null)
     {
         string Read(string key) => args[key]?.GetValue<string>() ?? throw new ArgumentException("Missing " + key);
         if (!Tools.ContainsKey(tool)) throw new ArgumentException("Unknown PC tool.");
@@ -279,7 +290,7 @@ sealed class Pc : IDisposable
                 args.ContainsKey("scope") ? Read("scope") : "window");
             reason = null;
             lastRequest = grant;
-            try { PcWindow.Prepare(); panel = PcPanel.Ask(grant); }
+            try { PcWindow.Prepare(); panel = PcPanel.Ask(grant, report); }
             catch (Exception ex) { grant.End(ex.Message); reason = grant.Ended; throw; }
             return WithView(new JsonObject { ["approved"] = true, ["mode"] = grant.Mode,
                 ["windowTools"] = grant.WindowTools() }, after, Observe);
