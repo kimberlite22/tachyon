@@ -2292,6 +2292,11 @@ def smoke(executable, root, benchmark=False, defaults=False, profile_case=None, 
                            check=True, timeout=5)
         assert process.wait(timeout=15) == 0
         assert not (root / "running.json").exists(), "a run that closed leaves no mark"
+        if not (benchmark or profile_case or agent_only):
+            # A successful POST alone doesn't prove Chromium skipped its save prompt.
+            prefs = json.loads((root / "cef" / "Default" / "Preferences").read_text(encoding="utf-8"))
+            assert prefs.get("autofill", {}).get("credit_card_enabled") is False, (
+                "Chromium payment autofill is still enabled after shutdown")
         if last_count is not None:
             copy, = [text for path in (root / "canvases").glob("*.json")
                      if "Sticky draft" in (text := path.read_text(encoding="utf-8")).split("\n", 1)[0]]
