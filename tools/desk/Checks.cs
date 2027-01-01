@@ -477,10 +477,16 @@ static class Checks
             Require(connected.Wait(2000));
             var app = new AdminApp("Example.exe");
             var watching = app.WatchOwner(server);
-            var held = Program.HoldApproval(client);
-            Require(app.Pending && !watching.IsCompleted && !held.IsCompleted);
+            Require(app.Pending && !watching.IsCompleted);
+            // A dead operator has no pending IO left. In the reverse direction
+            // a live operator waits for the worker to release its end.
+            var held = operatorLeaves ? Task.CompletedTask : Program.HoldApproval(client);
             if (operatorLeaves) client.Dispose();
-            else app.Stop();
+            else
+            {
+                Require(!held.IsCompleted);
+                app.Stop();
+            }
             Require(watching.Wait(3000) && !app.Busy);
             server.Dispose();
             Require(held.Wait(3000));

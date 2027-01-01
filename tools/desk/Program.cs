@@ -123,7 +123,7 @@ static class Program
     {
         using (pipe)
         {
-            try { await pipe.ReadAsync(new byte[1]); }
+            try { await pipe.ReadExactlyAsync(new byte[1]); }
             catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException) { }
         }
     }

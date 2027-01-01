@@ -60,7 +60,7 @@ sealed class AdminApp
     // closure revokes access without opening a cross-session process handle.
     internal async Task WatchOwner(Stream pipe)
     {
-        try { await pipe.ReadAsync(new byte[1], stop.Token); }
+        try { await pipe.ReadExactlyAsync(new byte[1], stop.Token); }
         catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException) { }
         finally { Stop(); }
     }
