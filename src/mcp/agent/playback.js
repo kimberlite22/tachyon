@@ -7,6 +7,7 @@ async ({selector, token, begin, interval}) => {
     delete window[key];
     return current.report();
   }
+  const page = location.href;
   const target = selector && document.querySelector(selector);
   const players = [...document.querySelectorAll('video,audio')];
   const el = target instanceof HTMLMediaElement ? target :
@@ -47,6 +48,6 @@ async ({selector, token, begin, interval}) => {
     const end = snapshot(player);
     return {start,end,advanced_seconds:end.time-start.time};
   };
-  window[key] = {token,report:keep(new WeakRef(el),el.currentSrc,location.href)};
+  window[key] = {token,samePage:()=>location.href === page,report:keep(new WeakRef(el),el.currentSrc,location.href)};
   return true;
 }

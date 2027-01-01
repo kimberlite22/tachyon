@@ -480,6 +480,7 @@ impl Tab {
         if navigating || reason == "user_stopped" || (!self.work.important && !self.work.canvas) {
             if let Some(view) = &self.view {
                 view.cancel_retry();
+                view.cancel_native_audio();
             }
             self.work.interrupt();
         }
@@ -1078,6 +1079,12 @@ impl App {
         };
         let t = &mut self.tabs[idx];
         let stopped = generation.is_some_and(|g| g != t.work.generation);
+        if let Op::AudioCancel(token) = op {
+            if let Some(view) = &t.view {
+                view.cancel_audio_token(&token);
+            }
+            return Ok(Some(Value::Null));
+        }
         if let Op::PdfDetach(session) = op {
             // Detach is cleanup only. Never hand a pending result back after takeover.
             let result = if stopped {
@@ -1128,6 +1135,16 @@ impl App {
             return Err(STOPPED.into());
         }
         let op = match op {
+            Op::WatchShot { document, params } => {
+                // Check on the UI thread after queuing, before handing Chromium the shot.
+                if t.view
+                    .as_ref()
+                    .is_none_or(|view| view.document() != document)
+                {
+                    return Err("Capture stopped. A frame changed before the screenshot.".into());
+                }
+                Op::Cdp("Page.captureScreenshot".into(), params)
+            }
             Op::HistoryEntry { entry, .. } => Op::Cdp(
                 "Page.navigateToHistoryEntry".into(),
                 json!({"entryId":entry}),
@@ -1353,6 +1370,7 @@ impl App {
             Op::Status => {
                 return Ok(Some(json!({
                     "loaded":t.view.is_some(), "loading":t.loading || t.creating,
+                    "document":t.view.as_ref().map(WebView::document),
                     "http_status":t.http_status, "title":t.title,
                     "speaker_muted":t.view.as_ref().and_then(WebView::speaker_muted),
                     "dialog":t.view.as_ref().and_then(WebView::dialog),
@@ -1360,8 +1378,16 @@ impl App {
                     "blocked_page":t.blocked.as_ref().map(BlockedSite::agent_json),
                 })))
             }
-            Op::Audio(max_seconds) => {
-                return self.mcp_live_view(idx)?.audio_clip(max_seconds).map(Some)
+            Op::Audio {
+                token,
+                seconds,
+                document,
+            } => {
+                let view = self.mcp_live_view(idx)?;
+                if document.is_some_and(|id| id != view.document()) {
+                    return Err("Capture stopped. A frame changed before recording.".into());
+                }
+                return view.audio_clip(&token, seconds).map(Some);
             }
             Op::DragStart(token) => {
                 if !(t.agent && t.work.mine(&who)) {

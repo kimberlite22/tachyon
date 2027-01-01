@@ -4144,6 +4144,10 @@ impl WebView {
         }
     }
 
+    pub fn document(&self) -> u64 {
+        self.cdp.borrow().document
+    }
+
     pub fn dialog(&self) -> Option<serde_json::Value> {
         self.cdp.borrow().dialog.clone()
     }
@@ -4385,13 +4389,33 @@ impl WebView {
             host.send_dev_tools_message(Some(message.as_bytes()));
             arm_pump(Instant::now());
         }
-        if let Ok(mut tap) = self.cdp.borrow().shared.audio.lock() {
-            tap.cancel();
-        }
+        self.cancel_native_audio();
         self.execute_script("window[Symbol.for('tachyon.media.v1')]?.finish()", |_| {});
     }
 
-    pub fn audio_clip(&self, max_seconds: Option<u64>) -> Result<serde_json::Value, String> {
+    pub fn cancel_native_audio(&self) {
+        if let Ok(mut tap) = self.cdp.borrow().shared.audio.lock() {
+            tap.cancel();
+        }
+    }
+
+    pub fn cancel_audio_token(&self, token: &str) {
+        if let Ok(mut tap) = self.cdp.borrow().shared.audio.lock() {
+            tap.cancel_owned(token);
+        }
+        let code = format!(
+            "({})({})",
+            include_str!("mcp/agent/audio-release.js"),
+            serde_json::json!(token)
+        );
+        self.execute_script(&code, |_| {});
+    }
+
+    pub fn audio_clip(
+        &self,
+        token: &str,
+        max_seconds: Option<u64>,
+    ) -> Result<serde_json::Value, String> {
         let cdp = self.cdp.borrow();
         let mut tap = cdp
             .shared
@@ -4399,9 +4423,9 @@ impl WebView {
             .lock()
             .map_err(|_| "Audio capture unavailable")?;
         if let Some(secs) = max_seconds {
-            return tap.start(secs).map(|on| serde_json::json!(on));
+            return tap.start(token, secs).map(|on| serde_json::json!(on));
         }
-        let (samples, dropped_samples) = tap.finish()?;
+        let (samples, dropped_samples) = tap.finish(token)?;
         drop(tap);
         let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
         Ok(serde_json::json!({

@@ -53,6 +53,41 @@ test('a responsive Canvas clears a transient read failure without losing edits o
   assert.equal((await read({})).error,'edit failed');
 });
 
+test('guarded player capture refuses a replacement document before opening the stream', async () => {
+  let starts = 0;
+  const window = {}, location = {href:'https://example.test/clip'};
+  const player = {paused:false, captureStream(){ ++starts; throw Error('stream opened'); }};
+  const document = {querySelectorAll:()=>[player]};
+  const audio = runInNewContext('('+source('media.js')+')',{
+    window,location,document,MediaStream:class {}
+  });
+  const start = () => audio({start:true,watch:true,guarded:true,seconds:1,token:'a'});
+  await assert.rejects(start());
+  window[Symbol.for('tachyon.playback.v1')] = {token:'b',samePage:()=>true};
+  await assert.rejects(start());
+  window[Symbol.for('tachyon.playback.v1')] = {token:'a',samePage:()=>false};
+  await assert.rejects(start());
+  assert.equal(starts,0);
+  window[Symbol.for('tachyon.playback.v1')].samePage = () => true;
+  await assert.rejects(start());
+  assert.equal(starts,1);
+});
+
+test('audio cleanup leaves a replacement capture and its probe untouched', () => {
+  const window = {}, media = Symbol.for('tachyon.media.v1'), probe = Symbol.for('tachyon.playback.v1');
+  const release = runInNewContext('('+source('audio-release.js')+')',{window});
+  let finished = 0;
+  window[media] = {token:'new',finish(){ ++finished; delete window[media]; }};
+  window[probe] = {token:'new'};
+  release('old');
+  assert.equal(finished,0);
+  assert.equal(window[probe].token,'new');
+  release('new');
+  release('new');
+  assert.equal(finished,1);
+  assert.equal(window[probe],undefined);
+});
+
 test('capture tracks sample timing, independent of callback arrival time', async () => {
   const node = {disconnect(){},connect(){}};
   const track = {clone:()=>({stop(){}})};

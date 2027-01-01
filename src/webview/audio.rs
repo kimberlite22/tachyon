@@ -12,6 +12,7 @@ pub(super) struct Tap {
     max_samples: usize,
     dropped_samples: usize,
     samples: Option<Vec<i16>>,
+    owner: Option<String>,
     error: Option<String>,
 }
 
@@ -33,7 +34,7 @@ impl Tap {
         }
     }
 
-    pub(super) fn start(&mut self, max_seconds: u64) -> Result<bool, String> {
+    pub(super) fn start(&mut self, token: &str, max_seconds: u64) -> Result<bool, String> {
         if self.samples.is_some() {
             return Err("Audio capture already running on this tab".into());
         }
@@ -45,17 +46,29 @@ impl Tap {
         self.dropped_samples = 0;
         // Allocate on demand rather than reserving the full multi-minute cap upfront.
         self.samples = Some(Vec::with_capacity(self.max_samples.min(10 * RATE)));
+        self.owner = Some(token.into());
         self.error = None;
         Ok(true)
     }
 
+    pub(super) fn cancel_owned(&mut self, token: &str) {
+        if self.owner.as_deref() == Some(token) {
+            self.cancel();
+        }
+    }
+
     pub(super) fn cancel(&mut self) {
+        self.owner = None;
         self.samples = None;
         self.max_samples = 0;
         self.dropped_samples = 0;
     }
 
-    pub(super) fn finish(&mut self) -> Result<(Vec<i16>, usize), String> {
+    pub(super) fn finish(&mut self, token: &str) -> Result<(Vec<i16>, usize), String> {
+        if self.owner.as_deref() != Some(token) {
+            return Err("Audio capture changed".into());
+        }
+        self.owner = None;
         let samples = self
             .samples
             .take()
@@ -116,20 +129,36 @@ wrap_audio_handler! {
 mod tests {
     use super::*;
     #[test]
+    fn interrupted_audio_can_restart_and_late_cleanup_cannot_touch_the_retry() {
+        let mut tap = Tap {
+            streaming: true,
+            ..Tap::default()
+        };
+        assert!(tap.start("old", 1).unwrap());
+        tap.append(&[0.5]);
+        tap.cancel_owned("old");
+        assert!(tap.start("retry", 1).unwrap());
+        tap.append(&[1.0]);
+        tap.cancel_owned("old");
+        assert!(tap.finish("old").is_err());
+        assert_eq!(tap.finish("retry").unwrap(), (vec![32767], 0));
+    }
+
+    #[test]
     fn tap_is_per_view_on_demand_and_bounded() {
         let mut tap = Tap::default();
-        assert!(!tap.start(5).unwrap());
+        assert!(!tap.start("test", 5).unwrap());
         tap.streaming = true;
         tap.append(&[0.5]);
-        assert!(tap.start(5).unwrap());
-        assert!(tap.start(5).is_err());
+        assert!(tap.start("test", 5).unwrap());
+        assert!(tap.start("test", 5).is_err());
         tap.append(&[-2., 0., 2.]);
-        assert_eq!(tap.finish().unwrap(), (vec![-32767, 0, 32767], 0));
+        assert_eq!(tap.finish("test").unwrap(), (vec![-32767, 0, 32767], 0));
         // Scales to longer durations (e.g. 60 s) and reports any overflow as dropped samples.
-        assert!(tap.start(60).unwrap());
+        assert!(tap.start("test", 60).unwrap());
         let cap = 61 * RATE;
         tap.append(&vec![0.; cap + 7]);
-        let (samples, dropped) = tap.finish().unwrap();
+        let (samples, dropped) = tap.finish("test").unwrap();
         assert_eq!(samples.len(), cap);
         assert_eq!(dropped, 7);
         assert!(tap.samples.is_none());

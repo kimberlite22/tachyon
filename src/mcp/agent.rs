@@ -159,7 +159,16 @@ pub enum Op {
     BeginBatch(String),
     End,
     Status,
-    Audio(Option<u64>),
+    Audio {
+        token: String,
+        seconds: Option<u64>,
+        document: Option<u64>,
+    },
+    AudioCancel(String),
+    WatchShot {
+        document: u64,
+        params: Value,
+    },
     Mute(bool),
     Events(Option<bool>, bool),
     /// Evaluate a page step, subject to the current job generation.
@@ -972,7 +981,12 @@ impl Op {
     pub(crate) fn runs_after_timeout(&self) -> bool {
         matches!(
             self,
-            Op::End | Op::Close | Op::PdfDetach(_) | Op::DragEnd(..) | Op::VideoEnd(_)
+            Op::End
+                | Op::Close
+                | Op::AudioCancel(_)
+                | Op::PdfDetach(_)
+                | Op::DragEnd(..)
+                | Op::VideoEnd(_)
         ) || matches!(self, Op::Cdp(method, p) if method == "Input.dispatchKeyEvent" && p["type"] == "keyUp")
     }
 }
