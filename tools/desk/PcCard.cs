@@ -28,7 +28,7 @@ sealed class PcCard : IDisposable
     readonly string heading;
     readonly string status;
 
-    internal PcCard(string mode, string label, bool allWindows = false)
+    internal PcCard(string mode, string label, bool allWindows = false, string? adminApp = null)
     {
         using var font = typeof(PcCard).Assembly.GetManifestResourceStream("TachyonInter.ttf")
             ?? throw new InvalidDataException("Missing Tachyon Inter.");
@@ -40,7 +40,7 @@ sealed class PcCard : IDisposable
         body = new Font(family, 13, FontStyle.Regular, GraphicsUnit.Pixel);
         primary = new Font(family, 13, FontStyle.Bold, GraphicsUnit.Pixel);
         kind = mode;
-        var scope = allWindows ? "all windows" : "this window";
+        var scope = adminApp != null ? $"{adminApp} (admin)" : allWindows ? "all windows" : "this window";
         (heading, status) = mode switch
         {
             "observe" => ($"Agent wants to view {scope}", $"Agent can view {scope}"),
@@ -179,11 +179,11 @@ sealed class PcCard : IDisposable
     internal static void Preview(string folder)
     {
         Directory.CreateDirectory(folder);
-        foreach (bool allWindows in new[] { false, true })
+        foreach (var (allWindows, adminApp) in new (bool, string?)[] { (false, null), (true, null), (false, "Example.exe") })
         foreach (var (mode, task) in new[] { ("observe", "Check which microphone Discord uses during voice calls"),
             ("guide", "Select a microphone in Discord"), ("steer", "Fix the microphone input in Discord") })
         {
-            using var card = new PcCard(mode, task, allWindows);
+            using var card = new PcCard(mode, task, allWindows, adminApp);
             if (card.task.Replace('\n', ' ') != task || card.family.Name != "Tachyon Inter" || card.Deny.IntersectsWith(card.Allow) ||
                 card.ButtonAt(card.Allow.Location, false) != card.Allow || card.ButtonAt(card.Stop.Location, true) != card.Stop)
                 throw new InvalidDataException("Check the Desk font and button layout.");
@@ -201,7 +201,7 @@ sealed class PcCard : IDisposable
                 card.Paint(g, active, Rectangle.Empty, false);
                 g.ResetTransform();
             }
-            string suffix = allWindows ? "-all" : "";
+            string suffix = adminApp != null ? "-admin" : allWindows ? "-all" : "";
             image.Save(Path.Combine(folder, $"pc-{mode}{suffix}.png"), System.Drawing.Imaging.ImageFormat.Png);
         }
     }

@@ -19,6 +19,7 @@ sealed class PcPanel : Form
     readonly ForegroundChanged onFocus;
     readonly PcCard card;
     readonly bool automatic;
+    readonly PcWindow? shownAdmin;
     bool showingStop, painted, approvalPainted;
     IntPtr notice;
     IntPtr focusHook;
@@ -42,7 +43,8 @@ sealed class PcPanel : Form
                 try
                 {
                     PcWindow.Prepare();
-                    using var panel = new PcPanel(grant, answer, grant.Automatic(PcPermissions.Always));
+                    var admin = grant.AdminWindow ? PcWindow.Current(adminWindow: true) : null;
+                    using var panel = new PcPanel(grant, answer, grant.Automatic(PcPermissions.Always), admin);
                     Application.Run(panel);
                 }
                 finally { owner.ReleaseMutex(); }
@@ -79,12 +81,13 @@ sealed class PcPanel : Form
         return deadline.GetAwaiter().GetResult();
     }
 
-    PcPanel(PcGrant grant, TaskCompletionSource<PcPanel> answer, bool automatic)
+    PcPanel(PcGrant grant, TaskCompletionSource<PcPanel> answer, bool automatic, PcWindow? admin = null)
     {
         Grant = grant;
+        shownAdmin = admin;
         this.automatic = automatic;
         showingStop = automatic;
-        card = new PcCard(grant.Mode, grant.Label, grant.AllWindows);
+        card = new PcCard(grant.Mode, grant.Label, grant.AllWindows, admin?.AdminApp);
         decision = answer;
         onFocus = (_, _, window, _, _, _, _) =>
         {
@@ -222,9 +225,9 @@ sealed class PcPanel : Form
     {
         try
         {
-            // A task spanning apps may begin while an ineligible window is in
-            // front. Only bind a window once it can actually be inspected.
-            var window = Grant.AllWindows ? null : PcWindow.Current();
+            // Reinspect the administrator app named on the prompt. An all-window
+            // grant starts unbound and can only select ordinary windows later.
+            var window = Grant.AllWindows ? null : PcWindow.Current(Grant.AdminWindow);
             focusHook = SetWinEventHook(3, 3, IntPtr.Zero, onFocus, 0, 0, 0);
             if (focusHook == IntPtr.Zero) throw new InvalidOperationException("Cannot monitor the shared window.");
             if (Grant.Mode == "steer")
@@ -239,7 +242,7 @@ sealed class PcPanel : Form
             PcWindow.CheckDesktop();
             if (window != null && !window.InFront)
                 throw new InvalidOperationException("The approved window lost focus.");
-            Grant.Allow(painted && NoticeVisible(), window);
+            Grant.Allow(painted && NoticeVisible(), window, shownAdmin);
             approvalTimeout.Stop();
             decision.TrySetResult(this);
         }
@@ -256,7 +259,7 @@ sealed class PcPanel : Form
     // across DPI scales. A hidden, minimized or covered Stop must fail closed.
     bool NoticeVisible() => ButtonVisible(notice, card.Stop, out _);
 
-    // Only measure geometry. The app to share is still chosen at approval.
+    // Measure geometry without reading a window title.
     static Rectangle? ForegroundBounds()
     {
         var window = GetForegroundWindow();
@@ -422,12 +425,14 @@ sealed class PcPanel : Form
         {
             try
             {
-                foreach (var (scope, remembered) in new[] { ("window", false), ("window", true), ("all_windows", true) })
+                foreach (var (scope, remembered) in new[] { ("window", false), ("window", true),
+                    ("all_windows", true), ("admin_window", true) })
                 {
                     var grant = PcGrant.Request("guide", "Check dismissal", scope);
                     var answer = new TaskCompletionSource<PcPanel>();
                     bool auto = grant.Automatic(_ => remembered);
-                    using var panel = new PcPanel(grant, answer, auto);
+                    var app = grant.AdminWindow ? new PcWindow((IntPtr)1, 2, 3, "Example.exe") : null;
+                    using var panel = new PcPanel(grant, answer, auto, app);
                     bool ready = false;
                     panel.Shown += (_, _) =>
                     {
