@@ -42,7 +42,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"wait",desc:"Wait for all supplied conditions. With no conditions, wait for page load.",fields:"tab text? selector? url? timeout? ready?"},
     Tool{name:"mute",desc:"Mute or unmute the tab for the user without changing player volume.",fields:"tab muted"},
     Tool{name:"listen",desc:"Capture playing audio as WAV. A selector limits capture to one player.",fields:"tab seconds? selector?"},
-    Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector?"},
+    Tool{name:"watch",desc:"Capture timestamped frames during playback. Set audio=false for frames only.",fields:"tab seconds? frames? audio? selector? expected_url?"},
     Tool{name:"media",desc:"Inspect playback, captions, player bounds, media ID, codecs and errors. Optionally play, pause, seek in seconds, set speed or select a caption track by index.",fields:"tab selector? element? playing? seek? rate? track?"},
     Tool{name:"video_frames",desc:"Pause a finite video in the tab and capture up to 8 timestamped JPEGs. Each frame gets 4 seconds by default, up to 8. Keeps partial results and tries to restore the prior time, paused. Retry missing frames with resume.",fields:"tab selector? times? resume? video_id? frame_width? frame_timeout_ms?"},
     Tool{name:"park",desc:"Pause playback in the tab. Record the URL, media time and YouTube ID in list_pages. Set blank=true to unload it. Resume with go, then set seek on media.",fields:"tab blank?"},
@@ -221,6 +221,9 @@ fn describe(tool: &Tool) -> Value {
             "from" | "to" => json!({"$ref":"#/$defs/point"}),
             "steps" => {
                 json!({"type":"integer","minimum":1,"description":"Number of pointer moves between endpoints."})
+            }
+            "expected_url" => {
+                json!({"type":"string","description":"Check the full page URL before capture. Omit to record the current page."})
             }
             "page" => {
                 json!({"type":"integer","minimum":1,"description":"One-based PDF page number. Reads default to the first 10 pages."})
@@ -1020,6 +1023,13 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
     }
     if name == "drag" {
         super::drag::check(args)?;
+    }
+    if args
+        .get("expected_url")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err("Use a full URL for expected_url".into());
     }
     let target = args.get("selector").is_some() || args.get("element").is_some();
     if matches!(name, "click" | "hover")

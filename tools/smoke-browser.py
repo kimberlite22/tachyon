@@ -3850,6 +3850,28 @@ def check_video(root, user_page):
     with serve(partial(SimpleHTTPRequestHandler, directory=site)) as origin:
         page = f"{origin}/video.html"
         tab = json.loads(call("open", url=page, label="Video")[0]["text"])["tab"]
+        js(tab, "record()")
+        shot = call("watch", tab=tab, seconds=1, frames=1, audio=False, expected_url=page)
+        assert any(b["type"] == "image" for b in shot), shot
+        # Two history changes in one task cannot be spotted by URL polling.
+        js(tab, "setTimeout(() => {const here = location.href; history.pushState({}, '', '?other'); history.replaceState({}, '', here)}, 500); true")
+        reply = native_exchange(root, "video", "watch", {"tab": tab, "seconds": 2, "frames": 2, "expected_url": page})[3]
+        assert reply.get("isError") and not any(b["type"] == "audio" for b in reply["content"]), str(reply)[:500]
+        # The page moves on during the capture. What it says about addresses does not matter.
+        js(tab, "setTimeout(() => history.pushState({}, '', '?v=moved&token=secret'), 2500); true")
+        reply = native_exchange(root, "video", "watch", {"tab": tab, "seconds": 6, "frames": 6, "expected_url": page})[3]
+        kinds = [b["type"] for b in reply["content"]]
+        assert reply.get("isError"), str(reply["content"][0])
+        assert 1 <= kinds.count("image") <= 4 and "audio" not in kinds, kinds
+        assert "secret" not in str(reply), reply["content"][0]
+        assert "?" not in json.loads(reply["content"][0]["text"]).get("url", "")
+        js(tab, "window.URL = class { constructor() { this.href = location.href; } }; true")
+        reply = native_exchange(root, "video", "watch", {"tab": tab, "seconds": 1, "expected_url": page + "?v=other"})[3]
+        assert reply.get("isError"), str(reply)[:1500]
+        assert not any(b["type"] in ("image", "audio") for b in reply["content"])
+        call("close_tab", tab=tab)
+
+        tab = json.loads(call("open", url=page, label="Video")[0]["text"])["tab"]
         guard = "Symbol.for('tachyon.ended.v1') in window"
         assert js(tab, guard) is True
         assert user_page(guard) == "false", "The user's tab got the agent autoplay guard"

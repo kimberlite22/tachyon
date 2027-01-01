@@ -3016,6 +3016,122 @@ fn a_refused_drag_presses_nothing() {
     }
 }
 
+/// Watches a page that is at `after` once `shots` pictures were taken, or once `reads` address
+/// reads were answered. Returns the reply and how many pictures were taken.
+fn watch_moving_page(
+    args: Value,
+    after: &'static str,
+    shots: usize,
+    reads: usize,
+) -> (Value, usize) {
+    let seen = Arc::new(Mutex::new((0, 0, false)));
+    let counts = seen.clone();
+    let dispatch: Dispatcher = Arc::new(move |call| {
+        let Call::Agent(cmd) = call else { panic!() };
+        let mut counts = counts.lock().unwrap();
+        match cmd.op {
+            Op::Begin(_) | Op::End | Op::Status => {
+                let changed = (after == "setup" && counts.1 > 0)
+                    || (after == "replace" && counts.0 > 0)
+                    || (matches!(after, "drain" | "last_report") && counts.2);
+                Ok(json!({"mine":true,"document":if changed {2} else {1}}))
+            }
+            Op::Audio(Some(_)) => Ok(json!(true)),
+            // Sound from the whole time, the other page included.
+            Op::Audio(None) => {
+                counts.2 = true;
+                Ok(json!({"pcm":"AQACAA==","dropped_samples":0}))
+            }
+            Op::Cdp(method, _) => match method.as_str() {
+                // A page can answer anything here, so its word must not count.
+                "Runtime.evaluate" if after == "last_report" => {
+                    if counts.0 == 0 {
+                        Ok(json!({"result":{"value":true}}))
+                    } else {
+                        counts.2 = true;
+                        Ok(json!({"result":{"value":"new-document-playback"}}))
+                    }
+                }
+                "Runtime.evaluate" => Ok(json!({"result":{"value":false}})),
+                "Page.getNavigationHistory" => {
+                    let moved = counts.0 >= shots || counts.1 >= reads;
+                    counts.1 += 1;
+                    let url = if moved {
+                        after
+                    } else {
+                        "https://a.test/watch?v=1"
+                    };
+                    Ok(
+                        json!({"currentIndex":1,"entries":[{"url":"about:blank"},{"url":url},{"url":"https://later.test/"}]}),
+                    )
+                }
+                "Page.captureScreenshot" => {
+                    counts.0 += 1;
+                    Ok(json!({"data":"YQ=="}))
+                }
+                other => panic!("unexpected {other}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+    let mut request = json!({"tab":1,"session":"test","seconds":1,"frames":2,
+        "expected_url":"HTTPS://a.test:443/watch?v=1"});
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(args.as_object().unwrap().clone());
+    let reply = call("watch", &request, &Value::Null, &dispatch).unwrap();
+    let taken = seen.lock().unwrap().0;
+    (reply, taken)
+}
+
+#[test]
+fn watch_returns_nothing_from_another_address() {
+    const NEVER: usize = usize::MAX;
+    let kinds = |reply: &Value, kind: &str| {
+        let blocks = reply["content"].as_array().unwrap();
+        blocks.iter().filter(|b| b["type"] == kind).count()
+    };
+    for audio in [false, true] {
+        let (reply, _) = watch_moving_page(json!({"audio":audio}), "last_report", NEVER, NEVER);
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert_eq!(kinds(&reply, "audio"), 0);
+        assert!(!reply.to_string().contains("new-document-playback"));
+    }
+    let (stayed, _) = watch_moving_page(json!({}), "", NEVER, NEVER);
+    assert_eq!(stayed["isError"], false, "{stayed}");
+    assert_eq!((kinds(&stayed, "image"), kinds(&stayed, "audio")), (2, 1));
+
+    for (event, images) in [("replace", 0), ("drain", 2)] {
+        let (changed, _) = watch_moving_page(json!({}), event, NEVER, NEVER);
+        assert_eq!(changed["isError"], true);
+        assert_eq!(
+            (kinds(&changed, "image"), kinds(&changed, "audio")),
+            (images, 0)
+        );
+    }
+    let secret = "https://a.test/watch?v=2&token=secret#private";
+    let (before, taken) = watch_moving_page(json!({}), secret, 0, NEVER);
+    assert_eq!((before["isError"].clone(), taken), (json!(true), 0));
+    let (setup, taken) = watch_moving_page(json!({}), "setup", NEVER, NEVER);
+    assert_eq!((setup["isError"].clone(), taken), (json!(true), 0));
+
+    // Gone while the first picture was taken, so that picture is dropped too.
+    let (during, taken) = watch_moving_page(json!({}), secret, 1, NEVER);
+    assert_eq!(taken, 1);
+    assert_eq!((kinds(&during, "image"), kinds(&during, "audio")), (0, 0));
+    // Gone between the pictures: the first stays, the sound of both pages does not.
+    let (between, _) = watch_moving_page(json!({}), "https://b.test/x?token=secret", NEVER, 4);
+    assert_eq!((kinds(&between, "image"), kinds(&between, "audio")), (1, 0));
+    assert!(!between.to_string().contains("b.test"));
+    for reply in [before, during, between] {
+        assert_eq!(reply["isError"], true);
+        assert!(!reply.to_string().contains("secret") && !reply.to_string().contains("private"));
+    }
+    let (bad, _) = watch_moving_page(json!({"expected_url":"a.test/watch"}), "", NEVER, NEVER);
+    assert_eq!(bad["isError"], true);
+}
+
 #[test]
 fn signed_urls_stay_out_of_status_and_script_errors() {
     let signed = "https://user:password@example.org/app.js?token=secret#frag";

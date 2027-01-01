@@ -4144,6 +4144,10 @@ impl WebView {
         }
     }
 
+    pub fn document(&self) -> u64 {
+        self.cdp.borrow().document
+    }
+
     pub fn dialog(&self) -> Option<serde_json::Value> {
         self.cdp.borrow().dialog.clone()
     }
