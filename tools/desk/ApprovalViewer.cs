@@ -16,7 +16,7 @@ namespace TachyonDesk;
 // read its frames or use the agent endpoint to answer a prompt.
 sealed class ApprovalViewer : Form
 {
-    internal const byte Ready = 1, Finish = 2, Closed = 3, Cancelled = 4;
+    internal const byte Ready = 1, Finish = 2, ViewerClosed = 3, Cancelled = 4;
     readonly Process transport;
     readonly SemaphoreSlim channel;
     readonly Stream control;
@@ -61,7 +61,7 @@ sealed class ApprovalViewer : Form
                 thread.SetApartmentState(ApartmentState.STA);
                 thread.Start();
                 bool closed = await done.Task;
-                await pipe.WriteAsync(new byte[] { closed ? Closed : Cancelled }, cancel);
+                await pipe.WriteAsync(new byte[] { closed ? ViewerClosed : Cancelled }, cancel);
             }
             catch (Exception e) when (!child.HasExited && !cancel.IsCancellationRequested &&
                 e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -134,12 +134,12 @@ sealed class ApprovalViewer : Form
             }
             Completed = !cancelled && await stop == 1 && end[0] == Finish;
         }
-        catch (Exception e) { fault = e; }
+        catch (Exception error) { fault = error; }
         finally
         {
             Hide();
             try { if (!cancel.IsCancellationRequested) await Exchange("approval end"); }
-            catch (Exception e) { fault ??= e; }
+            catch (Exception error) { fault ??= error; }
             finished = true;
             Close();
         }

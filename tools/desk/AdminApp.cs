@@ -129,7 +129,7 @@ sealed class AdminApp
 
             // Close the human viewer before permitting the app to start.
             await viewer.WriteAsync(new byte[] { ApprovalViewer.Finish }, token);
-            if (await closed != ApprovalViewer.Closed)
+            if (await closed != ApprovalViewer.ViewerClosed)
                 throw new InvalidOperationException("App approval cancelled.");
             Desktop.CheckSession(pair);
             token.ThrowIfCancellationRequested();
