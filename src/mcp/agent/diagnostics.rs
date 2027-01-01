@@ -228,10 +228,90 @@ pub(super) fn report(mut result: Value, args: &Value) -> Value {
     result
 }
 
+/// Remove credentials and query strings in prose, including V8 stack frames.
+pub(super) fn clean(raw: &str) -> String {
+    let mut rest = raw;
+    let mut out = String::new();
+    while let Some(i) = rest.find("://") {
+        let start = rest[..i]
+            .char_indices()
+            .rfind(|(_, c)| !c.is_ascii_alphanumeric())
+            .map_or(0, |(j, c)| j + c.len_utf8());
+        let end = i
+            + 3
+            + rest[i + 3..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+                .unwrap_or(rest.len() - i - 3);
+        out.push_str(&rest[..start]);
+        out.push_str(&redact_url(&rest[start..end]).unwrap_or_else(|| "[redacted]".into()));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(super) fn clean_fields(value: &mut Value) {
+    match value {
+        Value::String(s) if s.contains("://") => *s = clean(s),
+        Value::Array(values) => values.iter_mut().for_each(clean_fields),
+        Value::Object(fields) => {
+            fields.values_mut().for_each(clean_fields);
+            let names: Vec<_> = fields
+                .keys()
+                .filter(|s| s.contains("://"))
+                .cloned()
+                .collect();
+            // Many signed variants of one path may occur in a response.
+            // Continue numbering collisions instead of rescanning every key.
+            let mut suffixes = BTreeMap::new();
+            for name in names {
+                let key = clean(&name);
+                if key == name {
+                    continue;
+                }
+                if let Some(value) = fields.remove(&name) {
+                    let mut unique = key.clone();
+                    let suffix = suffixes.entry(key.clone()).or_insert(2usize);
+                    while fields.contains_key(&unique) {
+                        unique = format!("{key} ({suffix})");
+                        *suffix += 1;
+                    }
+                    fields.insert(unique, value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mcp::agent::{catalog, diagnostic};
+
+    #[test]
+    fn signed_address_after_unicode_keeps_the_intro() {
+        let line = clean("Résumé…https://user:pw@example.org/app.js?token=secret#frag");
+        assert_eq!(line, "Résumé…https://example.org/app.js");
+    }
+
+    #[test]
+    fn signed_paths_with_parentheses_and_nested_keys_do_not_leak() {
+        let mut fields = json!({
+            "nested": [
+                "Error at (https://a.test/clip(1).js?token=cannot-show:2:3)",
+                "https://a.test/d'Art?sig=cannot-show",
+                "https://a.test/a?token=first)and=cannot-show"
+            ],
+            "https://a.test/u?token=cannot-show": 1,
+            "https://a.test/u?token=cannot-show-too": 2,
+            "https://a.test/u": 3
+        });
+        clean_fields(&mut fields);
+        assert!(!fields.to_string().contains("cannot-show"));
+        assert_eq!(fields.as_object().unwrap().len(), 4);
+        assert_eq!(fields["https://a.test/u"], 3);
+    }
 
     fn event(kind: &str, v: Value) -> Value {
         diagnostic(kind, &serde_json::to_vec(&v).unwrap()).unwrap()

@@ -28,14 +28,57 @@ impl Job<'_> {
         args: &Value,
         out: &mut Vec<Value>,
     ) -> Result<Option<Value>, String> {
-        let source = args.get("resume").unwrap_or(args);
-        let times = source["times"].as_array().ok_or("Provide video times")?;
         let limit = args["frame_timeout_ms"]
             .as_u64()
             .unwrap_or(FRAME_DEFAULT_MS)
             .min(FRAME_LIMIT_MS);
+        let _turn = Turn::acquire(self, Operation::Video)?;
+        // The wait for the previous capture counts toward this job. Apply
+        // the existing per-frame budget before changing the player at all.
+        if !self.can_sample(limit) {
+            let source = args.get("resume").unwrap_or(args);
+            let times = source["times"].as_array().ok_or("Provide video times")?;
+            let mut resume = json!({"times":times});
+            if source["video_id"].is_string() {
+                resume["video_id"] = source["video_id"].clone();
+            }
+            let frames: Vec<_> = times
+                .iter()
+                .map(|time| json!({"requested":time,"missing":"call time limit"}))
+                .collect();
+            out.push(text(
+                json!({"frames":frames,"frames_requested":times.len(),"frames_captured":0,
+                "missing":times,"resume":resume,"stopped":"call time limit"}),
+            ));
+            return Ok(None);
+        }
+        let token = super::super::generate_token();
+        let result = self.capture_video(args, out, limit, &token);
+        // Cleanup is token-scoped and runs even when a page reply was lost,
+        // the selector no longer matches, the user took over or time ran out.
+        match (result, self.send(Op::VideoEnd(token))) {
+            (Err(error), Err(cleanup)) => Err(format!("{error} Video cleanup failed: {cleanup}")),
+            (Ok(_), Err(cleanup)) => Err(format!("Video cleanup failed: {cleanup}")),
+            (result, Ok(_)) => result,
+        }
+    }
+
+    fn can_sample(&self, limit: u64) -> bool {
+        self.deadline.saturating_duration_since(Instant::now())
+            >= Duration::from_millis(limit) + CALL_MARGIN
+    }
+
+    fn capture_video(
+        &self,
+        args: &Value,
+        out: &mut Vec<Value>,
+        limit: u64,
+        token: &str,
+    ) -> Result<Option<Value>, String> {
+        let source = args.get("resume").unwrap_or(args);
+        let times = source["times"].as_array().ok_or("Provide video times")?;
         let step = |phase: &str, extra: Value| {
-            let mut options = json!({"phase":phase,"selector":args["selector"],
+            let mut options = json!({"phase":phase,"token":token,"selector":args["selector"],
                 "frame_width":args["frame_width"],"video_id":source["video_id"]});
             if let (Some(options), Value::Object(extra)) = (options.as_object_mut(), extra) {
                 options.extend(extra);
@@ -65,9 +108,7 @@ impl Job<'_> {
         for time in times {
             let mut frame = if let Some(reason) = &stopped {
                 json!({"missing":reason})
-            } else if self.deadline.saturating_duration_since(Instant::now())
-                < Duration::from_millis(limit) + CALL_MARGIN
-            {
+            } else if !self.can_sample(limit) {
                 json!({"missing":"call time limit","stop":true})
             } else {
                 sought = true;
@@ -114,10 +155,23 @@ impl Job<'_> {
         }
         // A takeover leaves the player as the user has it now.
         if let Some(start) = start.filter(|_| sought && stopped.as_deref() != Some(STOPPED)) {
-            if let Ok(Some(done)) = step("restore", json!({"time":start,"expect":expect})) {
-                if done["restored"] == true {
-                    report["restored_time"] = start;
+            match step(
+                "restore",
+                json!({"time":start,"expect":expect,"frame_timeout_ms":limit}),
+            ) {
+                Ok(Some(done)) => {
+                    if done["presentation_timeout"] == true {
+                        report["restore_error"] =
+                            json!("The original video frame was not confirmed before timeout.");
+                    } else if done["restored"] == true {
+                        report["restored_time"] = start;
+                    } else {
+                        report["restore_error"] =
+                            json!("Could not restore the original player state");
+                    }
                 }
+                Ok(None) => report["restore_error"] = json!(STOPPED),
+                Err(reason) => report["restore_error"] = json!(reason),
             }
         }
         let missing = |retry: bool| {

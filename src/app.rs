@@ -4860,8 +4860,9 @@ impl App {
             }
             EngineEvent::CanvasSaved(n, error, kept) => self.canvas_saved(id, n, error, kept),
             EngineEvent::CanvasFlushed(problem) => self.canvas_flushed(id, &problem),
+            EngineEvent::AgentInput => self.tabs[idx].work.input_confirmed(),
             EngineEvent::HumanInput => {
-                if is_active && self.focused == self.win && !self.tabs[idx].work.injecting() {
+                if is_active && self.focused == self.win {
                     if self.ui.get_zoom_open() {
                         self.dismiss_transient();
                     }
@@ -7777,6 +7778,7 @@ mod mcp_dispatch_tests {
             mcp::agent::Op::End,
             mcp::agent::Op::Close,
             mcp::agent::Op::PdfDetach("pdf-1".into()),
+            mcp::agent::Op::DragEnd("test".to_owned(), Some((1.0, 2.0))),
             mcp::agent::Op::Cdp(
                 "Input.dispatchKeyEvent".into(),
                 serde_json::json!({"type": "keyUp"}),

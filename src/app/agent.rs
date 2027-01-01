@@ -107,6 +107,9 @@ impl Tab {
     }
 }
 
+/// Keep autofill from opening for agent input. Never used for takeover.
+const INJECTED: Duration = Duration::from_millis(120);
+
 impl Activity {
     /// An agent's `tab` as the session keeps it for the next run.
     pub(super) fn saved(&self, tab: &Tab, owner: &Identity) -> storage::AgentTab {
@@ -305,8 +308,11 @@ impl Activity {
     }
 
     pub fn injecting(&self) -> bool {
-        self.input
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+        self.input.is_some_and(|t| t.elapsed() < INJECTED)
+    }
+
+    pub(super) fn input_confirmed(&mut self) {
+        self.input = Some(Instant::now());
     }
 
     fn begin(&mut self, who: Identity, action: String) {
@@ -1093,6 +1099,31 @@ impl App {
             record_cancel(cancel, view, tab_id, id);
             return Ok(None);
         }
+        if let Op::VideoEnd(token) = op {
+            // A discarded view has no active player or listeners. Do not wake it.
+            let Some(view) = t.view.as_ref() else {
+                return Ok(Some(Value::Null));
+            };
+            let tx = answer.clone();
+            let code = format!(
+                "({})({})",
+                include_str!("../mcp/agent/video-release.js"),
+                json!(token)
+            );
+            view.execute_script(&code, move |v| {
+                let _ = tx.send(v.map(|_| Value::Null));
+            });
+            return Ok(None);
+        }
+        if let Op::DragEnd(token, held) = op {
+            // Cleanup only, so a takeover or timeout never leaves the button down.
+            let tx = answer.clone();
+            let view = t.view.as_ref().ok_or("The page closed during the drag")?;
+            view.end_drag(&token, held, move |v| {
+                let _ = tx.send(v);
+            });
+            return Ok(None);
+        }
         if stopped {
             return Err(STOPPED.into());
         }
@@ -1332,6 +1363,27 @@ impl App {
             Op::Audio(max_seconds) => {
                 return self.mcp_live_view(idx)?.audio_clip(max_seconds).map(Some)
             }
+            Op::DragStart(token) => {
+                if !(t.agent && t.work.mine(&who)) {
+                    return Err("drag works only in tabs this session opened. Open the page with open, then drag there.".into());
+                }
+                let tab_id = t.id;
+                let tx = answer.clone();
+                let view = self.mcp_live_view(idx)?;
+                let id = view.start_drag(token, move |v| {
+                    let _ = tx.send(v);
+                });
+                record_cancel(cancel, view, tab_id, id);
+                return Ok(None);
+            }
+            Op::DragData => {
+                return Ok(Some(
+                    t.view
+                        .as_ref()
+                        .and_then(WebView::drag_data)
+                        .unwrap_or_default(),
+                ))
+            }
             Op::Events(enabled, clear) => {
                 return Ok(Some(self.mcp_live_view(idx)?.events(enabled, clear)))
             }
@@ -1398,9 +1450,6 @@ impl App {
                     if let Some(url) = params["url"].as_str() {
                         t.work.note_requested_url(url);
                     }
-                }
-                if method.starts_with("Input.") {
-                    t.work.input = Some(Instant::now());
                 }
                 // Check the actual host immediately before inputs, navigation
                 // and scripts, even on a long-lived or re-created page.

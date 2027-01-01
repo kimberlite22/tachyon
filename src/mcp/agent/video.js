@@ -30,11 +30,15 @@ async (el, options) => {
   // Never echo currentSrc. Decoder messages can name the signed media URL too:
   // keep only its origin, and drop long opaque tokens.
   const redact = s => s ? String(s)
-    .replace(/\b(?:[a-z][\w+.-]*:\/\/|blob:|data:)[^\s"'<>)]*/gi, u => {
+    .replace(/\b(?:[a-z][\w+.-]*:\/\/|blob:|data:)[^\s"<>]*/gi, (u, offset, text) => {
       let origin = null;
       try { origin = new URL(u).origin; } catch { /* Not a URL. */ }
-      return origin && origin !== 'null' ? origin + '/[redacted]' : u.split(':')[0] + ':[redacted]';
+      // Parentheses and apostrophes are valid inside a signed path.
+      const close = text[offset-1] === '(' && u.endsWith(')') ? ')' : '';
+      return (origin && origin !== 'null' ? origin + '/[redacted]' : u.split(':')[0] + ':[redacted]') + close;
     })
+    .replace(/(\/[^/\s"<>?#]*|\.[\w-]+)[?#][^\s"<>]*/g, '$1[redacted]')
+    .replace(/([\w~-])\?[\w.%+-]+=[^\s"<>]*/g, '$1[redacted]')
     .replace(/\b(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{32,}/g, '[redacted]') : null;
   // Compared within one call only. A short hash keeps a signed URL out of every result.
   const fingerprint = s => {
@@ -123,6 +127,41 @@ async (el, options) => {
       return 'source changed';
     return null;
   }
+  const key = Symbol.for('tachyon.video.capture');
+  const inputs = ['pointerdown','keydown','wheel','touchstart','pagehide'];
+  function guard() {
+    // The request thread holds this tab's capture turn through restoration.
+    // Only an abandoned page operation can still own the previous guard.
+    globalThis[key]?.stop();
+    const session = {
+      token:options.token, taken:false, cancel:null, target:null, stop,
+      release() {
+        if (el[key] !== session) return;
+        delete el[key];
+        if (globalThis[key] === session) delete globalThis[key];
+        for (const name of inputs) globalThis.removeEventListener?.(name, input, true);
+        el.removeEventListener('seeking', seek);
+        el.removeEventListener('play', hold);
+        el.removeEventListener('emptied', stop);
+      },
+      hold() { el.addEventListener('play', hold); }
+    };
+    function hold() { if (!session.taken) el.pause(); }
+    function stop() {
+      session.taken = true;
+      session.release();
+      session.cancel?.();
+    }
+    function input(event) { if (event.isTrusted) stop(); }
+    function seek() {
+      if (session.target == null || Math.abs(el.currentTime - session.target) > 0.1) stop();
+    }
+    el[key] = globalThis[key] = session;
+    for (const name of inputs) globalThis.addEventListener?.(name, input, true);
+    el.addEventListener('seeking', seek);
+    el.addEventListener('emptied', stop);
+    return session;
+  }
   if (phase === 'prepare') {
     // A failed player still reports its error and playback support with the refusal.
     const unavailable = !(el instanceof HTMLVideoElement) ? 'Choose a video element' :
@@ -131,14 +170,59 @@ async (el, options) => {
       !el.requestVideoFrameCallback ? 'Decoded frame timestamps are unavailable' : changed(initial);
     if (unavailable) return {...report,unavailable};
     const start = el.currentTime;
+    guard();
     el.pause();
     return {...report,expect,start};
   }
+  const session = el[key];
+  if (session && session.token !== options.token) return phase === 'restore' ? {restored:false} :
+    {missing:'capture superseded',stop:true};
+  if (!session || session.taken) return phase === 'restore' ? {restored:false,taken:true} :
+    {missing:'user interaction',stop:true};
   if (phase === 'restore') {
-    // Leave the player where it was, not at a sampled time near the end.
-    if (changed(identity(el)) || !el.paused) return {restored:false};
-    if (el.currentTime !== options.time) el.currentTime = options.time;
-    return {restored:true};
+    const state = restored => ({restored});
+    if (changed(identity(el))) { session.release(); return state(false); }
+    // Keep the hold through both seek completion and presentation of the restored frame.
+    session.hold();
+    el.pause();
+    session.target = options.time;
+    try {
+      let confirmed = true;
+      if (el.currentTime !== options.time || el.seeking) {
+        confirmed = await new Promise((resolve,reject) => {
+          let callback, presented = false;
+          const finish = () => {
+            clearTimeout(timer);
+            if (callback != null) el.cancelVideoFrameCallback(callback);
+            el.removeEventListener('seeked', check);
+            session.cancel = null;
+            resolve(presented && !el.seeking && !session.taken);
+          };
+          const check = () => { if (!el.seeking && presented) finish(); };
+          const timer = setTimeout(finish, options.frame_timeout_ms ?? 4000);
+          session.cancel = finish;
+          el.addEventListener('seeked', check);
+          try {
+            const observe = (_, frame) => {
+              if (session.taken || session.cancel !== finish) return;
+              if (Math.abs(frame.mediaTime - options.time) <= 0.1) {
+                presented = true;
+                check();
+              } else {
+                callback = el.requestVideoFrameCallback(observe);
+              }
+            };
+            callback = el.requestVideoFrameCallback(observe);
+            el.currentTime = options.time;
+          } catch (error) { reject(error); finish(); }
+        });
+      }
+      if (session.taken || el.seeking || changed(identity(el)) ||
+          Math.abs(el.currentTime - options.time) > 0.1) return state(false);
+      if (!confirmed) return {...state(false), presentation_timeout:true};
+      return state(el.paused);
+    } catch { return state(false); }
+    finally { session.release(); }
   }
   if (phase !== 'frame') throw Error('Unknown video step');
   const time = options.time;
@@ -155,17 +239,19 @@ async (el, options) => {
   g.fillRect(0,0,canvas.width,canvas.height);
   const sample = await new Promise(resolve => {
     let callback, done = false;
+    const events = ['seeked','loadeddata'];
     function finish(result) {
       if (done) return;
       done = true;
+      session.cancel = null;
       clearTimeout(timer);
       if (callback != null) el.cancelVideoFrameCallback(callback);
-      el.removeEventListener('seeked', pausedFrame);
-      el.removeEventListener('loadeddata', pausedFrame);
+      for (const event of events) el.removeEventListener(event, currentFrame);
       resolve(result);
     }
+    session.cancel = () => finish({missing:'user interaction',stop:true});
     const timer = setTimeout(()=>{
-      pausedFrame();
+      currentFrame();
       if (!done) finish({missing:'frame timeout',clock:el.currentTime,...readiness()});
     }, options.frame_timeout_ms ?? 4000);
     function draw(source, actual, method) {
@@ -183,9 +269,11 @@ async (el, options) => {
     }
     // A paused or offscreen player may never schedule another compositor
     // callback. Check the decoded frame itself, never just the seek clock.
-    function pausedFrame() {
-      if (done || el.seeking || !el.paused || el.readyState < 2 ||
-          Math.abs(el.currentTime-time) > 0.1 || !globalThis.VideoFrame) return;
+    function currentFrame() {
+      if (done) return;
+      if (!el.paused) return finish({missing:'playback resumed',stop:true});
+      if (el.seeking || el.readyState < 2) return;
+      if (Math.abs(el.currentTime-time) > 0.1 || !globalThis.VideoFrame) return;
       let frame;
       try {
         frame = new VideoFrame(el);
@@ -193,18 +281,22 @@ async (el, options) => {
       } catch { /* A callback may still supply a readable frame. */ }
       finally { frame?.close(); }
     }
+    function seek() {
+      if (session.taken || done) return;
+      session.target = time;
+      el.currentTime = time;
+    }
     function decoded(_, frame) {
       if (done) return;
       draw(el, frame.mediaTime, 'callback');
       if (!done) callback = el.requestVideoFrameCallback(decoded);
     }
     try {
-      if (el.currentTime === time) pausedFrame();
+      if (el.currentTime === time) currentFrame();
       if (done) return;
-      el.addEventListener('seeked', pausedFrame);
-      el.addEventListener('loadeddata', pausedFrame);
+      for (const event of events) el.addEventListener(event, currentFrame);
       callback = el.requestVideoFrameCallback(decoded);
-      el.currentTime = time;
+      seek();
     } catch { finish({missing:'seek rejected'}); }
   });
   if (sample.missing) return sample;

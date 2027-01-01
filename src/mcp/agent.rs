@@ -10,6 +10,7 @@ mod capture;
 mod catalog;
 mod chart;
 pub(crate) mod diagnostics;
+mod drag;
 mod images;
 mod media;
 mod pdf;
@@ -181,6 +182,13 @@ pub enum Op {
     PdfStart(String, Instant),
     PdfEval(String, String),
     PdfDetach(String),
+    /// Have Chromium hand over a native drag in this session's own tab instead of starting it.
+    DragStart(String),
+    /// The native drag handed over since [`Op::DragStart`], or null.
+    DragData,
+    /// Give drags back to the page, first letting go of a button still held at this point.
+    DragEnd(String, Option<(f64, f64)>),
+    VideoEnd(String),
     Cdp(String, Value),
     /// The page's Chromium DevTools target ID, or null without a live page. Never wakes it.
     Target,
@@ -288,6 +296,51 @@ struct Job<'a> {
     deadline: Instant,
 }
 
+// Chromium has one pointer per view and the player has one playback clock.
+// Wait on the request thread through cleanup, including for perform steps.
+// Other tabs, status reads and takeover still run independently.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Operation {
+    Drag,
+    Video,
+}
+
+struct Turn(u64, Operation);
+
+static ACTIVE: std::sync::Mutex<std::collections::BTreeSet<(u64, Operation)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+
+impl Turn {
+    fn acquire(job: &Job<'_>, operation: Operation) -> Result<Self, String> {
+        let tab = job.tab.ok_or("Missing tab")?;
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut active, _) = AVAILABLE
+            .wait_timeout_while(
+                active,
+                job.deadline.saturating_duration_since(Instant::now()),
+                |busy| busy.contains(&(tab, operation)),
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        if !active.insert((tab, operation)) {
+            return Err(
+                "Operation timed out waiting for the previous operation on this tab".into(),
+            );
+        }
+        Ok(Self(tab, operation))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(self.0, self.1));
+        AVAILABLE.notify_all();
+    }
+}
+
 // An error reading the result of an input is different from an error locating
 // the target. Keep this outside the fallible step, including through Op::End.
 #[derive(Default)]
@@ -302,7 +355,7 @@ impl Progress {
         self.phase = "action";
         self.delivery = matches!(
             action,
-            "click" | "hover" | "fill" | "type_text" | "press" | "scroll" | "select"
+            "click" | "hover" | "drag" | "fill" | "type_text" | "press" | "scroll" | "select"
         )
         .then_some("not_sent");
     }
@@ -793,7 +846,7 @@ pub(crate) fn call_as(
         .filter(Value::is_string);
     let closed = close_after_check.then(|| job.send(Op::Close));
     let mut errors = Vec::new();
-    let value = output.unwrap_or_else(|e| {
+    let mut value = output.unwrap_or_else(|e| {
         errors.push(e);
         None
     });
@@ -863,6 +916,22 @@ pub(crate) fn call_as(
     if info["important"] == true {
         info["notice"] = json!("The user interacted with this tab. Cleanup keeps it by default.");
     }
+    if !errors.is_empty() {
+        diagnostics::clean_fields(&mut info);
+        if let Some(result) = &mut value {
+            diagnostics::clean_fields(result);
+        }
+        for block in &mut blocks {
+            if let Some(Value::String(line)) = block.get_mut("text") {
+                if let Ok(mut fields) = serde_json::from_str::<Value>(line) {
+                    diagnostics::clean_fields(&mut fields);
+                    *line = fields.to_string();
+                } else {
+                    *line = diagnostics::clean(line);
+                }
+            }
+        }
+    }
     let mut reply = json!({"isError":!errors.is_empty()});
     if let Some(value) = value {
         let kind = match value {
@@ -901,8 +970,10 @@ pub(crate) fn call_as(
 impl Op {
     /// Cleanup operations run even after the caller has timed out.
     pub(crate) fn runs_after_timeout(&self) -> bool {
-        matches!(self, Op::End | Op::Close | Op::PdfDetach(_))
-            || matches!(self, Op::Cdp(method, p) if method == "Input.dispatchKeyEvent" && p["type"] == "keyUp")
+        matches!(
+            self,
+            Op::End | Op::Close | Op::PdfDetach(_) | Op::DragEnd(..) | Op::VideoEnd(_)
+        ) || matches!(self, Op::Cdp(method, p) if method == "Input.dispatchKeyEvent" && p["type"] == "keyUp")
     }
 }
 
@@ -1034,7 +1105,7 @@ impl Job<'_> {
                 .as_str()
                 .or_else(|| exc["text"].as_str())
                 .unwrap_or("Script failed");
-            let raw = strip_anonymous_stack(raw);
+            let raw = diagnostics::clean(strip_anonymous_stack(raw));
             let more = raw.chars().count().saturating_sub(450);
             let shown: String = raw.chars().take(450).collect();
             return Err(if more == 0 {
@@ -1594,6 +1665,7 @@ impl Job<'_> {
                 | "perform"
                 | "scroll"
                 | "hover"
+                | "drag"
                 | "select"
         ) && args["snapshot"] != false
         {
@@ -1723,6 +1795,7 @@ impl Job<'_> {
                 }
                 Ok(point)
             }
+            "drag" => self.drag(args, progress),
             "fill" | "type_text" => {
                 let mut answer = json!({});
                 let mut field = None;
@@ -1938,6 +2011,7 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
     // What the event loses here is gone, so count it beside what is kept.
     let cut = std::cell::Cell::new(0);
     let short = |raw: &str| {
+        let raw = diagnostics::clean(raw);
         cut.set(cut.get() + raw.chars().count().saturating_sub(512));
         raw.chars().take(512).collect::<String>()
     };
@@ -1995,5 +2069,6 @@ pub fn diagnostic(method: &str, params: &[u8]) -> Option<Value> {
     if arguments > 0 {
         event["arguments_omitted"] = json!(arguments);
     }
+    diagnostics::clean_fields(&mut event);
     Some(event)
 }

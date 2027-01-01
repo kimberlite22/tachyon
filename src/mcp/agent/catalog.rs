@@ -31,6 +31,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"image",desc:"Inspect one public image URL in a temporary private tab. Return its type, dimensions, HTTP status and capture, then close the tab.",fields:"url max_size? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport coordinates. Optionally wait for the result with ready.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
     Tool{name:"hover",desc:"Hover an element or viewport position.",fields:"tab selector? element? x? y? snapshot?"},
+    Tool{name:"drag",desc:"Drag between two element IDs, CSS selectors or viewport points.",fields:"tab from to steps? snapshot?"},
     Tool{name:"chart",desc:"Read an SVG chart's axes, series and data points. Distinguishes exact and estimated values.",fields:"tab selector? element? plot? x_ticks? y_ticks? points? report? ready? timeout?"},
     Tool{name:"chart_hover",desc:"Sample chart tooltips at specified positions on SVG or canvas charts.",fields:"tab selector? element? plot? x_ticks? count? positions? x_values? y? tooltip? tooltip_x? report? ready? timeout?"},
     Tool{name:"fill",desc:"Replace an editable field's contents. A hidden field can switch to one unambiguous match. Otherwise, report up to 8 candidates without typing. Set verify=true to check the edit.",fields:"tab selector? element? text snapshot? ready? timeout? verify?"},
@@ -93,7 +94,7 @@ fn kind(field: &str) -> &'static str {
         "max_matches" | "timeout_seconds" | "seconds" | "frames" | "tab" | "wait_for"
         | "cancel" | "timeout" | "offset" | "limit" | "track" | "after" | "wait_ms" | "context"
         | "padding" | "stable_ms" | "frame_width" | "frame_timeout_ms" | "count" | "max_size"
-        | "cpu_seconds" => "integer",
+        | "cpu_seconds" | "steps" => "integer",
         "x" | "y" | "seek" | "rate" => "number",
         "keep_canvas" | "keep_review" | "keep_user_modified" | "recent" | "crop" | "audio"
         | "activate" | "muted" | "wait" | "snapshot" | "private" | "changes" | "playing"
@@ -101,7 +102,8 @@ fn kind(field: &str) -> &'static str {
         | "collapsed" | "mask" | "summary" | "hide_popups" | "verify" | "allow_blocked"
         | "scroll" | "request_restart" | "visitor" | "blank" | "unblock" | "always_allow"
         | "overwrite" => "boolean",
-        "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" => "object",
+        "resume" | "params" | "region" | "patch" | "ready" | "report" | "preview" | "from"
+        | "to" => "object",
         "keys" | "marks" | "actions" | "times" | "positions" | "x_values" | "elements" | "off"
         | "on" => "array",
         _ => "string",
@@ -215,6 +217,10 @@ fn describe(tool: &Tool) -> Value {
             }
             "frame_timeout_ms" => {
                 json!({"type":"integer","minimum":100,"maximum":super::video::FRAME_LIMIT_MS,"default":super::video::FRAME_DEFAULT_MS,"description":"Wait for each frame on its own."})
+            }
+            "from" | "to" => json!({"$ref":"#/$defs/point"}),
+            "steps" => {
+                json!({"type":"integer","minimum":1,"description":"Number of pointer moves between endpoints."})
             }
             "page" => {
                 json!({"type":"integer","minimum":1,"description":"One-based PDF page number. Reads default to the first 10 pages."})
@@ -499,7 +505,16 @@ fn describe(tool: &Tool) -> Value {
             _ => json!({"type":kind(key)}),
         };
     }
-    json!({"name":tool.name,"description":tool.desc,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+    let mut schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    if tool.name == "drag" {
+        let one = |properties: Value, required: Value| json!({"type":"object","additionalProperties":false,"properties":properties,"required":required});
+        schema["$defs"] = json!({"point":{"oneOf":[
+            one(json!({"element":{"type":"string"}}), json!(["element"])),
+            one(json!({"selector":{"type":"string"}}), json!(["selector"])),
+            one(json!({"x":{"type":"number"},"y":{"type":"number"}}), json!(["x","y"])),
+        ]}});
+    }
+    json!({"name":tool.name,"description":tool.desc,"inputSchema":schema})
 }
 
 fn preview_schema() -> Value {
@@ -1002,6 +1017,9 @@ fn check(name: &str, args: &Value, step: bool) -> Result<(), String> {
                     .into(),
             );
         }
+    }
+    if name == "drag" {
+        super::drag::check(args)?;
     }
     let target = args.get("selector").is_some() || args.get("element").is_some();
     if matches!(name, "click" | "hover")

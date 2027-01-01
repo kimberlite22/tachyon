@@ -194,6 +194,7 @@ pub enum EngineEvent {
     },
     NewWindow(NewWindowRequest),
     HumanInput,
+    AgentInput,
     CanvasStore(String),
     CanvasSaved(u64, String, bool),
     /// A Canvas about to close handed over its last change, or this went wrong.
@@ -253,29 +254,49 @@ pub enum EngineEvent {
     CertError(CertErrorInfo),
 }
 
+// Only this isolated world has the binding. Page scripts cannot call or replace it.
+// Pointerdown includes touch and pen. A second touchstart listener would double report.
+const INPUT_WORLD: &str = "tachyon-input";
+const INPUT_SCRIPT: &str = r#"(() => {
+  if (window.__tachyonReportingInput) return;
+  window.__tachyonReportingInput = true;
+  // The committed renderer can receive its binding after document creation.
+  const send = payload => window.__tachyonInteraction?.(payload);
+  for (const kind of ['pointerdown','keydown','wheel']) {
+    addEventListener(kind, event => {
+      if (!event.isTrusted) return;
+      // Never send key text, character codes or locations.
+      let name = kind === 'pointerdown' ? event.pointerType : kind;
+      if (name === 'mouse' && event.button > 0) {
+        name = event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'extra';
+      } else if (kind === 'keydown' && event.repeat) {
+        name = 'repeat';
+      } else if (kind === 'wheel') {
+        if (event.deltaY) name = event.deltaY > 0 ? 'down' : 'up';
+        else if (event.deltaX) name = event.deltaX > 0 ? 'forward' : 'backward';
+      }
+      // Some Windows renderers use a different epoch for timeOrigin. Also
+      // project this event onto the current wall clock from its monotonic age.
+      const age = performance.now() - event.timeStamp;
+      send(name + ':' + (performance.timeOrigin + event.timeStamp) + ':' +
+        (Date.now() - age) + ':' + age);
+    }, {capture:true, passive:true});
+  }
+  if (window !== window.top) return;
+  let ratio = devicePixelRatio;
+  addEventListener('resize', () => {
+    if (devicePixelRatio !== ratio) {
+      ratio = devicePixelRatio;
+      send('scale');
+    }
+  });
+})();"#;
+
 /// Send changes to residency guards before a tab switch can trigger eviction.
 const RESIDENCY_SCRIPT: &str = r#"(() => {
   if (window !== window.top) return;
   if (window.__tachyonWatching) { window.__tachyonWatching(); return; }
   window.__tachyonWatching = report;
-  // Chromium changes the page scale itself on Ctrl+wheel. The host reads
-  // the actual zoom level, including when a monitor change also resizes us.
-  let ratio = devicePixelRatio;
-  addEventListener('resize', () => {
-    if (devicePixelRatio !== ratio) {
-      ratio = devicePixelRatio;
-      window.__tachyonInteraction?.('scale');
-    }
-  });
-  let lastInput = -Infinity;
-  for (const event of ['pointerdown','keydown','wheel','touchstart']) {
-    addEventListener(event, e => {
-      if (e.isTrusted && performance.now() - lastInput > 200) {
-        lastInput = performance.now();
-        window.__tachyonInteraction?.('1');
-      }
-    }, {capture:true, passive:true});
-  }
   const playing = new Set();
   let audible = false;
   function mediaChanged(event) {
@@ -1078,7 +1099,169 @@ impl SharedView {
     }
 }
 
+#[derive(Default)]
+struct InputReports(Vec<Dispatch>);
+
+struct Dispatch {
+    id: i32,
+    kind: &'static str,
+    stamp: f64,
+    confirmed: bool,
+    reported: bool,
+    sent: Instant,
+}
+
+impl InputReports {
+    fn begin(&mut self, id: i32, method: &str, params: &mut serde_json::Value) {
+        // A queued hardware event can have exactly the same timestamp and
+        // button as a backdated dispatch. Put the synthetic stream slightly
+        // ahead of the renderer's clock instead. Shift releases and motion
+        // with presses so gesture intervals and ordering are preserved.
+        if !matches!(
+            method,
+            "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.dispatchTouchEvent"
+        ) || !params.is_object()
+        {
+            return;
+        }
+        // Raw DevTools accepts timestamps in seconds. Leave even invalid
+        // caller values intact for Chromium to validate. A caller-supplied
+        // past event cannot be distinguished from queued physical input.
+        let stamp = if let Some(value) = params.get("timestamp") {
+            let Some(seconds) = value.as_f64() else {
+                return;
+            };
+            seconds * 1000.0
+        } else {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64()
+                * 1000.0
+                + 100.0;
+            params["timestamp"] = serde_json::json!(ms / 1000.0);
+            ms
+        };
+        let kind = match (method, params["type"].as_str()) {
+            ("Input.dispatchMouseEvent", Some("mousePressed")) => match params["button"].as_str() {
+                Some("right") => "right",
+                Some("middle") => "middle",
+                Some("left") | None => "mouse",
+                _ => return,
+            },
+            ("Input.dispatchMouseEvent", Some("mouseWheel")) => {
+                let x = params["deltaX"].as_f64().unwrap_or_default();
+                let y = params["deltaY"].as_f64().unwrap_or_default();
+                if y > 0.0 {
+                    "down"
+                } else if y < 0.0 {
+                    "up"
+                } else if x > 0.0 {
+                    "forward"
+                } else if x < 0.0 {
+                    "backward"
+                } else {
+                    "wheel"
+                }
+            }
+            ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown")) => {
+                if params["autoRepeat"] == true {
+                    "repeat"
+                } else {
+                    "keydown"
+                }
+            }
+            ("Input.dispatchTouchEvent", Some("touchStart")) => "touch",
+            _ => return,
+        };
+        self.expire();
+        self.0.push(Dispatch {
+            id,
+            kind,
+            stamp,
+            confirmed: false,
+            reported: false,
+            sent: Instant::now(),
+        });
+    }
+
+    fn expire(&mut self) {
+        self.0
+            .retain(|d| !d.confirmed || d.sent.elapsed() < Duration::from_secs(2));
+    }
+
+    // Some reports precede the acknowledgement. Hold only that exact report
+    // and release it as human on rejection or cancellation.
+    fn finish(&mut self, id: i32, success: bool) -> bool {
+        let Some(i) = self.0.iter().position(|d| d.id == id) else {
+            return false;
+        };
+        if !success || self.0[i].reported {
+            return self.0.swap_remove(i).reported && !success;
+        }
+        self.0[i].confirmed = true;
+        self.0[i].sent = Instant::now();
+        false
+    }
+
+    fn human(&mut self, payload: &str) -> bool {
+        self.expire();
+        let Some((kind, times)) = payload.split_once(':') else {
+            return true;
+        };
+        let mut times = times
+            .split(':')
+            .map(|s| s.parse::<f64>().ok().filter(|n| n.is_finite()));
+        let Some(Some(stamp)) = times.next() else {
+            return true;
+        };
+        let (Some(Some(wall)), Some(Some(age)), None) = (times.next(), times.next(), times.next())
+        else {
+            return true;
+        };
+        // Check at listener time, not when this message reaches the browser.
+        // Even a perfectly matching report belongs to the user if the event
+        // was already in the past. A stalled renderer thus fails safe.
+        let wall = wall + 0.5; // Date.now truncates to milliseconds.
+        let Some(i) = self.0.iter().position(|d| {
+            if d.reported || d.kind != kind || age >= -2.0 {
+                return false;
+            }
+            let a = (stamp - d.stamp).abs();
+            let b = (wall - d.stamp).abs();
+            // Windows can shift both clocks together by more than 2 ms.
+            // Only admit that extra skew when the two estimates agree.
+            (a <= 2.0 && b <= 1.5) || (a.max(b) <= 4.0 && (stamp - wall).abs() <= 1.0)
+        }) else {
+            if let Some(d) = self.0.iter().rev().find(|d| !d.reported && d.kind == kind) {
+                debug!(
+                    "Unmatched input clock delta {:.2} ms, wall delta {:?} ms, age {:?} ms",
+                    stamp - d.stamp,
+                    wall - d.stamp,
+                    age
+                );
+            }
+            return true;
+        };
+        if self.0[i].confirmed {
+            self.0.swap_remove(i);
+        } else {
+            self.0[i].reported = true;
+        }
+        false
+    }
+}
+
+fn next_document() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 struct CdpState {
+    inputs: InputReports,
+    document: u64,
+    drag_document: Option<u64>,
+    drag_token: Option<String>,
     tab: TabId,
     parent: NativeWindow,
     is_agent: bool,
@@ -1094,6 +1277,8 @@ struct CdpState {
     /// The one outstanding request to this view's PDF frame: its callback key and CDP session.
     pdf_call: Option<(i32, Box<str>)>,
     dialog: Option<serde_json::Value>,
+    /// Set while an agent drags: null until the page starts a native drag, then its data.
+    drag: Option<serde_json::Value>,
     shared: Arc<SharedView>,
     // Per-view intent, independent of whether agent audio capture is enabled.
     speaker_muted: bool,
@@ -1108,6 +1293,52 @@ struct CdpState {
 }
 
 impl CdpState {
+    fn finish_input(&mut self, id: i32, success: bool) {
+        if self.inputs.finish(id, success) {
+            post_engine(self.tab, EngineEvent::HumanInput);
+        }
+    }
+
+    fn page_event(&mut self, method: &str) {
+        if matches!(
+            method,
+            "Page.frameNavigated"
+                | "Page.navigatedWithinDocument"
+                | "Page.frameAttached"
+                | "Page.frameDetached"
+                | "Page.frameSubtreeWillBeDetached"
+                | "Page.documentOpened"
+                | "Inspector.targetCrashed"
+        ) {
+            self.document = next_document();
+        }
+    }
+
+    fn begin_drag(&mut self, token: String) -> bool {
+        if self.drag_token.is_some() {
+            return false;
+        }
+        self.drag_document = Some(self.document);
+        self.drag_token = Some(token);
+        self.drag = Some(serde_json::Value::Null);
+        true
+    }
+
+    fn finish_drag(&mut self, token: &str) -> Option<bool> {
+        if self.drag_token.as_deref() != Some(token) {
+            return None;
+        }
+        self.drag_token = None;
+        Some(self.drag_document.take() != Some(self.document))
+    }
+
+    fn stale_drag(&self, method: &str) -> bool {
+        matches!(
+            method,
+            "Input.dispatchMouseEvent" | "Input.dispatchDragEvent"
+        ) && self.drag_document.is_some_and(|id| id != self.document)
+    }
+
     fn new(tab: TabId, parent: NativeWindow) -> Self {
         Self {
             tab,
@@ -1124,6 +1355,11 @@ impl CdpState {
             canceled_cert_url: None,
             pdf_call: None,
             dialog: None,
+            drag: None,
+            inputs: InputReports::default(),
+            document: next_document(),
+            drag_document: None,
+            drag_token: None,
             shared: Default::default(),
             speaker_muted: false,
             page_log: false,
@@ -1263,6 +1499,7 @@ wrap_dev_tools_message_observer! {
             success: ::std::os::raw::c_int,
             result: Option<&[u8]>,
         ) {
+            self.state.borrow_mut().finish_input(message_id, success != 0);
             let cb = self.state.borrow_mut().pending.remove(&message_id);
             let Some(cb) = cb else {
                 if success == 0 { debug!("CEF rejected CDP request {message_id}"); }
@@ -1290,6 +1527,7 @@ wrap_dev_tools_message_observer! {
         ) {
             let Some(method) = method else { return };
             let method = method.to_string();
+            self.state.borrow_mut().page_event(&method);
             if method == "Page.javascriptDialogOpening" {
                 if let Ok(v)=serde_json::from_slice::<serde_json::Value>(params.unwrap_or_default()){
                     let message:String=v["message"].as_str().unwrap_or_default().chars().take(500).collect();
@@ -1297,6 +1535,12 @@ wrap_dev_tools_message_observer! {
                 }
             } else if method == "Page.javascriptDialogClosed" {
                 self.state.borrow_mut().dialog=None;
+            } else if method == "Input.dragIntercepted" {
+                if let Some(drag) = self.state.borrow_mut().drag.as_mut() {
+                    *drag = serde_json::from_slice::<serde_json::Value>(params.unwrap_or_default())
+                        .map(|mut v| v["data"].take())
+                        .unwrap_or_default();
+                }
             }
             if let Some(events) = self.state.borrow_mut().events.as_mut() {
                 if let Some(event) = crate::mcp::agent::diagnostic(&method,params.unwrap_or_default()) {
@@ -1319,7 +1563,11 @@ wrap_dev_tools_message_observer! {
                     let tab = self.state.borrow().tab;
                     match v["name"].as_str() {
                         Some("__tachyonInteraction") if v["payload"] == "scale" => post_engine(tab, EngineEvent::ScaleChanged),
-                        Some("__tachyonInteraction") => post_engine(tab, EngineEvent::HumanInput),
+                        Some("__tachyonInteraction") => {
+                            if self.state.borrow_mut().inputs.human(v["payload"].as_str().unwrap_or_default()) {
+                                post_engine(tab, EngineEvent::HumanInput);
+                            }
+                        }
                         Some("__tachyonCanvasStore") => {
                             if let Some(payload)=v["payload"].as_str(){
                                 post_engine(tab,EngineEvent::CanvasStore(payload.to_owned()));
@@ -1432,7 +1680,8 @@ fn fail_pending(state: &RefCell<CdpState>, reason: &str) -> usize {
         state.pending.drain().collect()
     };
     let count = pending.len();
-    for (_, cb) in pending {
+    for (id, cb) in pending {
+        state.borrow_mut().finish_input(id, false);
         cb(Err(reason.to_owned()));
     }
     count
@@ -1441,6 +1690,7 @@ fn fail_pending(state: &RefCell<CdpState>, reason: &str) -> usize {
 /// Drops a pending CDP callback without invoking it, releasing its pump lease
 /// and captured sender once the caller has already stopped waiting.
 fn cancel_cdp_in(state: &RefCell<CdpState>, id: i32) -> bool {
+    state.borrow_mut().finish_input(id, false);
     let removed = state.borrow_mut().pending.remove(&id);
     removed.is_some()
 }
@@ -1449,12 +1699,13 @@ fn send_cdp(
     host: &BrowserHost,
     state: &Rc<RefCell<CdpState>>,
     method: &str,
-    params: serde_json::Value,
+    mut params: serde_json::Value,
     done: Option<CdpCallback>,
 ) -> Option<i32> {
     let id = NEXT_CDP_ID.fetch_add(1, Ordering::Relaxed);
     let tracked = done.is_some();
     if let Some(cb) = done {
+        state.borrow_mut().inputs.begin(id, method, &mut params);
         state.borrow_mut().pending.insert(id, cb);
     }
     let msg = serde_json::json!({
@@ -1464,6 +1715,7 @@ fn send_cdp(
     })
     .to_string();
     if host.send_dev_tools_message(Some(msg.as_bytes())) == 0 {
+        state.borrow_mut().finish_input(id, false);
         let callback = state.borrow_mut().pending.remove(&id);
         if let Some(cb) = callback {
             cb(Err("Could not send CDP message to CEF browser".into()));
@@ -1566,6 +1818,11 @@ wrap_life_span_handler! {
                 // Where a tab's notification API sends what its pages ask for and show.
                 // DevTools panes are made for tab 0 and get none.
                 if self.tab != 0 {
+                    let world = INPUT_WORLD;
+                    send_cdp(&host,&self.cdp,"Runtime.addBinding",
+                        serde_json::json!({"name":"__tachyonInteraction","executionContextName":world}),None);
+                    send_cdp(&host,&self.cdp,"Page.addScriptToEvaluateOnNewDocument",
+                        serde_json::json!({"source":INPUT_SCRIPT,"worldName":world,"runImmediately":true}),None);
                     send_cdp(&host, &self.cdp, "Runtime.addBinding",
                         serde_json::json!({ "name": NOTIFY_BINDING }), None);
                 }
@@ -1755,6 +2012,8 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             transition_type: TransitionType,
         ) {
+            // Covers child frames in another renderer, even across a DevTools target swap.
+            self.cdp.borrow_mut().document = next_document();
             if frame.is_some_and(|f| f.is_main() != 0) {
                 permissions::cancel(&self.cdp);
                 // Chromium can reset the speaker at document commit. Do this
@@ -1976,6 +2235,11 @@ wrap_request_handler! {
             user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
+            // Invalidate further sends as soon as navigation starts. Input
+            // already accepted by Chromium cannot be recalled here.
+            if self.cdp.borrow().drag_document.is_some() {
+                self.cdp.borrow_mut().document = next_document();
+            }
             let Some(request) = request else {return 0;};
             if !frame.is_some_and(|f| f.is_main() != 0) {return 0;}
             let url = CefString::from(&request.url()).to_string();
@@ -3416,12 +3680,21 @@ impl WebView {
             if self.cdp.borrow().speaker_muted {
                 restore_speaker_mute(&host);
             }
-            for name in [
-                "__tachyonUnsaved",
-                "__tachyonAudible",
-                "__tachyonInteraction",
-                NOTIFY_BINDING,
-            ] {
+            // The startup script runs in each new document, but a renderer swap
+            // can discard its Runtime binding. Rebind in the same isolated
+            // world as the listeners, never in the page's own context.
+            send_cdp(
+                &host,
+                &self.cdp,
+                "Runtime.addBinding",
+                serde_json::json!({"name":"__tachyonInteraction","executionContextName":INPUT_WORLD}),
+                Some(Box::new(|result| {
+                    if let Err(e) = result {
+                        log!("Could not watch page input: {e}");
+                    }
+                })),
+            );
+            for name in ["__tachyonUnsaved", "__tachyonAudible", NOTIFY_BINDING] {
                 send_cdp(
                     &host,
                     &self.cdp,
@@ -3875,6 +4148,107 @@ impl WebView {
         self.cdp.borrow().dialog.clone()
     }
 
+    /// Chromium reports a native drag from now on instead of starting the system's own.
+    pub fn start_drag(
+        &self,
+        token: String,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
+    ) -> Option<i32> {
+        // Request workers serialize drags. A late UI callback after a timeout
+        // must never replace a different owner's pending release.
+        if !self.cdp.borrow_mut().begin_drag(token) {
+            done(Err("The previous drag is still being released.".into()));
+            return None;
+        }
+        self.agent_cdp(
+            "Input.setInterceptDrags",
+            serde_json::json!({"enabled":true}),
+            done,
+        )
+    }
+
+    pub fn drag_data(&self) -> Option<serde_json::Value> {
+        self.cdp.borrow().drag.clone()
+    }
+
+    /// Releases a held button away from page content, then hands drags back to the page. The order
+    /// matters: a busy page could otherwise start a system drag from an earlier move.
+    pub fn end_drag(
+        &self,
+        token: &str,
+        held: Option<(f64, f64)>,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
+    ) {
+        let stale = self.cdp.borrow_mut().finish_drag(token);
+        let Some(stale) = stale else {
+            return done(Ok(serde_json::Value::Null));
+        };
+        if !stale {
+            let code = format!(
+                "(() => {{const d=window[Symbol.for('tachyon.drag.v1')]; if(d?.token==={}) d.off()}})()",
+                serde_json::json!(token)
+            );
+            self.execute_script(&code, |_| {});
+        }
+        let Some(data) = self.cdp.borrow_mut().drag.take() else {
+            return done(Ok(serde_json::Value::Null));
+        };
+        let off = serde_json::json!({"enabled":false});
+        if held.is_none() {
+            self.agent_cdp("Input.setInterceptDrags", off, done);
+            return;
+        }
+        // Cancellation needs no source content or page coordinates, even if a
+        // navigation commits between the last browser check and dispatch.
+        let (x, y) = (-1.0, -1.0);
+        let data = if data.is_null() {
+            data
+        } else {
+            serde_json::json!({"items":[],"dragOperationsMask":0})
+        };
+        let (method, params) = if data.is_null() {
+            (
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
+            )
+        } else {
+            (
+                "Input.dispatchDragEvent",
+                serde_json::json!({"type":"dragCancel","x":x,"y":y,"data":data}),
+            )
+        };
+        let host = self.host();
+        let state = Rc::downgrade(&self.cdp);
+        self.agent_cdp(method, params, move |released| {
+            if let (Some(host), Some(state)) = (host, state.upgrade()) {
+                // A drag that began meanwhile still needs its own handover.
+                let idle = {
+                    let state = state.borrow();
+                    !state.closing && state.drag.is_none()
+                };
+                if idle {
+                    let finish = move |off: Result<String, String>| {
+                        done(match (released, off) {
+                            (Ok(_), Err(e)) => Err(format!(
+                                "Drags in this tab may not start until it reloads: {e}"
+                            )),
+                            (released, _) => released,
+                        });
+                    };
+                    send_cdp(
+                        &host,
+                        &state,
+                        "Input.setInterceptDrags",
+                        off,
+                        Some(Box::new(finish)),
+                    );
+                    return;
+                }
+            }
+            done(released);
+        });
+    }
+
     pub fn events(&self, enabled: Option<bool>, clear: bool) -> serde_json::Value {
         let mut state = self.cdp.borrow_mut();
         let result = serde_json::json!({"events":state.events, "enabled":enabled.unwrap_or(state.events.is_some())});
@@ -3896,6 +4270,10 @@ impl WebView {
         params: serde_json::Value,
         done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) -> Option<i32> {
+        if self.cdp.borrow().stale_drag(method) {
+            done(Err("Drag cancelled because a frame navigated.".into()));
+            return None;
+        }
         if method == "Page.stopLoading" {
             self.cancel_retry();
         } else if matches!(method, "Page.navigateToHistoryEntry" | "Page.reload")
@@ -3908,6 +4286,20 @@ impl WebView {
             return None;
         };
         let lease = AgentPumpLease::acquire();
+        let input = method.starts_with("Input.dispatch") || method == "Input.insertText";
+        // CDP input has no document parameter. A navigation while the final
+        // input is outstanding makes its delivery uncertain even on success.
+        let drop_document = if (method == "Input.dispatchDragEvent" && params["type"] == "drop")
+            || (method == "Input.dispatchMouseEvent" && params["type"] == "mouseReleased")
+        {
+            self.cdp
+                .borrow()
+                .drag_document
+                .map(|id| (Rc::downgrade(&self.cdp), id))
+        } else {
+            None
+        };
+        let tab = self.cdp.borrow().tab;
         send_cdp(
             &host,
             &self.cdp,
@@ -3915,6 +4307,19 @@ impl WebView {
             params,
             Some(Box::new(move |result| {
                 drop(lease);
+                if input && result.is_ok() {
+                    post_engine(tab, EngineEvent::AgentInput);
+                    if let Some((view, document)) = drop_document {
+                        if view
+                            .upgrade()
+                            .is_none_or(|v| v.borrow().document != document)
+                        {
+                            return done(Err(
+                                "A frame navigated during the drop. Delivery is uncertain.".into(),
+                            ));
+                        }
+                    }
+                }
                 done(result.and_then(cdp_json::parse));
             })),
         )
@@ -4352,6 +4757,152 @@ pub fn update_extension(dir: &Path, id: String, change: ExtensionChange) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_devtools_timestamps_survive_dispatch_tracking() {
+        let mut reports = InputReports::default();
+        for (method, kind) in [
+            ("Input.dispatchMouseEvent", "mousePressed"),
+            ("Input.dispatchMouseEvent", "mouseReleased"),
+            ("Input.dispatchKeyEvent", "rawKeyDown"),
+            ("Input.dispatchTouchEvent", "touchStart"),
+        ] {
+            for value in [
+                serde_json::json!(1234.125),
+                serde_json::json!(0),
+                serde_json::Value::Null,
+                serde_json::json!("invalid"),
+            ] {
+                let original = serde_json::json!({"type":kind,"timestamp":value});
+                let mut params = original.clone();
+                reports.begin(7, method, &mut params);
+                assert_eq!(params, original);
+                assert!(!reports.finish(7, false));
+            }
+        }
+    }
+
+    #[test]
+    fn only_confirmed_matching_dispatches_consume_a_report() {
+        let mut reports = InputReports::default();
+        for (method, kind, event) in [
+            ("Input.dispatchMouseEvent", "mousePressed", "mouse"),
+            ("Input.dispatchMouseEvent", "mouseWheel", "wheel"),
+            ("Input.dispatchKeyEvent", "keyDown", "keydown"),
+            ("Input.dispatchTouchEvent", "touchStart", "touch"),
+        ] {
+            let begin = |reports: &mut InputReports| {
+                let mut params = serde_json::json!({"type":kind});
+                reports.begin(7, method, &mut params);
+                params["timestamp"].as_f64().unwrap() * 1000.0
+            };
+            let stamp = begin(&mut reports);
+            assert!(!reports.finish(7, false));
+            assert!(reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
+            let stamp = begin(&mut reports);
+            assert!(!reports.finish(7, true));
+            let shifted = format!("{event}:{}:{}", stamp + 0.9, stamp - 1.5);
+            assert!(reports.human(&format!("{shifted}:1")));
+            assert!(reports.human(&format!("{shifted}:34")));
+            assert!(!reports.human(&format!("{shifted}:-98")));
+            assert!(reports.human(&format!("{shifted}:-98")));
+            let stamp = begin(&mut reports);
+            assert!(!reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
+            assert!(reports.finish(7, false));
+            let stamp = begin(&mut reports);
+            assert!(!reports.finish(7, true));
+            reports.0[0].sent -= Duration::from_millis(250);
+            assert!(reports.human(&format!("pen:{stamp}")));
+            assert!(reports.human(&format!("{event}:{}", stamp + 1.0)));
+            assert!(!reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
+            assert!(reports.human(&format!("{event}:{stamp}:{stamp}:-98")));
+        }
+    }
+
+    #[test]
+    fn matching_clock_skew_does_not_admit_delayed_physical_input() {
+        let mut reports = InputReports::default();
+        let mut params = serde_json::json!({"type":"mousePressed","button":"left"});
+        reports.begin(7, "Input.dispatchMouseEvent", &mut params);
+        let stamp = params["timestamp"].as_f64().unwrap() * 1000.0;
+        let windows = format!("mouse:{}:{}", stamp - 2.03, stamp - 2.43);
+        assert!(reports.human(&format!("{windows}:34")));
+        assert!(reports.human(&format!("mouse:{}:{stamp}:-97.1", stamp - 2.03)));
+        assert!(!reports.human(&format!("{windows}:-97.1")));
+        assert!(!reports.finish(7, true));
+        assert!(reports.human(&format!("{windows}:-97.1")));
+    }
+
+    #[test]
+    fn unrelated_physical_input_does_not_consume_a_late_dispatch() {
+        for (method, mut p, actual, physical) in [
+            (
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mousePressed","button":"left"}),
+                "mouse",
+                "right",
+            ),
+            (
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mouseWheel","deltaY":50}),
+                "down",
+                "up",
+            ),
+            (
+                "Input.dispatchKeyEvent",
+                serde_json::json!({"type":"keyDown"}),
+                "keydown",
+                "repeat",
+            ),
+        ] {
+            let mut reports = InputReports::default();
+            reports.begin(7, method, &mut p);
+            let stamp = p["timestamp"].as_f64().unwrap() * 1000.0;
+            assert!(reports.human(&format!("{actual}:{stamp}:{stamp}:1")));
+            assert!(reports.human(&format!("{physical}:{stamp}:{stamp}:-98")));
+            assert!(reports.human(&format!("{actual}:{stamp}:{stamp}:34")));
+            assert!(reports.human(&format!("{physical}:{}:{stamp}:34", stamp + 1.0)));
+            assert!(!reports.finish(7, true));
+            assert!(reports.human(&format!("{actual}:{stamp}:{stamp}:34")));
+            assert!(reports.human(&format!("{actual}:{stamp}:{}:-98", stamp + 8.0)));
+            assert!(!reports.human(&format!("{actual}:{stamp}:{stamp}:-98")));
+            assert!(reports.human(&format!("{actual}:{stamp}:{stamp}:-98")));
+        }
+    }
+
+    #[test]
+    fn drag_cleanup_requires_the_original_token() {
+        let mut state = test_state();
+        assert_eq!(state.finish_drag("refused"), None);
+        assert!(state.begin_drag("new".to_owned()));
+        let payload = serde_json::json!({"items":[{"data":"drag in progress"}]});
+        state.drag = Some(payload.clone());
+        assert!(!state.begin_drag("late".to_owned()));
+        assert_eq!(state.finish_drag("late"), None);
+        assert_eq!(state.drag, Some(payload));
+        assert_eq!(state.drag_document, Some(state.document));
+        state.page_event("Page.frameNavigated");
+        assert_eq!(state.finish_drag("new"), Some(true));
+        assert_eq!(state.finish_drag("new"), None);
+    }
+
+    #[test]
+    fn navigation_invalidates_capture_and_each_drag_dispatch() {
+        let mut state = test_state();
+        for event in [
+            "Page.frameNavigated",
+            "Page.navigatedWithinDocument",
+            "Page.frameAttached",
+            "Page.frameDetached",
+            "Page.documentOpened",
+        ] {
+            state.drag_document = Some(state.document);
+            assert!(!state.stale_drag("Input.dispatchMouseEvent"));
+            state.page_event(event);
+            assert!(state.stale_drag("Input.dispatchMouseEvent"));
+            assert!(state.stale_drag("Input.dispatchDragEvent"));
+        }
+    }
 
     fn test_state() -> CdpState {
         CdpState::new(1, NativeWindow(unsafe { std::mem::zeroed() }))

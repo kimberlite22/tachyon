@@ -305,7 +305,7 @@ test('choices are picked by ID first, then by exact label, and never post feedba
   assert.equal(posted.some(p=>'name' in p),false);
 });
 
-function playerFixture(VideoFrame) {
+function playerFixture(VideoFrame, globals = {}) {
   const draws = [], labels = [], steps = [];
   let handler;
   const player = {id:'sample00001',ad:false,getVideoData(){return {video_id:this.id};},
@@ -337,12 +337,12 @@ function playerFixture(VideoFrame) {
     getContext:()=>({fillRect(){},drawImage:(_, ...args)=>draws.push(args),fillText:s=>labels.push(s)}),
     toDataURL:()=> 'data:image/jpeg;base64,YQ=='
   };
-  const fn = runInNewContext('('+source('video.js')+')',{
-    VideoFrame,innerWidth:1000,innerHeight:500,
+  const [fn,release] = runInNewContext('[('+source('video.js')+'),('+source('video-release.js')+')]',{
+    ...globals,VideoFrame,innerWidth:1000,innerHeight:500,
     HTMLMediaElement:Video,HTMLVideoElement:Video,URL,location:{href:'https://www.youtube.com/watch?v=sample00001'},
     document:{createElement:()=>canvas,querySelector:()=>null,querySelectorAll:()=>[el]},setTimeout,clearTimeout,
   });
-  return {el,player,draws,labels,steps,canvas,read:options=>fn(el,options),park:()=>fn(null,{phase:'park'})};
+  return {el,player,draws,labels,steps,canvas,release,read:options=>fn(el,options),park:()=>fn(null,{phase:'park'})};
 }
 
 test('site caption metadata follows the current page and never exposes track URLs', async () => {
@@ -388,6 +388,33 @@ test('media reports the exact error with URLs removed together with playback sup
     'blob:https://www.youtube.com/0f9e key ' + 'k7'.repeat(20)};
   assert.equal((await read({})).error_message, 'CHUNK_DEMUXER_ERROR_APPEND_FAILED: (https://v16.tiktokcdn.com/[redacted]) ' +
     'https://www.youtube.com/[redacted] key [redacted]');
+});
+
+test('successful media reads remove signed paths before returning decoder errors', async () => {
+  const {el,read} = playerFixture();
+  el.textTracks = [];
+  const media = runInNewContext('('+source('page.js')+')',{
+    window:{},crypto:webcrypto,HTMLMediaElement:el.constructor,document:{querySelector:()=>el}
+  });
+  for (const message of ['Playback stalled? Retry later.', 'Buffering? status=waiting', 'Ready?']) {
+    el.error = {code:3,message};
+    const status = await media({op:'media',args:{}},null,null,(_,options)=>read(options));
+    assert.equal(status.error_message,message);
+    assert.equal(status.error,'decode');
+  }
+  el.error = {code:3,message:'Playback failed: stream?sig=SHORT status=waiting'};
+  const status = await media({op:'media',args:{}},null,null,(_,options)=>read(options));
+  assert.doesNotMatch(JSON.stringify(status),/SHORT|sig=/);
+  assert.match(status.error_message,/^Playback failed: stream.* status=waiting$/);
+  for (const url of ["https://example.test/clip(1).mp4?sig=SHORT", "https://example.test/d'Art.mp4?sig=SHORT",
+                     "clip(1).mp4?sig=SHORT", "/stream?sig=SHORT", "/a/b#SHORT",
+                     "blob:https://example.test/d'Art(1)?sig=SHORT"]) {
+    el.error = {code:3,message:'Playback failed ('+url+')'};
+    const report = await media({op:'media',args:{}},null,null,(_,options)=>read(options));
+    assert.equal(report.error_code,3);
+    assert.doesNotMatch(JSON.stringify(report),/SHORT|sig=/);
+    assert.match(report.error_message,/redacted/);
+  }
 });
 
 test('paused video uses a timestamped frame without waiting for paint and rejects stale pixels', async () => {
@@ -488,6 +515,189 @@ async function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
   return runInNewContext('(' + page + ')(' + JSON.stringify({op,args,session:'test'}) + ')',
     {document,window,crypto:webcrypto,innerWidth:100,innerHeight:100,scrollX:0,scrollY:0,CSS:{escape:id=>id}});
 }
+
+test('a video that was paused is paused again where it was, whatever its page does', async () => {
+  const listeners = new Map();
+  const {el,read,steps} = playerFixture(undefined,{
+    addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener:name=>listeners.delete(name)});
+  el.play = () => { el.paused = false; el.dispatchEvent(new Event('play')); };
+  el.clock = 3;
+  el.paused = true;
+  const ready = await read({phase:'prepare'});
+  el.addEventListener('seeked',() => el.play());
+  el.clock = 9;
+  el.play();
+  const restore = () => read({phase:'restore',time:3,expect:ready.expect,frame_timeout_ms:100});
+  // The fake emits seeked but never presents time 3.
+  assert.deepEqual(plain(await restore()),{restored:false,presentation_timeout:true});
+  assert.equal(el.currentTime,3);
+  assert.equal(steps.at(-1),3);
+  assert.equal(listeners.size,0);
+  el.clock = 9;
+  await read({phase:'prepare'});
+  const pending = restore();
+  listeners.get('pointerdown')({isTrusted:true});
+  assert.deepEqual(plain(await pending),{restored:false});
+  assert.equal(listeners.size,0);
+  el.play();
+  assert.equal(el.paused,false);
+});
+
+test('capture cleanup is scoped, safe after detachment and leaves the player alone', async () => {
+  const listeners = new Map();
+  const {el,read,release,steps} = playerFixture(undefined,{
+    addEventListener:(name,fn)=>listeners.set(name,fn), removeEventListener:name=>listeners.delete(name)});
+  await read({phase:'prepare',token:'active'});
+  release('old');
+  assert.ok(listeners.size);
+  el.isConnected=false;
+  el.paused=false;
+  release('active');
+  release('active');
+  assert.equal(listeners.size,0);
+  assert.equal(el[Symbol.for('tachyon.video.capture')],undefined);
+  assert.equal(el.paused,false);
+  assert.deepEqual(steps,[]);
+});
+
+test('late video work cannot seek or restore another capture on the same player', async () => {
+  const {el,read,steps} = playerFixture();
+  const first = await read({phase:'prepare',token:'first'});
+  const pending = read({phase:'frame',token:'first',expect:first.expect,time:3});
+  const next = await read({phase:'prepare',token:'next'});
+  assert.ok((await pending).stop);
+  assert.ok((await read({phase:'frame',token:'first',expect:first.expect,time:5})).stop);
+  assert.equal((await read({phase:'restore',token:'first',expect:first.expect,time:first.start})).restored,false);
+  assert.deepEqual(steps,[3]);
+  assert.ok((await read({phase:'frame',token:'next',expect:next.expect,time:7})).jpeg);
+  assert.equal((await read({phase:'restore',token:'next',expect:next.expect,time:2.5})).restored,true);
+  assert.equal(el.currentTime,2.5);
+  assert.equal(el[Symbol.for('tachyon.video.capture')],undefined);
+});
+
+test('default restoration pauses a site restart and in-flight user input cancels seeks', async () => {
+  for (const name of ['pointerdown','wheel','keydown','touchstart','seeking']) {
+    const listeners = new Map();
+    const {el,read,steps} = playerFixture(undefined,{
+      addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener:name=>listeners.delete(name)});
+    el.paused = true;
+    const {expect} = await read({phase:'prepare'});
+    const frame = read({phase:'frame',time:3,expect,frame_timeout_ms:800});
+    el.paused = false;
+    el.clock = 11;
+    if (name === 'seeking') el.dispatchEvent(new Event('seeking'));
+    else listeners.get(name)?.({isTrusted:true});
+    assert.equal((await frame).missing,'user interaction');
+    assert.equal((await read({phase:'restore',time:2.5,expect})).restored,false);
+    assert.deepEqual(steps,[3]);
+    assert.equal(el.paused,false);
+  }
+  const {el,read} = playerFixture();
+  const {expect} = await read({phase:'prepare'});
+  el.clock = 9;
+  el.paused = false;
+  let present, registrations = 0;
+  el.requestVideoFrameCallback = fn => { present = fn; return ++registrations; };
+  const restoring = read({phase:'restore',time:2.5,expect});
+  await new Promise(resolve => setTimeout(resolve,200));
+  el.paused = false;
+  el.dispatchEvent(new Event('play'));
+  assert.equal(el.paused,true);
+  present(0,{mediaTime:4});
+  assert.equal(registrations,2);
+  present(0,{mediaTime:2.5});
+  assert.equal((await restoring).restored,true);
+  assert.equal(el.currentTime,2.5);
+  el.paused = false;
+  el.dispatchEvent(new Event('play'));
+  assert.equal(el.paused,false);
+});
+
+test('isolated input reporter includes subframes, wheel bursts and repeated keys', () => {
+  const rust = readFileSync(new URL('../src/webview.rs', import.meta.url), 'utf8');
+  const script = rust.match(/const INPUT_SCRIPT: &str = r#"([\s\S]*?)"#;/)[1];
+  for (const main of [false,true]) {
+    const listeners = {}, sent = [];
+    const window = {__tachyonInteraction:payload=>sent.push(payload)};
+    if (main) window.top = window;
+    runInNewContext(script,{window,devicePixelRatio:1,performance:{timeOrigin:1000,now:()=>80},Date:{now:()=>1083},
+      addEventListener:(name,fn)=>{ listeners[name] = fn; }});
+    const fire = (name,fields = {}) => listeners[name]({isTrusted:true,timeStamp:45,...fields});
+    fire('pointerdown',{pointerType:'mouse'});
+    fire('pointerdown',{pointerType:'touch'});
+    fire('keydown',{isTrusted:false});
+    assert.deepEqual(sent.splice(0),['mouse:1045:1048:35','touch:1045:1048:35']);
+    fire('pointerdown',{pointerType:'mouse',button:2});
+    fire('wheel',{deltaY:-5});
+    fire('keydown',{repeat:true});
+    assert.deepEqual(sent.splice(0),['right:1045:1048:35','up:1045:1048:35','repeat:1045:1048:35']);
+    for (let i = 0; i < 10; i++) { fire('wheel'); fire('keydown',{repeat:true}); }
+    assert.equal(sent.length,20);
+  }
+});
+
+test('drag counts only what the page did after the press and cleans up', () => {
+  const listeners = new Map();
+  let report;
+  class MutationObserver {
+    constructor(fn) { report = fn; }
+    observe() {}
+    takeRecords() { return []; }
+    disconnect() { report = null; }
+  }
+  const window = {navigation:new EventTarget()};
+  let under = 'div';
+  const drag = runInNewContext('('+source('drag.js')+')',{window,MutationObserver,
+    document:{elementFromPoint:()=>under === 'shadow' ?
+      {localName:'x-card',shadowRoot:{elementFromPoint:()=>({localName:'iframe'})}} : {localName:under}},
+    addEventListener:(name,fn)=>listeners.set(name,fn),
+    removeEventListener:(name,fn)=>listeners.get(name) === fn && listeners.delete(name)});
+  const points = [{x:1,y:1},{x:2,y:2}];
+  const step = (phase,token='a') => plain(drag({phase,token,points}));
+  step('watch');
+  report([{}]);
+  step('pressed');
+  assert.deepEqual(step('read'),{started:false,cancelled:false,dropped:false,changes:0,framed:false});
+  // The page may still cancel its dragstart after this listener ran.
+  const start = {isTrusted:true,defaultPrevented:false};
+  listeners.get('dragstart')(start);
+  assert.equal(step('read').started,true);
+  start.defaultPrevented = true;
+  assert.equal(step('read').started,false);
+  assert.equal(step('read').cancelled,true);
+  listeners.get('drop')({isTrusted:false});
+  assert.equal(step('read').dropped,false,'a drop the page made up is not a drop');
+  listeners.get('drop')({isTrusted:true});
+  report([{},{}]);
+  assert.deepEqual(step('end'),{started:false,cancelled:true,dropped:true,changes:2,framed:false});
+  assert.equal(listeners.size,0);
+  assert.equal(report,null);
+  assert.deepEqual(step('read'),{navigated:true});
+  for (const change of [() => window.navigation.dispatchEvent(new Event('currententrychange')),
+    () => listeners.get('load')({target:{localName:'iframe'}}), () => listeners.get('pagehide')()]) {
+    step('watch');
+    change();
+    assert.deepEqual(step('read'),{navigated:true});
+    assert.equal(listeners.size,0);
+  }
+  for (under of ['iframe','shadow']) {
+    step('watch','b');
+    assert.equal(step('end','b').framed,true,under);
+  }
+});
+
+test('drag ends keep the scroll position they were found at', async () => {
+  const scrolls = [];
+  const target = control({}, {scrollIntoView:opts=>scrolls.push(opts.block),
+    getBoundingClientRect:()=>({left:10,top:10,right:30,bottom:30,width:20,height:20})});
+  target.contains = node => node === target;
+  const doc = {querySelector:()=>target,elementFromPoint:()=>target};
+  for (const scroll of ['center','nearest','none'])
+    assert.deepEqual(plain(await inspect('point',doc,{selector:'a',scroll})),{x:20,y:20});
+  assert.deepEqual(scrolls,['center','nearest']);
+  await assert.rejects(inspect('point',doc,{x:100,y:5,scroll:'none'}),/outside the 100 by 100 viewport/);
+  assert.deepEqual(plain(await inspect('point',doc,{x:100,y:5})),{x:100,y:5});
+});
 
 test('ordinary text beside controls participates in snapshots and their change baselines',async()=>{
   const heading = control({}, {innerText:'First month free',localName:'h1',matches:()=>false});
