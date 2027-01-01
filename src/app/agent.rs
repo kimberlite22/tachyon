@@ -1135,6 +1135,16 @@ impl App {
             return Err(STOPPED.into());
         }
         let op = match op {
+            Op::WatchShot { document, params } => {
+                // Check on the UI thread after queuing, before handing Chromium the shot.
+                if t.view
+                    .as_ref()
+                    .is_none_or(|view| view.document() != document)
+                {
+                    return Err("Capture stopped. A frame changed before the screenshot.".into());
+                }
+                Op::Cdp("Page.captureScreenshot".into(), params)
+            }
             Op::HistoryEntry { entry, .. } => Op::Cdp(
                 "Page.navigateToHistoryEntry".into(),
                 json!({"entryId":entry}),

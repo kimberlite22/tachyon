@@ -160,7 +160,13 @@ impl Job<'_> {
                         params["clip"] = clip;
                         params["captureBeyondViewport"] = json!(true);
                     }
-                    let frame = self.cdp("Page.captureScreenshot", params)?;
+                    let frame = if let Some(document) = initial {
+                        // A selector lookup can finish on a different document.
+                        stay()?;
+                        self.send(Op::WatchShot { document, params })?
+                    } else {
+                        self.cdp("Page.captureScreenshot", params)?
+                    };
                     // The page can move on while the picture is taken.
                     stay()?;
                     let data = frame["data"]

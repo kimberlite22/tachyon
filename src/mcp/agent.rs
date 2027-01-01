@@ -165,6 +165,10 @@ pub enum Op {
         document: Option<u64>,
     },
     AudioCancel(String),
+    WatchShot {
+        document: u64,
+        params: Value,
+    },
     Mute(bool),
     Events(Option<bool>, bool),
     /// Evaluate a page step, subject to the current job generation.

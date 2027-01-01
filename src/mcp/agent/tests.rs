@@ -3036,7 +3036,7 @@ fn watch_moving_page(
             Op::Begin(_) | Op::End | Op::Status => {
                 let changed = (after == "setup" && counts.1 > 0)
                     || (after == "replace" && counts.0 > 0)
-                    || (matches!(after, "drain" | "last_report") && counts.2);
+                    || (matches!(after, "drain" | "last_report" | "crop") && counts.2);
                 Ok(json!({"mine":true,"document":if changed {2} else {1}}))
             }
             Op::AudioCancel(_) => Ok(Value::Null),
@@ -3048,7 +3048,19 @@ fn watch_moving_page(
                 counts.2 = true;
                 Ok(json!({"pcm":"AQACAA==","dropped_samples":0}))
             }
-            Op::Cdp(method, _) => match method.as_str() {
+            Op::WatchShot { document, params } => {
+                assert_eq!(document, 1);
+                if after == "same_crop" {
+                    assert_eq!(params["clip"]["width"], 200);
+                }
+                counts.0 += 1;
+                Ok(json!({"data":"YQ=="}))
+            }
+            Op::Cdp(method, params) => match method.as_str() {
+                "Runtime.evaluate" if page_request(&params)["op"] == "clip" => {
+                    counts.2 = true;
+                    Ok(json!({"result":{"value":{"x":5,"y":8,"width":200,"height":120}}}))
+                }
                 // A page can answer anything here, so its word must not count.
                 "Runtime.evaluate" if after == "last_report" => {
                     if counts.0 == 0 {
@@ -3072,10 +3084,6 @@ fn watch_moving_page(
                     Ok(
                         json!({"currentIndex":1,"entries":[{"url":"about:blank"},{"url":url},{"url":"https://later.test/"}]}),
                     )
-                }
-                "Page.captureScreenshot" => {
-                    counts.0 += 1;
-                    Ok(json!({"data":"YQ=="}))
                 }
                 other => panic!("unexpected {other}"),
             },
@@ -3182,6 +3190,18 @@ fn watch_returns_nothing_from_another_address() {
         assert_eq!(kinds(&reply, "audio"), 0);
         assert!(!reply.to_string().contains("new-document-playback"));
     }
+    // The crop can be valid even though the document changed while evaluating it.
+    let crop = json!({"audio":false,"selector":"video"});
+    let (moved, shots) = watch_moving_page(crop.clone(), "crop", NEVER, NEVER);
+    assert_eq!(
+        shots, 0,
+        "no screenshot should be dispatched for a stale crop"
+    );
+    assert_eq!(moved["isError"], true);
+    assert_eq!(kinds(&moved, "image"), 0);
+    let (same, shots) = watch_moving_page(crop, "same_crop", NEVER, NEVER);
+    assert_eq!(shots, 2);
+    assert_eq!(same["isError"], false);
     let (stayed, _) = watch_moving_page(json!({}), "", NEVER, NEVER);
     assert_eq!(stayed["isError"], false, "{stayed}");
     assert_eq!((kinds(&stayed, "image"), kinds(&stayed, "audio")), (2, 1));
