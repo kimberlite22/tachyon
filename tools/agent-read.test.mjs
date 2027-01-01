@@ -362,6 +362,7 @@ function playerFixture(VideoFrame, globals = {}) {
       queueMicrotask(()=>{
         handler?.(0,{mediaTime:t-1});
         handler?.(0,{mediaTime:t-0.01});
+        this.dispatchEvent(new Event('seeked'));
       });
     }
     get currentTime() { return this.clock; }
@@ -550,6 +551,186 @@ async function inspect(op, document, args = {}, window = {devicePixelRatio:2}) {
   return runInNewContext('(' + page + ')(' + JSON.stringify({op,args,session:'test'}) + ')',
     {document,window,crypto:webcrypto,innerWidth:100,innerHeight:100,scrollX:0,scrollY:0,CSS:{escape:id=>id}});
 }
+
+test('restore waits for fresh ownership before resuming after a seek or timeout', async () => {
+  for (const time of [2.5, 3]) {
+    const {el,read,release} = playerFixture();
+    let plays = 0;
+    el.play = async () => { plays++; el.paused = false; };
+    const opts = {token:'active',allow_playback:true,was_playing:true,time,frame_timeout_ms:100};
+    const ready = await read({...opts,phase:'prepare'});
+    el.clock = 1;
+    const pending = read({...opts,phase:'restore',expect:ready.expect});
+    const result = await pending;
+    assert.equal(plays,0);
+    assert.equal(result.resume,true);
+    release('active');
+    await read({...opts,phase:'resume',expect:ready.expect});
+    assert.equal(plays,0);
+  }
+});
+
+test('restore cancellation interrupts the matching seek and a pending hidden play', async () => {
+  for (const stage of ['seek','play','timeout']) {
+    const {el,read,release} = playerFixture();
+    let plays = 0;
+    el.play = () => { ++plays; el.paused = false; return new Promise(()=>{}); };
+    const opts = {token:'active',allow_playback:true,was_playing:true,time:3,frame_timeout_ms:100};
+    const ready = await read({...opts,phase:'prepare'});
+    const step = phase => read({...opts,phase,expect:ready.expect});
+    if (stage !== 'seek') {
+      el.clock = 3;
+      assert.equal((await step('restore')).resume,true);
+    }
+    const pending = step(stage === 'seek' ? 'restore' : 'resume');
+    release('stale');
+    assert.equal(plays,stage === 'seek' ? 0 : 1);
+    if (stage !== 'timeout') release('active');
+    assert.equal((await pending).restored,false);
+    assert.equal(el.paused,true);
+    assert.equal(el[Symbol.for('tachyon.video.capture')],undefined);
+  }
+});
+
+test('playing fallback never labels mutable pixels with an earlier callback timestamp', async () => {
+  const {el,read,draws} = playerFixture();
+  const ready = await read({phase:'prepare',allow_playback:true});
+  el.paused = false;
+  const pending = read({phase:'frame',time:1,expect:ready.expect,allow_playback:true,frame_timeout_ms:100});
+  el.clock = 1.07;
+  const frame = await pending;
+  assert.ok(frame.missing);
+  assert.equal(draws.length,0);
+  assert.equal(frame.jpeg,undefined);
+});
+
+test('pausing after a sample starts cannot relabel a later picture with a callback time', async () => {
+  for (const bound of [false,true]) {
+    const {el,read,draws} = playerFixture(bound ? class {
+      constructor() { this.timestamp = 1070000; }
+      close() {}
+    } : undefined);
+    const ready = await read({phase:'prepare',allow_playback:true});
+    el.paused = false;
+    const pending = read({phase:'frame',time:1,expect:ready.expect,allow_playback:true,frame_timeout_ms:100});
+    el.clock = 1.07;
+    el.paused = true;
+    const frame = await pending;
+    if (bound) {
+      assert.equal(frame.actual,1.07);
+      assert.equal(frame.jpeg,'YQ==');
+    } else {
+      assert.ok(frame.missing);
+      assert.equal(draws.length,0);
+      assert.equal(frame.jpeg,undefined);
+    }
+  }
+});
+
+test('paused restoration keeps the pause when play notification follows seeked', async () => {
+  const {el,read} = playerFixture();
+  el.paused = true;
+  const ready = await read({phase:'prepare',allow_playback:true});
+  el.addEventListener('seeked',()=>{
+    el.paused = false;
+    setTimeout(()=>el.dispatchEvent(new Event('play')),0);
+  });
+  // Deliver seeked in a later task, after presentation with seeking already false.
+  const dispatch = el.dispatchEvent.bind(el);
+  let deliver;
+  const notified = new Promise(resolve=>{ deliver = resolve; });
+  el.dispatchEvent = event => {
+    if (event.type !== 'seeked') return dispatch(event);
+    setTimeout(()=>{ dispatch(event); deliver(); },0);
+    return true;
+  };
+  el.clock = 1;
+  const result = await read({phase:'restore',expect:ready.expect,time:ready.start,allow_playback:true});
+  await notified;
+  assert.equal(result.restored,true);
+  assert.equal(el.paused,true);
+});
+
+test('allow_playback takes a matching frame from a playing video and leaves it running', async () => {
+  let ahead = 0;
+  const {el,read,steps} = playerFixture(class {
+    constructor(video) { this.timestamp = (video.currentTime + ahead) * 1e6; }
+    close() {}
+  });
+  el.play = async () => { el.paused = false; };
+  const ready = await read({phase:'prepare',allow_playback:true});
+  assert.equal(ready.was_playing,true);
+  assert.equal(el.paused,true);
+  // The site starts the player again after every seek.
+  el.paused = false;
+  const frame = (time,allow_playback=true) =>
+    read({phase:'frame',time,expect:ready.expect,frame_timeout_ms:100,allow_playback});
+  ahead = 0.04;
+  const taken = await frame(1);
+  assert.equal(taken.method,'playback');
+  assert.equal(taken.actual,1.04);
+  assert.equal(taken.jpeg,'YQ==');
+  assert.equal(el.paused,false);
+  ahead = 0.5;
+  assert.equal((await frame(2)).missing,'frame timeout','a frame from another moment never passes as this one');
+  assert.deepEqual(plain(await frame(1,false)),{missing:'playback resumed',stop:true});
+  // The site can also start it in its own handler for the seek, ahead of this one.
+  el.paused = true;
+  el.addEventListener('seeked',() => { el.paused = false; });
+  assert.deepEqual(plain(await frame(3,false)),{missing:'playback resumed',stop:true});
+  // Playing at the end: neither paused nor moved.
+  const before = steps.length;
+  const restore = options => read({phase:'restore',time:2.5,expect:ready.expect,...options});
+  assert.deepEqual(plain(await restore({allow_playback:true,was_playing:true})),{restored:false,playing:true});
+  assert.equal(steps.length,before);
+  // It played before and the pause held, so it plays again.
+  await read({phase:'prepare',allow_playback:true});
+  assert.equal((await restore({allow_playback:true,was_playing:true})).resume,true);
+  assert.deepEqual(plain(await restore({phase:'resume',allow_playback:true,was_playing:true})),{restored:true,playing:true});
+  assert.equal(el.currentTime,2.5);
+});
+
+test('allow_playback restores a paused player unless the user took over', async () => {
+  const listeners = new Map();
+  const {el,read,steps} = playerFixture(undefined,{
+    addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener:name=>listeners.delete(name)});
+  el.play = () => { el.paused = false; el.dispatchEvent(new Event('play')); };
+  el.clock = 3;
+  el.paused = true;
+  const ready = await read({phase:'prepare',allow_playback:true});
+  assert.equal(ready.was_playing,false);
+  el.addEventListener('seeked',() => el.play());
+  el.clock = 9;
+  el.play();
+  const restore = () => read({phase:'restore',time:3,expect:ready.expect,allow_playback:true,was_playing:false,frame_timeout_ms:100});
+  // The fake emits seeked but never presents time 3.
+  assert.deepEqual(plain(await restore()),{restored:false,playing:false,presentation_timeout:true});
+  assert.equal(el.currentTime,3);
+  assert.equal(steps.at(-1),3);
+  assert.equal(listeners.size,0);
+  el.clock = 9;
+  await read({phase:'prepare',allow_playback:true});
+  const pending = restore();
+  listeners.get('pointerdown')({isTrusted:true});
+  assert.deepEqual(plain(await pending),{restored:false,playing:true});
+  assert.equal(listeners.size,0);
+  el.play();
+  assert.equal(el.paused,false);
+});
+
+test('allow_playback cannot substitute a matching clock for a missing decoded timestamp', async () => {
+  const {el,read,draws} = playerFixture(class {
+    constructor() { this.timestamp = null; }
+    close() {}
+  });
+  const ready = await read({phase:'prepare',allow_playback:true});
+  el.paused = false;
+  const frame = await read({phase:'frame',time:0,expect:ready.expect,allow_playback:true,frame_timeout_ms:100});
+  assert.equal(frame.missing,'frame timeout');
+  assert.equal(draws.length,0);
+  await read({phase:'restore',time:ready.start,expect:ready.expect,allow_playback:true,was_playing:true});
+  assert.equal(el.paused,false);
+});
 
 test('a video that was paused is paused again where it was, whatever its page does', async () => {
   const listeners = new Map();

@@ -78,6 +78,7 @@ pub(super) struct Activity {
     actor: Option<Identity>,
     action: String,
     pub generation: u64,
+    video: Option<String>,
     running: usize,
     page_work: PageWork,
     boost_cancels: BoostCancels,
@@ -474,6 +475,9 @@ impl Tab {
 
     fn user_input(&mut self, navigating: bool, reason: &'static str) -> bool {
         self.work.last_user = Some(Instant::now());
+        if let (Some(token), Some(view)) = (self.work.video.take(), &self.view) {
+            view.execute_script(&release_video(&token), |_| {});
+        }
         if !self.agent {
             return false;
         }
@@ -596,6 +600,14 @@ fn sanitize_download_url(raw: &str) -> (Option<String>, Option<bool>) {
     let clean = mcp::agent::diagnostics::redact_url(raw);
     let redacted = (clean.as_deref() != Some(raw)).then_some(true);
     (clean, redacted)
+}
+
+fn release_video(token: &str) -> String {
+    format!(
+        "({})({})",
+        include_str!("../mcp/agent/video-release.js"),
+        json!(token)
+    )
 }
 
 fn record_cancel(cancel: Option<&McpCancel>, view: &WebView, tab_id: TabId, cdp_id: Option<i32>) {
@@ -1107,16 +1119,15 @@ impl App {
             return Ok(None);
         }
         if let Op::VideoEnd(token) = op {
+            if t.work.video.as_ref() == Some(&token) {
+                t.work.video = None;
+            }
             // A discarded view has no active player or listeners. Do not wake it.
             let Some(view) = t.view.as_ref() else {
                 return Ok(Some(Value::Null));
             };
             let tx = answer.clone();
-            let code = format!(
-                "({})({})",
-                include_str!("../mcp/agent/video-release.js"),
-                json!(token)
-            );
+            let code = release_video(&token);
             view.execute_script(&code, move |v| {
                 let _ = tx.send(v.map(|_| Value::Null));
             });
@@ -1151,6 +1162,18 @@ impl App {
             ),
             Op::ChildNavigate(params) => Op::Cdp("Page.navigate".into(), params),
             Op::VisitorNavigate(url) => Op::Cdp("Page.navigate".into(), json!({"url":url})),
+            Op::VideoEval {
+                token,
+                prepare,
+                params,
+            } => {
+                if prepare {
+                    t.work.video = Some(token);
+                } else if t.work.video.as_ref() != Some(&token) {
+                    return Err(STOPPED.into());
+                }
+                Op::Cdp("Runtime.evaluate".into(), params)
+            }
             Op::PageEval(params, session) => {
                 if let Some(session) = session {
                     let tx = answer.clone();
@@ -1571,6 +1594,20 @@ fn same_site_host(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_input_and_stop_revoke_pending_video_even_on_kept_tabs() {
+        for reason in ["user_input", "user_stopped"] {
+            for kept in [false, true] {
+                let mut tab = Tab::new(1, String::new(), String::new());
+                tab.agent = true;
+                tab.work.important = kept;
+                tab.work.video = Some("capture".into());
+                tab.user_input(false, reason);
+                assert!(tab.work.video.is_none());
+            }
+        }
+    }
 
     #[test]
     fn user_navigation_interrupts_even_on_an_already_touched_canvas() {

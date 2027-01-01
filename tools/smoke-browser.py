@@ -3893,6 +3893,28 @@ def check_video(root, user_page):
         stopped = json.loads(call("video_frames", tab=tab, times=[0.5])[1]["text"])
         assert stopped["stopped"] == "playback resumed" and stopped["frames_captured"] == 0, stopped
         assert js(tab, "v.paused") and stopped.get("restored_time") == 0, stopped
+        assert js(tab, "v.play().then(() => !v.paused)") is True
+        # The first frame can be taken before the site starts the player again. By the second it plays.
+        blocks = call("video_frames", tab=tab, times=[0.6, 1.3], allow_playback=True)
+        report = json.loads(blocks[1]["text"])
+        for wanted, frame in zip([0.6, 1.3], report["frames"]):
+            assert "actual" in frame and abs(frame["actual"] - wanted) <= .1, report
+        assert report["frames"][1]["method"] == "playback", report
+        red, blue = jpeg_pixels(blocks, call, tab)
+        assert red[0] > 200 and red[2] < 50 and blue[2] > 200 and blue[0] < 50, (red, blue)
+        assert report["playing"] is True and js(tab, "v.paused") is False, report
+        # Paused before the call, so paused again at its place, although the site restarts it.
+        js(tab, """(async () => {
+            restarts = false;
+            v.pause();
+            await new Promise(r => { v.addEventListener('seeked', r, {once: true}); v.currentTime = 0.2; });
+            restarts = true;
+            return true;
+        })()""")
+        report = json.loads(call("video_frames", tab=tab, times=[0.7], allow_playback=True)[1]["text"])
+        assert report["frames_captured"] == 1 and report["playing"] is False, report
+        paused, place = js(tab, "[v.paused, v.currentTime]")
+        assert paused and abs(place - 0.2) <= .1, (paused, place, report)
         assert js(tab, "typeof window.__tachyonInteraction === 'undefined'") is True
         assert js(tab, "typeof window[Symbol.for('tachyon.video.capture')] === 'undefined'") is True
         call("close_tab", tab=tab)
