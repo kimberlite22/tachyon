@@ -464,6 +464,42 @@ static class Checks
         }
     }
 
+    static void CheckBackgroundApproval()
+    {
+        var executable = Environment.ProcessPath!;
+        var open = new JsonObject { ["tool"] = "open", ["app"] = "tool.exe" };
+        Desktop.ValidateAction(open);
+        open["administrator"] = false;
+        Desktop.ValidateAction(open);
+        open["administrator"] = true;
+        Refuses(() => Desktop.ValidateAction(open));
+        foreach (var bad in new[] { @"\\host\game.exe", @"C:game.exe", @"C:\game.exe:other.exe",
+            @"C:\game.exe /flag", "C:\\bad\nname.exe", "C:\\bad\u202ename.exe" })
+            Refuses(() => AdminApp.ValidatePath(bad));
+        open["app"] = executable;
+        Desktop.ValidateAction(open);
+        open["administrator"] = "true";
+        Refuses(() => Desktop.ValidateAction(open));
+        var refusal = (JsonObject)Desktop.Deliver("open", mark => { mark(); throw new Desktop.ElevationRequired(); });
+        Require(refusal["requiresAdministrator"]!.GetValue<bool>() && refusal["delivery"]!.ToString() == "notStarted");
+        var pair = new Pair("user", "worker", Guid.NewGuid().ToString("N"));
+        Refuses(() => AdminApp.Start(pair, executable, Environment.ProcessId));
+        Require(AdminApp.Pipe(pair, Guid.NewGuid()) != AdminApp.Pipe(pair, Guid.NewGuid()));
+        Require(ApprovalViewer.Translate(new Point(640, 0), new Size(640, 360)) == null);
+        Require(ApprovalViewer.Translate(new Point(-1, 0), new Size(640, 360)) == null);
+        Require(ApprovalViewer.Translate(new Point(320, 180), new Size(640, 360)) == new Point(640, 360));
+        Require(ApprovedApp.Matches(10, 10, 2, 2, false));
+        Require(!ApprovedApp.Matches(10, 11, 2, 2, false) && !ApprovedApp.Matches(10, 10, 2, 3, false));
+        Require(!ApprovedApp.Matches(10, 10, 2, 2, true) && !ApprovedApp.Matches(0, 0, 2, 2, false));
+        ApprovedApp.ValidateInput("click", new JsonObject { ["x"] = 1279, ["y"] = 719 });
+        ApprovedApp.ValidateInput("press", new JsonObject { ["key"] = "F4" });
+        Refuses(() => ApprovedApp.ValidateInput("press", new JsonObject { ["key"] = "Win+R" }));
+        Refuses(() => ApprovedApp.ValidateInput("click", new JsonObject { ["element"] = "e1" }));
+        Refuses(() => ApprovedApp.ValidateInput("click", new JsonObject { ["x"] = 1280, ["y"] = 719 }));
+        Refuses(() => ApprovedApp.ValidateInput("open", open));
+        Refuses(() => ApprovedApp.ValidateInput("files", new JsonObject()));
+    }
+
     static void CheckPcWindows()
     {
         var first = new PcWindow(new IntPtr(10), 101, 1);
@@ -549,6 +585,7 @@ static class Checks
         Require(unavailable["installationState"]!.ToString() == "unknown");
         CheckPcWindows();
         CheckAdminWindow();
+        CheckBackgroundApproval();
         Require(PcPanel.StopReason(0xff, false) == null && PcPanel.StopReason(0x200, true) == null);
         var reasons = new[] { 0x312, 0x2b1, 0x7e, 0xff }.Select(m => PcPanel.StopReason(m, true)).ToArray();
         Require(reasons.All(s => !string.IsNullOrEmpty(s)) && reasons.Distinct().Count() == reasons.Length);
@@ -684,11 +721,13 @@ static class Checks
             {
                 if (key == "element" && name == "click") continue; // Exercise coordinate clicks.
                 if (field!["type"]!.ToString() == "integer") step[key] = 1;
+                else if (field["type"]!.ToString() == "boolean") step[key] = field["default"]!.GetValue<bool>();
                 else step[key] = key switch { "app" => "tool.exe", "button" => "left", _ => "A" };
             }
             Desktop.ValidateAction(step);
         }
         Require(Fields("pc_request")["label"]!["maxLength"]!.GetValue<int>() == 72);
+        Require(!Fields("desk_open")["administrator"]!["default"]!.GetValue<bool>());
         var scope = Fields("pc_request")["scope"]!;
         Require(PcGrant.Request("steer", "Check windows").Scope == scope["default"]!.ToString());
         foreach (var option in scope["enum"]!.AsArray())

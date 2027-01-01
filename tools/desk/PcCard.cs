@@ -43,6 +43,7 @@ sealed class PcCard : IDisposable
         var scope = adminApp != null ? $"{adminApp} (admin)" : allWindows ? "all windows" : "this window";
         (heading, status) = mode switch
         {
+            "launch" => ($"Run and control {adminApp} as admin?", ""),
             "observe" => ($"Agent wants to view {scope}", $"Agent can view {scope}"),
             "guide" => ($"Agent wants to guide you in {scope}", $"Agent can guide you in {scope}"),
             _ => ($"Agent wants to control {scope}", $"Agent can control {scope}")
@@ -53,7 +54,7 @@ sealed class PcCard : IDisposable
         using var g = Graphics.FromImage(sample);
         g.TextRenderingHint = TextRenderingHint.AntiAlias;
         int Lines(string text, Font face) => (int)Math.Ceiling(g.MeasureString(text, face, TextWidth - 4).Height);
-        task = Balance(g, label);
+        task = mode == "launch" ? label : Balance(g, label);
         headingHeight = Math.Max(Lines(heading, title), Lines(status, title)) + 2;
         Height = 34 + headingHeight + Lines(task, body);
     }
@@ -179,6 +180,17 @@ sealed class PcCard : IDisposable
     internal static void Preview(string folder)
     {
         Directory.CreateDirectory(folder);
+        using (var launch = new PcCard("launch", @"C:\Program Files\Example\Example.exe", adminApp: "Example.exe"))
+        using (var image = new Bitmap(Width + 32, launch.Height + 32))
+        using (var g = Graphics.FromImage(image))
+        using (var frame = new Pen(Color.FromArgb(100, 203, 255), 2))
+        {
+            g.Clear(Color.FromArgb(20, 20, 20));
+            g.DrawRectangle(frame, 10, 10, Width + 12, launch.Height + 12);
+            g.TranslateTransform(16, 16);
+            launch.Paint(g, false, Rectangle.Empty, false);
+            image.Save(Path.Combine(folder, "pc-background-launch.png"), System.Drawing.Imaging.ImageFormat.Png);
+        }
         foreach (var (allWindows, adminApp) in new (bool, string?)[] { (false, null), (true, null), (false, "Example.exe") })
         foreach (var (mode, task) in new[] { ("observe", "Check which microphone Discord uses during voice calls"),
             ("guide", "Select a microphone in Discord"), ("steer", "Fix the microphone input in Discord") })

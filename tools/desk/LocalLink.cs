@@ -122,22 +122,25 @@ static class LocalLink
             Console.WriteLine("ready");
             using var stop = new CancellationTokenSource();
             var end = child.WaitForExitAsync();
-            var audio = ServeAudio(p, child, stop.Token);
+            using var channel = new SemaphoreSlim(1, 1);
+            var audio = ServeAudio(p, child, channel, stop.Token);
+            var approval = ApprovalViewer.Serve(p, worker, child, channel, stop.Token);
+            var services = Task.WhenAny(audio, approval).Unwrap();
             var exited = WorkerExited(worker, session, stop.Token);
-            var done = await Task.WhenAny(end, audio, exited);
+            var done = await Task.WhenAny(end, services, exited);
             if (done == exited)
             {
                 // A normal sign-out ends the connection soon after the worker. Explorer can
                 // keep the logon alive instead: report that while the connection stays.
                 if (await exited)
                 {
-                    var next = await Task.WhenAny(end, audio, Task.Delay(10000));
-                    if (next != end && next != audio) await Report(p, session, "worker_exited", 0);
+                    var next = await Task.WhenAny(end, services, Task.Delay(10000));
+                    if (next != end && next != services) await Report(p, session, "worker_exited", 0);
                 }
-                done = await Task.WhenAny(end, audio);
+                done = await Task.WhenAny(end, services);
             }
             stop.Cancel();
-            if (done == audio && audio.IsFaulted && !child.HasExited)
+            if (done == services && services.IsFaulted && !child.HasExited)
             {
                 try { child.Kill(); }
                 catch (Exception e) when (e is InvalidOperationException or Win32Exception) { }
@@ -217,7 +220,7 @@ static class LocalLink
 
     static bool ValidDuration(int ms) => ms is >= MinClipMs and <= MaxClipMs;
 
-    static async Task ServeAudio(Pair pair, Process child, CancellationToken cancel)
+    static async Task ServeAudio(Pair pair, Process child, SemaphoreSlim channel, CancellationToken cancel)
     {
         while (!cancel.IsCancellationRequested)
         {
@@ -225,8 +228,10 @@ static class LocalLink
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 65536, pair.Permissions());
             await pipe.WaitForConnectionAsync(cancel);
             if (!Desktop.FromDesk(pipe, pair)) continue;
+            await channel.WaitAsync(cancel);
             try { await ServeClip(pipe, child.StandardInput, child.StandardOutput, cancel); }
             catch (IOException) when (!child.HasExited) { }
+            finally { channel.Release(); }
         }
     }
 

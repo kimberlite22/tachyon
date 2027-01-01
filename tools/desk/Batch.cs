@@ -12,6 +12,10 @@ sealed partial class Desktop
 
     static string Button(JsonObject args) => args["button"]?.GetValue<string>() ?? "left";
 
+    static bool Administrator(JsonObject args) => args.ContainsKey("administrator")
+        ? args["administrator"]?.GetValue<bool>() ?? throw new ArgumentException("Expected a boolean administrator option.")
+        : false;
+
     static void ValidateOpen(string app, int ms)
     {
         if (ms is < 1 or > 15000) throw new ArgumentException("Wait 1 to 15000 ms for the app's window.");
@@ -37,7 +41,8 @@ sealed partial class Desktop
         {
             string key = field.TrimEnd('?');
             if (field.EndsWith('?') && !step.ContainsKey(key)) continue;
-            if (Mcp.IsInteger(key)) _ = Number(key);
+            if (key == "administrator") _ = Administrator(step);
+            else if (Mcp.IsInteger(key)) _ = Number(key);
             else _ = Text(key);
         }
         if (step.ContainsKey("ms")) _ = Number("ms");
@@ -47,7 +52,10 @@ sealed partial class Desktop
             Input.Validate(Number("x"), Number("y"));
         switch (tool)
         {
-            case "open": ValidateOpen(Text("app"), Duration(step, tool)); break;
+            case "open":
+                if (Administrator(step)) AdminApp.ValidatePath(Text("app"));
+                else ValidateOpen(Text("app"), Duration(step, tool));
+                break;
             case "wait": ValidateWait(Text("text"), Duration(step, tool)); break;
             case "click": Input.ButtonFlag(Button(step)); break;
             case "drag": Input.Validate(Number("endX"), Number("endY")); break;
@@ -63,6 +71,15 @@ sealed partial class Desktop
     {
         bool attempted = false;
         try { return dispatch(() => attempted = true); }
+        catch (ElevationRequired) when (tool == "open")
+        {
+            return new JsonObject
+            {
+                ["inputError"] = "Windows requires administrator approval for this app.",
+                ["requiresAdministrator"] = true, ["tool"] = tool, ["attempted"] = true,
+                ["delivery"] = "notStarted", ["retryInput"] = false
+            };
+        }
         catch (Exception) when (attempted)
         {
             return new JsonObject

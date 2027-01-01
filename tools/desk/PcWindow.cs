@@ -60,6 +60,11 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId, string? Adm
         using var current = Process.GetCurrentProcess();
         if (current.SessionId != SessionList.ConsoleId() || current.SessionId == 0)
             throw new InvalidOperationException("The active local Windows session is required.");
+        CheckInputDesktop();
+    }
+
+    internal static void CheckInputDesktop()
+    {
         var desktop = OpenInputDesktop(0, false, 1); // DESKTOP_READOBJECTS
         try
         {

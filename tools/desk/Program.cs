@@ -34,6 +34,7 @@ record Pair(string operatorSid, string workerSid, string pipe, int slot = 1, str
 
 static class Program
 {
+    internal const int CallTimeoutMs = 35000;
     static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
@@ -53,6 +54,8 @@ static class Program
                 return 0;
             }
             if (args is ["link", var slot]) return LocalLink.Run(Load(int.Parse(slot))).GetAwaiter().GetResult();
+            if (args is ["approve-app", var number, var worker, var ticket])
+                return ApprovedApp.Run(Load(int.Parse(number)), int.Parse(worker), Guid.ParseExact(ticket, "N"));
             if (args is ["status"])
             {
                 Console.WriteLine(new Pool().Send(new { tool = "status" }));
@@ -105,7 +108,7 @@ static class Program
         if (pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value != pair.workerSid)
             throw new UnauthorizedAccessException("Unexpected desktop worker.");
         workerPid = Desktop.ServerProcess(pipe);
-        using var timeout = new CancellationTokenSource(35000);
+        using var timeout = new CancellationTokenSource(CallTimeoutMs);
         var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request) + "\n");
         if (body.Length > 256 * 1024) throw new InvalidDataException("Desktop request too large.");
         pipe.WriteAsync(body.AsMemory(), timeout.Token).AsTask().GetAwaiter().GetResult();
@@ -141,7 +144,7 @@ static class Program
             _ = Task.Run(async () =>
             {
                 using (pipe)
-                using (var deadline = new CancellationTokenSource(35000))
+                using (var deadline = new CancellationTokenSource(CallTimeoutMs))
                 {
                     try
                     {

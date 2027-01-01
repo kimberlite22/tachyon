@@ -45,6 +45,14 @@ sealed partial class Desktop
     internal static int ServerProcess(NamedPipeClientStream connection) =>
         GetNamedPipeServerProcessId(connection.SafePipeHandle, out int pid) ? pid : 0;
 
+    internal static bool IsWorker(NamedPipeServerStream connection, Pair p, int worker) =>
+        worker > 0 && FromDesk(connection, p) &&
+        GetNamedPipeClientProcessId(connection.SafePipeHandle, out int pid) && pid == worker;
+
+    internal static bool IsConsoleServer(NamedPipeClientStream connection) =>
+        GetNamedPipeServerSessionId(connection.SafePipeHandle, out uint id) &&
+        id != 0 && id != Session && id == SessionList.ConsoleId();
+
     internal static bool FromDesk(NamedPipeServerStream connection, Pair p) =>
         GetNamedPipeClientSessionId(connection.SafePipeHandle, out uint id) &&
         ValidSession(p, (int)id, SessionList.ConsoleId(), SessionList.ActiveRdp((int)id), SessionList.ClientName((int)id));
@@ -94,6 +102,7 @@ sealed partial class Desktop
                         if (!owner.HasExited) return;
                     }
                     catch (ArgumentException) { }
+                    EndAdmin();
                     turn.Release(turn.Owner);
                 }
                 if (turn.Mode is "human" or "paused") return;

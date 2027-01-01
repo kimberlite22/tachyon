@@ -183,7 +183,7 @@ static class Input
         Move(x, y);
         Send(Wheel(delta));
     }
-    internal static void Drag(int x, int y, int endX, int endY)
+    internal static void Drag(int x, int y, int endX, int endY, Action<int, int>? check = null)
     {
         Validate(endX, endY);
         Move(x, y);
@@ -193,7 +193,9 @@ static class Input
             for (int i = 1; i <= 16; i++)
             {
                 Thread.Sleep(12);
-                Move(x + (endX - x) * i / 16, y + (endY - y) * i / 16);
+                int nextX = x + (endX - x) * i / 16, nextY = y + (endY - y) * i / 16;
+                check?.Invoke(nextX, nextY);
+                Move(nextX, nextY);
             }
         }
         finally { Release(); }
