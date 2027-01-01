@@ -569,6 +569,29 @@ test('playing fallback never labels mutable pixels with an earlier callback time
   assert.equal(frame.jpeg,undefined);
 });
 
+test('pausing after a sample starts cannot relabel a later picture with a callback time', async () => {
+  for (const bound of [false,true]) {
+    const {el,read,draws} = playerFixture(bound ? class {
+      constructor() { this.timestamp = 1070000; }
+      close() {}
+    } : undefined);
+    const ready = await read({phase:'prepare',allow_playback:true});
+    el.paused = false;
+    const pending = read({phase:'frame',time:1,expect:ready.expect,allow_playback:true,frame_timeout_ms:100});
+    el.clock = 1.07;
+    el.paused = true;
+    const frame = await pending;
+    if (bound) {
+      assert.equal(frame.actual,1.07);
+      assert.equal(frame.jpeg,'YQ==');
+    } else {
+      assert.ok(frame.missing);
+      assert.equal(draws.length,0);
+      assert.equal(frame.jpeg,undefined);
+    }
+  }
+});
+
 test('paused restoration keeps the pause when play notification follows seeked', async () => {
   const {el,read} = playerFixture();
   el.paused = true;

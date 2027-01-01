@@ -337,11 +337,15 @@ async (el, options) => {
     }
     function decoded(_, frame) {
       if (done) return;
-      // A playing video can already show a later picture than this callback describes.
-      if (!el.paused) currentFrame();
-      if (!done && el.paused) draw(el, frame.mediaTime, 'callback');
-      if (!done && !el.paused && !globalThis.VideoFrame)
-        finish({missing:'timestamped playback frame unavailable'});
+      // A pause can arrive between presentation and this callback. For opt-in
+      // playback always sample the timestamp and pixels from the same object.
+      if (allow || !el.paused) {
+        currentFrame();
+        if (!done && !globalThis.VideoFrame)
+          finish({missing:'timestamped playback frame unavailable'});
+      } else {
+        draw(el, frame.mediaTime, 'callback');
+      }
       if (!done) callback = el.requestVideoFrameCallback(decoded);
     }
     try {
