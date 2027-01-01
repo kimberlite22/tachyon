@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Windows.Automation;
@@ -14,7 +15,7 @@ using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
 
-sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
+sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId, string? AdminApp = null)
 {
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
@@ -24,6 +25,8 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, int length, out int used);
     [DllImport("kernel32.dll")] static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder name, ref int length);
     [DllImport("advapi32.dll")] static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
     [DllImport("advapi32.dll")] static extern bool GetTokenInformation(SafeAccessTokenHandle token, int info, out int elevated, int size, out int used);
 
@@ -73,26 +76,79 @@ sealed record PcWindow(IntPtr Handle, uint ProcessId, uint ThreadId)
         finally { if (desktop != IntPtr.Zero) CloseDesktop(desktop); }
     }
 
-    internal static PcWindow Inspect(IntPtr handle)
+    static bool Elevated(SafeAccessTokenHandle token)
     {
-        uint thread = GetWindowThreadProcessId(handle, out uint pid);
-        if (handle == IntPtr.Zero || thread == 0 || pid == 0 || pid == Environment.ProcessId)
-            throw new InvalidOperationException("Bring an app window to the front.");
-        var window = new PcWindow(handle, pid, thread);
+        if (!GetTokenInformation(token, 20, out int elevated, sizeof(int), out int used) || used != sizeof(int))
+            throw new InvalidOperationException("Cannot verify administrator access.");
+        return elevated != 0;
+    }
+
+    internal static void VerifyAccess(bool adminWindow, bool elevated, bool deskElevated = false,
+        SecurityIdentifier? user = null, SecurityIdentifier? owner = null)
+    {
+        if (!adminWindow && elevated)
+            throw new InvalidOperationException("This scope excludes administrator apps. One administrator window requires admin_window.");
+        if (!adminWindow) return;
+        if (!elevated) throw new InvalidOperationException("Bring an administrator app to the front.");
+        if (!deskElevated) throw new InvalidOperationException("Administrator windows require Desk to be running as administrator.");
+        if (user == null || user != owner)
+            throw new InvalidOperationException("The administrator app must belong to this Windows account.");
+    }
+
+    // Read the executable from the same process handle as the token. Neither
+    // the agent's task label nor a window title establishes the app's identity.
+    static string ImageName(SafeProcessHandle process)
+    {
+        var buffer = new StringBuilder(260);
+        while (true)
+        {
+            int length = buffer.Capacity;
+            if (QueryFullProcessImageName(process, 0, buffer, ref length))
+            {
+                string name = System.IO.Path.GetFileName(buffer.ToString());
+                if (!string.IsNullOrWhiteSpace(name)) return name;
+                throw new InvalidOperationException("Cannot identify the administrator app.");
+            }
+            int error = Marshal.GetLastWin32Error();
+            if (error != 122) throw new Win32Exception(error, "Cannot identify the administrator app.");
+            buffer.EnsureCapacity(checked(buffer.Capacity * 2));
+        }
+    }
+
+    internal static string? InspectProcess(uint pid, bool adminWindow)
+    {
         using var target = Process.GetProcessById((int)pid);
         using var process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
         if (process.IsInvalid || target.SessionId != SessionList.ConsoleId() || !OpenProcessToken(process, 8, out var token))
             throw new InvalidOperationException("Cannot verify this app.");
         using (token)
-            if (!GetTokenInformation(token, 20, out int elevated, sizeof(int), out _) || elevated != 0)
-                throw new InvalidOperationException("Choose a non-administrator app.");
+        {
+            bool elevated = Elevated(token);
+            if (!adminWindow)
+            {
+                VerifyAccess(false, elevated);
+                return null;
+            }
+            using var self = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
+            using var owner = new WindowsIdentity(token.DangerousGetHandle());
+            VerifyAccess(true, elevated, Elevated(self.AccessToken), self.User, owner.User);
+            return ImageName(process);
+        }
+    }
+
+    static PcWindow Inspect(IntPtr handle, bool adminWindow = false)
+    {
+        uint thread = GetWindowThreadProcessId(handle, out uint pid);
+        if (handle == IntPtr.Zero || thread == 0 || pid == 0 || pid == Environment.ProcessId)
+            throw new InvalidOperationException("Bring an app window to the front.");
+        var window = new PcWindow(handle, pid, thread, InspectProcess(pid, adminWindow));
         if (!window.Matches(handle)) throw new InvalidOperationException("The app window changed.");
         return window;
     }
 
-    internal static PcWindow Current()
+    internal static PcWindow Current(bool adminWindow = false)
     {
-        var window = Inspect(GetForegroundWindow());
+        var window = Inspect(GetForegroundWindow(), adminWindow);
         if (!window.InFront) throw new InvalidOperationException("The foreground window changed.");
         return window;
     }

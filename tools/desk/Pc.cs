@@ -47,10 +47,14 @@ sealed class PcTarget(PcWindow window)
 // A grant is private to one stdio connection and one visible notification.
 sealed class PcGrant(string mode, string label, string scope)
 {
+    internal const string DefaultScope = "window";
+    const string AllScope = "all_windows", AdminScope = "admin_window";
+    internal static readonly string[] Scopes = [DefaultScope, AllScope, AdminScope];
     internal string Mode => mode;
     internal string Scope => scope;
-    internal bool AllWindows => Scope == "all_windows";
-    internal bool Automatic(Func<string, bool> remembered) => !AllWindows && remembered(Mode);
+    internal bool AllWindows => Scope == AllScope;
+    internal bool AdminWindow => Scope == AdminScope;
+    internal bool Automatic(Func<string, bool> remembered) => Scope == DefaultScope && remembered(Mode);
     internal string Label => label;
     int approved;
     sealed record Ending(string Reason, string Outcome);
@@ -86,10 +90,10 @@ sealed class PcGrant(string mode, string label, string scope)
     PcTarget? target;
     internal PcTarget? Target => Volatile.Read(ref target);
 
-    internal static PcGrant Request(string mode, string label, string scope = "window")
+    internal static PcGrant Request(string mode, string label, string scope = DefaultScope)
     {
-        if (scope is not ("window" or "all_windows"))
-            throw new ArgumentException("Choose window or all_windows.");
+        if (!Scopes.Contains(scope))
+            throw new ArgumentException("Unknown scope. Available scopes: " + string.Join(", ", Scopes) + ".");
         if (mode is not ("observe" or "guide" or "steer"))
             throw new ArgumentException("Choose observe, guide or steer.");
         if (string.IsNullOrWhiteSpace(label) || label.Length > 72 ||
@@ -98,10 +102,12 @@ sealed class PcGrant(string mode, string label, string scope)
         return new PcGrant(mode, label, scope);
     }
 
-    internal void Allow(bool noticeVisible, PcWindow? window)
+    internal void Allow(bool noticeVisible, PcWindow? window, PcWindow? shownAdmin = null)
     {
         if (!noticeVisible) throw new InvalidOperationException("The PC notification must be visible.");
         if (!AllWindows && window == null) throw new InvalidOperationException("Bring an app window to the front.");
+        if (AdminWindow != (window?.AdminApp != null) || (AdminWindow && window != shownAdmin))
+            throw new InvalidOperationException("The administrator window does not match the approval.");
         if (Interlocked.CompareExchange(ref approved, 1, 0) != 0 || !Active)
             throw new InvalidOperationException(Ended ?? "This request was already approved.");
         if (window != null) Volatile.Write(ref target, new PcTarget(window));
@@ -126,7 +132,7 @@ sealed class PcGrant(string mode, string label, string scope)
         Check("snapshot");
         var selected = Target;
         if (selected?.Window == window) return selected;
-        if (!AllWindows) throw new InvalidOperationException("The approved window changed.");
+        if (!AllWindows || window.AdminApp != null) throw new InvalidOperationException("The approved window changed.");
         var current = new PcTarget(window);
         Volatile.Write(ref target, current);
         Check("snapshot");
@@ -182,7 +188,7 @@ sealed class Pc : IDisposable
     internal static readonly Dictionary<string, (string help, string fields)> Tools = new()
     {
         ["request"] = ("Request PC access only when explicitly asked. The user has 45 seconds to approve unless window access is remembered. " +
-            "Never approve it yourself. Stop on takeover or denial. Call pc_release when finished.", "mode label scope? after?"),
+            "Call pc_release when finished.", "mode label scope? after?"),
         ["windows"] = ("List eligible windows by title and ID during approved all-window access. Identify the foreground window.", ""),
         ["focus"] = ("Switch to a window from pc_windows during approved all-window steering. Previous views expire.", "window after?"),
         ["status"] = ("Check the access mode, available tools and why access ended. Does not read the screen.", ""),
@@ -287,7 +293,7 @@ sealed class Pc : IDisposable
         {
             if (panel != null) throw new InvalidOperationException("Finish the current task first.");
             var grant = PcGrant.Request(Read("mode"), Read("label"),
-                args.ContainsKey("scope") ? Read("scope") : "window");
+                args.ContainsKey("scope") ? Read("scope") : PcGrant.DefaultScope);
             reason = null;
             lastRequest = grant;
             try { PcWindow.Prepare(); panel = PcPanel.Ask(grant, report); }

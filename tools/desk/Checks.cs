@@ -405,6 +405,65 @@ static class Checks
     [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
     [DllImport("user32.dll")] static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
 
+    static void CheckAdminWindow()
+    {
+        using var self = WindowsIdentity.GetCurrent();
+        var user = self.User!;
+        var other = new SecurityIdentifier(WellKnownSidType.AnonymousSid, null);
+        PcWindow.VerifyAccess(false, false);
+        PcWindow.VerifyAccess(true, true, true, user, user);
+        Refuses(() => PcWindow.VerifyAccess(false, true, true, user, user));
+        Refuses(() => PcWindow.VerifyAccess(true, false, true, user, user));
+        Refuses(() => PcWindow.VerifyAccess(true, true, false, user, user));
+        Refuses(() => PcWindow.VerifyAccess(true, true, true, user, other));
+        Refuses(() => PcWindow.VerifyAccess(true, true, true));
+
+        // Check a real token and image on the runner without selecting a window
+        // or asking Windows to elevate anything.
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        if (process.SessionId == SessionList.ConsoleId())
+        {
+            bool admin = new WindowsPrincipal(self).IsInRole(WindowsBuiltInRole.Administrator);
+            var name = PcWindow.InspectProcess((uint)process.Id, admin);
+            Require(name == (admin ? Path.GetFileName(Environment.ProcessPath) : null));
+            Refuses(() => PcWindow.InspectProcess((uint)process.Id, !admin));
+        }
+
+        var app = new PcWindow((IntPtr)10, 101, 1, "Example.exe");
+        var ordinary = app with { AdminApp = null };
+        Refuses(() => PcGrant.Request("steer", "Check").Allow(true, app));
+        var all = PcGrant.Request("steer", "Check", "all_windows");
+        Refuses(() => all.Allow(true, app));
+        all.Allow(true, null);
+        Refuses(() => all.Select(app));
+        Require(all.Target == null);
+        foreach (var mode in new[] { "observe", "guide", "steer" })
+        {
+            var grant = PcGrant.Request(mode, "Check", "admin_window");
+            Require(!grant.Automatic(_ => true));
+            Refuses(() => grant.Allow(false, app, app));
+            Refuses(() => grant.Allow(true, ordinary, ordinary));
+            Refuses(() => grant.Allow(true, app));
+            Refuses(() => grant.Allow(true, app with { Handle = (IntPtr)11 }, app));
+            Refuses(() => grant.Allow(true, app with { ProcessId = 102 }, app));
+            Refuses(() => grant.Allow(true, app with { ThreadId = 2 }, app));
+            Refuses(() => grant.Allow(true, app with { AdminApp = "Other.exe" }, app));
+            Require(!grant.Active && grant.Target == null);
+            grant.Allow(true, app, app);
+            grant.Check("capture");
+            if (mode == "steer") grant.Check("click");
+            else Refuses(() => grant.Check("click"));
+            Refuses(() => grant.Check("windows"));
+            Refuses(() => grant.Check("focus"));
+            Refuses(() => grant.Select(ordinary));
+            grant.FocusChanged(app.Handle);
+            Require(grant.Active && grant.Target?.Window == app);
+            grant.FocusChanged((IntPtr)11);
+            Require(!grant.Active && grant.Target == null);
+            Refuses(() => grant.Check("capture"));
+        }
+    }
+
     static void CheckPcWindows()
     {
         var first = new PcWindow(new IntPtr(10), 101, 1);
@@ -489,6 +548,7 @@ static class Checks
         Mcp.DescribeConnection(unavailable, image, null);
         Require(unavailable["installationState"]!.ToString() == "unknown");
         CheckPcWindows();
+        CheckAdminWindow();
         Require(PcPanel.StopReason(0xff, false) == null && PcPanel.StopReason(0x200, true) == null);
         var reasons = new[] { 0x312, 0x2b1, 0x7e, 0xff }.Select(m => PcPanel.StopReason(m, true)).ToArray();
         Require(reasons.All(s => !string.IsNullOrEmpty(s)) && reasons.Distinct().Count() == reasons.Length);
