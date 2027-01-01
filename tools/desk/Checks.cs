@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
@@ -25,6 +26,48 @@ static class Checks
         catch (InvalidOperationException) { return; }
         catch (ArgumentException) { return; }
         throw new InvalidDataException("Unsafe action allowed.");
+    }
+
+    static void CheckPlacement(PcGrant pending)
+    {
+        var bounds = new Rectangle(-200, 30, 180, 90);
+        var allow = new Point(-50, 75);
+        pending.RecordApproval(bounds, allow, bounds);
+        var answer = new TaskCompletionSource<PcPanel>();
+        string? line = null;
+        var notices = new Mcp.Notices(value => line = value);
+        // The only way this simulated denial arrives is via the pre-decision report.
+        Refuses(() => PcPanel.WaitForDecision(pending, answer.Task, message =>
+        {
+            Require(!answer.Task.IsCompleted && !pending.Active && pending.Target == null);
+            notices.Approval(new JsonObject { ["progressToken"] = 0 }, message);
+            answer.SetException(new InvalidOperationException("Declined"));
+        }));
+        var progress = JsonNode.Parse(line!)!;
+        Require(progress["method"]!.ToString() == "notifications/progress" &&
+            progress["params"]!["progressToken"]!.GetValue<int>() == 0 &&
+            progress["params"]!["message"]!.ToString().Contains("-200"));
+        notices.Approval(null, pending.Placement.Task.Result);
+        Require(JsonNode.Parse(line!)!["method"]!.ToString() == "notifications/message");
+        notices.SetLevel("warning");
+        line = null;
+        notices.Approval(null, "unpublished");
+        Require(line == null);
+        notices.Approval(new JsonObject { ["progressToken"] = "request" }, "placement");
+        Require(JsonNode.Parse(line!)!["params"]!["progressToken"]!.ToString() == "request");
+
+        string Relation(Rectangle? area)
+        {
+            var sample = PcGrant.Request("guide", "Layout");
+            sample.RecordApproval(bounds, allow, area);
+            return sample.Placement.Task.Result;
+        }
+        var cases = new[] { Relation(null), Relation(bounds), Relation(new(-100, 0, 100, 120)),
+            Relation(new(-200, 0, 60, 120)), Relation(new(0, 0, 500, 300)) };
+        Require(cases.Distinct().Count() == cases.Length);
+        var unseen = PcGrant.Request("guide", "Unavailable");
+        Refuses(() => PcPanel.WaitForDecision(unseen, answer.Task, _ => throw new InvalidDataException()));
+        Require(!unseen.NoticeShown && unseen.ApprovalLocation() == null);
     }
 
     // Test the Windows ACL, identity check, framing and Unicode over a real local pipe.
@@ -461,7 +504,7 @@ static class Checks
         Refuses(() => PcWindow.VerifyDesktop("Default", ""));
         var pending = PcGrant.Request("observe", "Test");
         Require(pending.ApprovalLocation() == null);
-        pending.RecordApproval(new System.Drawing.Rectangle(-200, 30, 180, 90));
+        CheckPlacement(pending);
         pending.End(pending.TimeoutReason(), "timedOut");
         Require(pending.ApprovalLocation()!["x"]!.GetValue<int>() == -200 && pending.NoticeShown);
         pending.End("closed");

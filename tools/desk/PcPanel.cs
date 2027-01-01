@@ -30,7 +30,7 @@ sealed class PcPanel : Form
     internal PcGrant Grant { get; }
     internal PcWindowList Windows { get; } = new();
 
-    internal static PcPanel Ask(PcGrant grant)
+    internal static PcPanel Ask(PcGrant grant, Action<string>? report)
     {
         var answer = new TaskCompletionSource<PcPanel>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
@@ -56,13 +56,27 @@ sealed class PcPanel : Form
         }) { IsBackground = true, Name = "PC permission" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        try { return answer.Task.WaitAsync(TimeSpan.FromSeconds(50)).GetAwaiter().GetResult(); }
+        try { return WaitForDecision(grant, answer.Task, report); }
         catch (TimeoutException)
         {
             grant.End(grant.TimeoutReason(), "timedOut");
             throw new TimeoutException(grant.Ended);
         }
         catch { grant.End("PC permission was not granted."); throw; }
+    }
+
+    // Keep stdio on the request thread. A slow reader must never stall the
+    // physical controls, the stop shortcut or the permission timer.
+    internal static PcPanel WaitForDecision(PcGrant grant, Task<PcPanel> answer, Action<string>? report)
+    {
+        var deadline = answer.WaitAsync(TimeSpan.FromSeconds(50));
+        if (report != null)
+        {
+            var placement = grant.Placement.Task;
+            Task.WhenAny(placement, deadline).GetAwaiter().GetResult();
+            if (placement.IsCompletedSuccessfully) report(placement.Result);
+        }
+        return deadline.GetAwaiter().GetResult();
     }
 
     PcPanel(PcGrant grant, TaskCompletionSource<PcPanel> answer, bool automatic)
@@ -136,9 +150,9 @@ sealed class PcPanel : Form
         {
             Refresh();
             PcWindow.CheckDesktop();
-            if (!approvalPainted || !ButtonVisible(Handle, card.Allow))
+            if (!approvalPainted || !ButtonVisible(Handle, card.Allow, out var allow))
                 throw new InvalidOperationException("PC approval button could not be verified on screen.");
-            Grant.RecordApproval(Bounds);
+            Grant.RecordApproval(Bounds, allow, ForegroundBounds());
         }
         catch (Exception ex) { End(ex.Message); }
     }
@@ -240,12 +254,22 @@ sealed class PcPanel : Form
 
     // Measure against the real Stop button, including after MoveAside and
     // across DPI scales. A hidden, minimized or covered Stop must fail closed.
-    bool NoticeVisible() => ButtonVisible(notice, card.Stop);
+    bool NoticeVisible() => ButtonVisible(notice, card.Stop, out _);
 
-    bool ButtonVisible(IntPtr notice, Rectangle stop)
+    // Only measure geometry. The app to share is still chosen at approval.
+    static Rectangle? ForegroundBounds()
     {
-        var center = new Point((int)((stop.Left + stop.Width / 2) * scale),
-            (int)((stop.Top + stop.Height / 2) * scale));
+        var window = GetForegroundWindow();
+        if (window == IntPtr.Zero || IsIconic(window) || !IsWindowVisible(window) ||
+            !GetWindowRect(window, out var box) || box.Left >= box.Right || box.Top >= box.Bottom ||
+            GetForegroundWindow() != window) return null;
+        return Rectangle.FromLTRB(box.Left, box.Top, box.Right, box.Bottom);
+    }
+
+    bool ButtonVisible(IntPtr notice, Rectangle button, out Point center)
+    {
+        center = new Point((int)((button.Left + button.Width / 2) * scale),
+            (int)((button.Top + button.Height / 2) * scale));
         return notice != IntPtr.Zero && IsWindowVisible(notice) && !IsIconic(notice) &&
             ClientToScreen(notice, ref center) && WindowFromPoint(center) == notice;
     }
