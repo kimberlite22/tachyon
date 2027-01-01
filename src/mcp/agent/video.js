@@ -144,7 +144,8 @@ async (el, options) => {
         el.removeEventListener('play', hold);
         el.removeEventListener('emptied', stop);
       },
-      hold() { el.addEventListener('play', hold); }
+      hold() { el.addEventListener('play', hold); },
+      unhold() { el.removeEventListener('play', hold); }
     };
     function hold() { if (!session.taken) el.pause(); }
     function stop() {
@@ -179,13 +180,46 @@ async (el, options) => {
     {missing:'capture superseded',stop:true};
   if (!session || session.taken) return phase === 'restore' ? {restored:false,taken:true} :
     {missing:'user interaction',stop:true};
+  if (phase === 'resume') {
+    // A separate host dispatch checks ownership again after the asynchronous seek.
+    if (!session.resume || !options.allow_playback || !options.was_playing ||
+        changed(identity(el)) || el.seeking || Math.abs(el.currentTime-options.time) > 0.1) {
+      session.release();
+      return {restored:false};
+    }
+    session.resume = false;
+    session.unhold();
+    try {
+      if (el.paused) {
+        const started = await new Promise(resolve => {
+          const finish = ok => {
+            if (session.cancel !== cancel) return;
+            clearTimeout(timer);
+            session.cancel = null;
+            resolve(ok);
+          };
+          const cancel = () => {
+            // A hidden player can defer this start until the tab becomes visible.
+            if (!el.paused) el.pause();
+            finish(false);
+          };
+          const timer = setTimeout(cancel, options.frame_timeout_ms ?? 4000);
+          session.cancel = cancel;
+          try { Promise.resolve(el.play()).then(()=>finish(true),()=>finish(false)); }
+          catch { finish(false); }
+        });
+        if (!started || session.taken) return {restored:false,playing:!el.paused};
+      }
+      return {restored:!el.paused,playing:!el.paused};
+    } finally { session.release(); }
+  }
   if (phase === 'restore') {
     const state = restored => ({restored,...(options.allow_playback && {playing:!el.paused})});
     if (changed(identity(el))) { session.release(); return state(false); }
     const resume = options.allow_playback && options.was_playing;
     if (resume && !el.paused) { session.release(); return state(false); }
     // Keep the hold through both seek completion and presentation of the restored frame.
-    if (!resume) session.hold();
+    session.hold();
     el.pause();
     session.target = options.time;
     try {
@@ -221,14 +255,13 @@ async (el, options) => {
       }
       if (session.taken || el.seeking || changed(identity(el)) ||
           Math.abs(el.currentTime - options.time) > 0.1) return state(false);
-      if (resume) {
-        session.release();
-        await el.play();
-      }
-      if (!confirmed) return {...state(false), presentation_timeout:true};
-      return state(resume ? !el.paused : el.paused);
+      // A seeked handler can start playback before the queued play event arrives.
+      if (!el.paused) el.pause();
+      if (resume) session.resume = true;
+      return {...state(!resume && confirmed && el.paused), ...(resume && {resume:true}),
+        ...(!confirmed && {presentation_timeout:true})};
     } catch { return state(false); }
-    finally { session.release(); }
+    finally { if (!session.resume) session.release(); }
   }
   if (phase !== 'frame') throw Error('Unknown video step');
   const time = options.time;
@@ -299,8 +332,9 @@ async (el, options) => {
       if (done) return;
       // A playing video can already show a later picture than this callback describes.
       if (!el.paused) currentFrame();
-      if (!done && (el.paused || (!globalThis.VideoFrame && Math.abs(el.currentTime-time) <= 0.1)))
-        draw(el, frame.mediaTime, 'callback');
+      if (!done && el.paused) draw(el, frame.mediaTime, 'callback');
+      if (!done && !el.paused && !globalThis.VideoFrame)
+        finish({missing:'timestamped playback frame unavailable'});
       if (!done) callback = el.requestVideoFrameCallback(decoded);
     }
     try {

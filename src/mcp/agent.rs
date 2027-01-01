@@ -188,6 +188,11 @@ pub enum Op {
     DragData,
     /// Give drags back to the page, first letting go of a button still held at this point.
     DragEnd(String, Option<(f64, f64)>),
+    VideoEval {
+        token: String,
+        prepare: bool,
+        params: Value,
+    },
     VideoEnd(String),
     Cdp(String, Value),
     /// The page's Chromium DevTools target ID, or null without a live page. Never wakes it.

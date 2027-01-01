@@ -84,7 +84,15 @@ impl Job<'_> {
             if let (Some(options), Value::Object(extra)) = (options.as_object_mut(), extra) {
                 options.extend(extra);
             }
-            self.interruptible_page("video_frames", &options)
+            let script = self.script("video_frames", &options);
+            match self.send(Op::VideoEval {
+                token: token.to_owned(),
+                prepare: phase == "prepare",
+                params: eval_params(&script, true),
+            }) {
+                Err(e) if e == STOPPED => Ok(None),
+                reply => Self::eval_result(reply?).map(Some),
+            }
         };
         let mut report = step("prepare", json!({}))?.ok_or(STOPPED)?;
         let fields = report.as_object_mut().ok_or("Missing video report")?;
@@ -159,10 +167,23 @@ impl Job<'_> {
         if let Some(start) =
             start.filter(|_| (sought || was_playing) && stopped.as_deref() != Some(STOPPED))
         {
-            match step(
-                "restore",
-                json!({"time":start,"expect":expect,"was_playing":was_playing,"frame_timeout_ms":limit}),
-            ) {
+            let restore = || -> Result<Option<Value>, String> {
+                let args = json!({"time":start,"expect":expect,"was_playing":was_playing,"frame_timeout_ms":limit});
+                let Some(done) = step("restore", args.clone())? else {
+                    return Ok(None);
+                };
+                if was_playing && done["resume"] == true {
+                    let Some(mut resumed) = step("resume", args)? else {
+                        return Ok(None);
+                    };
+                    if done["presentation_timeout"] == true && resumed.is_object() {
+                        resumed["presentation_timeout"] = json!(true);
+                    }
+                    return Ok(Some(resumed));
+                }
+                Ok(Some(done))
+            };
+            match restore() {
                 Ok(Some(done)) => {
                     if done["playing"].is_boolean() {
                         report["playing"] = done["playing"].clone();

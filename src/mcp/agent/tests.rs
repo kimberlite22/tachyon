@@ -401,7 +401,7 @@ fn a_lost_prepare_reply_still_releases_its_own_video_guard() {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
             Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
-            Op::PageEval(params, None) => {
+            Op::VideoEval { params, .. } => {
                 let request = page_request(&params);
                 assert_eq!(request["args"]["phase"], "prepare");
                 *observed.lock().unwrap() =
@@ -439,7 +439,7 @@ fn overlapping_video_calls_use_distinct_tokens_through_restoration() {
                 seen.lock().unwrap().push((token, "release".to_owned()));
                 Ok(Value::Null)
             }
-            Op::PageEval(params, None) => {
+            Op::VideoEval { params, .. } => {
                 let args = page_request(&params)["args"].take();
                 let phase = args["phase"].as_str().unwrap();
                 let token = args["token"].as_str().unwrap();
@@ -479,12 +479,61 @@ fn overlapping_video_calls_use_distinct_tokens_through_restoration() {
 }
 
 #[test]
+fn resuming_video_checks_ownership_after_the_restore_seek() {
+    for stopped in [true, false] {
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let seen = steps.clone();
+        let dispatch: Dispatcher = Arc::new(move |call| {
+            let Call::Agent(cmd) = call else { panic!() };
+            let Op::VideoEval {
+                params,
+                token,
+                prepare,
+            } = cmd.op
+            else {
+                return Ok(json!({"mine":true,"generation":7}));
+            };
+            assert_eq!(cmd.generation, Some(7));
+            let args = page_request(&params)["args"].take();
+            assert_eq!(args["token"], token);
+            let phase = args["phase"].as_str().unwrap();
+            assert_eq!(prepare, phase == "prepare");
+            seen.lock().unwrap().push(phase.to_owned());
+            let value = match phase {
+                "prepare" => json!({"start":1.0,"expect":{},"was_playing":true}),
+                "frame" => json!({"actual":2.04,"jpeg":"YQ=="}),
+                "restore" => json!({"restored":false,"playing":false,"resume":true}),
+                "resume" if stopped => return Err(STOPPED.into()),
+                "resume" => json!({"restored":true,"playing":true}),
+                _ => panic!(),
+            };
+            Ok(json!({"result":{"value":value}}))
+        });
+        let args = json!({"tab":72005,"session":"test","times":[2],"allow_playback":true});
+        let reply = call("video_frames", &args, &Value::Null, &dispatch).unwrap();
+        let report: Value =
+            serde_json::from_str(reply["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            *steps.lock().unwrap(),
+            ["prepare", "frame", "restore", "resume"]
+        );
+        if stopped {
+            assert_eq!(report["restore_error"], STOPPED);
+            assert!(report.get("restored_time").is_none());
+        } else {
+            assert_eq!(report["restored_time"], 1.0);
+            assert_eq!(report["playing"], true);
+        }
+    }
+}
+
+#[test]
 fn a_video_that_was_playing_is_left_playing_only_when_asked() {
     let restores = Arc::new(Mutex::new(Vec::new()));
     let seen = restores.clone();
     let dispatch: Dispatcher = Arc::new(move |call| {
         let Call::Agent(cmd) = call else { panic!() };
-        let Op::PageEval(params, None) = cmd.op else {
+        let Op::VideoEval { params, .. } = cmd.op else {
             return Ok(json!({"mine":true}));
         };
         let args = page_request(&params)["args"].take();
@@ -531,7 +580,7 @@ fn video_frames_keep_partial_results_and_resume_only_missing_times() {
         let params = match cmd.op {
             Op::VideoEnd(_) => return Ok(Value::Null),
             Op::Begin(_) | Op::End => return Ok(json!({"mine":true})),
-            Op::PageEval(params, None) => params,
+            Op::VideoEval { params, .. } => params,
             _ => panic!("unexpected video command"),
         };
         let (phase, time) = video_step(&params);
@@ -590,7 +639,7 @@ fn a_refused_video_still_reports_its_error_and_playback_support() {
         match cmd.op {
             Op::VideoEnd(_) => Ok(Value::Null),
             Op::Begin(_) | Op::End => Ok(json!({"mine":true})),
-            Op::PageEval(params, None) => {
+            Op::VideoEval { params, .. } => {
                 seen.lock().unwrap().push(video_step(&params).0);
                 Ok(json!({"result":{"value":{"error_code":4,
                     "error":"unsupported source","error_message":"MEDIA_ELEMENT_ERROR: Format error",
