@@ -34,6 +34,7 @@ record Pair(string operatorSid, string workerSid, string pipe, int slot = 1, str
 
 static class Program
 {
+    internal const int CallTimeoutMs = 35000;
     static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
@@ -53,6 +54,8 @@ static class Program
                 return 0;
             }
             if (args is ["link", var slot]) return LocalLink.Run(Load(int.Parse(slot))).GetAwaiter().GetResult();
+            if (args is ["approve-app", var number, var worker, var ticket])
+                return ApprovedApp.Run(Load(int.Parse(number)), int.Parse(worker), Guid.ParseExact(ticket, "N"));
             if (args is ["status"])
             {
                 Console.WriteLine(new Pool().Send(new { tool = "status" }));
@@ -98,14 +101,41 @@ static class Program
     {
         if (WindowsIdentity.GetCurrent().User?.Value != pair.operatorSid)
             throw new UnauthorizedAccessException("This desktop belongs to another Windows user.");
-        using var pipe = new NamedPipeClientStream(".", pair.Name, PipeDirection.InOut,
+        var pipe = new NamedPipeClientStream(".", pair.Name, PipeDirection.InOut,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+        bool retained = false;
+        try
+        {
+            var response = Exchange(pipe, pair, request, connectMs, out workerPid);
+            if (response["pendingApproval"]?.GetValue<bool>() == true)
+            {
+                retained = true;
+                _ = HoldApproval(pipe);
+            }
+            return response;
+        }
+        finally { if (!retained) pipe.Dispose(); }
+    }
+
+    // No timer or extra requests. The worker closes its end as soon as the
+    // task ends. A disconnected operator closes this end even on process exit.
+    internal static async Task HoldApproval(Stream pipe)
+    {
+        using (pipe)
+        {
+            try { await pipe.ReadExactlyAsync(new byte[1]); }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException) { }
+        }
+    }
+
+    static JsonObject Exchange(NamedPipeClientStream pipe, Pair pair, object request, int connectMs, out int workerPid)
+    {
         pipe.Connect(connectMs);
         if (pair.SameLogin) Desktop.ValidateServer(pipe, pair);
         if (pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value != pair.workerSid)
             throw new UnauthorizedAccessException("Unexpected desktop worker.");
         workerPid = Desktop.ServerProcess(pipe);
-        using var timeout = new CancellationTokenSource(35000);
+        using var timeout = new CancellationTokenSource(CallTimeoutMs);
         var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request) + "\n");
         if (body.Length > 256 * 1024) throw new InvalidDataException("Desktop request too large.");
         pipe.WriteAsync(body.AsMemory(), timeout.Token).AsTask().GetAwaiter().GetResult();
@@ -141,8 +171,9 @@ static class Program
             _ = Task.Run(async () =>
             {
                 using (pipe)
-                using (var deadline = new CancellationTokenSource(35000))
+                using (var deadline = new CancellationTokenSource(CallTimeoutMs))
                 {
+                    AdminApp? approval = null;
                     try
                     {
                         var input = await ReadLine(pipe, deadline.Token);
@@ -154,11 +185,12 @@ static class Program
                             Desktop.CheckSession(pair);
                             int caller = Desktop.OperatorProcess(pipe);
                             object result = op["viewer"] != null
-                                ? worker.View(op, out frame) : worker.Agent(op, caller);
+                                ? worker.View(op, out frame) : worker.Agent(op, caller, app => approval = app);
                             reply = JsonSerializer.SerializeToUtf8Bytes(result);
                         }
                         catch (Exception e)
                         {
+                            approval?.Stop();
                             frame = null;
                             reply = JsonSerializer.SerializeToUtf8Bytes(new { error = e.Message, busy = e is DeskBusy });
                         }
@@ -166,8 +198,9 @@ static class Program
                         await pipe.WriteAsync(reply, deadline.Token);
                         if (frame != null) await pipe.WriteAsync(frame, deadline.Token);
                     }
-                    catch (Exception e) { Console.Error.WriteLine(e.Message); }
+                    catch (Exception e) { approval?.Stop(); Console.Error.WriteLine(e.Message); }
                     finally { limits.Release(); }
+                    if (approval != null) await approval.WatchOwner(pipe);
                 }
             });
         }

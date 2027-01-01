@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -153,10 +154,17 @@ sealed partial class Desktop
         WaitForShell(changed);
     }
 
+    internal sealed class ElevationRequired : Exception { }
+
     static Process StartLocal(string path)
     {
-        var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = false })
-            ?? throw new InvalidOperationException("Windows did not start the application.");
+        Process process;
+        try
+        {
+            process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = false })
+                ?? throw new InvalidOperationException("Windows did not start the application.");
+        }
+        catch (Win32Exception error) when (error.NativeErrorCode == 740) { throw new ElevationRequired(); }
         if (process.HasExited || process.SessionId == Session) return process;
         process.Dispose();
         throw new InvalidOperationException("The app opened outside this desktop. No input was sent.");

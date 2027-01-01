@@ -60,13 +60,18 @@ sealed partial class Desktop(Pair pair)
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static Desktop() { SetProcessDPIAware(); }
 
-    internal static void CheckSession(Pair pair)
+    internal static void CheckSession(Pair pair) => CheckPairedSession(pair, false);
+
+    internal static void CheckApprovedSession(Pair pair) => CheckPairedSession(pair, true);
+
+    static void CheckPairedSession(Pair pair, bool approvedApp)
     {
         using var user = WindowsIdentity.GetCurrent();
         if (!ValidSession(pair, Session, SessionList.ConsoleId(), SessionList.ActiveRdp(Session), CurrentClient()) ||
-            user.User?.Value != pair.workerSid ||
-            new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator))
-            throw new UnauthorizedAccessException("Desk input is only allowed in the paired, non-elevated background session.");
+            user.User?.Value != pair.workerSid || (approvedApp && !pair.SameLogin) ||
+            new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator) != approvedApp)
+            throw new UnauthorizedAccessException(approvedApp ? "The approved app requires its paired administrator session."
+                : "Desk input is only allowed in the paired, non-elevated background session.");
         if (GetSystemMetrics(0) != Input.Width || GetSystemMetrics(1) != Input.Height)
             throw new InvalidOperationException($"A {Input.Width} by {Input.Height} remote desktop is required.");
     }
@@ -78,9 +83,17 @@ sealed partial class Desktop(Pair pair)
     Dictionary<string, (string id, string fingerprint)> previous = new();
     IntPtr observed, snapshotWindow;
     long nextElement;
+    AdminApp? admin;
+
+    void EndAdmin()
+    {
+        admin?.Stop();
+        admin = null;
+    }
 
     void SwitchViewer(string mode)
     {
+        EndAdmin();
         turn.Switch(mode);
         Input.Release();
         observed = IntPtr.Zero;
@@ -124,21 +137,26 @@ sealed partial class Desktop(Pair pair)
     }
 
     // Read under gate so a claim reports the same ownership and mode that it acquired.
-    JsonObject State(string client) => new()
+    JsonObject State(string client)
     {
-        ["mode"] = turn.Mode,
-        ["task"] = turn.Task,
-        ["occupied"] = turn.Owner != null,
-        ["mine"] = client == turn.Owner,
-        ["width"] = Input.Width,
-        ["height"] = Input.Height,
-        ["session"] = Session,
-        ["mainAccount"] = pair.SameLogin,
-        ["accountSharing"] = Pool.Sharing(pair.SameLogin),
-        ["workerBuild"] = Pool.Build
-    };
+        var state = new JsonObject
+        {
+            ["mode"] = turn.Mode,
+            ["task"] = turn.Task,
+            ["occupied"] = turn.Owner != null,
+            ["mine"] = client == turn.Owner,
+            ["width"] = Input.Width,
+            ["height"] = Input.Height,
+            ["session"] = Session,
+            ["mainAccount"] = pair.SameLogin,
+            ["accountSharing"] = Pool.Sharing(pair.SameLogin),
+            ["workerBuild"] = Pool.Build
+        };
+        if (client == turn.Owner && admin != null) state["administrator"] = admin.Status();
+        return state;
+    }
 
-    internal object Agent(JsonObject op, int caller)
+    internal object Agent(JsonObject op, int caller, Action<AdminApp>? retain = null)
     {
         string tool = op["tool"]!.ToString();
         string client = op["client"]?.ToString() ?? "";
@@ -166,12 +184,15 @@ sealed partial class Desktop(Pair pair)
                 }
                 if (tool == "release")
                 {
+                    if (turn.Owner == client) EndAdmin();
                     turn.Release(client);
                     return new { released = true };
                 }
                 revision = turn.Revision;
                 turn.Check(client, revision);
                 if (ownerPid != caller) throw new UnauthorizedAccessException("This request belongs to a different process.");
+                if (admin?.Pending == true && tool is not ("listen" or "files"))
+                    throw new InvalidOperationException("The private approval viewer is active. Desktop input and capture resume after the decision. desk_status reports progress.");
             }
             if (tool == "listen")
             {
@@ -183,6 +204,11 @@ sealed partial class Desktop(Pair pair)
             {
                 var outcome = Step(client, revision, tool, args);
                 if (outcome is JsonObject failure && Failure(failure) != null) return failure;
+                if (outcome is JsonObject pending && pending["pendingApproval"] != null)
+                {
+                    if (admin is { } app) retain?.Invoke(app);
+                    return pending;
+                }
                 if (Mcp.BatchTools.Contains(tool))
                     return WithChanges(client, revision, outcome);
                 return outcome;
@@ -210,6 +236,11 @@ sealed partial class Desktop(Pair pair)
                             outcome = failed, retryInput = false };
                     completed.Add(done);
                     // Later steps would act on whatever window happens to be in front.
+                    if (done is JsonObject pending && pending["pendingApproval"] != null)
+                    {
+                        if (admin is { } app) retain?.Invoke(app);
+                        return new { completed, pendingStep = completed.Count, pendingApproval = true, retryInput = false };
+                    }
                     if (done is JsonObject opened && opened["ready"]?.GetValue<bool>() == false)
                         return new { completed, failedStep = completed.Count, reason = opened["detail"]?.ToString(),
                             delivery = "sent", retryInput = false };
@@ -255,6 +286,20 @@ sealed partial class Desktop(Pair pair)
         if (tool == "open")
         {
             string app = Text("app");
+            if (Administrator(a))
+            {
+                app = AdminApp.ValidatePath(app);
+                lock (gate)
+                {
+                    turn.Check(client, revision);
+                    CheckSession(pair);
+                    if (admin?.Busy == true)
+                        throw new InvalidOperationException("An administrator app is pending or active. Close it or release this Desk before requesting another.");
+                    admin = AdminApp.Start(pair, app);
+                    observed = IntPtr.Zero;
+                    return new JsonObject { ["ready"] = false, ["pendingApproval"] = true, ["retryInput"] = false };
+                }
+            }
             ValidateOpen(app, ms);
             return OpenApp(client, revision, app, ms, mark);
         }
@@ -364,6 +409,8 @@ sealed partial class Desktop(Pair pair)
             else
             {
                 ValidateAction(a, tool);
+                if (admin != null && admin.Owns(observed))
+                    return admin.Send(tool, a, observed, mark);
                 mark();
                 switch (tool)
                 {

@@ -13,6 +13,7 @@ namespace TachyonDesk;
 // accessibility provider is busy. Nothing runs before a foreground request.
 sealed class PcPanel : Form
 {
+    internal const string PermissionMutex = @"Local\TachyonDesk-PC";
     readonly TaskCompletionSource<PcPanel> decision;
     readonly Timer approvalTimeout = new() { Interval = 45000 };
     readonly Timer fade = new() { Interval = 8000 };
@@ -38,7 +39,7 @@ sealed class PcPanel : Form
         {
             try
             {
-                using var owner = new Mutex(true, @"Local\TachyonDesk-PC", out bool created);
+                using var owner = new Mutex(true, PermissionMutex, out bool created);
                 if (!created) throw new InvalidOperationException("Another agent is using or requesting this PC.");
                 try
                 {
@@ -382,7 +383,7 @@ sealed class PcPanel : Form
     [StructLayout(LayoutKind.Sequential)]
     struct Source { public uint Device, Origin; }
     [DllImport("user32.dll")] static extern bool GetCurrentInputMessageSource(out Source source);
-    static bool HardwareClick() => GetCurrentInputMessageSource(out var source) && source.Origin == 1;
+    internal static bool HardwareClick() => GetCurrentInputMessageSource(out var source) && source.Origin == 1;
 
     // Only check the presence of hardware input. No keystrokes are read, stored
     // or suppressed. Synthetic SendInput events have no physical device.

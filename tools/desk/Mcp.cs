@@ -24,8 +24,8 @@ static class Mcp
         ["focus"] = ("Bring a window to the foreground by ID and return its controls.", "window"),
         ["files"] = ("List up to 100 files in the exchange folder, read a file or create a new one. File contents use Base64. " +
             "Maximum 128 KiB per file. Existing files cannot be overwritten.", "file? base64?"),
-        ["open"] = ("Launch an application by executable name or local absolute path and wait for its window. " +
-            "Wait 8 seconds by default, up to 15. If ready=false, the app launched but its window hasn't appeared yet.", "app ms?"),
+        ["open"] = ("Launch an application in the claimed background desktop. Ordinary launches wait 8 seconds for a window " +
+            "by default, up to 15. Administrator launches return pending approval. Check desk_status for progress.", "app ms? administrator?"),
         ["snapshot"] = ("Inspect up to 240 accessibility elements in the foreground window or return only changes since the last snapshot. " +
             "IDs stay valid while controls remain in the snapshot. Labels and values show up to 240 characters each.", "changes?"),
         ["listen"] = ("Capture desktop audio for 2 seconds by default, adjustable from 100 ms to 10 seconds. Excludes the microphone.", "ms?"),
@@ -73,6 +73,12 @@ static class Mcp
             properties[key] = key switch
             {
                 "actions" => Actions(),
+                "app" => new JsonObject { ["type"] = "string",
+                    ["description"] = "Executable name or local absolute path. Administrator launches require a local absolute path." },
+                "ms" when name == "open" => new JsonObject { ["type"] = "integer",
+                    ["description"] = "Window wait in milliseconds for ordinary launches." },
+                "administrator" => new JsonObject { ["type"] = "boolean", ["default"] = false,
+                    ["description"] = "Ask the user to approve one app on a same-account Desk. Control of that app ends on takeover, release or app exit." },
                 "changes" => new JsonObject { ["type"] = "boolean", ["default"] = false },
                 "label" => new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = name == "claim" ? 48 : 72,
                     ["description"] = name == "claim" ? "Describe the task." : "Describe the task using letters, numbers, spaces or simple punctuation." },

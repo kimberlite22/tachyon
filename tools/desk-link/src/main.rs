@@ -1,6 +1,8 @@
 //! Optional local RDP transport for Desk. One process per live desktop, no listening socket.
 #![forbid(unsafe_code)]
+mod approval;
 mod audio;
+use approval::{Request, Viewer};
 use audio::Sound;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ironrdp_connector::{
@@ -216,22 +218,46 @@ async fn run() -> Result<()> {
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 1280, 720);
     reply("connected")?;
     // No audio buffer or timer when nobody is listening. The parent owns this process.
-    let (tx, mut requests) = tokio::sync::mpsc::channel::<u32>(1);
+    let (tx, mut requests) = tokio::sync::mpsc::channel::<Request>(1);
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(|line| line.ok()) {
-            match line.parse::<u32>() {
-                Ok(ms @ 100..=10000) if tx.blocking_send(ms).is_ok() => (),
-                _ => break,
+            let Some(request) = Request::parse(&line) else {
+                break;
+            };
+            if tx.blocking_send(request).is_err() {
+                break;
             }
         }
     });
     let mut until = None;
+    let mut viewer = Viewer::default();
     loop {
         tokio::select! {
             request=requests.recv()=>{
-                let Some(ms)=request else {return Ok(());};
-                sound.0.lock().map_err(|_|"Audio failed")?.start(ms);
-                until=Some(tokio::time::Instant::now()+Duration::from_millis(ms.into()));
+                match request {
+                    None => return Ok(()),
+                    Some(Request::Audio(ms)) => {
+                        sound.0.lock().map_err(|_|"Audio failed")?.start(ms);
+                        until=Some(tokio::time::Instant::now()+Duration::from_millis(ms.into()));
+                    }
+                    Some(Request::Begin) => { viewer.begin(); reply("ok")?; }
+                    Some(Request::End) => { viewer.end(); reply("ok")?; }
+                    Some(Request::Frame) => viewer.frame(&image)?,
+                    Some(Request::Click(x, y)) => {
+                        if let Some(events) = viewer.click(&image, x, y) {
+                            let output = stage.process_fastpath_input(&mut image, &events)
+                                .map_err(|_| "Viewer input failed")?;
+                            for item in output {
+                                if let ActiveStageOutput::ResponseFrame(data) = item {
+                                    socket.write_all(&data).await.map_err(|_|"RDP write failed")?;
+                                }
+                            }
+                            reply("ok")?;
+                        } else {
+                            reply("changed")?;
+                        }
+                    }
+                }
             }
             _=async {if let Some(at)=until {tokio::time::sleep_until(at).await}}, if until.is_some()=>{
                 let bytes=sound.0.lock().map_err(|_|"Audio failed")?.finish();
@@ -247,8 +273,10 @@ async fn run() -> Result<()> {
                 for frame in frames {
                     match frame {
                         ActiveStageOutput::ResponseFrame(data)=>socket.write_all(&data).await.map_err(|_|"RDP write failed")?,
+                        ActiveStageOutput::GraphicsUpdate(_) => viewer.changed(),
                         ActiveStageOutput::Terminate(_)=>return Ok(()),
                         ActiveStageOutput::DeactivateAll=>{
+                            viewer.changed();
                             let mut activation=connection.activation_factory.create();
                             let mut buf=WriteBuf::new();
                             while !activation.connection_activation_state().is_terminal() {
