@@ -31,7 +31,7 @@ const TOOLS:&[Tool]=&[
     Tool{name:"image",desc:"Inspect one public image URL in a temporary private tab. Return its type, dimensions, HTTP status and capture, then close the tab.",fields:"url max_size? timeout?"},
     Tool{name:"click",desc:"Click once by element ID, CSS selector or viewport coordinates. Optionally wait for the result with ready.",fields:"tab selector? element? x? y? snapshot? ready? timeout?"},
     Tool{name:"hover",desc:"Hover an element or viewport position.",fields:"tab selector? element? x? y? snapshot?"},
-    Tool{name:"drag",desc:"Drag between two element IDs, CSS selectors or viewport points.",fields:"tab from to steps? snapshot?"},
+    Tool{name:"drag",desc:"Drag between two element IDs, CSS selectors or viewport points in an agent tab opened by this session.",fields:"tab from to steps? snapshot?"},
     Tool{name:"chart",desc:"Read an SVG chart's axes, series and data points. Distinguishes exact and estimated values.",fields:"tab selector? element? plot? x_ticks? y_ticks? points? report? ready? timeout?"},
     Tool{name:"chart_hover",desc:"Sample chart tooltips at specified positions on SVG or canvas charts.",fields:"tab selector? element? plot? x_ticks? count? positions? x_values? y? tooltip? tooltip_x? report? ready? timeout?"},
     Tool{name:"fill",desc:"Replace an editable field's contents. A hidden field can switch to one unambiguous match. Otherwise, report up to 8 candidates without typing. Set verify=true to check the edit.",fields:"tab selector? element? text snapshot? ready? timeout? verify?"},
