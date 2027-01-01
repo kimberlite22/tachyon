@@ -84,7 +84,7 @@ impl Job<'_> {
                 include_str!("media.js"),
                 json!({
                     "selector":args["selector"],"start":start,"seconds":seconds,"token":token,
-                    "watch":name == "watch"
+                    "watch":name == "watch","guarded":initial.is_some()
                 })
             ))
             .inspect(|value| {
@@ -105,16 +105,34 @@ impl Job<'_> {
             ))
         };
         let tracking = (name == "watch").then(|| playback(true));
+        let cancel = || self.send(Op::AudioCancel(token.clone()));
+        let unwind = |reason: String| match cancel() {
+            Ok(_) => reason,
+            Err(error) => format!("{reason} Capture cleanup failed: {error}"),
+        };
+        // The probe can wait for playback to advance. Even a failed probe can
+        // return on a different document. Check before opening either tap.
+        stay().map_err(unwind)?;
         // A live CEF stream may deliver only zeros when speakers are muted.
         // Keep a player tap for the same interval. Recapturing after the fact
         // would pair sound with the wrong video frames.
         // A watch selector crops the image. Only listen explicitly scopes sound.
         let native = audio
             && (name == "watch" || args["selector"].is_null())
-            && self.send(Op::Audio(Some(seconds)))? == true;
+            && self
+                .send(Op::Audio {
+                    token: token.clone(),
+                    seconds: Some(seconds),
+                    document: initial,
+                })
+                .map_err(unwind)?
+                == true;
+        if audio {
+            stay().map_err(unwind)?;
+        }
         let tap = audio.then(|| player(true));
         if let (false, "listen", Some(Err(reason))) = (native, name, &tap) {
-            return Err(reason.clone());
+            return Err(unwind(reason.clone()));
         }
         let started = Instant::now();
         let end = Duration::from_secs(seconds);
@@ -187,9 +205,20 @@ impl Job<'_> {
         };
         // Drain even on frame failure so the next capture can start immediately.
         if audio {
-            let tab_sound = native.then(|| self.send(Op::Audio(None)));
+            let tab_sound = native.then(|| {
+                self.send(Op::Audio {
+                    token: token.clone(),
+                    seconds: None,
+                    document: None,
+                })
+            });
             let player_sound = tap.map(|start| start.and_then(|_| player(false)));
             let details = report();
+            if tab_sound.as_ref().is_some_and(Result::is_err)
+                || player_sound.as_ref().is_some_and(Result::is_err)
+            {
+                cancel()?;
+            }
             stay()?;
             out.extend(details);
             record?;

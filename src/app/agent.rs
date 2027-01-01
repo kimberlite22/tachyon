@@ -480,6 +480,7 @@ impl Tab {
         if navigating || reason == "user_stopped" || (!self.work.important && !self.work.canvas) {
             if let Some(view) = &self.view {
                 view.cancel_retry();
+                view.cancel_native_audio();
             }
             self.work.interrupt();
         }
@@ -1078,6 +1079,12 @@ impl App {
         };
         let t = &mut self.tabs[idx];
         let stopped = generation.is_some_and(|g| g != t.work.generation);
+        if let Op::AudioCancel(token) = op {
+            if let Some(view) = &t.view {
+                view.cancel_audio_token(&token);
+            }
+            return Ok(Some(Value::Null));
+        }
         if let Op::PdfDetach(session) = op {
             // Detach is cleanup only. Never hand a pending result back after takeover.
             let result = if stopped {
@@ -1361,8 +1368,16 @@ impl App {
                     "blocked_page":t.blocked.as_ref().map(BlockedSite::agent_json),
                 })))
             }
-            Op::Audio(max_seconds) => {
-                return self.mcp_live_view(idx)?.audio_clip(max_seconds).map(Some)
+            Op::Audio {
+                token,
+                seconds,
+                document,
+            } => {
+                let view = self.mcp_live_view(idx)?;
+                if document.is_some_and(|id| id != view.document()) {
+                    return Err("Capture stopped. A frame changed before recording.".into());
+                }
+                return view.audio_clip(&token, seconds).map(Some);
             }
             Op::DragStart(token) => {
                 if !(t.agent && t.work.mine(&who)) {

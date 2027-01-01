@@ -1,7 +1,7 @@
 // For an already-playing, normally audible tab CEF cannot attach a new
 // loopback until the next audio start. Tap the player's stream instead.
 // Don't change its output routing, volume, play state or current time.
-async ({start, seconds, selector, token, watch}) => {
+async ({start, seconds, selector, token, watch, guarded}) => {
   const key = Symbol.for('tachyon.media.v1');
   const current = window[key];
   if (!start) {
@@ -11,6 +11,12 @@ async ({start, seconds, selector, token, watch}) => {
     let binary = '';
     for (let i=0; i<data.length; i+=16384) binary += String.fromCharCode(...data.subarray(i,i+16384));
     return {pcm:btoa(binary),clock_gap_samples:current.gaps,clock_overlap_samples:current.overlaps};
+  }
+  if (guarded) {
+    // The host checked the history and frame generation. A different renderer
+    // document must not start a stream if it wins the race to run this script.
+    const probe = window[Symbol.for('tachyon.playback.v1')];
+    if (probe?.token !== token || !probe.samePage()) throw Error('Playback document changed');
   }
   if (current) throw Error('Player capture is already in progress');
   const target = selector && document.querySelector(selector);

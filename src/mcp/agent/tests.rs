@@ -333,7 +333,10 @@ fn watch_preserves_images_when_no_audio_can_be_captured() {
         let Call::Agent(cmd) = call else { panic!() };
         match cmd.op {
             Op::Begin(_) | Op::End | Op::Status => Ok(json!({"mine":true})),
-            Op::Audio(Some(_)) => Ok(json!(false)),
+            Op::AudioCancel(_) => Ok(Value::Null),
+            Op::Audio {
+                seconds: Some(_), ..
+            } => Ok(json!(false)),
             Op::Cdp(method, _) if method == "Runtime.evaluate" => {
                 Ok(json!({"exceptionDetails":{"text":"audio blocked"}}))
             }
@@ -3036,9 +3039,12 @@ fn watch_moving_page(
                     || (matches!(after, "drain" | "last_report") && counts.2);
                 Ok(json!({"mine":true,"document":if changed {2} else {1}}))
             }
-            Op::Audio(Some(_)) => Ok(json!(true)),
+            Op::AudioCancel(_) => Ok(Value::Null),
+            Op::Audio {
+                seconds: Some(_), ..
+            } => Ok(json!(true)),
             // Sound from the whole time, the other page included.
-            Op::Audio(None) => {
+            Op::Audio { seconds: None, .. } => {
                 counts.2 = true;
                 Ok(json!({"pcm":"AQACAA==","dropped_samples":0}))
             }
@@ -3055,7 +3061,9 @@ fn watch_moving_page(
                 "Runtime.evaluate" => Ok(json!({"result":{"value":false}})),
                 "Page.getNavigationHistory" => {
                     let moved = counts.0 >= shots || counts.1 >= reads;
-                    counts.1 += 1;
+                    if counts.0 > 0 || after == "setup" {
+                        counts.1 += 1;
+                    }
                     let url = if moved {
                         after
                     } else {
@@ -3083,6 +3091,82 @@ fn watch_moving_page(
     let reply = call("watch", &request, &Value::Null, &dispatch).unwrap();
     let taken = seen.lock().unwrap().0;
     (reply, taken)
+}
+
+#[test]
+fn watch_rechecks_after_the_playback_probe_and_before_each_audio_start() {
+    assert!(Op::AudioCancel("old".into()).runs_after_timeout());
+    for change in ["probe", "failed_probe", "native"] {
+        let state = Arc::new(Mutex::new((false, 0, 0, 0, false, None)));
+        let seen = state.clone();
+        let dispatch: Dispatcher = Arc::new(move |call| {
+            let Call::Agent(cmd) = call else { panic!() };
+            let mut s = seen.lock().unwrap();
+            match cmd.op {
+                Op::Begin(_) | Op::End | Op::Status => {
+                    Ok(json!({"mine":true,"document":if s.0 {2} else {1}}))
+                }
+                Op::AudioCancel(token) => {
+                    if s.1 > 0 {
+                        assert_eq!(s.5.as_ref(), Some(&token));
+                        s.4 = true;
+                    }
+                    Ok(Value::Null)
+                }
+                Op::Audio {
+                    seconds: Some(_),
+                    token,
+                    document,
+                } => {
+                    assert_eq!(document, Some(1));
+                    s.5 = Some(token);
+                    s.1 += 1;
+                    s.0 = true;
+                    Ok(json!(true))
+                }
+                Op::Audio { seconds: None, .. } => {
+                    s.4 = true;
+                    Ok(json!({"pcm":"AQACAA==","dropped_samples":0}))
+                }
+                Op::Cdp(method, params) => match method.as_str() {
+                    "Page.getNavigationHistory" => {
+                        Ok(json!({"currentIndex":0,"entries":[{"url":"https://a.test/"}]}))
+                    }
+                    "Page.captureScreenshot" => {
+                        s.3 += 1;
+                        Ok(json!({"data":"YQ=="}))
+                    }
+                    "Runtime.evaluate" => {
+                        if let Some(args) = script_input(&params, include_str!("playback.js")) {
+                            if args["begin"] == true && change != "native" {
+                                s.0 = true;
+                                if change == "failed_probe" {
+                                    return Err("interrupted probe".into());
+                                }
+                            }
+                        } else if script_input(&params, include_str!("media.js"))
+                            .is_some_and(|args| args["start"] == true)
+                        {
+                            s.2 += 1;
+                        }
+                        Ok(json!({"result":{"value":true}}))
+                    }
+                    _ => panic!("unexpected {method}"),
+                },
+                other => panic!("unexpected {other:?}"),
+            }
+        });
+        let args = json!({"tab":1,"session":"test","seconds":1,"frames":1,"expected_url":"https://a.test/"});
+        let reply = call("watch", &args, &Value::Null, &dispatch).unwrap();
+        assert_eq!(reply["isError"], true, "{reply}");
+        let s = state.lock().unwrap();
+        assert_eq!(
+            (s.1, s.2, s.3),
+            (i32::from(change == "native"), 0, 0),
+            "{change}"
+        );
+        assert_eq!(s.4, change == "native");
+    }
 }
 
 #[test]
@@ -3121,7 +3205,7 @@ fn watch_returns_nothing_from_another_address() {
     assert_eq!(taken, 1);
     assert_eq!((kinds(&during, "image"), kinds(&during, "audio")), (0, 0));
     // Gone between the pictures: the first stays, the sound of both pages does not.
-    let (between, _) = watch_moving_page(json!({}), "https://b.test/x?token=secret", NEVER, 4);
+    let (between, _) = watch_moving_page(json!({}), "https://b.test/x?token=secret", NEVER, 1);
     assert_eq!((kinds(&between, "image"), kinds(&between, "audio")), (1, 0));
     assert!(!between.to_string().contains("b.test"));
     for reply in [before, during, between] {
