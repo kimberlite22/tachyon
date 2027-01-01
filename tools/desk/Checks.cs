@@ -466,8 +466,25 @@ static class Checks
 
     static void CheckBackgroundApproval()
     {
-        using var owner = new OwnerExit(Environment.ProcessId, () => { });
-        Require(!owner.WaitOne(0));
+        foreach (bool operatorLeaves in new[] { true, false })
+        {
+            var name = Guid.NewGuid().ToString("N");
+            using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+            var connected = server.WaitForConnectionAsync();
+            client.Connect(2000);
+            Require(connected.Wait(2000));
+            var app = new AdminApp("Example.exe");
+            var watching = app.WatchOwner(server);
+            var held = Program.HoldApproval(client);
+            Require(app.Pending && !watching.IsCompleted && !held.IsCompleted);
+            if (operatorLeaves) client.Dispose();
+            else app.Stop();
+            Require(watching.Wait(3000) && !app.Busy);
+            server.Dispose();
+            Require(held.Wait(3000));
+        }
         var executable = Environment.ProcessPath!;
         var open = new JsonObject { ["tool"] = "open", ["app"] = "tool.exe" };
         Desktop.ValidateAction(open);
@@ -485,7 +502,7 @@ static class Checks
         var refusal = (JsonObject)Desktop.Deliver("open", mark => { mark(); throw new Desktop.ElevationRequired(); });
         Require(refusal["requiresAdministrator"]!.GetValue<bool>() && refusal["delivery"]!.ToString() == "notStarted");
         var pair = new Pair("user", "worker", Guid.NewGuid().ToString("N"));
-        Refuses(() => AdminApp.Start(pair, executable, Environment.ProcessId));
+        Refuses(() => AdminApp.Start(pair, executable));
         Require(AdminApp.Pipe(pair, Guid.NewGuid()) != AdminApp.Pipe(pair, Guid.NewGuid()));
         Require(ApprovalViewer.Translate(new Point(640, 0), new Size(640, 360)) == null);
         Require(ApprovalViewer.Translate(new Point(-1, 0), new Size(640, 360)) == null);

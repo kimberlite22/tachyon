@@ -101,8 +101,35 @@ static class Program
     {
         if (WindowsIdentity.GetCurrent().User?.Value != pair.operatorSid)
             throw new UnauthorizedAccessException("This desktop belongs to another Windows user.");
-        using var pipe = new NamedPipeClientStream(".", pair.Name, PipeDirection.InOut,
+        var pipe = new NamedPipeClientStream(".", pair.Name, PipeDirection.InOut,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+        bool retained = false;
+        try
+        {
+            var response = Exchange(pipe, pair, request, connectMs, out workerPid);
+            if (response["pendingApproval"]?.GetValue<bool>() == true)
+            {
+                retained = true;
+                _ = HoldApproval(pipe);
+            }
+            return response;
+        }
+        finally { if (!retained) pipe.Dispose(); }
+    }
+
+    // No timer or extra requests. The worker closes its end as soon as the
+    // task ends. A disconnected operator closes this end even on process exit.
+    internal static async Task HoldApproval(Stream pipe)
+    {
+        using (pipe)
+        {
+            try { await pipe.ReadAsync(new byte[1]); }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException) { }
+        }
+    }
+
+    static JsonObject Exchange(NamedPipeClientStream pipe, Pair pair, object request, int connectMs, out int workerPid)
+    {
         pipe.Connect(connectMs);
         if (pair.SameLogin) Desktop.ValidateServer(pipe, pair);
         if (pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value != pair.workerSid)
@@ -146,6 +173,7 @@ static class Program
                 using (pipe)
                 using (var deadline = new CancellationTokenSource(CallTimeoutMs))
                 {
+                    AdminApp? approval = null;
                     try
                     {
                         var input = await ReadLine(pipe, deadline.Token);
@@ -157,11 +185,12 @@ static class Program
                             Desktop.CheckSession(pair);
                             int caller = Desktop.OperatorProcess(pipe);
                             object result = op["viewer"] != null
-                                ? worker.View(op, out frame) : worker.Agent(op, caller);
+                                ? worker.View(op, out frame) : worker.Agent(op, caller, app => approval = app);
                             reply = JsonSerializer.SerializeToUtf8Bytes(result);
                         }
                         catch (Exception e)
                         {
+                            approval?.Stop();
                             frame = null;
                             reply = JsonSerializer.SerializeToUtf8Bytes(new { error = e.Message, busy = e is DeskBusy });
                         }
@@ -169,8 +198,9 @@ static class Program
                         await pipe.WriteAsync(reply, deadline.Token);
                         if (frame != null) await pipe.WriteAsync(frame, deadline.Token);
                     }
-                    catch (Exception e) { Console.Error.WriteLine(e.Message); }
+                    catch (Exception e) { approval?.Stop(); Console.Error.WriteLine(e.Message); }
                     finally { limits.Release(); }
+                    if (approval != null) await approval.WatchOwner(pipe);
                 }
             });
         }

@@ -5,39 +5,14 @@ using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Win32.SafeHandles;
 using static TachyonDesk.WindowApi;
 
 namespace TachyonDesk;
-
-// A standard worker may wait for an elevated operator to exit. Asking for
-// Process.EnableRaisingEvents on a PID would open it with full access.
-sealed class OwnerExit : WaitHandle
-{
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern SafeWaitHandle OpenProcess(uint access, bool inherit, int pid);
-    readonly RegisteredWaitHandle registration;
-
-    internal OwnerExit(int pid, Action exited)
-    {
-        const uint Synchronize = 0x00100000;
-        SafeWaitHandle = OpenProcess(Synchronize, false, pid);
-        if (SafeWaitHandle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
-        registration = ThreadPool.RegisterWaitForSingleObject(this, (_, _) => exited(), null, Timeout.Infinite, true);
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing) registration?.Unregister(null);
-        base.Dispose(disposing);
-    }
-}
 
 // The normal worker owns the lifetime of this request. A separate pipe is
 // used for each launch, and only the process returned by Windows can join it.
@@ -50,7 +25,7 @@ sealed class AdminApp
     StreamReader? responses;
     StreamWriter? requests;
 
-    AdminApp(string path) { this.path = path; }
+    internal AdminApp(string path) { this.path = path; }
 
     internal static string ValidatePath(string path)
     {
@@ -65,12 +40,12 @@ sealed class AdminApp
         return full;
     }
 
-    internal static AdminApp Start(Pair pair, string path, int owner)
+    internal static AdminApp Start(Pair pair, string path)
     {
         if (!pair.SameLogin) throw new InvalidOperationException("Administrator apps require a same-account Desk.");
         if (!File.Exists(path)) throw new FileNotFoundException("Administrator app not found.");
         var app = new AdminApp(path);
-        _ = Task.Run(() => app.Run(pair, owner));
+        _ = Task.Run(() => app.Run(pair));
         return app;
     }
 
@@ -80,6 +55,15 @@ sealed class AdminApp
         progress.State is "requesting" or "windowsApproval" or "appApproval" or "starting";
     internal bool Busy => Pending || (!stop.IsCancellationRequested && progress.State == "running");
     internal void Stop() => stop.Cancel();
+
+    // The operator owns the other end of the original request pipe. Its
+    // closure revokes access without opening a cross-session process handle.
+    internal async Task WatchOwner(Stream pipe)
+    {
+        try { await pipe.ReadAsync(new byte[1], stop.Token); }
+        catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException) { }
+        finally { Stop(); }
+    }
 
     internal JsonObject Status()
     {
@@ -103,15 +87,12 @@ sealed class AdminApp
         return await pipe.ReadAsync(data, token) == 1 ? data[0] : ApprovalViewer.Cancelled;
     }
 
-    async Task Run(Pair pair, int ownerPid)
+    async Task Run(Pair pair)
     {
         var token = stop.Token;
-        string stage = "watch the requesting process";
+        string stage = "open the private approval viewer";
         try
         {
-            using var owner = new OwnerExit(ownerPid, Stop);
-            if (owner.WaitOne(0)) { progress = new("released"); return; }
-            stage = "open the private approval viewer";
             Desktop.CheckSession(pair);
             using var viewer = new NamedPipeClientStream(".", pair.Name + "-approval", PipeDirection.InOut,
                 PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
@@ -190,6 +171,7 @@ sealed class AdminApp
                 _ => $"Could not {stage} ({e.GetType().Name})."
             });
         }
+        finally { Stop(); }
     }
 
     internal JsonObject Send(string tool, JsonObject args, IntPtr window, Action mark)

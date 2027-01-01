@@ -156,7 +156,7 @@ sealed partial class Desktop(Pair pair)
         return state;
     }
 
-    internal object Agent(JsonObject op, int caller)
+    internal object Agent(JsonObject op, int caller, Action<AdminApp>? retain = null)
     {
         string tool = op["tool"]!.ToString();
         string client = op["client"]?.ToString() ?? "";
@@ -204,7 +204,11 @@ sealed partial class Desktop(Pair pair)
             {
                 var outcome = Step(client, revision, tool, args);
                 if (outcome is JsonObject failure && Failure(failure) != null) return failure;
-                if (outcome is JsonObject pending && pending["pendingApproval"] != null) return pending;
+                if (outcome is JsonObject pending && pending["pendingApproval"] != null)
+                {
+                    if (admin is { } app) retain?.Invoke(app);
+                    return pending;
+                }
                 if (Mcp.BatchTools.Contains(tool))
                     return WithChanges(client, revision, outcome);
                 return outcome;
@@ -233,7 +237,10 @@ sealed partial class Desktop(Pair pair)
                     completed.Add(done);
                     // Later steps would act on whatever window happens to be in front.
                     if (done is JsonObject pending && pending["pendingApproval"] != null)
+                    {
+                        if (admin is { } app) retain?.Invoke(app);
                         return new { completed, pendingStep = completed.Count, pendingApproval = true, retryInput = false };
+                    }
                     if (done is JsonObject opened && opened["ready"]?.GetValue<bool>() == false)
                         return new { completed, failedStep = completed.Count, reason = opened["detail"]?.ToString(),
                             delivery = "sent", retryInput = false };
@@ -288,7 +295,7 @@ sealed partial class Desktop(Pair pair)
                     CheckSession(pair);
                     if (admin?.Busy == true)
                         throw new InvalidOperationException("An administrator app is pending or active. Close it or release this Desk before requesting another.");
-                    admin = AdminApp.Start(pair, app, ownerPid);
+                    admin = AdminApp.Start(pair, app);
                     observed = IntPtr.Zero;
                     return new JsonObject { ["ready"] = false, ["pendingApproval"] = true, ["retryInput"] = false };
                 }
